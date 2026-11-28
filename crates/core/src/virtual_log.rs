@@ -8,9 +8,12 @@
 //! Each of three roles takes one call at a time: appending, reading (`ReadNext` and
 //! `CheckTail`) and extending. A call that arrives while its role is busy is answered `Busy`.
 //! Nothing survives a crash except what is in the stores.
+use crate::loglet::Pending;
 use crate::{
-    CallId, CasLoglet, Chain, ChainVersion, DataEntry, EncodedEntry, ListLimit, LogPos,
-    LogletConfig, LogletId, ReplicaId, ReqId, StoreRequest, StoreResponse, StoredChain,
+    AppendResult, CallId, CasLoglet, Chain, ChainVersion, DataEntry, Dest, EncodedEntry, Instant,
+    ListLimit, LogPos, LogletConfig, LogletId, LogletLayout, LogletMsg, LogletRequest,
+    LogletResult, Outbox, PutIfVersionOutcome, ReadResult, ReplicaId, ReqId, SealResult,
+    SegmentRef, StateMachine, StoreRequest, StoreResponse, StoredChain, Tail, chain_get_request,
 };
 use std::collections::BTreeMap;
 
@@ -37,8 +40,9 @@ pub enum VirtualRead {
     /// Consecutive data entries from the requested position, all from one segment. Empty means
     /// the reader has caught up with the open tail.
     Entries(Vec<(LogPos, DataEntry)>),
-    /// The segment that was read ends at `next`: ask again from `next`, which the newer chain
-    /// places in the following segment.
+    /// The loglet read is sealed at `next`, which is where the following segment starts. The
+    /// cached chain does not show that segment yet and is being refreshed: ask again from
+    /// `next`.
     SegmentEnd { next: LogPos },
 }
 
@@ -109,94 +113,99 @@ pub enum VirtualMsg {
     },
 }
 
-/// Where a routed call (an append, a read or a tail check) is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouteStep {
-    /// No chain is cached yet; it is being read.
-    LoadingChain,
-    /// Sent to `loglet`; waiting for its answer.
-    Asking { loglet: LogletId },
-    /// `sealed` answered that it is closed. The chain is read again until its tail is a
-    /// different loglet, then the call goes there. The caller sees nothing but a longer wait.
-    AwaitingChain { sealed: LogletId },
+/// Counts of protocol paths taken since the machine was built.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VirtualStats {
+    /// Appends sent again, to a newer tail, after their loglet answered `Sealed`.
+    pub moved: u64,
+    /// Chain reads started because a call was waiting for a newer chain.
+    pub polls: u64,
+    /// Chain reads sent again because no reply came or the reply was an error.
+    pub reasked: u64,
+    /// Chain writes sent.
+    pub chain_writes: u64,
+    /// Chain writes that were refused or had no definite answer, so the record was read again.
+    pub decided: u64,
 }
 
-/// The append that is in progress.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppendState {
-    pub call: CallId,
-    pub entry: EncodedEntry,
-    pub step: RouteStep,
+/// A loglet segment of the chain, copied out so the chain can be used while it is borrowed.
+struct Seg {
+    id: LogletId,
+    config: LogletConfig,
+    start: LogPos,
 }
 
-/// What a read-role call asks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadKind {
+impl Seg {
+    fn of(s: SegmentRef<'_>) -> Self {
+        Self {
+            id: s.loglet(),
+            config: s.config().clone(),
+            start: s.start(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Op {
+    Append(EncodedEntry),
     Tail,
     Next { from: LogPos, limit: ListLimit },
 }
 
-/// The read or tail check that is in progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadState {
-    pub call: CallId,
-    pub kind: ReadKind,
-    pub step: RouteStep,
+#[derive(Debug)]
+enum Step {
+    /// Not sent. It goes out once a chain is cached whose tail is not `sealed`.
+    Waiting {
+        sealed: Option<LogletId>,
+    },
+    Asking,
 }
 
-/// The steps of one admin's extend. Seal, read, build, write is the happy path; the last step
-/// is where a conflict or an unknown outcome is settled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExtendStep {
-    /// No chain is cached yet; reading it to find `after`.
-    Loading { req: ReqId },
-    /// Sealing `after` and waiting for the end position. Sealing a loglet that is already
-    /// sealed answers the same end, so this step can be run again after a crash.
+/// An append or a read in progress.
+#[derive(Debug)]
+struct Routed {
+    call: CallId,
+    op: Op,
+    step: Step,
+}
+
+#[derive(Debug)]
+enum ExtendStep {
+    /// Reading the chain to see whether `after` is still the tail.
+    Loading,
+    /// Waiting for the seal of `after`.
     Sealing,
-    /// `after` is sealed at `end`. Reading the chain record to get its current version.
-    Reading { end: LogPos, req: ReqId },
-    /// Writing `next` (the chain read, extended at `end`) over the record `base`. `next` is a
-    /// pure function of `base`, `new` and `end`, so every admin that reads the same record
-    /// builds the same chain.
+    /// `after` is sealed at `end`; reading the chain to build and write the next one.
+    Reading { end: LogPos },
+    /// The chain write for `end` is in flight.
     Writing {
         end: LogPos,
-        base: StoredChain,
         next: Chain,
-        req: ReqId,
-    },
-    /// The write was refused (version mismatch) or its outcome is unknown. Reading the record
-    /// again to decide, by comparing contents and never by guessing: if it equals `attempt` or
-    /// holds the requested extension, the call is done; if it is still the record that was
-    /// written over, write again; otherwise the chain has moved on.
-    Deciding {
-        end: LogPos,
-        attempt: Chain,
-        req: ReqId,
+        ask: Pending,
     },
 }
 
-/// The extend that is in progress.
-///
-/// A crash loses this state, and a rerun of the same `Extend` reaches the same outcome because
-/// everything that matters is in the stores. The seal marker is in the loglet and sealing again
-/// answers the same end. The chain write is deterministic and `Deciding` recognises its own
-/// result by content. The rerun starts at `Loading` or `Sealing` and ends in `Extended` or
-/// `AlreadyExtended`, whether the crashed run died before the seal, between seal and write, or
-/// after the write.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtendState {
-    pub call: CallId,
-    pub after: LogletId,
-    pub new: LogletConfig,
-    pub step: ExtendStep,
+/// The extend in progress.
+#[derive(Debug)]
+struct Extend {
+    call: CallId,
+    after: LogletId,
+    new: LogletConfig,
+    step: ExtendStep,
 }
 
-/// A read of the chain record that refreshes the cache, in flight.
+/// A defect to inject into the extend, to show the invariant checks catch it.
+#[cfg(feature = "planted-bugs")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Refresh {
-    pub req: ReqId,
-    /// Ticks since the read was sent.
-    pub waited: u32,
+pub enum VirtualBug {
+    /// Take the end from the loglet's tail check and never seal it.
+    ExtendWithoutSeal,
+    /// Use one more than the seal position as the segment end.
+    ExtendEndPlusOne,
+}
+
+fn bump(n: &mut u64) {
+    *n = n.saturating_add(1);
 }
 
 /// The virtual log state machine. A fresh value is the whole state after a crash.
@@ -205,11 +214,15 @@ pub struct VirtualLog {
     replica: ReplicaId,
     next_req: u64,
     cached: Option<StoredChain>,
-    loglets: BTreeMap<LogletId, CasLoglet>,
-    append: Option<AppendState>,
-    read: Option<ReadState>,
-    extend: Option<ExtendState>,
-    refresh: Option<Refresh>,
+    loglets: BTreeMap<LogletId, (LogletConfig, CasLoglet)>,
+    append: Option<Routed>,
+    read: Option<Routed>,
+    extend: Option<Extend>,
+    /// The one outstanding read of the chain record, whoever asked for it.
+    chain_read: Option<Pending>,
+    stats: VirtualStats,
+    #[cfg(feature = "planted-bugs")]
+    bug: Option<VirtualBug>,
 }
 
 impl VirtualLog {
@@ -224,42 +237,457 @@ impl VirtualLog {
             append: None,
             read: None,
             extend: None,
-            refresh: None,
+            chain_read: None,
+            stats: VirtualStats::default(),
+            #[cfg(feature = "planted-bugs")]
+            bug: None,
         }
     }
     pub const fn replica(&self) -> ReplicaId {
         self.replica
     }
-    /// The id the next chain store call will carry.
-    pub const fn next_req(&self) -> ReqId {
-        ReqId::new(self.replica, self.next_req)
+    pub const fn stats(&self) -> VirtualStats {
+        self.stats
     }
-    /// The newest chain this replica has read, with the token it was read at. `None` until the
-    /// first read after a start.
-    pub fn cached(&self) -> Option<&StoredChain> {
-        self.cached.as_ref()
+    #[cfg(feature = "planted-bugs")]
+    #[must_use]
+    pub fn with_bug(mut self, bug: VirtualBug) -> Self {
+        self.bug = Some(bug);
+        self
     }
-    /// The loglet machine for a segment, once the segment has been used.
-    pub fn loglet(&self, id: LogletId) -> Option<&CasLoglet> {
-        self.loglets.get(&id)
+
+    fn ask_meta(
+        &mut self,
+        req: StoreRequest,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) -> Pending {
+        let id = ReqId::new(self.replica, self.next_req);
+        self.next_req = self.next_req.saturating_add(1);
+        out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
+        Pending {
+            id,
+            waited: 0,
+            errored: false,
+        }
     }
-    pub fn appending(&self) -> Option<&AppendState> {
-        self.append.as_ref()
+
+    /// Starts a fresh read of the chain record; a reply to an earlier one is then ignored.
+    fn read_chain(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        self.chain_read = Some(self.ask_meta(chain_get_request(), out));
     }
-    pub fn reading(&self) -> Option<&ReadState> {
-        self.read.as_ref()
+
+    fn learn(&mut self, found: &StoredChain) {
+        if self
+            .cached
+            .as_ref()
+            .is_none_or(|c| found.chain().version() > c.chain().version())
+        {
+            self.cached = Some(found.clone());
+        }
     }
-    pub fn extending(&self) -> Option<&ExtendState> {
-        self.extend.as_ref()
+
+    fn seg_for(&self, op: &Op) -> Option<Seg> {
+        let chain = self.cached.as_ref()?.chain();
+        let tail = SegmentRef::Open(chain.tail());
+        Some(Seg::of(match op {
+            Op::Next { from, .. } => chain.locate(*from).unwrap_or(tail),
+            Op::Append(_) | Op::Tail => tail,
+        }))
     }
-    pub fn refreshing(&self) -> Option<&Refresh> {
-        self.refresh.as_ref()
+
+    fn role(&mut self, append: bool) -> &mut Option<Routed> {
+        if append {
+            &mut self.append
+        } else {
+            &mut self.read
+        }
     }
-    /// No call is in progress and no chain read is outstanding.
-    pub fn is_idle(&self) -> bool {
-        self.append.is_none()
-            && self.read.is_none()
-            && self.extend.is_none()
-            && self.refresh.is_none()
+
+    fn done(call: CallId, result: VirtualResult, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        out.push((VirtualMsg::Done { call, result }, VirtualDest::Caller));
+    }
+
+    /// Hands a call to the loglet of `seg`, creating the machine on first use.
+    fn call_loglet(
+        &mut self,
+        seg: &Seg,
+        call: CallId,
+        req: LogletRequest,
+        now: Instant,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        let replica = self.replica;
+        let (_, loglet) = self.loglets.entry(seg.id).or_insert_with(|| {
+            let layout = LogletLayout::new(seg.id, seg.start);
+            (seg.config.clone(), CasLoglet::new(layout, replica))
+        });
+        let inner = loglet.receive(LogletMsg::Call { call, req }, now);
+        self.pump(seg.id, inner, out);
+    }
+
+    /// Turns what a loglet sent into store calls tagged with the loglet, or into answers.
+    fn pump(
+        &mut self,
+        id: LogletId,
+        inner: Outbox<LogletMsg, Dest>,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        for (msg, _) in inner {
+            match msg {
+                LogletMsg::ToStore { id: req_id, req } => {
+                    let Some((config, _)) = self.loglets.get(&id) else {
+                        continue;
+                    };
+                    let dest = VirtualDest::Loglet(config.clone());
+                    let msg = VirtualMsg::ToLoglet {
+                        loglet: id,
+                        id: req_id,
+                        req,
+                    };
+                    out.push((msg, dest));
+                }
+                LogletMsg::Done { result, .. } => self.on_done(id, result, out),
+                LogletMsg::Call { .. } | LogletMsg::FromStore { .. } => {}
+            }
+        }
+    }
+
+    /// Answers and clears the call in the append or read role.
+    fn reply_role(
+        &mut self,
+        append: bool,
+        result: VirtualResult,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        if let Some(r) = self.role(append).take() {
+            Self::done(r.call, result, out);
+        }
+    }
+
+    /// Reads the chain unless a read is already out, so waiting calls see a newer chain.
+    fn poll(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        if self.chain_read.is_none() {
+            bump(&mut self.stats.polls);
+            self.read_chain(out);
+        }
+    }
+
+    /// The loglet `sealed` is closed: its call waits for a chain whose tail is another loglet.
+    fn wait_for_chain(
+        &mut self,
+        append: bool,
+        sealed: LogletId,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        if let Some(r) = self.role(append) {
+            r.step = Step::Waiting {
+                sealed: Some(sealed),
+            };
+        }
+        self.poll(out);
+    }
+
+    fn on_done(
+        &mut self,
+        id: LogletId,
+        result: LogletResult,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        match result {
+            LogletResult::Append(AppendResult::Appended(pos)) => {
+                self.reply_role(true, VirtualResult::Appended(pos), out);
+            }
+            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(true, id, out),
+            LogletResult::Tail(Tail::Open { next }) if self.read.is_some() => {
+                self.reply_role(false, VirtualResult::Tail(next), out);
+            }
+            LogletResult::Tail(Tail::Sealed { .. }) if self.read.is_some() => {
+                self.wait_for_chain(false, id, out);
+            }
+            // No read is waiting, so this answers the extend's own tail check.
+            LogletResult::Tail(Tail::Open { next: end } | Tail::Sealed { end }) => {
+                self.sealed_at(end, out);
+            }
+            LogletResult::Read(ReadResult::Entries(entries)) => {
+                let read = VirtualRead::Entries(entries);
+                self.reply_role(false, VirtualResult::Read(read), out);
+            }
+            LogletResult::Read(ReadResult::Sealed { end }) => {
+                let read = VirtualRead::SegmentEnd { next: end };
+                self.reply_role(false, VirtualResult::Read(read), out);
+                self.poll(out);
+            }
+            LogletResult::Seal(SealResult::Sealed { end }) => self.sealed_at(end, out),
+            LogletResult::Busy => {}
+        }
+    }
+
+    /// The loglet to extend answered with its end: read the chain again to write over it.
+    fn sealed_at(&mut self, end: LogPos, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        #[cfg(feature = "planted-bugs")]
+        let end = if self.bug == Some(VirtualBug::ExtendEndPlusOne) {
+            LogPos::new(end.get().saturating_add(1))
+        } else {
+            end
+        };
+        let Some(ex) = self.extend.as_mut() else {
+            return;
+        };
+        if !matches!(ex.step, ExtendStep::Sealing) {
+            return;
+        }
+        ex.step = ExtendStep::Reading { end };
+        self.read_chain(out);
+    }
+
+    /// Sends each waiting call whose chain is new enough.
+    fn advance(&mut self, now: Instant, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        for append in [true, false] {
+            let Some(mut r) = self.role(append).take() else {
+                continue;
+            };
+            let seg = match r.step {
+                Step::Waiting { sealed } => self.seg_for(&r.op).filter(|s| Some(s.id) != sealed),
+                Step::Asking => None,
+            };
+            let Some(seg) = seg else {
+                *self.role(append) = Some(r);
+                continue;
+            };
+            let req = match &r.op {
+                Op::Append(entry) => LogletRequest::Append(entry.clone()),
+                Op::Tail => LogletRequest::CheckTail,
+                Op::Next { from, limit } => LogletRequest::ReadNext {
+                    from: *from,
+                    limit: *limit,
+                },
+            };
+            if matches!(r.step, Step::Waiting { sealed: Some(_) }) && append {
+                bump(&mut self.stats.moved);
+            }
+            r.step = Step::Asking;
+            let call = r.call;
+            *self.role(append) = Some(r);
+            self.call_loglet(&seg, call, req, now, out);
+        }
+    }
+
+    fn start_call(
+        &mut self,
+        call: CallId,
+        req: VirtualRequest,
+        now: Instant,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        let (op, append) = match req {
+            VirtualRequest::Append(entry) => (Op::Append(entry), true),
+            VirtualRequest::CheckTail => (Op::Tail, false),
+            VirtualRequest::ReadNext { from, limit } => (Op::Next { from, limit }, false),
+            VirtualRequest::Extend { after, new } => {
+                if self.extend.is_some() {
+                    Self::done(call, VirtualResult::Busy, out);
+                } else {
+                    self.extend = Some(Extend {
+                        call,
+                        after,
+                        new,
+                        step: ExtendStep::Loading,
+                    });
+                    self.read_chain(out);
+                }
+                return;
+            }
+        };
+        let role = self.role(append);
+        if role.is_some() {
+            Self::done(call, VirtualResult::Busy, out);
+            return;
+        }
+        *role = Some(Routed {
+            call,
+            op,
+            step: Step::Waiting { sealed: None },
+        });
+        if self.cached.is_none() && self.chain_read.is_none() {
+            self.read_chain(out);
+        }
+        self.advance(now, out);
+    }
+
+    /// The extend has a fresh read of the chain record: decide what to do with it.
+    fn extend_on_chain(
+        &mut self,
+        found: &StoredChain,
+        now: Instant,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        let Some(mut ex) = self.extend.take() else {
+            return;
+        };
+        let chain = found.chain();
+        let version = chain.version();
+        let result = if !matches!(ex.step, ExtendStep::Loading | ExtendStep::Reading { .. }) {
+            self.extend = Some(ex);
+            return;
+        } else if chain.holds_extension(ex.after, &ex.new) {
+            Some(ExtendResult::AlreadyExtended { version })
+        } else if chain.tail().loglet() != ex.after {
+            Some(ExtendResult::Diverged { version })
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            return Self::done(ex.call, VirtualResult::Extend(result), out);
+        }
+        if let ExtendStep::Reading { end } = ex.step {
+            let built = chain.extended(ex.new.clone(), end).ok();
+            let req = built
+                .as_ref()
+                .and_then(|next| found.replace_request(next).ok());
+            let (Some(next), Some(req)) = (built, req) else {
+                return Self::done(ex.call, VirtualResult::Extend(ExtendResult::Exhausted), out);
+            };
+            bump(&mut self.stats.chain_writes);
+            let ask = self.ask_meta(req, out);
+            ex.step = ExtendStep::Writing { end, next, ask };
+            self.extend = Some(ex);
+            return;
+        }
+        let seg = Seg::of(SegmentRef::Open(chain.tail()));
+        let req = LogletRequest::Seal;
+        #[cfg(feature = "planted-bugs")]
+        let req = if self.bug == Some(VirtualBug::ExtendWithoutSeal) {
+            LogletRequest::CheckTail
+        } else {
+            req
+        };
+        let call = ex.call;
+        ex.step = ExtendStep::Sealing;
+        self.extend = Some(ex);
+        self.call_loglet(&seg, call, req, now, out);
+    }
+
+    /// The write over the chain record did not succeed or has no answer: read the record again.
+    fn extend_decide(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        if let Some(ex) = self.extend.as_mut()
+            && let ExtendStep::Writing { end, .. } = &ex.step
+        {
+            let end = *end;
+            ex.step = ExtendStep::Reading { end };
+            bump(&mut self.stats.decided);
+            self.read_chain(out);
+        }
+    }
+
+    fn on_meta(
+        &mut self,
+        id: ReqId,
+        resp: StoreResponse,
+        now: Instant,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) {
+        if self.chain_read.as_ref().is_some_and(|p| p.id == id) {
+            let found = match resp {
+                StoreResponse::Get(Ok(Some(stored))) => StoredChain::from_stored(&stored).ok(),
+                _ => None,
+            };
+            let Some(found) = found else {
+                if let Some(p) = self.chain_read.as_mut() {
+                    p.errored = true;
+                }
+                return;
+            };
+            self.chain_read = None;
+            self.learn(&found);
+            self.extend_on_chain(&found, now, out);
+            self.advance(now, out);
+            return;
+        }
+        let Some(Extend {
+            call,
+            step: ExtendStep::Writing { next, ask, .. },
+            ..
+        }) = &self.extend
+        else {
+            return;
+        };
+        if ask.id != id {
+            return;
+        }
+        if let StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(token))) = resp {
+            let version = next.version();
+            let call = *call;
+            let written = StoredChain::new(next.clone(), token);
+            self.learn(&written);
+            self.extend = None;
+            let result = ExtendResult::Extended { version };
+            Self::done(call, VirtualResult::Extend(result), out);
+        } else {
+            self.extend_decide(out);
+        }
+    }
+
+    fn tick_chain(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        let due = self.chain_read.as_mut().map(|p| (p.due(), p.errored));
+        match due {
+            Some((true, errored)) => {
+                if !errored {
+                    bump(&mut self.stats.reasked);
+                }
+                self.read_chain(out);
+            }
+            Some(_) => {}
+            None => {
+                let waiting = [&self.append, &self.read]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| matches!(r.step, Step::Waiting { .. }));
+                if waiting {
+                    self.poll(out);
+                }
+            }
+        }
+        if let Some(Extend {
+            step: ExtendStep::Writing { ask, .. },
+            ..
+        }) = self.extend.as_mut()
+            && ask.due()
+        {
+            self.extend_decide(out);
+        }
+    }
+}
+
+impl StateMachine for VirtualLog {
+    type Msg = VirtualMsg;
+    type Addr = VirtualDest;
+
+    fn receive(&mut self, msg: VirtualMsg, now: Instant) -> Outbox<VirtualMsg, VirtualDest> {
+        let mut out = Vec::new();
+        match msg {
+            VirtualMsg::Call { call, req } => self.start_call(call, req, now, &mut out),
+            VirtualMsg::FromMeta { id, resp } => self.on_meta(id, resp, now, &mut out),
+            VirtualMsg::FromLoglet { loglet, id, resp } => {
+                if let Some((_, l)) = self.loglets.get_mut(&loglet) {
+                    let inner = l.receive(LogletMsg::FromStore { id, resp }, now);
+                    self.pump(loglet, inner, &mut out);
+                }
+            }
+            VirtualMsg::Done { .. } | VirtualMsg::ToMeta { .. } | VirtualMsg::ToLoglet { .. } => {}
+        }
+        out
+    }
+
+    fn tick(&mut self, now: Instant) -> Outbox<VirtualMsg, VirtualDest> {
+        let mut out = Vec::new();
+        let ids: Vec<LogletId> = self.loglets.keys().copied().collect();
+        for id in ids {
+            if let Some((_, l)) = self.loglets.get_mut(&id) {
+                let inner = l.tick(now);
+                self.pump(id, inner, &mut out);
+            }
+        }
+        self.tick_chain(&mut out);
+        out
     }
 }

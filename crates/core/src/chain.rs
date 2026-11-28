@@ -19,15 +19,16 @@ pub enum LogletConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainError {
-    /// A sealed segment must cover at least one data position.
-    EmptySegment,
+    /// A sealed segment ends before it starts.
+    EndBeforeStart,
     /// A segment does not start where the previous one ended.
     Gap,
     /// The next chain version or loglet id does not fit in 64 bits.
     Exhausted,
 }
 
-/// A closed loglet covering the data positions `start..end` (end exclusive).
+/// A closed loglet covering the data positions `start..end` (end exclusive). A loglet sealed
+/// before anything was written has `start == end` and covers nothing.
 ///
 /// The loglet's seal marker is stored inside that loglet at key `end`, which belongs to the
 /// loglet only and is not a virtual-log position. The next segment starts at `end`.
@@ -65,7 +66,7 @@ impl SealedSegment {
         start: LogPos,
         end: LogPos,
     ) -> Result<Self, ChainError> {
-        if start < end {
+        if start <= end {
             Ok(Self {
                 loglet,
                 config,
@@ -73,7 +74,7 @@ impl SealedSegment {
                 end,
             })
         } else {
-            Err(ChainError::EmptySegment)
+            Err(ChainError::EndBeforeStart)
         }
     }
     pub fn loglet(&self) -> LogletId {
@@ -211,22 +212,19 @@ impl Chain {
     }
 
     /// The chain one version later, after the tail loglet was sealed at `end`. The old tail
-    /// becomes a sealed segment `start..end`, and a new tail with `config` and the next loglet
-    /// id starts at `end`. An old tail that holds no data (`end` equals its start) is dropped
-    /// instead of sealed, because a sealed segment must cover at least one position.
+    /// becomes a sealed segment `start..end` (empty if nothing was written to it), and a new
+    /// tail with `config` and the next loglet id starts at `end`.
     pub fn extended(&self, config: LogletConfig, end: LogPos) -> Result<Self, ChainError> {
         let id = self.next_loglet_id().ok_or(ChainError::Exhausted)?;
         let version = self.version.next().ok_or(ChainError::Exhausted)?;
+        let old = &self.tail;
         let mut sealed = self.sealed.clone();
-        if end != self.tail.start {
-            let old = &self.tail;
-            sealed.push(SealedSegment::new(
-                old.loglet,
-                old.config.clone(),
-                old.start,
-                end,
-            )?);
-        }
+        sealed.push(SealedSegment::new(
+            old.loglet,
+            old.config.clone(),
+            old.start,
+            end,
+        )?);
         Self::new(version, sealed, OpenSegment::new(id, config, end))
     }
 
@@ -333,12 +331,17 @@ mod tests {
     }
 
     #[test]
-    fn extending_an_empty_tail_replaces_it() {
+    fn extending_an_empty_tail_seals_an_empty_segment() {
         let c = Chain::genesis(cfg())
             .extended(cfg(), LogPos::new(0))
             .unwrap();
-        assert!(c.sealed().is_empty());
+        assert_eq!(c.sealed().len(), 1);
         assert_eq!(c.tail().loglet(), LogletId::new(2));
+        assert_eq!(c.tail().start(), LogPos::new(0));
+        assert_eq!(
+            c.locate(LogPos::new(0)).map(SegmentRef::loglet),
+            Some(LogletId::new(2))
+        );
     }
 
     #[test]
@@ -354,8 +357,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_sealed_segment_rejected() {
-        let r = SealedSegment::new(LogletId::new(1), cfg(), LogPos::new(3), LogPos::new(3));
-        assert_eq!(r, Err(ChainError::EmptySegment));
+    fn segment_ending_before_it_starts_rejected() {
+        let r = SealedSegment::new(LogletId::new(1), cfg(), LogPos::new(4), LogPos::new(3));
+        assert_eq!(r, Err(ChainError::EndBeforeStart));
+        assert!(
+            SealedSegment::new(LogletId::new(1), cfg(), LogPos::new(3), LogPos::new(3)).is_ok()
+        );
     }
 }

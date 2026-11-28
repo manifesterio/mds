@@ -235,11 +235,11 @@ fn bump(n: &mut u64) {
 
 /// A store call waiting for its reply.
 #[derive(Debug)]
-struct Pending {
-    id: ReqId,
-    waited: u32,
+pub(crate) struct Pending {
+    pub(crate) id: ReqId,
+    pub(crate) waited: u32,
     /// The reply was an error: ask again on the next tick without counting a missing reply.
-    errored: bool,
+    pub(crate) errored: bool,
 }
 
 impl Pending {
@@ -253,7 +253,7 @@ impl Pending {
     }
 
     /// Counts one tick; true when the call should be asked again.
-    fn due(&mut self) -> bool {
+    pub(crate) fn due(&mut self) -> bool {
         self.waited = self.waited.saturating_add(1);
         self.errored || self.waited >= REASK_TICKS
     }
