@@ -506,5 +506,18 @@ These are worked through in the design review that follows. Answers will be reco
 - A sealer can lose the race for the next slot repeatedly while writers keep appending. Nothing in the protocol guarantees it wins against writers that never stop.
 - Sealing is a rare, manual operator action, and the operator can retry. No fairness mechanism and no writer backoff are added.
 
+**D42. VirtualLog shape, settled at the types review.**
+- Each replica's `VirtualLog` contains one `CasLoglet` per segment.
+- Callers never see reconfiguration:
+  - `Append` can't fail. On `Sealed`, the VirtualLog waits for the new chain and retries on the new tail.
+  - `ReadNext` returns `SegmentEnd { next }` at a segment boundary.
+- The admin request is `Extend { after: LogletId, new: LogletConfig }`. Naming the loglet being extended makes a rerun after a crash idempotent.
+  - The new loglet's id is the chain's maximum id plus 1, so racing admins build identical chains.
+- The backend `StoreVersion` decides the chain compare-and-swap. The `ChainVersion` inside the record says which copy is newer.
+- Sealed segments may be empty (`start..start`), so extending an empty tail still seals it rather than dropping it.
+- There is no chain compaction.
+- Internal state types are private.
+- `core` must stay at or under 2,100 lines once E4 is complete.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

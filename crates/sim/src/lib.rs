@@ -18,8 +18,10 @@ mod bus;
 mod loglet_check;
 mod rng;
 mod store;
+mod virtual_check;
 
 pub use bus::*;
 pub use loglet_check::*;
 pub use rng::*;
 pub use store::*;
+pub use virtual_check::*;

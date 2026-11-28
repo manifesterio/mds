@@ -20,6 +20,7 @@
 mod macros;
 mod bounded;
 mod chain;
+mod chain_store;
 mod codec;
 mod entry;
 mod ids;
@@ -27,9 +28,11 @@ mod loglet;
 mod sm;
 mod store;
 mod txn;
+mod virtual_log;
 
 pub use bounded::*;
 pub use chain::*;
+pub use chain_store::*;
 pub use codec::*;
 pub use entry::*;
 pub use ids::*;
@@ -37,3 +40,4 @@ pub use loglet::*;
 pub use sm::*;
 pub use store::*;
 pub use txn::*;
+pub use virtual_log::*;
