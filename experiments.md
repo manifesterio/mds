@@ -1,0 +1,196 @@
+# Implementation as Experiments
+
+> Each step is an experiment with a hypothesis, measurable success criteria, and checkpoints.
+> At every checkpoint, work **stops**, I report the evidence, and you choose **Approve / Adjust / Pivot / Stop**.
+> Design reference: [`design-principles.md`](design-principles.md). Decision IDs (D1–D28) refer to it.
+
+---
+
+## How we work
+
+**Roles**
+- **Opus (main session)**: plans, writes task briefs, reviews diffs, runs the tests itself to check every claim, and reports to you. It does not write implementation code.
+- **Sonnet subagents**: implementation work.
+- **Haiku subagents**: mechanical work, such as scaffolding, CI scripts, renames and LOC reports.
+
+**Rules for a delegated task**
+1. A task's scope **ends at a checkpoint**. The agent stops there, even if the next step is obvious.
+2. **Never decide alone when there's a deviation.** If the design is ambiguous, wrong, or more expensive than expected, the agent stops and reports options. It never picks one quietly.
+3. **Everything must have evidence.** Every success criterion is shown as a command and its output, not a description.
+4. **Types before logic.** Types and signatures are reviewed by you before any logic is built on them.
+
+**Global kill and pivot signals.** These stop the current experiment immediately:
+- LOC heading past 130% of its budget
+- an invariant we can't state or check
+- 1k DST seeds taking more than 30 s
+- the need to change any D-decision
+
+**Checkpoint report format**
+```
+Experiment / checkpoint: E3 / C3a
+Status: PASS | PARTIAL | FAIL
+Criteria:        [x] I1–I4 hold over 10k seeds   (cmd + output)
+                 [ ] planted bug (b) caught       (not caught after 2k seeds)
+LOC delta:       core +310 (total core 720 / 3000)
+Deviations:      what differs from the design and why
+Surprises:       what we learned
+Decision needed: question + options + my recommendation
+Next:            what the next checkpoint would do
+```
+
+**Version control.** Proposed: `git init`, one branch per experiment (`exp/E3-casloglet`), and one commit per checkpoint, made only after you approve.
+
+---
+
+## Status
+
+| Exp | Title | Model | Checkpoints | Status |
+|---|---|---|---|---|
+| E0 | Workspace skeleton and guardrails | Haiku | C0 | not started |
+| E1 | Core types (the design in code) | Sonnet | C1 | not started |
+| E2 | DST harness | Sonnet | C2a, C2b | not started |
+| E3 | CasLoglet (leaderless append + seal) | Sonnet | C3a, C3b | not started |
+| E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4 | not started |
+| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5a, C5b | not started |
+| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
+
+Later, not planned in detail yet:
+- E7: S3 (`object_store`) and Postgres adapters
+- E8: snapshot and trim admin RPCs
+- E9: turmoil layer
+- E10: CasStore conformance suite (P2)
+
+---
+
+## E0. Workspace skeleton and guardrails (Haiku)
+
+**Hypothesis:** the compiler and lints can enforce DST discipline from day one, at almost no LOC cost.
+
+**Deliverable:**
+- A Cargo workspace with four crates: `core`, `sim`, `adapters`, `server` (D25).
+- Workspace lints.
+- A `clippy.toml` that bans these in `core`:
+  - `Instant::now`, `SystemTime::now`
+  - `HashMap`/`HashSet`
+  - `thread::spawn`
+  - `unwrap`/`expect`
+- `#![forbid(unsafe_code)]` in `core`.
+- A check that dependencies point only inward. `core` must not depend on tokio, rand or the time crates.
+- A LOC budget script (D26).
+- One `make check` that runs all of the above.
+
+**Success criteria:**
+- [ ] `make check` passes on the empty workspace.
+- [ ] Each guardrail is shown to fire:
+  - adding `Instant::now()` to `core` fails clippy
+  - adding `tokio` to `core` fails the dependency check
+  - lowering the LOC budget below the actual count fails the budget check
+
+**C0:** report, and show the lint and budget configuration.
+
+## E1. Core types: the design in code (Sonnet)
+
+**Hypothesis:** the decisions so far can be written as types, so that most misuse fails to compile.
+
+**Deliverable:** **types and trait signatures only, no logic**:
+- **IDs and positions:** `LogPos`, `Version{pos,idx}`, `VirtualTableId`, `LogletId`, `ChainVersion`, `ReplicaId`, `BatchId`, `TxnId`
+- **Bounded data:** `Key`, `Value`
+- **Transactions:** `Op`, `Condition`, `Txn`, `TxnOutcome`
+- **Log contents:** `Entry` (`Data` / `Seal`), the `EntryV1` envelope
+- **Configuration:** `LogletConfig` enum, `Chain`
+- **Traits and the rest:** the `CasStore` trait, error enums, the `StateMachine` trait (`receive`/`tick`), `ReadConsistency`
+
+**Success criteria:**
+- [ ] It compiles, and no bare `u64`/`String` appears in a public signature.
+- [ ] At least 5 `compile_fail` tests show that misuse is rejected, for example:
+  - a `LogPos` passed where a `Version` is expected
+  - a `Value` used as a `Key`
+  - a non-exhaustive match on `Entry`
+  - a mutable state machine reached without going through `receive`/`tick`
+- [ ] Bounds are checked at runtime: `Key` over 1 KiB, `Value` over 64 KiB and `Txn` over 100 ops are rejected by `TryFrom`.
+- [ ] `core` is at most 400 LOC.
+
+**C1 (the most important checkpoint): you read the types file before any logic is written.**
+
+## E2. DST harness (Sonnet)
+
+**Hypothesis:** a custom bus of about 600 LOC gives fast, fully deterministic, fault-injecting simulation (P11, P12, D14).
+
+**Deliverable (in `sim`):**
+- A priority queue ordered by delivery time.
+- One seeded RNG, with the seed printed at startup.
+- An event log and its hash.
+- Invariant hooks.
+- Faults:
+  - drop, delay, duplicate or reorder a message
+  - IO error before or after the effect
+  - crash and restart, losing unsynced state
+- An in-memory `CasStore` fake, written as a state machine.
+
+**Success criteria:**
+- [ ] **Determinism:** 1,000 seeds each run twice give identical event-log hashes.
+- [ ] **Diversity:** at least 95% of 1,000 seeds give distinct schedules.
+- [ ] **A planted bug is caught:** a toy CAS counter with a deliberate bug fails an invariant within 1,000 seeds, and the failing seed reproduces it.
+- [ ] 1,000 toy seeds run in under 10 s.
+
+**C2a:** bus, RNG and event log (no faults yet), so you can review the bus API.
+**C2b:** faults, the fake, and the planted-bug demonstration.
+
+## E3. CasLoglet: leaderless append and seal (Sonnet)
+
+**Hypothesis:** the leaderless conditional-append loglet (D3, D4, rules W1–W4) is correct under faults in at most about 500 LOC.
+
+**Success criteria:**
+- [ ] **No violations:** 10k seeds with all faults, 3–5 writers racing and 1 sealer, produce no violations of I1–I6.
+- [ ] **Planted bugs are each caught within 2k seeds:**
+  - (a) skipping W1's read of `p` before writing `p+1`
+  - (b) seal written at `tail+1`
+  - (c) a MaybeApplied outcome treated as a failure, so the writer moves to the next slot
+- [ ] **Every append outcome is exercised.** The coverage counter is above 0 for each of: won, lost the race, maybe-applied and it was ours, maybe-applied and the slot was empty, sealed.
+- [ ] The loglet is at most 500 LOC.
+
+**Pivot signal:** with 5 writers under contention, liveness (L1) stalls, or most appends retry more than 3 times. Either one means revisiting D4.
+
+**C3a:** append, checkTail and readNext, with I1–I4 holding.
+**C3b:** seal, with I5–I6 holding.
+
+## E4. VirtualLog, MetaStore and manual reconfig (Sonnet)
+
+**Success criteria:**
+- [ ] **No violations:** I7–I9 hold, plus I1–I6 across loglet boundaries, over 10k seeds.
+- [ ] **Each scenario passes:**
+  - `reconfigExtend` to a loglet with a *different backend configuration*, in the middle of a workload
+  - two admins racing each other
+  - an admin that crashes in the middle of reconfiguration, followed by a rerun
+- [ ] **A planted bug is caught:** extend without sealing first.
+
+**C4.**
+
+## E5. Replica: transactions, batching, dedup and reads (Sonnet)
+
+**Success criteria:**
+- [ ] **Model check:** replaying the committed transactions in log order against a simple reference model gives the same state and the same commit/abort outcome for every transaction (I10, I12).
+- [ ] **At-most-once:** clients retry with the same `txn_id` through different replicas, and no transaction is applied twice (D13).
+- [ ] **Reads:** `Linearizable` and `AtLeast(pos)` behave as defined in I11 and D12.
+- [ ] **Batching works (D28):**
+  - under load, the average number of transactions per entry is above 1
+  - no entry exceeds 350 KiB
+  - a full queue answers `UNAVAILABLE`
+  - a retry while the transaction is pending takes over the waiting reply
+- [ ] `core` is at most 3k LOC (D26).
+
+**C5a:** transaction apply and the model check, with one replica and no batching.
+**C5b:** batching, several replicas, dedup and reads.
+
+## E6. DynamoDB adapter, thin gRPC server and e2e smoke (Sonnet)
+
+**Success criteria:**
+- [ ] **The adapter works against DynamoDB Local:**
+  - when several replicas race `put_if_absent`, exactly one wins
+  - `list_from` returns entries in order and is consistent right after a write
+  - `put_if_version` conflicts behave correctly
+- [ ] **End-to-end smoke test** through the `.proto`: put, get, a conditional transaction, and a retry with the same `txn_id`.
+- [ ] **The server is a pure adapter (D23):** it only decodes, feeds and encodes, with no protocol branching. This is checked in review.
+- [ ] Total LOC is at most 6k (D26).
+
+**C6.**

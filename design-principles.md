@@ -1,0 +1,442 @@
+# Design Principles: A Delos-style Virtual-Consensus Log
+
+> This combines four sources, summarized in my own words:
+> - **Delos**: *Virtual Consensus in Delos* (OSDI '20) and *Log-structured Protocols in Delos* (SOSP '21). Details are in [`delos-virtual-consensus.md`](delos-virtual-consensus.md).
+> - **Polar Signals**: [DST in Rust: A Theater of State Machines](https://www.polarsignals.com/blog/posts/2025/07/08/dst-rust) (2025). Details are in [`dst-rust-polarsignals.md`](dst-rust-polarsignals.md).
+> - **sled**: [github.com/spacejam/sled](https://github.com/spacejam/sled) and the [simulation guide](https://sled.rs/simulation.html).
+> - **S2**: [Deterministic simulation testing for async Rust](https://s2.dev/blog/dst) (2025).
+>
+> Status: **draft**. Section 9 lists the decisions still open.
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+- One logical, totally ordered, durable log (the **VirtualLog**) that state machines replicate from.
+- The ability to replace the consensus or storage implementation underneath (the **loglet**) with zero downtime.
+- Correctness that is shown by deterministic simulation, not hoped for.
+- Durability backed by object storage as a first-class option.
+- **The smallest possible amount of code.** Every line has to justify itself. Prefer one simple mechanism over several clever ones, and depend on proven crates rather than writing our own.
+- **Correctness enforced by the type system.** Code is 100% typed, with no stringly-typed state and no `unwrap` on protocol paths. Wherever possible, invalid states can't be represented and invalid transitions don't compile.
+
+**Non-goals (for now)**
+- Byzantine fault tolerance.
+- Transactions across multiple logs.
+- A general-purpose embedded KV engine. We use a proven one rather than writing our own (see P8).
+
+---
+
+## 2. Core principles
+
+### Architecture (Delos)
+
+**P1. The shared log is the only boundary.** The database and state machines see only `append`, `checkTail`, `readNext` and `prefixTrim`. Nothing above the log knows which consensus protocol is in use.
+
+**P2. Separate ordering from reconfiguration.**
+- Loglets provide safe, ordered, durable appends and a **fault-tolerant `seal` and `checkTail`**. Nothing more.
+- The VirtualLog handles liveness by sealing the current loglet and extending to a new one.
+- Loglets never run leader election.
+
+**P3. Consensus happens only in the MetaStore.**
+- The chain (log ranges mapped to loglet configurations) lives in a versioned register with conditional writes.
+- It is touched only during reconfiguration, so it stays off the hot path and can be simple.
+
+**P4. The reconfiguration protocol is fixed:** seal, then `checkTail` to get `T`, then a conditional write of `chain v+1` with the new loglet starting at `T`. Clients refresh the chain whenever they see `Sealed` or a stale version.
+
+**P5. Start simple, then migrate live.** The first loglet should be the easiest one to get right. Faster loglets come later through `reconfigExtend`. The migration path is itself a feature that gets tested.
+
+**P6. The state machine above the log is a stack of engines** (from the SOSP '21 paper). Batching, sessions, leases, snapshots and similar features are separate layers with propose/apply hooks. Applying an entry is deterministic and has no side effects.
+
+### Storage (sled, S2)
+
+**P7. Log storage is append-only segments, not a clever tree.**
+- Sealed loglets are immutable.
+- Segment files plus a sparse index are enough.
+- Trimming is aligned to segments, so it means deleting files, with no compaction.
+- sled's ongoing rewrite shows the cost of scattering page fragments across a log: too much disk space used and too much write amplification.
+
+**P8. Use a proven local store** for replica state: RocksDB, SQLite, or similar. sled describes itself as beta and has a format migration coming before 1.0.
+
+**P9. Acknowledge only after durability.**
+- A loglet acknowledges an append only after the data is fsynced to a majority, or is durable in object storage.
+- Batching (group commit) is allowed. Acknowledging before the flush is not.
+- A periodic flush like sled's 500 ms default would break P2's safety.
+
+**P10. A loglet backed by object storage is a first-class option.**
+- S2 shows that durability with no local disk and sub-50 ms p99 is achievable using an S3 Express quorum.
+- Conditional writes or fencing tokens can implement `seal`.
+
+### Testability (Polar Signals, sled, S2)
+
+**P11. Core protocol logic is a set of synchronous state machines.**
+- Every protocol component implements only `receive(msg, now) -> Vec<(Msg, Dest)>` and `tick(now) -> Vec<(Msg, Dest)>`. There is no `async`, and no direct use of clocks, randomness, or IO.
+- IO dependencies (disk, object store, MetaStore) are themselves state machines that are reached by messages.
+
+**P12. One component, the bus or driver, owns the four DST ingredients:**
+- scheduling
+- time
+- randomness, from one seeded RNG
+- fault injection, implemented **once** at the bus: fail, drop, delay, reorder, or duplicate
+
+**P13. Async glue is tested by simulating the whole binary.**
+- Every decision, including client-side retries, resolving unknown outcomes, deduplication and refreshing the chain, lives in the sync state machines. The async layer only adapts (decode, feed, encode).
+- That thin layer is later covered by **plain turmoil**: a simulated network, crashes and partitions on a single-threaded Tokio runtime with a paused clock.
+- Dependencies' wall-clock time and randomness are *not* controlled. This is acceptable as long as it never changes behavior (see D14).
+- This covers the logic that Polar Signals says leaks into production drivers.
+
+**P14. Determinism is checked in CI, not assumed.** A meta-test runs the same seed twice and diffs the TRACE logs byte for byte. Any difference fails the build.
+
+### Minimal and type-driven
+
+**P16. Make illegal states unrepresentable.**
+- Newtypes for every identifier and position: `LogPos`, `LogletId`, `ChainVersion`, `NodeId`, `Epoch`. No bare `u64` crosses an API.
+- Lifecycle states are encoded in types. For example, `Loglet<Open>` versus `Loglet<Sealed>`: only `Open` has `append`, and `seal(self) -> (Loglet<Sealed>, LogPos)` consumes the open handle.
+- Every error is an exhaustive `enum` that callers must `match`. `Sealed` is a variant, not a string.
+
+**P17. Let the compiler enforce DST discipline.**
+- Core crates are `#![forbid(unsafe_code)]` and `#![no_std]`-style, or at least have no dependency on `tokio`, `std::time` or `rand`.
+- Time and randomness come in only as parameters (`now: Instant` newtype, `&mut impl Rng`), so the compiler rejects hidden sources.
+- Clippy `disallowed_methods`/`disallowed_types` ban `Instant::now`, `SystemTime::now`, `HashMap::new`, `thread::spawn` and `unwrap` in core crates.
+
+**P18. LOC budget.** The number of lines in each crate is tracked in CI. A new abstraction must remove more lines than it adds, or carry an invariant the compiler then checks.
+
+**P15. If you can't state the invariant, don't build the feature** (from the sled guide). Every component ships with its invariants (see §5) and a checker in the simulation.
+
+---
+
+## 3. Reference architecture (initial sketch)
+
+```
+             ┌──────────────────────────────────────────────┐
+  Clients ──►│ Replica                                      │
+             │  API personality (KV / ZK-like / ...)        │
+             │  Engine stack: Batching → Session → Lease …  │
+             │  Local store (RocksDB) + apply loop          │
+             │  VirtualLog client (cached chain)            │
+             └───────────────┬──────────────────────────────┘
+                             │ append / checkTail / readNext / trim
+             ┌───────────────▼──────────────────────────────┐
+             │ VirtualLog: routes by position to loglets    │
+             │ reconfigExtend / Truncate / Modify           │
+             └──────┬─────────────────────────┬─────────────┘
+                    │                         │ chain CAS (rare)
+   ┌────────────────▼─────────────┐   ┌───────▼───────────┐
+   │ Loglets (chain)              │   │ MetaStore         │
+   │  [0,T1)  ObjectStoreLoglet   │   │ versioned register│
+   │  [T1,T2) NativeLoglet        │   │ + conditional put │
+   │  [T2,∞)  NativeLoglet (tail) │   └───────────────────┘
+   │   = Sequencer + N LogServers │
+   └──────────────────────────────┘
+```
+
+---
+
+## 4. Component contracts (summary)
+
+| Component | Must guarantee | May fail at |
+|---|---|---|
+| Loglet `append` | Durable and totally ordered once acknowledged | Availability, for example when the sequencer is dead |
+| Loglet `seal` / `checkTail` | Succeed with only a quorum alive. The tail returned after seal is final | Only when a quorum is lost |
+| Sequencer | Unique, gap-free positions within its loglet | Anything: no failover, because recovery is a reconfiguration |
+| LogServer | Stores entries durably and rejects writes after seal | Crashes. Loses only unsynced data, which was never acknowledged |
+| MetaStore | Linearizable conditional writes on the chain version | Availability blocks reconfiguration only, not appends to a healthy tail |
+| VirtualLog client | Never sends an append to a non-tail loglet once it has seen a newer chain | Stale cache, which is fixed by refreshing |
+| Apply loop | Deterministic, with no side effects, and idempotent on replay | — |
+
+---
+
+## 5. Invariants (checked in simulation)
+
+### Log safety
+- **I1 Durability:** every acknowledged append is readable at its position forever, until it is trimmed.
+- **I2 Agreement:** every reader sees the same entry at any given position.
+- **I3 No gaps:** positions below the committed tail are all filled, or explicitly trimmed.
+- **I4 Monotonic tail:** the `checkTail` results a client observes never decrease.
+- **I5 Seal finality:** after `seal` returns tail `T`, nothing is ever committed at a position ≥ `T` in that loglet.
+- **I6 Single writer tail:** at most one loglet in the latest chain accepts appends.
+
+### Chain and MetaStore
+- **I7 Version monotonicity:** chain versions strictly increase. No two different chains share the same version.
+- **I8 Contiguity:** each new loglet starts exactly at the sealed tail of the previous one. There are no overlaps and no holes.
+- **I9 Sealed-before-extend:** a chain `v+1` that adds loglet `L'` is written only after the previous tail loglet `L` is sealed.
+
+### Replicas and state machines
+- **I10 Replica convergence:** two replicas that have applied up to the same position have identical state (compared by hash).
+- **I11 Linearizable reads:** a read that follows `sync()` reflects every write acknowledged before the `sync()` started.
+- **I12 Exactly-once apply:** replaying the log, or recovering from a snapshot plus the log suffix, gives the same state as a full replay.
+
+### Liveness (checked over bounded runs once faults stop)
+- **L1:** if a quorum is up and the MetaStore is available, appends eventually succeed, even with a dead sequencer, because of reconfiguration.
+- **L2:** a stalled reconfiguration (a crash in the middle of seal or extend) is completed or retried by another actor.
+
+---
+
+## 6. Initial test plan
+
+### Layer 1: State-machine DST (core protocol)
+- **Harness:** a custom single-threaded bus with a priority queue keyed on delivery time, one seeded RNG, and the seed printed at startup.
+- **Components under test:** Sequencer, LogServer, the NativeLoglet seal and checkTail logic, the MetaStore emulator, the VirtualLog client, and the reconfiguration driver.
+- **Faults the bus injects:**
+  - drop, delay, reorder, or duplicate a message
+  - return an error from an IO message, before or after it takes effect
+  - crash and restart a node, losing unsynced state
+  - partition the network
+  - skew the clock and jump time forward
+- **Workloads:**
+  - concurrent appenders
+  - readers tailing the log
+  - forced reconfigurations at random points
+  - sequencer kills
+  - seals racing with appends
+  - two reconfigurations racing each other
+  - trimming during reads
+- **Checking:** invariants I1–I9 after every delivered event. A history checker runs at the end of each run (consistency for a linearizable log).
+- **Shrinking:** on a failure, remove client operations and faults until the smallest failing set remains (as in the sled guide).
+
+### Layer 2: Whole-binary simulation (async glue)
+- **Harness:** plain turmoil, with `DST_SEED` read from the environment. It drives turmoil's RNG and Tokio's `rng_seed` (`--cfg tokio_unstable`), or `select!` uses `biased;`. Set a realistic epoch.
+- **Fakes:** an in-memory object store and an in-memory MetaStore, each running as a host on the simulated network.
+- **Tests:**
+  - client retries with the same `txn_id` through a different replica (at-most-once)
+  - clients refreshing the chain on `Sealed`
+  - durability after a crash, from the client's point of view
+  - replicas converging (I10–I12)
+- **Hygiene checks:**
+  - no `parking_lot` in Tokio's feature set
+  - seeded hashers, or `BTreeMap` wherever order matters
+  - no `std::time` outside the driver
+  - no `thread::spawn` in core crates
+
+### Layer 3: Determinism meta-test
+- Run N seeds twice each and diff **our structured event log** byte for byte. CI fails on any difference.
+- In Layer 1 this is exact. In Layer 2 it ignores wire bytes, such as hyper's `Date` header.
+
+### Layer 4: CasStore conformance suite (P2, later)
+- One set of test functions, generic over `S: CasStore`. They run against the in-memory fake on every PR, and against MinIO or LocalStack S3, DynamoDB Local and a Postgres container in CI.
+- **What it checks:**
+  - `put_if_absent` races
+  - `put_if_version` conflicts
+  - the ordering and consistency of `list_from` immediately after writes
+  - behavior on the largest allowed item or object
+  - error mapping into our exhaustive error enum
+- This is what makes DST results apply to the real backends.
+
+### Cadence
+- **Every PR:** a fixed set of seeds plus about 100 random seeds per layer.
+- **Nightly:** thousands of seeds, with failing seeds saved as regression cases.
+- **Bug ledger:** a running document of bugs found, each with its seed and the invariant it broke.
+
+### Milestone order
+1. Bus, RNG, and the invariant-checker skeleton, together with the in-memory MetaStore.
+2. Loglet v0, the simplest one to get right, plus the VirtualLog. Seal and extend get tested before any optimization.
+3. Replica apply loop plus a KV personality, checked against I10–I12.
+4. NativeLoglet (sequencer and LogServers), then a **live migration test** from v0 to Native.
+5. Whole-binary turmoil layer and the determinism meta-test in CI.
+6. Object-store loglet and tiering of sealed loglets.
+7. (P2) A `CasStore` conformance suite run against real backends.
+
+---
+
+## 7. Determinism hazards checklist
+
+- [ ] `HashMap`/`HashSet` iteration that affects behavior
+- [ ] Branch randomness in `tokio::select!` (seed the runtime RNG, or use `biased;`)
+- [ ] `Instant::now()` or `SystemTime::now()` outside the driver
+- [ ] `getrandom`, `rand::thread_rng` or `fastrand` used in dependencies
+- [ ] Tokio's `parking_lot` feature enabled (the `full` feature turns it on)
+- [ ] Threads spawned by dependencies, or real network or file IO
+- [ ] UUID generation (mock it, or derive it from the seeded RNG)
+- [ ] Float or locale formatting that differs across platforms, in logs used by the meta-test
+
+---
+
+## 8. Known trade-offs
+
+- **State-machine discipline adds mental overhead.** Logic tends to leak into drivers (the Polar Signals lesson). Mitigation: keep drivers thin and cover them with Layer 2.
+- **Building loglets without failover moves the complexity into reconfiguration.** Reconfiguration has to be fast and heavily tested.
+- **Object-storage durability adds latency and cost per request.** It needs batching, and possibly a native loglet in front of it as the hot tail.
+
+---
+
+## 9. Open design questions (to grill)
+
+These are worked through in the design review that follows. Answers will be recorded here.
+
+### Decided
+
+**D1. Shape: a library plus a thin server.**
+- The core is a Rust library containing the VirtualLog, the loglets and the state machines.
+- A small binary hosts it and exposes a **transactional key-value API over gRPC**.
+- The server is just a driver, with no logic of its own.
+
+**D2. Loglet backends: object storage, DynamoDB and PostgreSQL.**
+- All three are managed or external durable stores. We don't build our own disk quorum at first.
+- Implication: all three support conditional writes:
+  - S3 `If-None-Match`
+  - DynamoDB `attribute_not_exists`
+  - a Postgres primary-key or unique constraint
+- So all three can sit behind **one generic loglet over a small conditional-write trait**, with one thin adapter per backend. This keeps the line count low and puts the protocol logic in a single place that DST can test.
+
+**D3. One generic `CasLoglet<S: CasStore>`.**
+- `CasStore` has three methods: `put_if_absent`, `get` and `list_from`.
+- The S3, DynamoDB and Postgres adapters do no protocol work of their own.
+- `seal` and `checkTail` are written once.
+
+**D4. No leader: any replica appends by racing a conditional write.**
+- The protocol rules that follow from this (each must hold, or the log can get holes or break seal):
+  - **W1:** a writer may try position `p+1` only after it has *read* position `p` and seen a data entry there. Seeing a `Seal` there means stop. This rules out holes.
+  - **W2:** `seal` = write a `Seal` marker at the first empty position with `put_if_absent`. If that fails, read what is there and move forward. Once `Seal` is at `T`, rule W1 means nothing can ever be written at `T+1` or later.
+  - **W3:** each replica batches its pending transactions into one entry per attempt. This cuts contention and requests.
+  - **W4:** positions are encoded as fixed-width, zero-padded keys behind a `LogPos` newtype, so lexicographic order (S3 list) equals numeric order.
+- An entry is either data or a seal, and the compiler forces every reader to handle both.
+
+**D5. Serializable transactions, validated at apply time (OCC).**
+- A transaction carries `{read_set: [(Key, Version)], write_set}`.
+- Every replica checks it in log order, deterministically: if every read version is still current, it commits; otherwise it aborts.
+- Commit or abort is a pure function of the log prefix, so every replica reaches the same answer with no locks and no coordination.
+
+**D6. Scale: control-plane workloads.**
+- Target: up to about 100–500 appends per second per log, with latency anywhere from milliseconds to around 100 ms.
+- Leaderless conditional writes plus per-replica batching are enough at this scale.
+- To scale further, shard into more logs.
+- If one log ever needs more throughput, add a loglet with a sequencer via `reconfigExtend` instead of redesigning.
+
+**D7. The MetaStore reuses `CasStore`, and its backend is configured separately from the loglet backend.**
+- For example: S3 for the MetaStore and DynamoDB for the log.
+- The trait gains `put_if_version(key, bytes, expected) -> Result<Version, Conflict>`, built on:
+  - the S3 `If-Match` ETag
+  - a DynamoDB condition on `version`
+  - Postgres `UPDATE … WHERE version = $v`
+- Each loglet's backend is recorded *in the chain* as an exhaustive enum, `LogletConfig::{S3 {..}, Dynamo {..}, Postgres {..}}`, so different sections of one log can live on different backends.
+- Adding a new backend is a compile error until every `match` handles it.
+
+**D8. Tailing: polling only.**
+- Each replica polls `list_from(applied + 1)` with backoff, so there is one code path for every backend.
+- Read freshness is limited by the poll interval. Linearizable reads must `sync()`, which means one `checkTail` per read.
+- GET/LIST cost grows with replicas × poll rate, so the poll interval needs to be configurable.
+
+**D9. Reconfiguration is manual and operator-triggered only.**
+- There is no failure detector and no automatic policy, such as rolling to a new loglet by size or age.
+- An admin RPC on any replica runs seal, then `checkTail`, then `put_if_version(chain)`.
+- The RPC is idempotent, and racing admins are resolved by the chain version.
+- General stance: **prefer manual operation to automation.** Anything automatic has to justify its code and its failure modes.
+
+**D10. Replica state is an in-memory `BTreeMap<Key, (Version, Value)>`, with snapshots stored in plain S3.**
+- Snapshots don't use `CasStore`. They are immutable objects keyed by `LogPos`, written and read with plain S3 PUT/GET.
+- Restarting a replica means loading the latest snapshot and then replaying the log suffix.
+- There is no RocksDB, and the state machine stays fully deterministic.
+
+**D11. Transactions follow DynamoDB's model, with typed conditions.** This replaces the read-set form in D5; the idea of validating at apply time stays.
+- A transaction is one log entry: `Txn { id: TxnId, ops: Vec<Op> }`.
+- Each op is `Put(Key, Value)`, `Delete(Key)` or `Check(Key)`, together with `Option<Condition>`, where `Condition` is one of `Exists`, `NotExists` or `VersionEq(Version)`.
+- At apply time, all conditions are evaluated against the state at that log position. If they all pass, every write is applied and each key's version increases. Otherwise nothing is applied, and the result is `Aborted { failed_op: usize, reason }`.
+- There are no interactive transactions. Clients do read-modify-write using `VersionEq`.
+- There is no expression language.
+
+**D12. Read consistency is a typed choice on each request.**
+- `enum ReadConsistency { Stale, Linearizable, AtLeast(LogPos) }`:
+  - `Stale` reads local state.
+  - `Linearizable` calls `sync()` (checkTail, then apply up to the tail) and then reads.
+  - `AtLeast(pos)` waits until the replica has applied up to `pos`. Commit returns that `LogPos`, which gives read-your-writes.
+- `TransactGet` reads several keys from one applied position.
+
+**D13. Idempotency: a client-supplied `TxnId` plus a deduplication window.**
+- The dedup table is part of the replicated state machine. It is bounded by a window of log positions, included in snapshots, and therefore deterministic.
+- If a replica's append has an unknown outcome, the replica reads position `p` back and checks for its own `TxnId` there.
+
+**D14. Simulation stack: our own bus now, plain turmoil later. No madsim and no mad-turmoil.**
+- All protocol and client decision logic runs on the custom bus from day one.
+- Plain turmoil is added at milestone 5 for crash and partition tests of the whole binary.
+- The determinism meta-test compares our structured event log.
+
+**D15. A shared `CasStore` conformance suite, at P2 priority (later).**
+- It runs against the fake and all three real backends (§6, Layer 4).
+- It is not on the initial critical path. Until it exists, the fake's semantics are taken from backend docs, and DST results carry that risk.
+
+**D16. One log per `VirtualTable`** (id type `VirtualTableId`; written "virtual table" in the docs).
+- Each virtual table has its own VirtualLog, chain (MetaStore record) and snapshots.
+- A transaction is scoped to a single virtual table.
+- Operators create virtual tables manually. Sharding is done by hand, and there is no routing or split/merge code.
+
+**D17. No membership.**
+- Replicas never talk to each other. They share only the backend configuration and poll it.
+- Any replica can serve any client from behind a plain load balancer.
+- Adding or removing a replica means starting or stopping a process.
+
+**D18. Snapshots and trimming are manual admin RPCs.**
+- `snapshot(table)`: a replica writes `state@pos` to S3.
+- `trim(table, pos)`: allowed only when a snapshot at a position `≥ pos` exists. The type system enforces this: trim takes a `SnapshotRef` proving the snapshot exists, not a bare position.
+- A new replica starts from the latest snapshot and then replays the log suffix.
+
+**D19. Encoding: Rust domain types with serde and postcard for log entries and snapshots.**
+- Each format sits inside a versioned enum envelope (`enum EntryV { V1(..) }`).
+- Protobuf (prost) is used only at the gRPC edge. Conversion into domain types is `TryFrom`, so `Option`-heavy proto types never get past the edge.
+
+**D20. Typed hard size limits, with no chunking.**
+- Limits:
+  - encoded log entry ≤ ~350 KB (fits DynamoDB's 400 KB item limit)
+  - key ≤ 1 KiB
+  - value ≤ 64 KiB
+  - ≤ 100 ops per transaction
+- They are enforced at the gRPC edge by bounded newtypes (`Key::try_from`, `Value::try_from`), so code inside the edge can't hold an oversized value.
+- A replica's batch is split so that each entry fits the limit.
+
+**D22. A key's version is the position of the transaction that last wrote it: `struct Version { pos: LogPos, idx: u16 }`.**
+- Because of batching (D28), one log position can hold several transactions, so `idx` is the transaction's index within that entry.
+- There is no per-key counter.
+- Versions are unique across the whole virtual table and ordered by `(pos, idx)`.
+- Clients compare versions only for equality (`VersionEq`).
+- A commit returns `Committed { pos, idx }`. That is also the new version of every key the transaction wrote, and `pos` can be passed to `AtLeast(pos)` for read-your-writes.
+
+**D23. No client SDK. v1 ships only a gRPC `.proto`.**
+- All retry, unknown-outcome, chain-refresh and deduplication logic lives in the server's state machines.
+- The client contract has two parts:
+  - `txn_id` is a required 16-byte field.
+  - On `UNAVAILABLE` or `DEADLINE_EXCEEDED`, the client may retry with the same `txn_id` through any replica, and the transaction is applied at most once.
+
+**D24. Libraries: tokio + tonic/prost, plus one client library per backend.**
+- **S3:** the `object_store` crate. `PutMode::Create` maps to `put_if_absent` and `PutMode::Update` to `put_if_version`. GCS and Azure come later almost for free.
+- **DynamoDB:** `aws-sdk-dynamodb`.
+- **Postgres:** `tokio-postgres`.
+
+**D25. Four crates. Cargo enforces the direction of dependencies.**
+- `core`: types, `CasLoglet`, VirtualLog, transaction apply and the replica state machine. It does not depend on tokio, `std::time` or rand, and it uses `#![forbid(unsafe_code)]`.
+- `sim`: the bus, the in-memory `CasStore` fake and the invariant checkers. Dev-only.
+- `adapters`: the `object_store`, DynamoDB and Postgres implementations of `CasStore`.
+- `server`: the tonic driver and `main`.
+
+**D26. Lines-of-code budget enforced in CI: `core` ≤ 3k, total ≤ 6k.**
+- Counted on non-test code, excluding the `sim` crate and generated proto code.
+- Going over requires an explicit budget increase in a PR.
+
+**D27. DynamoDB loglet layout.**
+- One DynamoDB table can hold every virtual table.
+- Partition key: `vt#<VirtualTableId>#ll#<LogletId>`, unique for each loglet. Sort key: `LogPos`.
+- `list_from` is a `Query` with `ConsistentRead` and `SK >= pos`.
+- Different virtual tables, and different loglets within one chain, land in **different partitions**.
+- **Constraint:** about 1,000 WCU/s per partition, at 1 WCU per KB written, caps the tail loglet of one virtual table at roughly **1 MB/s of entries** on DynamoDB. For example, 500 appends/s works only with entries of about 2 KB or less. Above that, use more virtual tables or a different backend for that table.
+
+**D28. Batching is plain group commit, taken from mds without its writer-role machinery.**
+- **Flush rule:**
+  - Each replica keeps **one append in flight**, with no linger timer.
+  - Transactions that arrive meanwhile queue up, and the next entry takes as many as fit.
+  - Batches grow on their own as the backend slows down. This also matches W1, since we can't pipeline anyway.
+- **Caps:**
+  - at most 350 KiB and 256 transactions per entry
+  - the first queued transaction always goes in
+  - a transaction that can't fit in an entry on its own is refused at the gRPC edge with `TooLarge`
+- **Backpressure:** the queue is bounded (default 4096). When it is full, the replica answers `UNAVAILABLE`, and clients back off and retry with the same `txn_id`.
+- **Identity:**
+  - Every entry carries `BatchId { replica: ReplicaId, seq: u64 }`.
+  - `ReplicaId` is a random u128 picked at process start, so there is no config and no epochs.
+  - A replica compares this id when it reads a slot back, after a lost race or an unknown outcome.
+- **When a write doesn't succeed:**
+  - Lost race (the slot holds someone else's `BatchId`): **resend the same entry** at the next slot, following W1.
+  - Unknown outcome: read the same slot back. If it holds our `BatchId`, the write succeeded. If it's empty, retry the same slot. If another batch is there, it's a lost race.
+- **Replies:** each caller gets its own `Committed { pos, idx }` or `Aborted { .. }`, and only after the entry is applied locally.
+- **Retries while pending:** if a retry with the same `txn_id` arrives while the transaction is still queued or in flight, the reply is redirected to the new caller instead of queuing a duplicate. A transaction that already committed is answered from the dedup window (D13).
+- **Not taken from mds:** epochs, writer roles, heartbeats, ranked takeover, re-batching on retry.
+
+**D21. Security: no auth code in v1.**
+- The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
