@@ -1,0 +1,13 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "time must come from the state-machine driver, not the core" },
+    { path = "std::time::SystemTime::now", reason = "time must come from the state-machine driver, not the core" },
+    { path = "std::thread::spawn", reason = "threads must come from the state-machine driver, not the core" },
+]
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "nondeterministic iteration; use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "nondeterministic iteration; use BTreeSet" },
+]
