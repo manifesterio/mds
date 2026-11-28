@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+pulicat-core = { path = "../core" }
 
 [lints]
 workspace = true

@@ -85,11 +85,11 @@ pub enum PutIfVersionOutcome {
 
 /// Why a write produced no definite answer. Callers must match on every variant:
 /// ```compile_fail
-/// use pulicat_core::StoreError;
-/// fn f(e: StoreError) { match e { StoreError::Unavailable => {}, StoreError::Throttled => {} } }
+/// use pulicat_core::WriteError;
+/// fn f(e: WriteError) { match e { WriteError::Unavailable => {}, WriteError::Throttled => {} } }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StoreError {
+pub enum WriteError {
     /// Definitely not applied; safe to retry.
     Unavailable,
     /// Definitely not applied; back off, then retry.
@@ -115,8 +115,8 @@ pub enum ReadError {
 /// A backend reply, one variant per request kind (used by the simulator's message layer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreResponse {
-    PutIfAbsent(Result<PutIfAbsentOutcome, StoreError>),
-    PutIfVersion(Result<PutIfVersionOutcome, StoreError>),
+    PutIfAbsent(Result<PutIfAbsentOutcome, WriteError>),
+    PutIfVersion(Result<PutIfVersionOutcome, WriteError>),
     Get(Result<Option<Stored>, ReadError>),
     ListFrom(Result<Vec<Stored>, ReadError>),
 }
@@ -127,13 +127,13 @@ pub trait CasStore: Send + Sync {
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> impl Future<Output = Result<PutIfAbsentOutcome, StoreError>> + Send;
+    ) -> impl Future<Output = Result<PutIfAbsentOutcome, WriteError>> + Send;
     fn put_if_version(
         &self,
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> impl Future<Output = Result<PutIfVersionOutcome, StoreError>> + Send;
+    ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send;
     fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send;
     fn list_from(
         &self,

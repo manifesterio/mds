@@ -452,5 +452,24 @@ These are worked through in the design review that follows. Answers will be reco
 - `VirtualTableId` is 1–64 characters of `[a-z0-9-]`.
 - Reads and writes have separate error types, and only writes can return `Indeterminate`.
 
+**D32. E1 leftovers, settled.**
+- `StoreError` is renamed to `WriteError`, to sit alongside `ReadError`.
+- The 350 KiB entry cap is enforced by the batcher, using the encoded length.
+- There are no checksums or magic bytes. We rely on backend integrity and the versioned envelope.
+- `DecodeError::Invalid` carries no detail.
+
+**D33. The simulator uses its own small PRNG**, xoshiro256** seeded through splitmix64, with no dependency. A given seed produces the same run forever, across upgrades.
+
+**D34. How faults are injected in simulation.**
+- **The bus injects network faults:** dropped, duplicated or extra-delayed messages, plus crash and restart of a node through a `World` hook. A crashed node loses its in-memory state.
+- **The in-memory store fake injects storage faults:**
+  - a write can fail before it is applied (`Unavailable` or `Throttled`)
+  - a write can be applied with the reply `Indeterminate`
+  - reads can fail with `Unavailable` or `Throttled`
+- The fake draws these from its own RNG, derived from the run seed.
+- This split keeps the bus independent of message types.
+
+**D35. Planted bugs used to prove the harness must be rare.** Each fires in at most 5% of seeds, and must still be caught within 1,000 seeds and reproduce exactly.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

@@ -63,6 +63,9 @@ version = "0.1.0"
 [[package]]
 name = "pulicat-sim"
 version = "0.1.0"
+dependencies = [
+ "pulicat-core",
+]
 
 [[package]]
 name = "quote"

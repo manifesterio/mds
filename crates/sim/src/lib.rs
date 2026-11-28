@@ -1,1 +1,21 @@
-//! Pulicat simulation harness: bus, in-memory fakes and invariant checkers (dev-only).
+//! Pulicat simulation harness: a deterministic message bus, seeded randomness, an event log and
+//! invariant checks (dev-only). Nothing here reads a clock, spawns a thread or touches the OS
+//! beyond the optional `DST_SEED` environment variable.
+#![forbid(unsafe_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+// Pedantic noise on trivial accessors / error docs; the types' docs carry the contract.
+#![allow(clippy::must_use_candidate, clippy::missing_errors_doc)]
+
+mod bus;
+mod rng;
+
+pub use bus::*;
+pub use rng::*;
