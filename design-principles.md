@@ -502,5 +502,9 @@ These are worked through in the design review that follows. Answers will be reco
 - Completion is never promised while faults are still active.
 - `loglet.rs` is accepted at 545 lines, since the shared claim routine spells out each read-back case.
 
+**D41. Sealing under constant load is accepted as is.**
+- A sealer can lose the race for the next slot repeatedly while writers keep appending. Nothing in the protocol guarantees it wins against writers that never stop.
+- Sealing is a rare, manual operator action, and the operator can retry. No fairness mechanism and no writer backoff are added.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

@@ -50,7 +50,7 @@ Next:            what the next checkpoint would do
 | E1 | Core types (the design in code) | Sonnet | C1 | **done**: C1 approved, 641 LOC |
 | E2 | DST harness | Sonnet | C2a, C2b | **done**: C2a and C2b approved |
 | E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | **done**: all checkpoints approved; loglet.rs 545 lines |
-| E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4 | not started |
+| E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | C4-0 in progress |
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5a, C5b | not started |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
 
@@ -167,9 +167,15 @@ Later, not planned in detail yet:
   - `reconfigExtend` to a loglet with a *different backend configuration*, in the middle of a workload
   - two admins racing each other
   - an admin that crashes in the middle of reconfiguration, followed by a rerun
-- [ ] **A planted bug is caught:** extend without sealing first.
+- [ ] **Planted bugs are caught:**
+  - extend without sealing first
+  - extend with the wrong end
+  - a chain write that skips the version check (lost update)
+- [ ] **Quiet-phase completion:** every call answered, and every reconfiguration finished.
 
-**C4.**
+**C4-0:** types only, covering the chain messages, VirtualLog routing, the reconfiguration steps and the invariant signatures.
+**C4a:** VirtualLog append and read across loglets, refreshing the chain on `Sealed`, and reconfiguration by a single admin.
+**C4b:** racing admins, a crash in the middle of reconfiguration, extending to a different backend, and the planted bugs.
 
 ## E5. Replica: transactions, batching, dedup and reads (Sonnet)
 
