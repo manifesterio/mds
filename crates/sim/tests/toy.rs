@@ -1,4 +1,6 @@
 //! A three-node token ring exercising delivery, ticks and the checker.
+mod common;
+
 use pulicat_core::{Instant, Outbox, StateMachine};
 use pulicat_sim::{Event, SimConfig, Stop, Violation, World, run};
 
@@ -125,7 +127,7 @@ fn run_seed(seed: u64, bug: bool) -> pulicat_sim::RunReport {
 #[test]
 fn same_seed_same_run_and_seeds_differ() {
     let mut hashes = std::collections::BTreeSet::new();
-    for seed in 0..1000 {
+    for seed in 0..common::seed_count() {
         let (a, b) = (run_seed(seed, false), run_seed(seed, false));
         assert_eq!(
             (a.hash, a.event_count, a.final_time),
@@ -135,7 +137,11 @@ fn same_seed_same_run_and_seeds_differ() {
         assert!(a.failure.is_none());
         hashes.insert(a.hash);
     }
-    eprintln!("distinct hashes: {} of 1000", hashes.len());
+    eprintln!(
+        "distinct hashes: {} of {}",
+        hashes.len(),
+        common::seed_count()
+    );
     assert!(hashes.len() >= 950);
 }
 
@@ -150,11 +156,15 @@ fn log_matches_event_count_and_does_not_change_hash() {
 
 #[test]
 fn planted_duplication_is_caught_and_reproduces() {
-    let failing: Vec<_> = (0..1000)
+    let failing: Vec<_> = (0..common::seed_count())
         .map(|s| run_seed(s, true))
         .filter(|r| r.failure.is_some())
         .collect();
-    eprintln!("violations in {} of 1000 seeds", failing.len());
+    eprintln!(
+        "violations in {} of {} seeds",
+        failing.len(),
+        common::seed_count()
+    );
     let first = failing.first().unwrap();
     let failure = first.failure.clone().unwrap();
     eprintln!(
@@ -166,5 +176,5 @@ fn planted_duplication_is_caught_and_reproduces() {
     assert_eq!(again.stop, Stop::Violation);
     assert_eq!(again.hash, first.hash);
     assert_eq!(again.event_count, failure.event_index + 1);
-    assert!((0..1000).all(|s| run_seed(s, false).failure.is_none()));
+    assert!((0..common::seed_count()).all(|s| run_seed(s, false).failure.is_none()));
 }

@@ -1,4 +1,6 @@
 //! Clients appending to a log built on the store's conditional put, under every fault.
+mod common;
+
 use pulicat_core::{
     Instant, ListLimit, LogPos, Outbox, PutIfAbsentOutcome, ReadError, StateMachine, StoreKey,
     StoreRequest, StoreResponse, StoreValue, WriteError,
@@ -420,7 +422,7 @@ fn run_seed(seed: u64, overwrite_ppm: u32, indeterminate_is_failure: bool) -> (R
 
 #[test]
 fn faulty_runs_are_deterministic() {
-    for seed in 0..1000 {
+    for seed in 0..common::seed_count() {
         let (a, _) = run_seed(seed, 0, false);
         let (b, _) = run_seed(seed, 0, false);
         assert_eq!(
@@ -434,7 +436,7 @@ fn faulty_runs_are_deterministic() {
 fn correct_system_holds_and_every_fault_fires() {
     let mut t = Totals::default();
     let mut hashes = BTreeSet::new();
-    for seed in 0..10_000 {
+    for seed in 0..common::seed_count() {
         let (r, one) = run_seed(seed, 0, false);
         assert!(r.failure.is_none(), "seed {seed}: {:?}", r.failure);
         assert_eq!(r.stop, Stop::MaxEvents);
@@ -449,8 +451,9 @@ fn correct_system_holds_and_every_fault_fires() {
         t.indeterminate += one.indeterminate;
     }
     eprintln!(
-        "distinct hashes {} of 10000; dropped={} duplicated={} delayed={} crashed={} lost_while_down={} unavailable={} throttled={} indeterminate={}",
+        "distinct hashes {} of {}; dropped={} duplicated={} delayed={} crashed={} lost_while_down={} unavailable={} throttled={} indeterminate={}",
         hashes.len(),
+        common::seed_count(),
         t.net.dropped,
         t.net.duplicated,
         t.net.delayed,
@@ -478,14 +481,15 @@ fn sweep(
     overwrite_ppm: u32,
     indeterminate_is_failure: bool,
 ) -> Vec<(RunReport, Totals)> {
-    let hits: Vec<_> = (0..1000)
+    let hits: Vec<_> = (0..common::seed_count())
         .map(|s| run_seed(s, overwrite_ppm, indeterminate_is_failure))
         .filter(|(r, t)| r.failure.is_some() || t.overwrites > 0)
         .collect();
     let fired = hits.iter().filter(|(_, t)| t.overwrites > 0).count();
     let caught = hits.iter().filter(|(r, _)| r.failure.is_some()).count();
     eprintln!(
-        "{name}: seeds with store overwrites: {fired} of 1000; seeds with a violation: {caught}"
+        "{name}: seeds with store overwrites: {fired} of {}; seeds with a violation: {caught}",
+        common::seed_count()
     );
     hits
 }
@@ -494,7 +498,10 @@ fn sweep(
 fn overwrite_defect_is_rare_caught_and_reproducible() {
     let hits = sweep("overwrite", 1_000, false);
     let fired = hits.iter().filter(|(_, t)| t.overwrites > 0).count();
-    assert!(fired <= 50, "fires in {fired} seeds");
+    assert!(
+        fired as u64 * 20 <= common::seed_count(),
+        "fires in {fired} seeds"
+    );
     let (first, _) = hits.iter().find(|(r, _)| r.failure.is_some()).unwrap();
     let f = first.failure.clone().unwrap();
     eprintln!(

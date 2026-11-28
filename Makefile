@@ -6,3 +6,8 @@ check:
 	cargo test --workspace
 	ops/check-deps.sh
 	ops/loc.sh
+
+.PHONY: sim
+
+sim:
+	SIM_SEEDS=10000 cargo test --release -p pulicat-sim -- --nocapture

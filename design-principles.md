@@ -278,7 +278,7 @@ These are worked through in the design review that follows. Answers will be reco
   - a Postgres primary-key or unique constraint
 - So all three can sit behind **one generic loglet over a small conditional-write trait**, with one thin adapter per backend. This keeps the line count low and puts the protocol logic in a single place that DST can test.
 
-**D3. One generic `CasLoglet<S: CasStore>`.**
+**D3. One generic CasLoglet.** It speaks the store request/response messages and never calls a `CasStore` directly; a driver or world runs those calls. (Originally sketched as `CasLoglet<S: CasStore>`.)
 - `CasStore` has three methods: `put_if_absent`, `get` and `list_from`.
 - The S3, DynamoDB and Postgres adapters do no protocol work of their own.
 - `seal` and `checkTail` are written once.
@@ -482,6 +482,14 @@ These are worked through in the design review that follows. Answers will be reco
 - **R2:** an empty read-back never counts as a failure. The writer puts the same bytes to the same slot again.
   - That retry is idempotent, because a rewrite with the same `BatchId` is recognised as its own.
   - No timeout ever decides an outcome, because a write with an unknown outcome can land arbitrarily late.
+
+**D38. Shape of the loglet, settled at the types review.**
+- One `CasLoglet` state machine has three roles: writer, sealer and reader, each with at most one call in flight. They share one address and one request counter, and they crash together.
+- The loglet exchanges `ToStore`/`FromStore` messages and addresses only two logical destinations, `Store` and `Caller`.
+- Store replies are matched by `ReqId { replica, seq }`. Each incarnation gets a new `ReplicaId`, so replies to requests sent before a crash are ignored.
+- The caller builds the `BatchId`, and the loglet re-puts the same bytes when it retries.
+- `Tail` is `Open { next } | Sealed { end }`.
+- The test machinery (ledger, store snapshot and invariant checks) lives in `sim`, not `core`.
 
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
