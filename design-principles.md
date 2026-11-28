@@ -495,5 +495,12 @@ These are worked through in the design review that follows. Answers will be reco
 - `Append` takes an `EncodedEntry`, which the batcher builds with a size check: `EncodedEntry::new(entry) -> Result<_, TooLarge>`. An oversized entry can't reach the loglet.
 - The loglet keeps no internal queues. It takes one call per role at a time and answers `Busy` to any extra call, so the batcher holds the only queue.
 
+**D40. Liveness is proven with a quiet phase.**
+- Faults run for the first ~70% of each simulated run, with safety checked after every event throughout.
+- After that, faults stop.
+- By the end of the run, every outstanding call must be answered and every requested seal completed, in 100% of seeds.
+- Completion is never promised while faults are still active.
+- `loglet.rs` is accepted at 545 lines, since the shared claim routine spells out each read-back case.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

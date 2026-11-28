@@ -15,6 +15,13 @@ bounded_bytes!(
     StoreVersion, 1, 1024
 );
 
+impl StoreValue {
+    /// The stored form of a seal marker: a fixed value, so it cannot fail to build.
+    pub(crate) fn seal_marker() -> Self {
+        Self(crate::SEAL_BYTES.to_vec())
+    }
+}
+
 impl StoreKey {
     /// A key from a fixed-size array. The length is checked when the code is compiled, so this
     /// cannot produce an out-of-bounds key.

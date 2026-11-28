@@ -49,7 +49,7 @@ Next:            what the next checkpoint would do
 | E0 | Workspace skeleton and guardrails | Haiku | C0 | **done**: C0 approved |
 | E1 | Core types (the design in code) | Sonnet | C1 | **done**: C1 approved, 641 LOC |
 | E2 | DST harness | Sonnet | C2a, C2b | **done**: C2a and C2b approved |
-| E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | C3-0, C3a, C3b approved; C3c in progress |
+| E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | **done**: all checkpoints approved; loglet.rs 545 lines |
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4 | not started |
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5a, C5b | not started |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |

@@ -58,6 +58,11 @@ impl MemStore {
         }
     }
 
+    /// Replaces the fault rates from now on.
+    pub fn set_faults(&mut self, faults: StoreFaults) {
+        self.faults = faults;
+    }
+
     pub fn counts(&self) -> StoreFaultCounts {
         self.counts
     }

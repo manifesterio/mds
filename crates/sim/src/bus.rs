@@ -79,6 +79,9 @@ pub struct SimConfig {
     pub crash_ppm: u32,
     pub down_min: u64,
     pub down_max: u64,
+    /// From this time on the bus injects no network faults: no drops, duplicates, extra delays
+    /// or new crashes. Nodes already down still restart on schedule.
+    pub faults_until: u64,
 }
 
 impl Default for SimConfig {
@@ -98,6 +101,7 @@ impl Default for SimConfig {
             crash_ppm: 0,
             down_min: 0,
             down_max: 0,
+            faults_until: u64::MAX,
         }
     }
 }
@@ -230,7 +234,7 @@ impl<M: Clone + Debug, A: Copy + Ord + Debug> Sim<M, A> {
     /// Delivery delay of one copy, with the chance of a long extra delay.
     fn delay(&mut self, now: Instant, to: A, msg: &M) -> u64 {
         let mut delay = self.rng.range(self.config.min_delay, self.config.max_delay);
-        if self.rng.chance(self.config.delay_ppm) {
+        if now.get() < self.config.faults_until && self.rng.chance(self.config.delay_ppm) {
             delay = delay.saturating_add(self.rng.range(0, self.config.extra_delay_max));
             self.faults.delayed = self.faults.delayed.saturating_add(1);
             self.rec
@@ -240,15 +244,16 @@ impl<M: Clone + Debug, A: Copy + Ord + Debug> Sim<M, A> {
     }
 
     fn send(&mut self, now: Instant, outbox: Outbox<M, A>) {
+        let faulty = now.get() < self.config.faults_until;
         for (msg, to) in outbox {
-            if self.rng.chance(self.config.drop_ppm) {
+            if faulty && self.rng.chance(self.config.drop_ppm) {
                 self.faults.dropped = self.faults.dropped.saturating_add(1);
                 self.rec
                     .add(now, EventKind::Drop, format!("{to:?}"), format!("{msg:?}"));
                 continue;
             }
             let delay = self.delay(now, to, &msg);
-            if self.rng.chance(self.config.dup_ppm) {
+            if faulty && self.rng.chance(self.config.dup_ppm) {
                 self.faults.duplicated = self.faults.duplicated.saturating_add(1);
                 self.rec
                     .add(now, EventKind::Dup, format!("{to:?}"), format!("{msg:?}"));
@@ -349,7 +354,11 @@ pub fn run<W: World, C: Checker<W>>(
                 Vec::new()
             }
             Event::Deliver { to, msg } => world.receive(*to, msg.clone(), now),
-            Event::Tick { to } if crashable.contains(to) && sim.rng.chance(config.crash_ppm) => {
+            Event::Tick { to }
+                if crashable.contains(to)
+                    && now.get() < config.faults_until
+                    && sim.rng.chance(config.crash_ppm) =>
+            {
                 world.crash(*to);
                 sim.down.insert(*to);
                 sim.faults.crashed = sim.faults.crashed.saturating_add(1);

@@ -73,6 +73,9 @@ pub enum EntryV {
     V1(Entry),
 }
 
+/// The encoding of `EntryV::V1(Entry::Seal)`: the envelope's variant index, then the entry's.
+pub(crate) const SEAL_BYTES: [u8; 2] = [0, 1];
+
 /// The largest encoded entry a loglet accepts, below the store's value limit.
 pub const MAX_ENTRY_BYTES: usize = 350 * 1024;
 

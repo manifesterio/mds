@@ -6,7 +6,7 @@ use pulicat_core::{AppendResult, EncodedEntry};
 use pulicat_core::{
     BatchId, Bug, CallId, CasLoglet, Condition, DataEntry, Dest, Instant, Key, ListLimit, LogPos,
     LogletId, LogletLayout, LogletMsg, LogletRequest, LogletResult, Op, Outbox, ReadResult,
-    ReplicaId, ReqId, StateMachine, Stats, StoreRequest, Txn, TxnId,
+    ReplicaId, ReqId, StateMachine, Stats, StoreRequest, Tail, Txn, TxnId,
 };
 use pulicat_sim::{
     Checker, Contents, Event, FaultCounts, Ledger, MemStore, ObserverId, Rng, RunReport, SimConfig,
@@ -71,7 +71,22 @@ struct Cluster {
     seal_at: Vec<u64>,
     /// Calls answered `Busy`: a client made a call while its previous one was unanswered.
     busy: u64,
+    /// When each node's unanswered call was made; cleared when it is answered or the node crashes.
+    issued: Vec<Option<u64>>,
+    /// The first time an admin asked for a seal, and the first time any caller was told `Sealed`.
+    first_req: Option<u64>,
+    first_told: Option<u64>,
     planted: Planted,
+}
+
+fn told_sealed(result: &LogletResult) -> bool {
+    matches!(
+        result,
+        LogletResult::Append(AppendResult::Sealed { .. })
+            | LogletResult::Seal(_)
+            | LogletResult::Tail(Tail::Sealed { .. })
+            | LogletResult::Read(ReadResult::Sealed { .. })
+    )
 }
 
 fn add(a: &mut Stats, b: Stats) {
@@ -112,8 +127,12 @@ impl Cluster {
             observers,
             seal_at,
             busy: 0,
+            issued: Vec::new(),
+            first_req: None,
+            first_told: None,
             planted,
         };
+        cluster.issued = vec![None; cluster.incarnations.len()];
         for i in 0..writers + observers + u8::try_from(cluster.seal_at.len()).unwrap_or(0) {
             let node = cluster.spawn(i);
             cluster.nodes.push(node);
@@ -170,7 +189,7 @@ impl Cluster {
                 outstanding,
                 sealed,
             } => {
-                if outstanding.is_some() || *sealed {
+                if outstanding.is_some() || *sealed || now.get() >= DRAIN {
                     return None;
                 }
                 *seq += 1;
@@ -206,7 +225,7 @@ impl Cluster {
                 flip,
                 outstanding,
             } => {
-                if *outstanding {
+                if *outstanding || now.get() >= DRAIN {
                     return None;
                 }
                 *outstanding = true;
@@ -228,7 +247,7 @@ impl Cluster {
     }
 
     /// Routes what node `i` sent: store requests go on the bus, answers go to the ledger.
-    fn route(&mut self, i: usize, out: Outbox<LogletMsg, Dest>) -> Outbox<Msg, Addr> {
+    fn route(&mut self, i: usize, out: Outbox<LogletMsg, Dest>, now: Instant) -> Outbox<Msg, Addr> {
         let mut bus = Vec::new();
         for (msg, dest) in out {
             match (dest, msg) {
@@ -242,7 +261,15 @@ impl Cluster {
                         Addr::Store,
                     ));
                 }
-                (Dest::Caller, LogletMsg::Done { result, .. }) => self.told(i, result),
+                (Dest::Caller, LogletMsg::Done { result, .. }) => {
+                    if let Some(slot) = self.issued.get_mut(i) {
+                        *slot = None;
+                    }
+                    if told_sealed(&result) {
+                        self.first_told.get_or_insert(now.get());
+                    }
+                    self.told(i, result);
+                }
                 _ => {}
             }
         }
@@ -317,6 +344,9 @@ impl World for Cluster {
             *count += 1;
         }
         let fresh = self.spawn(i);
+        if let Some(slot) = self.issued.get_mut(usize::from(i)) {
+            *slot = None;
+        }
         if let Some(slot) = self.nodes.get_mut(usize::from(i)) {
             let old = std::mem::replace(slot, fresh);
             add(&mut self.retired, old.loglet.stats());
@@ -331,10 +361,13 @@ impl World for Cluster {
                     .get_mut(usize::from(i))
                     .map(|n| n.loglet.receive(m, now))
                     .unwrap_or_default();
-                self.route(usize::from(i), out)
+                self.route(usize::from(i), out, now)
             }
             (Addr::Store, Msg::Request { from, id, req }) => {
                 self.store_calls += 1;
+                if now.get() >= QUIET {
+                    self.store.set_faults(StoreFaults::default());
+                }
                 vec![(
                     Msg::Reply(LogletMsg::FromStore {
                         id,
@@ -356,9 +389,15 @@ impl World for Cluster {
         };
         let mut out = node.loglet.tick(now);
         if let Some(call) = call {
+            if matches!(node.role, Role::Admin { .. }) {
+                self.first_req.get_or_insert(now.get());
+            }
+            if let Some(slot) = self.issued.get_mut(i) {
+                *slot = Some(now.get());
+            }
             out.extend(node.loglet.receive(call, now));
         }
-        self.route(i, out)
+        self.route(i, out, now)
     }
 }
 
@@ -390,6 +429,13 @@ impl Checker<Cluster> for Invariants {
     }
 }
 
+/// Network and store faults stop at this time; the rest of the run is quiet.
+const QUIET: u64 = MAX_TIME / 10 * 7;
+
+/// Writers and observers make no new calls from this time on, so every call has time to finish
+/// in the quiet phase.
+const DRAIN: u64 = MAX_TIME / 10 * 8;
+
 /// The run ends at this time (ns).
 const MAX_TIME: u64 = 1_000_000_000;
 
@@ -404,6 +450,7 @@ fn config() -> SimConfig {
         crash_ppm: 10_000,
         down_min: 20_000_000,
         down_max: 80_000_000,
+        faults_until: QUIET,
         ..SimConfig::default()
     }
 }
@@ -421,6 +468,15 @@ fn store_faults() -> StoreFaults {
 
 struct Outcome {
     report: RunReport,
+    /// Calls that a live incarnation had not been answered by the end.
+    unanswered: u64,
+    /// Time (ns) from the first seal request to the first `Sealed` told to anyone.
+    seal_latency: Option<u64>,
+    /// A seal was requested but never told.
+    seal_missed: bool,
+    /// When the first seal was asked for, and how often admins crashed in the run.
+    seal_req: Option<u64>,
+    admin_crashes: u64,
     admins: usize,
     seals_told: usize,
     stats: Stats,
@@ -454,8 +510,24 @@ fn run_seed(seed: u64, planted: Planted) -> Outcome {
         last: None,
     };
     let report = run(seed, &config(), &mut world, &mut checker);
+    let unanswered = world.issued.iter().flatten().count() as u64;
+    let seal_latency = world
+        .first_req
+        .zip(world.first_told)
+        .map(|(req, told)| told.saturating_sub(req));
+    let seal_missed = world.first_req.is_some_and(|_| world.first_told.is_none());
     Outcome {
         report,
+        unanswered,
+        seal_latency,
+        seal_missed,
+        seal_req: world.first_req,
+        admin_crashes: world
+            .incarnations
+            .iter()
+            .skip(usize::from(world.writers + world.observers))
+            .map(|n| u64::from(*n))
+            .sum(),
         admins,
         seals_told: world.ledger.seals().len(),
         stats: world.stats(),
@@ -490,12 +562,29 @@ fn faulty_runs_are_deterministic() {
     }
 }
 
+/// Prints seal latency percentiles for all seals and for those requested in the quiet phase.
+fn report_latencies(all: &mut [u64], quiet: &mut [u64]) {
+    for (name, set) in [("all", all), ("requested in the quiet phase", quiet)] {
+        set.sort_unstable();
+        let at = |p: usize| set.get(set.len() * p / 100).copied().unwrap_or(0) / 1_000_000;
+        eprintln!(
+            "seal latency ms, {name}: {} seals, p50={} p99={} max={}",
+            set.len(),
+            at(50),
+            at(99),
+            set.last().copied().unwrap_or(0) / 1_000_000
+        );
+    }
+}
+
 #[test]
 fn correct_loglet_holds_and_makes_progress() {
     let n = common::seed_count();
     let (mut stats, mut faults) = (Stats::default(), FaultCounts::default());
     let (mut acks, mut calls, mut sf) = (Vec::new(), 0u64, (0u64, 0u64, 0u64));
     let (mut sealing, mut racing, mut told, mut events) = (0u64, 0u64, 0u64, 0u64);
+    let (mut latencies, mut quiet_latencies) = (Vec::new(), Vec::new());
+    let (mut missed, mut unanswered) = (Vec::new(), 0u64);
     for seed in 0..n {
         let o = run_seed(seed, Planted::None);
         assert!(
@@ -515,6 +604,14 @@ fn correct_loglet_holds_and_makes_progress() {
         racing += u64::from(o.admins > 1);
         told += u64::from(o.admins > 0 && o.seals_told > 0);
         events += o.report.event_count;
+        unanswered += o.unanswered;
+        latencies.extend(o.seal_latency);
+        if o.seal_req.is_some_and(|r| r >= QUIET) {
+            quiet_latencies.extend(o.seal_latency);
+        }
+        if o.seal_missed {
+            missed.push((seed, o.seal_req.unwrap_or(0) / 1_000_000, o.admin_crashes));
+        }
         calls += o.store_calls;
         sf = (
             sf.0 + o.store_faults.unavailable,
@@ -543,7 +640,15 @@ fn correct_loglet_holds_and_makes_progress() {
     eprintln!(
         "seeds with an admin {sealing}, with two racing admins {racing}, where a seal was told {told}; events {events}"
     );
-    assert!(told * 100 >= sealing * 85);
+    report_latencies(&mut latencies, &mut quiet_latencies);
+    eprintln!(
+        "faults stop at {}ms, clients stop at {}ms; unanswered calls {unanswered}; (seed, requested at ms, admin crashes) of seeds whose seal was not told: {missed:?}",
+        QUIET / 1_000_000,
+        DRAIN / 1_000_000
+    );
+    assert_eq!(unanswered, 0);
+    assert!(missed.is_empty());
+    assert_eq!(told, sealing);
     eprintln!("network faults {faults:?}; store unavailable/throttled/indeterminate {sf:?}");
     assert!(with_ack * 100 >= acks.len() * 99);
     for n in [
