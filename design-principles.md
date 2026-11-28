@@ -438,5 +438,19 @@ These are worked through in the design review that follows. Answers will be reco
 - **Retries while pending:** if a retry with the same `txn_id` arrives while the transaction is still queued or in flight, the reply is redirected to the new caller instead of queuing a duplicate. A transaction that already committed is answered from the dedup window (D13).
 - **Not taken from mds:** epochs, writer roles, heartbeats, ranked takeover, re-batching on retry.
 
+**D29. Encoding: `serde` and `postcard` are the only dependencies allowed in `core`.**
+- Both are pure and deterministic. The dependency check allows exactly these two and rejects runtimes, clocks and randomness anywhere in core's dependency tree.
+- Deserialization always goes through the same validating constructors as normal construction, so bytes can never produce an invalid value.
+
+**D30. A seal is local to its loglet and does not use a virtual-log position.**
+- A sealed segment covers the data positions `start..end`.
+- The Seal marker is stored at key `end` inside the old loglet only, and the next loglet starts at `end`.
+- Readers of the virtual log never see a Seal entry.
+
+**D31. Small type rules settled at the types review.**
+- A transaction may not touch the same key twice, as in DynamoDB.
+- `VirtualTableId` is 1–64 characters of `[a-z0-9-]`.
+- Reads and writes have separate error types, and only writes can return `Indeterminate`.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

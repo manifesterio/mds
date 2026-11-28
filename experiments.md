@@ -46,8 +46,8 @@ Next:            what the next checkpoint would do
 
 | Exp | Title | Model | Checkpoints | Status |
 |---|---|---|---|---|
-| E0 | Workspace skeleton and guardrails | Haiku | C0 | not started |
-| E1 | Core types (the design in code) | Sonnet | C1 | not started |
+| E0 | Workspace skeleton and guardrails | Haiku | C0 | **done**: C0 approved |
+| E1 | Core types (the design in code) | Sonnet | C1 | **done**: C1 approved, 641 LOC |
 | E2 | DST harness | Sonnet | C2a, C2b | not started |
 | E3 | CasLoglet (leaderless append + seal) | Sonnet | C3a, C3b | not started |
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4 | not started |
