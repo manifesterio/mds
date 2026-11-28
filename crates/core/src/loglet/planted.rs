@@ -13,6 +13,12 @@ pub enum Bug {
     EmptyIsLostRace,
     /// Accept a store reply whatever call it answers.
     AnyReply,
+    /// The sealer writes its seal one slot above the first empty position.
+    SealOneAbove,
+    /// The writer treats a seal it reads back as another writer's data and moves on.
+    SealAsData,
+    /// The sealer takes `AlreadyExists` as its own success and reports that position.
+    ExistsIsSealed,
 }
 
 #[cfg(feature = "planted-bugs")]
@@ -32,6 +38,15 @@ impl CasLoglet {
     pub(super) fn takes_any_reply(&self) -> bool {
         self.bug == Some(Bug::AnyReply)
     }
+    pub(super) fn seal_skip(&self) -> usize {
+        usize::from(self.bug == Some(Bug::SealOneAbove))
+    }
+    pub(super) fn seal_is_data(&self) -> bool {
+        self.bug == Some(Bug::SealAsData)
+    }
+    pub(super) fn exists_is_sealed(&self) -> bool {
+        self.bug == Some(Bug::ExistsIsSealed)
+    }
 }
 
 #[cfg(not(feature = "planted-bugs"))]
@@ -44,6 +59,15 @@ impl CasLoglet {
         false
     }
     pub(super) const fn takes_any_reply(&self) -> bool {
+        false
+    }
+    pub(super) const fn seal_skip(&self) -> usize {
+        0
+    }
+    pub(super) const fn seal_is_data(&self) -> bool {
+        false
+    }
+    pub(super) const fn exists_is_sealed(&self) -> bool {
         false
     }
 }

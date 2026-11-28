@@ -2,15 +2,15 @@
 //!
 //! One machine, [`CasLoglet`], holds independent roles: a writer that appends one data entry
 //! at a time, a reader that answers tail and read requests, and a sealer that closes the
-//! loglet. Each role has at most one store call in flight. The roles share one message type,
-//! one address space and one request counter, and they crash and restart together, as a
-//! process does.
+//! loglet. Each role takes one call at a time and has at most one store call in flight; a call
+//! that arrives while its role is busy is answered at once with [`LogletResult::Busy`]. The
+//! roles share one message type, one address space and one request counter, and they crash and
+//! restart together, as a process does.
 use crate::{
-    BatchId, DataEntry, Entry, EntryV, Instant, ListLimit, LogPos, LogletId, Outbox,
+    DataEntry, EncodedEntry, Entry, EntryV, Instant, ListLimit, LogPos, LogletId, Outbox,
     PutIfAbsentOutcome, ReplicaId, StateMachine, StoreKey, StoreRequest, StoreResponse, StoreValue,
     Stored, decode_entry, encode_entry,
 };
-use std::collections::VecDeque;
 use std::num::NonZeroU32;
 
 mod planted;
@@ -117,8 +117,8 @@ pub enum Dest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogletRequest {
     /// Write the entry at the first free position after the last data entry. The entry carries
-    /// its own `BatchId`. One append runs at a time; a second one waits for the first.
-    Append(DataEntry),
+    /// its own `BatchId`.
+    Append(EncodedEntry),
     /// Close the loglet by writing a seal marker at the first empty position.
     Seal,
     /// Report the first empty position, or the seal position if sealed.
@@ -172,6 +172,9 @@ pub enum LogletResult {
     Seal(SealResult),
     Tail(Tail),
     Read(ReadResult),
+    /// The call's role was already busy with another call; this one was not started. Ask again
+    /// after the earlier call is answered.
+    Busy,
 }
 
 /// Every message a [`CasLoglet`] receives or sends. It is one type because a state machine has
@@ -201,6 +204,18 @@ pub struct Stats {
     pub read_own: u64,
     /// Read-backs that found the slot empty, so the entry was written again.
     pub read_empty: u64,
+    /// Seals whose first write succeeded.
+    pub seal_first_try: u64,
+    /// Seal attempts that found data in the slot and moved to the next position.
+    pub seal_moved: u64,
+    /// Seal read-backs that found a seal marker, the sealer's own or another's.
+    pub seal_read_seal: u64,
+    /// Seal read-backs that found the slot empty, so the seal was written again.
+    pub seal_read_empty: u64,
+    /// Appends answered `Sealed`.
+    pub append_sealed: u64,
+    /// Tail or read requests answered `Sealed`.
+    pub read_sealed: u64,
     /// Calls asked again because no reply came in time.
     pub reasked: u64,
     /// Store replies ignored because they were not for the outstanding call.
@@ -257,8 +272,16 @@ enum Step {
 #[derive(Debug)]
 struct Appending {
     call: CallId,
-    batch: BatchId,
-    bytes: StoreValue,
+    entry: EncodedEntry,
+    step: Step,
+    pos: LogPos,
+    writes: u32,
+    pending: Pending,
+}
+
+#[derive(Debug)]
+struct Sealing {
+    call: CallId,
     step: Step,
     pos: LogPos,
     writes: u32,
@@ -285,10 +308,12 @@ pub struct CasLoglet {
     floor: LogPos,
     /// The floor is believed to be close to the tail, so a write may start there directly.
     synced: bool,
+    /// The encoded seal marker; `None` only if it could not be encoded, in which case no seal
+    /// can be written.
+    seal: Option<StoreValue>,
     writer: Option<Appending>,
-    appends: VecDeque<(CallId, BatchId, StoreValue)>,
+    sealer: Option<Sealing>,
     reader: Option<Reading>,
-    reads: VecDeque<(CallId, LogletRequest)>,
     stats: Stats,
     #[cfg(feature = "planted-bugs")]
     bug: Option<Bug>,
@@ -303,10 +328,12 @@ impl CasLoglet {
             next_req: 0,
             floor: layout.start(),
             synced: false,
+            seal: encode_entry(&EntryV::V1(Entry::Seal))
+                .ok()
+                .and_then(|b| StoreValue::try_from(b).ok()),
             writer: None,
-            appends: VecDeque::new(),
+            sealer: None,
             reader: None,
-            reads: VecDeque::new(),
             stats: Stats::default(),
             #[cfg(feature = "planted-bugs")]
             bug: None,
@@ -359,66 +386,71 @@ impl CasLoglet {
         (found, None)
     }
 
-    fn pump(&mut self, out: &mut Outbox<LogletMsg, Dest>) {
-        if self.writer.is_none()
-            && let Some((call, batch, bytes)) = self.appends.pop_front()
-        {
-            let pending = Pending::unsent(self.replica);
-            let pos = self.floor;
-            let a = Appending {
-                call,
-                batch,
-                bytes,
-                step: Step::Scan,
-                pos,
-                writes: 0,
-                pending,
-            };
-            // A write may start at the floor only when it is close to the tail; otherwise list first.
-            self.resume(a, if self.synced { Step::Put } else { Step::Scan }, out);
+    /// The store call for one step of a scan, write or read-back at `pos`.
+    fn slot_req(&self, step: Step, pos: LogPos, value: &StoreValue) -> StoreRequest {
+        let key = self.layout.slot_key(pos);
+        match step {
+            Step::Scan => StoreRequest::ListFrom {
+                from: key,
+                limit: ListLimit::new(PAGE),
+            },
+            Step::Put => StoreRequest::PutIfAbsent {
+                key,
+                value: value.clone(),
+            },
+            Step::Read => StoreRequest::Get { key },
         }
-        if self.reader.is_none()
-            && let Some((call, req)) = self.reads.pop_front()
-        {
-            let (from, limit) = match req {
-                LogletRequest::ReadNext { from, limit } => {
-                    (from.max(self.layout.start()), Some(limit))
-                }
-                _ => (self.floor, None),
-            };
-            let pending = Pending::unsent(self.replica);
-            self.resume_read(
-                Reading {
-                    call,
-                    from,
-                    limit,
-                    pending,
-                },
-                out,
-            );
-        }
+    }
+
+    fn start_append(
+        &mut self,
+        call: CallId,
+        entry: EncodedEntry,
+        out: &mut Outbox<LogletMsg, Dest>,
+    ) {
+        let a = Appending {
+            call,
+            entry,
+            step: Step::Scan,
+            pos: self.floor,
+            writes: 0,
+            pending: Pending::unsent(self.replica),
+        };
+        // A write may start at the floor only when it is close to the tail; otherwise list first.
+        self.resume(a, if self.synced { Step::Put } else { Step::Scan }, out);
     }
 
     /// Sends the store call for `step` and keeps the append as the writer's current one.
     fn resume(&mut self, mut a: Appending, step: Step, out: &mut Outbox<LogletMsg, Dest>) {
         a.step = step;
-        let key = self.layout.slot_key(a.pos);
-        let req = match step {
-            Step::Scan => StoreRequest::ListFrom {
-                from: key,
-                limit: ListLimit::new(PAGE),
-            },
-            Step::Put => {
-                a.writes = a.writes.saturating_add(1);
-                StoreRequest::PutIfAbsent {
-                    key,
-                    value: a.bytes.clone(),
-                }
-            }
-            Step::Read => StoreRequest::Get { key },
-        };
-        a.pending = self.ask(req, out);
+        if step == Step::Put {
+            a.writes = a.writes.saturating_add(1);
+        }
+        a.pending = self.ask(self.slot_req(step, a.pos, a.entry.bytes()), out);
         self.writer = Some(a);
+    }
+
+    fn start_seal(&mut self, call: CallId, out: &mut Outbox<LogletMsg, Dest>) {
+        let s = Sealing {
+            call,
+            step: Step::Scan,
+            pos: self.floor,
+            writes: 0,
+            pending: Pending::unsent(self.replica),
+        };
+        self.resume_seal(s, Step::Scan, out);
+    }
+
+    fn resume_seal(&mut self, mut s: Sealing, step: Step, out: &mut Outbox<LogletMsg, Dest>) {
+        let Some(value) = self.seal.clone() else {
+            return;
+        };
+        s.step = step;
+        if step == Step::Put {
+            s.writes = s.writes.saturating_add(1);
+        }
+        s.pending = self.ask(self.slot_req(step, s.pos, &value), out);
+        self.sealer = Some(s);
     }
 
     fn resume_read(&mut self, mut r: Reading, out: &mut Outbox<LogletMsg, Dest>) {
@@ -435,19 +467,17 @@ impl CasLoglet {
 
     fn on_reply(&mut self, id: ReqId, resp: StoreResponse, out: &mut Outbox<LogletMsg, Dest>) {
         // Only the reply to the call currently outstanding counts; anything else is dropped.
-        if self
-            .writer
-            .as_ref()
-            .is_some_and(|a| a.pending.id == id || self.takes_any_reply())
-        {
+        let any = self.takes_any_reply();
+        let hit = |p: &Pending| p.id == id || any;
+        if self.writer.as_ref().is_some_and(|a| hit(&a.pending)) {
             if let Some(a) = self.writer.take() {
                 self.on_writer(a, resp, out);
             }
-        } else if self
-            .reader
-            .as_ref()
-            .is_some_and(|r| r.pending.id == id || self.takes_any_reply())
-        {
+        } else if self.sealer.as_ref().is_some_and(|s| hit(&s.pending)) {
+            if let Some(s) = self.sealer.take() {
+                self.on_sealer(s, resp, out);
+            }
+        } else if self.reader.as_ref().is_some_and(|r| hit(&r.pending)) {
             if let Some(r) = self.reader.take() {
                 self.on_reader(r, resp, out);
             }
@@ -462,9 +492,12 @@ impl CasLoglet {
         result: AppendResult,
         out: &mut Outbox<LogletMsg, Dest>,
     ) {
-        if let AppendResult::Appended(pos) = result {
-            self.floor = self.floor.max(plus(pos, 1));
-            self.synced = true;
+        match result {
+            AppendResult::Appended(pos) => {
+                self.floor = self.floor.max(plus(pos, 1));
+                self.synced = true;
+            }
+            AppendResult::Sealed { .. } => bump(&mut self.stats.append_sealed),
         }
         if a.writes > 3 {
             bump(&mut self.stats.over_three_writes);
@@ -510,14 +543,14 @@ impl CasLoglet {
             }
             (Step::Read, StoreResponse::Get(Ok(Some(stored)))) => {
                 match decode_entry(stored.value().as_bytes()) {
-                    Ok(EntryV::V1(Entry::Data(data))) if data.batch() == a.batch => {
+                    Ok(EntryV::V1(Entry::Data(data))) if data.batch() == a.entry.batch() => {
                         bump(&mut self.stats.read_own);
                         self.done_append(&a, AppendResult::Appended(a.pos), out);
                     }
-                    Ok(EntryV::V1(Entry::Seal)) => {
+                    Ok(EntryV::V1(Entry::Seal)) if !self.seal_is_data() => {
                         self.done_append(&a, AppendResult::Sealed { end: a.pos }, out);
                     }
-                    _ => {
+                    Ok(EntryV::V1(Entry::Data(_) | Entry::Seal)) | Err(_) => {
                         // Someone else's data holds the slot, so everything up to it is data: list on from the next one.
                         bump(&mut self.stats.lost_race);
                         a.pos = plus(a.pos, 1);
@@ -547,6 +580,73 @@ impl CasLoglet {
         }
     }
 
+    fn done_seal(s: &Sealing, end: LogPos, out: &mut Outbox<LogletMsg, Dest>) {
+        Self::reply(s.call, LogletResult::Seal(SealResult::Sealed { end }), out);
+    }
+
+    fn on_sealer(
+        &mut self,
+        mut s: Sealing,
+        resp: StoreResponse,
+        out: &mut Outbox<LogletMsg, Dest>,
+    ) {
+        match (s.step, resp) {
+            (Step::Scan, StoreResponse::ListFrom(Ok(items))) => {
+                let (found, seal) = self.walk(&items, s.pos);
+                s.pos = plus(s.pos, found.len());
+                self.floor = self.floor.max(s.pos);
+                match seal {
+                    // A seal already stands at the end of the data.
+                    Some(end) => Self::done_seal(&s, end, out),
+                    None if found.len() >= PAGE_LEN => self.resume_seal(s, Step::Scan, out),
+                    None => {
+                        s.pos = plus(s.pos, self.seal_skip());
+                        self.resume_seal(s, Step::Put, out);
+                    }
+                }
+            }
+            (Step::Put, StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_)))) => {
+                if s.writes == 1 {
+                    bump(&mut self.stats.seal_first_try);
+                }
+                Self::done_seal(&s, s.pos, out);
+            }
+            (Step::Put, StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists)))
+                if self.exists_is_sealed() =>
+            {
+                Self::done_seal(&s, s.pos, out);
+            }
+            // Any other outcome is settled by reading the slot back.
+            (Step::Put, StoreResponse::PutIfAbsent(_)) => self.resume_seal(s, Step::Read, out),
+            (Step::Read, StoreResponse::Get(Ok(Some(stored)))) => {
+                match decode_entry(stored.value().as_bytes()) {
+                    Ok(EntryV::V1(Entry::Seal)) => {
+                        bump(&mut self.stats.seal_read_seal);
+                        Self::done_seal(&s, s.pos, out);
+                    }
+                    Ok(EntryV::V1(Entry::Data(_))) | Err(_) => {
+                        // Data holds the slot, so the seal goes above it.
+                        bump(&mut self.stats.seal_moved);
+                        s.pos = plus(s.pos, 1);
+                        self.floor = self.floor.max(s.pos);
+                        self.resume_seal(s, Step::Scan, out);
+                    }
+                }
+            }
+            (Step::Read, StoreResponse::Get(Ok(None))) => {
+                bump(&mut self.stats.seal_read_empty);
+                self.resume_seal(s, Step::Put, out);
+            }
+            (_, resp) => {
+                s.pending.errored |= matches!(
+                    resp,
+                    StoreResponse::ListFrom(Err(_)) | StoreResponse::Get(Err(_))
+                );
+                self.sealer = Some(s);
+            }
+        }
+    }
+
     fn on_reader(
         &mut self,
         mut r: Reading,
@@ -562,7 +662,10 @@ impl CasLoglet {
         if r.limit.is_some() {
             // Only the run of data that starts at `from` is returned.
             let result = match seal {
-                Some(end) if found.is_empty() => ReadResult::Sealed { end },
+                Some(end) if found.is_empty() => {
+                    bump(&mut self.stats.read_sealed);
+                    ReadResult::Sealed { end }
+                }
                 _ => ReadResult::Entries(found),
             };
             Self::reply(r.call, LogletResult::Read(result), out);
@@ -571,7 +674,10 @@ impl CasLoglet {
         r.from = plus(r.from, found.len());
         self.floor = self.floor.max(r.from);
         match seal {
-            Some(end) => Self::reply(r.call, LogletResult::Tail(Tail::Sealed { end }), out),
+            Some(end) => {
+                bump(&mut self.stats.read_sealed);
+                Self::reply(r.call, LogletResult::Tail(Tail::Sealed { end }), out);
+            }
             None if found.len() >= PAGE_LEN => self.resume_read(r, out),
             None => Self::reply(r.call, LogletResult::Tail(Tail::Open { next: r.from }), out),
         }
@@ -586,22 +692,33 @@ impl StateMachine for CasLoglet {
         let mut out = Vec::new();
         match msg {
             LogletMsg::Call { call, req } => match req {
-                LogletRequest::Append(entry) => {
-                    let bytes = encode_entry(&EntryV::V1(Entry::Data(entry.clone()))).ok();
-                    // An entry that cannot be encoded or is too large for the store is dropped:
-                    // batches are capped below the limit before they reach the loglet.
-                    if let Some(bytes) = bytes.and_then(|b| StoreValue::try_from(b).ok()) {
-                        self.appends.push_back((call, entry.batch(), bytes));
-                    }
+                LogletRequest::Append(entry) if self.writer.is_none() => {
+                    self.start_append(call, entry, &mut out);
                 }
-                // There is no sealer role, so a seal request is ignored.
-                LogletRequest::Seal => {}
-                read => self.reads.push_back((call, read)),
+                LogletRequest::Seal if self.sealer.is_none() => self.start_seal(call, &mut out),
+                LogletRequest::CheckTail | LogletRequest::ReadNext { .. }
+                    if self.reader.is_none() =>
+                {
+                    let (from, limit) = match req {
+                        LogletRequest::ReadNext { from, limit } => {
+                            (from.max(self.layout.start()), Some(limit))
+                        }
+                        _ => (self.floor, None),
+                    };
+                    let pending = Pending::unsent(self.replica);
+                    let r = Reading {
+                        call,
+                        from,
+                        limit,
+                        pending,
+                    };
+                    self.resume_read(r, &mut out);
+                }
+                _ => Self::reply(call, LogletResult::Busy, &mut out),
             },
             LogletMsg::FromStore { id, resp } => self.on_reply(id, resp, &mut out),
             LogletMsg::Done { .. } | LogletMsg::ToStore { .. } => {}
         }
-        self.pump(&mut out);
         out
     }
 
@@ -623,6 +740,22 @@ impl StateMachine for CasLoglet {
                 self.writer = Some(a);
             }
         }
+        if let Some(mut s) = self.sealer.take() {
+            if s.pending.due() {
+                if !s.pending.errored {
+                    bump(&mut self.stats.reasked);
+                }
+                // A write with no reply is never asked again as a write: its fate is read back.
+                let step = if s.step == Step::Scan {
+                    Step::Scan
+                } else {
+                    Step::Read
+                };
+                self.resume_seal(s, step, &mut out);
+            } else {
+                self.sealer = Some(s);
+            }
+        }
         if let Some(mut r) = self.reader.take() {
             if r.pending.due() {
                 if !r.pending.errored {
@@ -633,7 +766,6 @@ impl StateMachine for CasLoglet {
                 self.reader = Some(r);
             }
         }
-        self.pump(&mut out);
         out
     }
 }

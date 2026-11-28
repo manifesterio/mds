@@ -49,7 +49,7 @@ Next:            what the next checkpoint would do
 | E0 | Workspace skeleton and guardrails | Haiku | C0 | **done**: C0 approved |
 | E1 | Core types (the design in code) | Sonnet | C1 | **done**: C1 approved, 641 LOC |
 | E2 | DST harness | Sonnet | C2a, C2b | **done**: C2a and C2b approved |
-| E3 | CasLoglet (leaderless append + seal) | Sonnet | C3a, C3b | not started |
+| E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | C3-0, C3a, C3b approved; C3c in progress |
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4 | not started |
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5a, C5b | not started |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
@@ -153,6 +153,11 @@ Later, not planned in detail yet:
 
 **C3a:** append, checkTail and readNext, with I1–I4 holding.
 **C3b:** seal, with I5–I6 holding.
+**C3c (added after C3b):**
+- One shared claim-a-slot routine for the writer and the sealer.
+- Constant seal bytes, which removes the last call that could go unanswered.
+- A seal-completion criterion, with latency numbers.
+- `loglet.rs` ≤ 520 lines, with no golfing.
 
 ## E4. VirtualLog, MetaStore and manual reconfig (Sonnet)
 

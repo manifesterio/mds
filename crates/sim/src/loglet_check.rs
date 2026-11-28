@@ -28,7 +28,10 @@ impl Ledger {
     pub fn append_told(&mut self, batch: BatchId, result: AppendResult) {
         match result {
             AppendResult::Appended(pos) => self.acked.push((pos, batch)),
-            AppendResult::Sealed { .. } => self.rejected.push(batch),
+            AppendResult::Sealed { end } => {
+                self.rejected.push(batch);
+                self.seals.push(end);
+            }
         }
     }
     pub fn seal_told(&mut self, result: SealResult) {
@@ -36,12 +39,17 @@ impl Ledger {
         self.seals.push(end);
     }
     pub fn tail_told(&mut self, observer: ObserverId, tail: Tail) {
+        if let Tail::Sealed { end } = tail {
+            self.seals.push(end);
+        }
         self.tails.push((observer, tail));
     }
     pub fn read_told(&mut self, result: &ReadResult) {
-        if let ReadResult::Entries(entries) = result {
-            self.reads
-                .extend(entries.iter().map(|(pos, entry)| (*pos, entry.batch())));
+        match result {
+            ReadResult::Entries(entries) => self
+                .reads
+                .extend(entries.iter().map(|(pos, entry)| (*pos, entry.batch()))),
+            ReadResult::Sealed { end } => self.seals.push(*end),
         }
     }
     /// How many answers have been recorded; it changes whenever the ledger does.
@@ -55,6 +63,10 @@ impl Ledger {
         ]
         .iter()
         .fold(0, |sum: usize, n| sum.saturating_add(*n))
+    }
+    /// Seal positions told to callers.
+    pub fn seals(&self) -> &[LogPos] {
+        &self.seals
     }
     /// Acknowledged appends: (position, batch).
     pub fn acked(&self) -> &[(LogPos, BatchId)] {
@@ -124,8 +136,10 @@ pub enum ViolationKind {
     TailRegressed,
     /// One batch id is stored at two positions.
     DuplicateBatch,
-    /// An entry exists above the seal position, or a caller was told a different seal position.
+    /// An entry exists above the seal position.
     WrittenAfterSeal,
+    /// Callers were told different seal positions, or one that is not where the seal is stored.
+    SealDisagree,
     /// More than one seal marker exists.
     MultipleSeals,
     /// An append answered `Sealed` is nevertheless in the loglet.
@@ -235,16 +249,22 @@ pub fn single_seal(contents: &Contents) -> Check {
     }
 }
 
-/// Nothing is stored above the seal position, and every seal position told to a caller is the stored one.
-pub fn nothing_above_seal(contents: &Contents, ledger: &Ledger) -> Check {
-    let stored = seals(contents).first().copied();
-    if let Some(end) = stored
-        && let Some((pos, _)) = contents.entries.range(end..).nth(1)
+/// Nothing is stored above the seal position.
+pub fn nothing_above_seal(contents: &Contents) -> Check {
+    if let Some(end) = seals(contents).first()
+        && let Some((pos, _)) = contents.entries.range(*end..).nth(1)
     {
         return fail(ViolationKind::WrittenAfterSeal, Some(*pos));
     }
+    Ok(())
+}
+
+/// Every seal position told to any caller (sealer, writer or reader) is the one position where
+/// the seal is stored.
+pub fn seal_agreement(contents: &Contents, ledger: &Ledger) -> Check {
+    let stored = seals(contents).first().copied();
     match ledger.seals.iter().find(|told| Some(**told) != stored) {
-        Some(told) => fail(ViolationKind::WrittenAfterSeal, Some(*told)),
+        Some(told) => fail(ViolationKind::SealDisagree, Some(*told)),
         None => Ok(()),
     }
 }
@@ -268,6 +288,7 @@ pub fn check_all(contents: &Contents, ledger: &Ledger) -> Check {
     tails_never_decrease(ledger)?;
     batch_ids_unique(contents)?;
     single_seal(contents)?;
-    nothing_above_seal(contents, ledger)?;
+    nothing_above_seal(contents)?;
+    seal_agreement(contents, ledger)?;
     rejected_absent(contents, ledger)
 }
