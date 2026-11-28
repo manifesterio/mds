@@ -1,0 +1,128 @@
+//! Byte encoding of stored records (postcard). Decoding runs every validation check.
+use crate::{Chain, EntryV};
+
+/// Encoding failed (not expected for these types).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeError;
+
+/// Why bytes could not be turned back into a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Not a valid encoding: truncated, or an unknown variant.
+    Malformed,
+    /// Well-formed, but a decoded value broke a bound or invariant (for example an oversized key).
+    Invalid,
+    /// A valid record was followed by extra bytes.
+    TrailingBytes,
+}
+
+fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, DecodeError> {
+    match postcard::take_from_bytes(bytes) {
+        Ok((value, [])) => Ok(value),
+        Ok(_) => Err(DecodeError::TrailingBytes),
+        Err(postcard::Error::SerdeDeCustom) => Err(DecodeError::Invalid),
+        Err(_) => Err(DecodeError::Malformed),
+    }
+}
+
+pub fn encode_entry(entry: &EntryV) -> Result<Vec<u8>, EncodeError> {
+    postcard::to_allocvec(entry).map_err(|_| EncodeError)
+}
+
+pub fn decode_entry(bytes: &[u8]) -> Result<EntryV, DecodeError> {
+    decode(bytes)
+}
+
+pub fn encode_chain(chain: &Chain) -> Result<Vec<u8>, EncodeError> {
+    postcard::to_allocvec(chain).map_err(|_| EncodeError)
+}
+
+pub fn decode_chain(bytes: &[u8]) -> Result<Chain, DecodeError> {
+    decode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+
+    fn dynamo() -> LogletConfig {
+        LogletConfig::Dynamo {
+            table: TableName::try_from("log".to_string()).unwrap(),
+        }
+    }
+    fn batch() -> BatchId {
+        BatchId::new(ReplicaId::new(7), 3)
+    }
+    fn txn_id() -> TxnId {
+        TxnId::new([1; 16])
+    }
+    fn sample_entry() -> EntryV {
+        let key = Key::try_from(vec![1, 2]).unwrap();
+        let value = Value::try_from(vec![9]).unwrap();
+        let op = Op::Put {
+            key,
+            value,
+            cond: Some(Condition::VersionEq(Version::new(LogPos::new(5), 2))),
+        };
+        let txn = Txn::new(txn_id(), vec![op]).unwrap();
+        EntryV::V1(Entry::Data(DataEntry::new(batch(), vec![txn]).unwrap()))
+    }
+    fn segment(start: u64, end: u64) -> (LogletId, LogletConfig, LogPos, LogPos) {
+        (
+            LogletId::new(1),
+            dynamo(),
+            LogPos::new(start),
+            LogPos::new(end),
+        )
+    }
+    fn open(start: u64) -> OpenSegment {
+        OpenSegment::new(LogletId::new(2), dynamo(), LogPos::new(start))
+    }
+
+    #[test]
+    fn entry_round_trips() {
+        for e in [sample_entry(), EntryV::V1(Entry::Seal)] {
+            assert_eq!(decode_entry(&encode_entry(&e).unwrap()), Ok(e));
+        }
+    }
+
+    #[test]
+    fn chain_round_trips() {
+        let (l, c, s, e) = segment(0, 4);
+        let sealed = SealedSegment::new(l, c, s, e).unwrap();
+        let chain = Chain::new(ChainVersion::new(2), vec![sealed], open(4)).unwrap();
+        assert_eq!(decode_chain(&encode_chain(&chain).unwrap()), Ok(chain));
+    }
+
+    #[test]
+    fn oversized_key_fails_to_decode() {
+        // Same byte layout as a `Check` op (variant 2) carrying a 1025-byte key.
+        let op = (2u8, vec![0u8; 1025], Condition::Exists);
+        let bytes =
+            postcard::to_allocvec(&(0u8, 0u8, batch(), vec![(txn_id(), vec![op])])).unwrap();
+        assert_eq!(decode_entry(&bytes), Err(DecodeError::Invalid));
+    }
+
+    #[test]
+    fn txn_with_no_ops_fails_to_decode() {
+        let bytes = postcard::to_allocvec(&(0u8, 0u8, batch(), vec![(txn_id(), Vec::<Op>::new())]))
+            .unwrap();
+        assert_eq!(decode_entry(&bytes), Err(DecodeError::Invalid));
+    }
+
+    #[test]
+    fn chain_with_gap_fails_to_decode() {
+        let bytes =
+            postcard::to_allocvec(&(ChainVersion::new(1), vec![segment(0, 4)], open(5))).unwrap();
+        assert_eq!(decode_chain(&bytes), Err(DecodeError::Invalid));
+    }
+
+    #[test]
+    fn garbage_and_trailing_bytes_fail() {
+        assert_eq!(decode_entry(&[]), Err(DecodeError::Malformed));
+        let mut bytes = encode_entry(&EntryV::V1(Entry::Seal)).unwrap();
+        bytes.push(0);
+        assert_eq!(decode_entry(&bytes), Err(DecodeError::TrailingBytes));
+    }
+}

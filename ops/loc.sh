@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Counts lines of code per crate (D26 / P18).
+# Counts lines of code per crate.
 # Counted: non-blank lines in crates/<name>/src/**/*.rs that are not pure comment lines
 # (//, ///, //!). Each file stops counting at its first line that is exactly #[cfg(test)].
 # Excluded: crates/*/tests/ and the sim crate (from the total).

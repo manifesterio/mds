@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Verifies the D25 dependency direction using cargo metadata.
-#   pulicat-core                  : no dependencies of any kind
+# Verifies the crate dependency direction using cargo metadata.
+#   pulicat-core                  : normal dependencies are exactly serde and postcard (no dev or
+#                                   build dependencies), and its whole normal dependency tree
+#                                   contains none of the denied crates (async runtimes, rand, clocks, uuid)
 #   pulicat-sim, pulicat-adapters : may depend on pulicat-core only (no other internal crate)
 #   pulicat-server                : must not depend on pulicat-sim
 set -euo pipefail
@@ -40,7 +42,11 @@ while read -r pkg dep kind; do
     [[ -z "${pkg:-}" ]] && continue
     case "$pkg" in
         pulicat-core)
-            fail "pulicat-core must have no dependencies, found '$dep' ($kind)"
+            if [[ "$kind" != "normal" ]]; then
+                fail "pulicat-core must have no $kind dependencies, found '$dep'"
+            elif [[ "$dep" != "serde" && "$dep" != "postcard" ]]; then
+                fail "pulicat-core may only depend on serde and postcard, found '$dep'"
+            fi
             ;;
         pulicat-sim|pulicat-adapters)
             if is_internal "$dep" && [[ "$dep" != "pulicat-core" ]]; then
@@ -54,6 +60,14 @@ while read -r pkg dep kind; do
             ;;
     esac
 done <<<"$edges"
+
+deny_list="tokio rand rand_core getrandom time chrono uuid async-std smol"
+core_tree="$(cargo tree -p pulicat-core -e normal --prefix none | awk '{print $1}' | sort -u)"
+for denied in $deny_list; do
+    if grep -qxF "$denied" <<<"$core_tree"; then
+        fail "pulicat-core's dependency tree contains denied crate '$denied'"
+    fi
+done
 
 if (( failures > 0 )); then
     echo "check-deps: $failures violation(s)" >&2
