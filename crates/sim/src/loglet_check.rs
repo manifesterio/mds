@@ -1,0 +1,273 @@
+//! Invariant checks for a loglet: plain functions of the entries in the store and a ledger of
+//! what callers were told. The ledger lives outside every node, so a crash loses none of it.
+use pulicat_core::{
+    AppendResult, BatchId, Entry, EntryV, LogPos, LogletLayout, ReadResult, SealResult, Stored,
+    Tail, decode_entry,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Names one observer (for example one client) so tails can be checked per observer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ObserverId(pub u32);
+
+/// What callers have been told. The world records each answer as it reaches a caller.
+#[derive(Clone, Debug, Default)]
+pub struct Ledger {
+    acked: Vec<(LogPos, BatchId)>,
+    rejected: Vec<BatchId>,
+    seals: Vec<LogPos>,
+    tails: Vec<(ObserverId, Tail)>,
+    reads: Vec<(LogPos, BatchId)>,
+}
+
+impl Ledger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// An append of `batch` was answered with `result`.
+    pub fn append_told(&mut self, batch: BatchId, result: AppendResult) {
+        match result {
+            AppendResult::Appended(pos) => self.acked.push((pos, batch)),
+            AppendResult::Sealed { .. } => self.rejected.push(batch),
+        }
+    }
+    pub fn seal_told(&mut self, result: SealResult) {
+        let SealResult::Sealed { end } = result;
+        self.seals.push(end);
+    }
+    pub fn tail_told(&mut self, observer: ObserverId, tail: Tail) {
+        self.tails.push((observer, tail));
+    }
+    pub fn read_told(&mut self, result: &ReadResult) {
+        if let ReadResult::Entries(entries) = result {
+            self.reads
+                .extend(entries.iter().map(|(pos, entry)| (*pos, entry.batch())));
+        }
+    }
+    /// How many answers have been recorded; it changes whenever the ledger does.
+    pub fn records(&self) -> usize {
+        [
+            self.acked.len(),
+            self.rejected.len(),
+            self.seals.len(),
+            self.tails.len(),
+            self.reads.len(),
+        ]
+        .iter()
+        .fold(0, |sum: usize, n| sum.saturating_add(*n))
+    }
+    /// Acknowledged appends: (position, batch).
+    pub fn acked(&self) -> &[(LogPos, BatchId)] {
+        &self.acked
+    }
+}
+
+/// The decoded entries of one loglet. `refresh` decodes only items that are new or changed.
+#[derive(Clone, Debug)]
+pub struct Contents {
+    layout: LogletLayout,
+    raw: BTreeMap<pulicat_core::StoreKey, Stored>,
+    entries: BTreeMap<LogPos, Entry>,
+}
+
+impl Contents {
+    pub fn new(layout: LogletLayout) -> Self {
+        Self {
+            layout,
+            raw: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Takes in the store's current items; keys of other loglets are ignored.
+    pub fn refresh<'a>(
+        &mut self,
+        items: impl Iterator<Item = &'a Stored>,
+    ) -> Result<(), LogletViolation> {
+        for item in items {
+            let Some(pos) = self.layout.pos_of(item.key()) else {
+                continue;
+            };
+            if self.raw.get(item.key()) == Some(item) {
+                continue;
+            }
+            match decode_entry(item.value().as_bytes()) {
+                Ok(EntryV::V1(entry)) => self.entries.insert(pos, entry),
+                Err(_) => {
+                    return Err(LogletViolation {
+                        kind: ViolationKind::Undecodable,
+                        pos: Some(pos),
+                    });
+                }
+            };
+            self.raw.insert(item.key().clone(), item.clone());
+        }
+        Ok(())
+    }
+
+    pub fn entries(&self) -> &BTreeMap<LogPos, Entry> {
+        &self.entries
+    }
+}
+
+/// Which invariant a check found broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViolationKind {
+    Undecodable,
+    /// An acknowledged append is missing, moved or holds a different batch.
+    AckedLost,
+    /// A reader saw an entry that differs from the one in the store.
+    ReadersDisagree,
+    /// A position is empty although a higher one is written.
+    Hole,
+    /// An observer saw a tail lower than one it saw before.
+    TailRegressed,
+    /// One batch id is stored at two positions.
+    DuplicateBatch,
+    /// An entry exists above the seal position, or a caller was told a different seal position.
+    WrittenAfterSeal,
+    /// More than one seal marker exists.
+    MultipleSeals,
+    /// An append answered `Sealed` is nevertheless in the loglet.
+    RejectedPresent,
+}
+
+/// A failed check: what broke, and the position involved when there is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogletViolation {
+    pub kind: ViolationKind,
+    pub pos: Option<LogPos>,
+}
+
+type Check = Result<(), LogletViolation>;
+
+fn fail(kind: ViolationKind, pos: Option<LogPos>) -> Check {
+    Err(LogletViolation { kind, pos })
+}
+
+fn batch_at(contents: &Contents, pos: LogPos) -> Option<BatchId> {
+    match contents.entries.get(&pos) {
+        Some(Entry::Data(data)) => Some(data.batch()),
+        _ => None,
+    }
+}
+
+/// Every acknowledged append is at its position with the same batch id.
+pub fn acked_stay_put(contents: &Contents, ledger: &Ledger) -> Check {
+    match ledger
+        .acked
+        .iter()
+        .find(|(pos, batch)| batch_at(contents, *pos) != Some(*batch))
+    {
+        Some((pos, _)) => fail(ViolationKind::AckedLost, Some(*pos)),
+        None => Ok(()),
+    }
+}
+
+/// Every entry a reader returned matches the store at that position.
+pub fn readers_agree(contents: &Contents, ledger: &Ledger) -> Check {
+    match ledger
+        .reads
+        .iter()
+        .find(|(pos, batch)| batch_at(contents, *pos) != Some(*batch))
+    {
+        Some((pos, _)) => fail(ViolationKind::ReadersDisagree, Some(*pos)),
+        None => Ok(()),
+    }
+}
+
+/// Every position from the loglet's start up to the highest stored one is filled.
+pub fn no_holes(contents: &Contents) -> Check {
+    let mut expected = contents.layout.start();
+    for pos in contents.entries.range(expected..).map(|(pos, _)| *pos) {
+        if pos != expected {
+            return fail(ViolationKind::Hole, Some(expected));
+        }
+        expected = LogPos::new(expected.get().saturating_add(1));
+    }
+    Ok(())
+}
+
+/// For each observer, the tails it saw never decrease, and a sealed tail never reopens.
+pub fn tails_never_decrease(ledger: &Ledger) -> Check {
+    let mut last: BTreeMap<ObserverId, (u64, Option<u64>)> = BTreeMap::new();
+    for (observer, tail) in &ledger.tails {
+        let (value, sealed) = match tail {
+            Tail::Open { next } => (next.get(), None),
+            Tail::Sealed { end } => (end.get(), Some(end.get())),
+        };
+        let (prev, prev_sealed) = last.get(observer).copied().unwrap_or((0, None));
+        if value < prev || (prev_sealed.is_some() && sealed != prev_sealed) {
+            return fail(ViolationKind::TailRegressed, Some(LogPos::new(value)));
+        }
+        last.insert(*observer, (value, sealed));
+    }
+    Ok(())
+}
+
+/// No batch id is stored twice.
+pub fn batch_ids_unique(contents: &Contents) -> Check {
+    let mut seen = BTreeSet::new();
+    for (pos, entry) in &contents.entries {
+        if let Entry::Data(data) = entry
+            && !seen.insert(data.batch())
+        {
+            return fail(ViolationKind::DuplicateBatch, Some(*pos));
+        }
+    }
+    Ok(())
+}
+
+fn seals(contents: &Contents) -> Vec<LogPos> {
+    contents
+        .entries
+        .iter()
+        .filter(|(_, e)| matches!(e, Entry::Seal))
+        .map(|(pos, _)| *pos)
+        .collect()
+}
+
+/// At most one seal marker exists.
+pub fn single_seal(contents: &Contents) -> Check {
+    match seals(contents).get(1) {
+        Some(pos) => fail(ViolationKind::MultipleSeals, Some(*pos)),
+        None => Ok(()),
+    }
+}
+
+/// Nothing is stored above the seal position, and every seal position told to a caller is the stored one.
+pub fn nothing_above_seal(contents: &Contents, ledger: &Ledger) -> Check {
+    let stored = seals(contents).first().copied();
+    if let Some(end) = stored
+        && let Some((pos, _)) = contents.entries.range(end..).nth(1)
+    {
+        return fail(ViolationKind::WrittenAfterSeal, Some(*pos));
+    }
+    match ledger.seals.iter().find(|told| Some(**told) != stored) {
+        Some(told) => fail(ViolationKind::WrittenAfterSeal, Some(*told)),
+        None => Ok(()),
+    }
+}
+
+/// No append answered `Sealed` is in the loglet.
+pub fn rejected_absent(contents: &Contents, ledger: &Ledger) -> Check {
+    let rejected: BTreeSet<&BatchId> = ledger.rejected.iter().collect();
+    for (pos, entry) in &contents.entries {
+        if matches!(entry, Entry::Data(d) if rejected.contains(&d.batch())) {
+            return fail(ViolationKind::RejectedPresent, Some(*pos));
+        }
+    }
+    Ok(())
+}
+
+/// All checks, in order.
+pub fn check_all(contents: &Contents, ledger: &Ledger) -> Check {
+    acked_stay_put(contents, ledger)?;
+    readers_agree(contents, ledger)?;
+    no_holes(contents)?;
+    tails_never_decrease(ledger)?;
+    batch_ids_unique(contents)?;
+    single_seal(contents)?;
+    nothing_above_seal(contents, ledger)?;
+    rejected_absent(contents, ledger)
+}

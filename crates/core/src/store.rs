@@ -15,6 +15,15 @@ bounded_bytes!(
     StoreVersion, 1, 1024
 );
 
+impl StoreKey {
+    /// A key from a fixed-size array. The length is checked when the code is compiled, so this
+    /// cannot produce an out-of-bounds key.
+    pub(crate) fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
+        const { assert!(N >= 1 && N <= 1024) };
+        Self(bytes.to_vec())
+    }
+}
+
 newtype!(
     /// Maximum number of items a `ListFrom` may return; always at least 1.
     ListLimit(NonZeroU32)

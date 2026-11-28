@@ -10,3 +10,7 @@ serde = { version = "1.0.229", default-features = false, features = ["derive", "
 
 [lints]
 workspace = true
+
+[features]
+# Lets a test build inject protocol defects into the loglet. Never enabled in a product build.
+planted-bugs = []

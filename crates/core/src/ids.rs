@@ -45,13 +45,18 @@ impl LogPos {
 
     /// fixed-width, zero-padded decimal key, so lexicographic order equals numeric order.
     pub fn as_key(self) -> [u8; 20] {
-        let (mut n, mut out) = (self.0, [b'0'; 20]);
-        for slot in out.iter_mut().rev() {
-            *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
-            n /= 10;
-        }
-        out
+        decimal20(self.0)
     }
+}
+
+/// `n` as 20 zero-padded decimal digits.
+pub(crate) fn decimal20(mut n: u64) -> [u8; 20] {
+    let mut out = [b'0'; 20];
+    for slot in out.iter_mut().rev() {
+        *slot = b'0'.saturating_add(u8::try_from(n % 10).unwrap_or(0));
+        n /= 10;
+    }
+    out
 }
 
 impl ChainVersion {

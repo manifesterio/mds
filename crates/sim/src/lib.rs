@@ -15,9 +15,11 @@
 #![allow(clippy::must_use_candidate, clippy::missing_errors_doc)]
 
 mod bus;
+mod loglet_check;
 mod rng;
 mod store;
 
 pub use bus::*;
+pub use loglet_check::*;
 pub use rng::*;
 pub use store::*;

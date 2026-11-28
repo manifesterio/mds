@@ -491,5 +491,9 @@ These are worked through in the design review that follows. Answers will be reco
 - `Tail` is `Open { next } | Sealed { end }`.
 - The test machinery (ledger, store snapshot and invariant checks) lives in `sim`, not `core`.
 
+**D39. The loglet's input is bounded by types.**
+- `Append` takes an `EncodedEntry`, which the batcher builds with a size check: `EncodedEntry::new(entry) -> Result<_, TooLarge>`. An oversized entry can't reach the loglet.
+- The loglet keeps no internal queues. It takes one call per role at a time and answers `Busy` to any extra call, so the batcher holds the only queue.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

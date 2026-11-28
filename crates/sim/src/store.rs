@@ -62,6 +62,11 @@ impl MemStore {
         self.counts
     }
 
+    /// How many versions have been issued; it changes whenever the stored data does.
+    pub fn writes(&self) -> u64 {
+        self.next_version
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &Stored> {
         self.data.values()
     }
