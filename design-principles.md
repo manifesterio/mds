@@ -471,5 +471,17 @@ These are worked through in the design review that follows. Answers will be reco
 
 **D35. Planted bugs used to prove the harness must be rare.** Each fires in at most 5% of seeds, and must still be caught within 1,000 seeds and reproduce exactly.
 
+**D36. Simulation runs come in two sizes.**
+- `make check` runs at most 1,000 seeds per test, so it finishes in seconds.
+- `make sim` runs 10,000 or more seeds in release mode. It is used nightly and before every checkpoint report.
+- The seed count is set by an environment variable.
+
+**D37. A write's outcome is never guessed.**
+- **R1:** after any write outcome other than `Written` (`AlreadyExists`, `Indeterminate`, an error, or a lost reply), the writer reads the slot back and compares the `BatchId`.
+  - The network can duplicate a request, so `AlreadyExists` may be the writer's own entry.
+- **R2:** an empty read-back never counts as a failure. The writer puts the same bytes to the same slot again.
+  - That retry is idempotent, because a rewrite with the same `BatchId` is recognised as its own.
+  - No timeout ever decides an outcome, because a write with an unknown outcome can land arbitrarily late.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

@@ -78,6 +78,12 @@ impl World for Ring {
         vec![0, 1, 2]
     }
 
+    fn crashable(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn crash(&mut self, _addr: u8) {}
+
     fn receive(&mut self, to: u8, msg: Token, now: Instant) -> Outbox<Token, u8> {
         self.in_flight -= 1;
         let out = self.nodes[usize::from(to)].receive(msg, now);
@@ -101,6 +107,7 @@ fn config() -> SimConfig {
         max_events: 200,
         max_time: u64::MAX,
         keep_log: false,
+        ..SimConfig::default()
     }
 }
 

@@ -16,6 +16,8 @@
 
 mod bus;
 mod rng;
+mod store;
 
 pub use bus::*;
 pub use rng::*;
+pub use store::*;

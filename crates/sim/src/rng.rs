@@ -17,6 +17,12 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A seed for an independent stream, derived from `seed` with splitmix64.
+pub fn sub_seed(seed: u64) -> u64 {
+    let mut x = seed;
+    splitmix64(&mut x)
+}
+
 impl Rng {
     pub fn new(seed: u64) -> Self {
         let mut x = seed;
