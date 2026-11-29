@@ -524,5 +524,14 @@ These are worked through in the design review that follows. Answers will be reco
 - C5a: transaction apply, checked against a naive reference model.
 - C5b: group commit, at-most-once retries through other replicas, and the read modes.
 
+**D44. Replica shape, settled at the types review.**
+- `KvState::apply_entry(pos, entry)` is a pure function that returns `Result<Vec<TxnOutcome>, NotNext>`. Applying at the wrong position is a typed error.
+- The dedup window is 8,192 log positions and is part of the replicated state. Clients must retry within it.
+- Reads wait at most 10 s, and at most 4,096 can be held. Past either bound they are refused with `Unavailable`.
+- The admin `Extend` goes through the replica. A busy log answers `Unavailable`.
+- `applied()` is the first unapplied position.
+- A retry with the same `txn_id` while the transaction is pending moves the reply to the new caller. The earlier caller is not answered by this replica.
+- The 2,900-line cap for `core` stays a target for E5. It is not enforced in CI.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
