@@ -15,6 +15,8 @@ use crate::{
     LogletResult, Outbox, PutIfVersionOutcome, ReadResult, ReplicaId, ReqId, SealResult,
     SegmentRef, StateMachine, StoreRequest, StoreResponse, StoredChain, Tail, chain_get_request,
 };
+#[cfg(feature = "planted-bugs")]
+use crate::{StoreValue, chain_key, encode_chain};
 use std::collections::BTreeMap;
 
 /// What a caller asks of the virtual log.
@@ -126,6 +128,8 @@ pub struct VirtualStats {
     pub chain_writes: u64,
     /// Chain writes that were refused or had no definite answer, so the record was read again.
     pub decided: u64,
+    /// Chain writes the store refused because the record had changed since it was read.
+    pub mismatched: u64,
 }
 
 /// A loglet segment of the chain, copied out so the chain can be used while it is borrowed.
@@ -202,6 +206,9 @@ pub enum VirtualBug {
     ExtendWithoutSeal,
     /// Use one more than the seal position as the segment end.
     ExtendEndPlusOne,
+    /// After a refused chain write, read the record again and write the chain built from the
+    /// old read over it, using the fresh version, so the other admin's extension is lost.
+    LostUpdate,
 }
 
 fn bump(n: &mut u64) {
@@ -223,6 +230,9 @@ pub struct VirtualLog {
     stats: VirtualStats,
     #[cfg(feature = "planted-bugs")]
     bug: Option<VirtualBug>,
+    /// The chain the last refused write tried to store (only used by `LostUpdate`).
+    #[cfg(feature = "planted-bugs")]
+    stale: Option<Chain>,
 }
 
 impl VirtualLog {
@@ -241,6 +251,8 @@ impl VirtualLog {
             stats: VirtualStats::default(),
             #[cfg(feature = "planted-bugs")]
             bug: None,
+            #[cfg(feature = "planted-bugs")]
+            stale: None,
         }
     }
     pub const fn replica(&self) -> ReplicaId {
@@ -526,6 +538,30 @@ impl VirtualLog {
         };
         let chain = found.chain();
         let version = chain.version();
+        #[cfg(feature = "planted-bugs")]
+        if let (Some(next), ExtendStep::Reading { end }) = (
+            self.stale
+                .take()
+                .filter(|s| s.version() >= chain.version() && s != chain),
+            &ex.step,
+        ) {
+            let end = *end;
+            if let Ok(bytes) = encode_chain(&next)
+                && let Ok(value) = StoreValue::try_from(bytes)
+            {
+                let key = chain_key();
+                let expected = found.version().clone();
+                let req = StoreRequest::PutIfVersion {
+                    key,
+                    value,
+                    expected,
+                };
+                let ask = self.ask_meta(req, out);
+                ex.step = ExtendStep::Writing { end, next, ask };
+                self.extend = Some(ex);
+                return;
+            }
+        }
         let result = if !matches!(ex.step, ExtendStep::Loading | ExtendStep::Reading { .. }) {
             self.extend = Some(ex);
             return;
@@ -570,9 +606,15 @@ impl VirtualLog {
     /// The write over the chain record did not succeed or has no answer: read the record again.
     fn extend_decide(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
         if let Some(ex) = self.extend.as_mut()
-            && let ExtendStep::Writing { end, .. } = &ex.step
+            && let ExtendStep::Writing { end, next, .. } = &ex.step
         {
             let end = *end;
+            #[cfg(feature = "planted-bugs")]
+            if self.bug == Some(VirtualBug::LostUpdate) {
+                self.stale = Some(next.clone());
+            }
+            #[cfg(not(feature = "planted-bugs"))]
+            let _ = next;
             ex.step = ExtendStep::Reading { end };
             bump(&mut self.stats.decided);
             self.read_chain(out);
@@ -623,6 +665,10 @@ impl VirtualLog {
             let result = ExtendResult::Extended { version };
             Self::done(call, VirtualResult::Extend(result), out);
         } else {
+            let refused = PutIfVersionOutcome::VersionMismatch;
+            if matches!(resp, StoreResponse::PutIfVersion(Ok(o)) if o == refused) {
+                bump(&mut self.stats.mismatched);
+            }
             self.extend_decide(out);
         }
     }

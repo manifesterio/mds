@@ -17,7 +17,16 @@ pub struct VirtualLedger {
     acked: Vec<(LogPos, BatchId)>,
     reads: Vec<(LogPos, BatchId)>,
     tails: Vec<(ObserverId, LogPos)>,
-    extends: Vec<(LogletId, ExtendResult)>,
+    extends: Vec<ExtendTold>,
+}
+
+/// One answer to an `Extend` request, with the admin it was told to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendTold {
+    pub admin: u32,
+    pub after: LogletId,
+    pub new: LogletConfig,
+    pub result: ExtendResult,
 }
 
 impl VirtualLedger {
@@ -38,9 +47,20 @@ impl VirtualLedger {
     pub fn tail_told(&mut self, observer: ObserverId, tail: LogPos) {
         self.tails.push((observer, tail));
     }
-    /// An `Extend { after, .. }` was answered.
-    pub fn extend_told(&mut self, after: LogletId, result: ExtendResult) {
-        self.extends.push((after, result));
+    /// `admin` asked `Extend { after, new }` and was answered `result`.
+    pub fn extend_told(
+        &mut self,
+        admin: u32,
+        after: LogletId,
+        new: LogletConfig,
+        result: ExtendResult,
+    ) {
+        self.extends.push(ExtendTold {
+            admin,
+            after,
+            new,
+            result,
+        });
     }
     /// How many answers have been recorded; it changes whenever the ledger does.
     pub fn records(&self) -> usize {
@@ -58,7 +78,7 @@ impl VirtualLedger {
     pub fn acked(&self) -> &[(LogPos, BatchId)] {
         &self.acked
     }
-    pub fn extends(&self) -> &[(LogletId, ExtendResult)] {
+    pub fn extends(&self) -> &[ExtendTold] {
         &self.extends
     }
 }
@@ -218,6 +238,9 @@ pub enum VirtualViolationKind {
     ReadDisagrees,
     /// An observer saw a tail lower than one it saw before.
     TailRegressed,
+    /// An admin was told its extension was in the chain when it is not, or told it was not
+    /// when it is.
+    ExtendResultWrong,
     /// A single loglet broke one of its own invariants.
     Loglet(ViolationKind),
 }
@@ -381,6 +404,30 @@ pub fn virtual_tails_never_decrease(ledger: &VirtualLedger) -> VirtualCheck {
     Ok(())
 }
 
+/// What each admin was told about its extension agrees with the latest chain: `Extended` and
+/// `AlreadyExtended` mean the chain holds it, `Diverged` means it does not.
+pub fn extend_results_match_chain(history: &ChainHistory, ledger: &VirtualLedger) -> VirtualCheck {
+    let Some(latest) = history.latest() else {
+        return Ok(());
+    };
+    for t in &ledger.extends {
+        let holds = latest.chain().holds_extension(t.after, &t.new);
+        let ok = match t.result {
+            ExtendResult::Extended { .. } | ExtendResult::AlreadyExtended { .. } => holds,
+            ExtendResult::Diverged { .. } => !holds,
+            ExtendResult::Exhausted => true,
+        };
+        if !ok {
+            return Err(fail(
+                VirtualViolationKind::ExtendResultWrong,
+                Some(t.after),
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Each loglet's own invariants that need only its contents: no holes, unique batch ids, at
 /// most one seal, nothing above the seal.
 pub fn loglets_hold(snapshot: &VirtualSnapshot) -> VirtualCheck {
@@ -402,6 +449,7 @@ pub fn check_virtual(
 ) -> VirtualCheck {
     chain_versions_increase(history)?;
     chain_prefix_stable(history)?;
+    extend_results_match_chain(history, ledger)?;
     sealed_ends_match_seals(snapshot)?;
     no_unfilled_below_seals(snapshot)?;
     batch_ids_unique_across(snapshot)?;

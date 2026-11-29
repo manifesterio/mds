@@ -519,5 +519,10 @@ These are worked through in the design review that follows. Answers will be reco
 - Internal state types are private.
 - `core` must stay at or under 2,100 lines once E4 is complete.
 
+**D43. The replica (E5) has three checkpoints, and `core` stays at or under 2,900 lines after E5.**
+- C5-0: types only.
+- C5a: transaction apply, checked against a naive reference model.
+- C5b: group commit, at-most-once retries through other replicas, and the read modes.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

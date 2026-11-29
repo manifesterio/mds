@@ -1,5 +1,5 @@
-//! Writers and observers on a virtual log while one admin extends it to the other backend, under
-//! every fault. The admin is a node like any other and crashes like one.
+//! Writers and observers on a virtual log while one admin, or two racing admins, extend it to the
+//! other backend, under every fault. Admins are nodes like any other and crash like them.
 use pulicat_core::{
     BatchId, CallId, Chain, Condition, DataEntry, EncodedEntry, ExtendResult, Instant, Key,
     ListLimit, LogPos, LogletConfig, LogletId, Op, Outbox, ReplicaId, StateMachine, StoredChain,
@@ -11,6 +11,7 @@ use pulicat_sim::{
     Stop, StoreFaults, Violation, VirtualLedger, VirtualSnapshot, VirtualStores, World,
     check_virtual, run, sub_seed,
 };
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,7 +40,8 @@ enum Role {
         flip: bool,
         outstanding: bool,
     },
-    Admin,
+    /// Index into the cluster's plans.
+    Admin(usize),
 }
 
 struct Node {
@@ -54,6 +56,16 @@ enum Planted {
 }
 
 /// The admin's work. It lives outside the node, so a crash does not lose what was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Race {
+    /// One admin.
+    Alone,
+    /// Two admins ask for the same extension.
+    Same,
+    /// Two admins ask to extend the same loglet to different configurations.
+    Different,
+}
+
 struct Plan {
     /// When each extend is asked for.
     at: Vec<u64>,
@@ -71,7 +83,10 @@ struct Cluster {
     stores: VirtualStores,
     configs: [LogletConfig; 2],
     ledger: VirtualLedger,
-    plan: Plan,
+    plans: Vec<Plan>,
+    race: Race,
+    /// The loglet each round of extends is asked to extend, fixed by whichever admin asks first.
+    round_after: Vec<Option<LogletId>>,
     incarnations: Vec<u32>,
     retired: VirtualStats,
     writers: u8,
@@ -98,10 +113,18 @@ fn add(a: &mut VirtualStats, b: VirtualStats) {
     a.reasked += b.reasked;
     a.chain_writes += b.chain_writes;
     a.decided += b.decided;
+    a.mismatched += b.mismatched;
 }
 
 impl Cluster {
-    fn new(seed: u64, writers: u8, observers: u8, at: Vec<u64>, planted: Planted) -> Self {
+    fn new(
+        seed: u64,
+        writers: u8,
+        observers: u8,
+        at: Vec<Vec<u64>>,
+        race: Race,
+        planted: Planted,
+    ) -> Self {
         let configs = [config_named("log-a"), config_named("log-b")];
         let quiet_store = |n: u64| MemStore::new(seed.wrapping_add(n), StoreFaults::default());
         let mut stores = VirtualStores::new(
@@ -116,19 +139,24 @@ impl Cluster {
         if let Some(meta) = stores.store_for(&VirtualDest::Meta) {
             meta.handle(genesis);
         }
-        let n = usize::from(writers) + usize::from(observers) + 1;
+        let n = usize::from(writers) + usize::from(observers) + at.len();
         let mut cluster = Self {
             nodes: Vec::new(),
             stores,
             configs,
             ledger: VirtualLedger::new(),
-            plan: Plan {
-                at,
-                done: 0,
-                pending: None,
-                sent: false,
-                sends: 0,
-            },
+            plans: at
+                .into_iter()
+                .map(|at| Plan {
+                    at,
+                    done: 0,
+                    pending: None,
+                    sent: false,
+                    sends: 0,
+                })
+                .collect(),
+            race,
+            round_after: Vec::new(),
             incarnations: vec![0; n],
             retired: VirtualStats::default(),
             writers,
@@ -141,7 +169,7 @@ impl Cluster {
             rerun_already: 0,
             extended: 0,
         };
-        for i in 0..=writers + observers {
+        for i in 0..u8::try_from(n).unwrap_or(0) {
             let node = cluster.spawn(i);
             cluster.nodes.push(node);
         }
@@ -179,7 +207,7 @@ impl Cluster {
                 outstanding: false,
             }
         } else {
-            Role::Admin
+            Role::Admin(usize::from(i - self.writers - self.observers))
         };
         Node { log, role }
     }
@@ -251,24 +279,40 @@ impl Cluster {
                     req,
                 })
             }
-            Role::Admin => {
-                if self.plan.pending.is_none()
-                    && now.get() >= self.plan.at.get(self.plan.done).copied()?
-                {
-                    let after = self.tail_now()?;
-                    let new = self.configs.get((self.plan.done + 1) % 2)?.clone();
-                    self.plan.pending = Some((after, new));
-                    self.plan.sent = false;
-                    self.plan.sends = 0;
+            Role::Admin(a) => {
+                let a = *a;
+                let plan = self.plans.get(a)?;
+                let round = plan.done;
+                if plan.pending.is_none() && now.get() >= plan.at.get(round).copied()? {
+                    if self.round_after.len() <= round {
+                        self.round_after.resize(round + 1, None);
+                    }
+                    let known = self.round_after.get(round).copied().flatten();
+                    let after = match known {
+                        Some(after) => after,
+                        None => self.tail_now()?,
+                    };
+                    *self.round_after.get_mut(round)? = Some(after);
+                    let target = if self.race == Race::Different && a == 1 {
+                        round % 2
+                    } else {
+                        (round + 1) % 2
+                    };
+                    let new = self.configs.get(target)?.clone();
+                    let plan = self.plans.get_mut(a)?;
+                    plan.pending = Some((after, new));
+                    plan.sent = false;
+                    plan.sends = 0;
                 }
-                let (after, new) = self.plan.pending.clone()?;
-                if self.plan.sent {
+                let plan = self.plans.get_mut(a)?;
+                let (after, new) = plan.pending.clone()?;
+                if plan.sent {
                     return None;
                 }
-                self.plan.sent = true;
-                self.plan.sends += 1;
+                plan.sent = true;
+                plan.sends += 1;
                 Some(VirtualMsg::Call {
-                    call: CallId::new(self.plan.done as u64),
+                    call: CallId::new(plan.done as u64),
                     req: VirtualRequest::Extend { after, new },
                 })
             }
@@ -334,21 +378,25 @@ impl Cluster {
                 }
                 self.ledger.read_told(&r);
             }
-            (Role::Admin, VirtualResult::Extend(r)) => {
-                let after = self.plan.pending.take().map(|(a, _)| a);
-                if let Some(after) = after {
-                    self.ledger.extend_told(after, r);
+            (Role::Admin(a), VirtualResult::Extend(r)) => {
+                let Some(plan) = self.plans.get_mut(*a) else {
+                    return;
+                };
+                if let Some((after, new)) = plan.pending.take() {
+                    let admin = u32::try_from(*a).unwrap_or(0);
+                    self.ledger.extend_told(admin, after, new, r);
                 }
                 match r {
                     ExtendResult::Extended { .. } => self.extended += 1,
                     ExtendResult::AlreadyExtended { .. } => {
-                        self.rerun_already += u64::from(self.plan.sends > 1);
+                        self.rerun_already += u64::from(plan.sends > 1);
                     }
+                    ExtendResult::Diverged { .. } if self.race == Race::Different => {}
                     ExtendResult::Diverged { .. } | ExtendResult::Exhausted => {
                         self.bad_extend = Some(r);
                     }
                 }
-                self.plan.done += 1;
+                plan.done += 1;
             }
             _ => {}
         }
@@ -380,8 +428,10 @@ impl World for Cluster {
         if let Some(slot) = self.issued.get_mut(usize::from(i)) {
             *slot = None;
         }
-        if matches!(fresh.role, Role::Admin) {
-            self.plan.sent = false;
+        if let Role::Admin(a) = fresh.role
+            && let Some(plan) = self.plans.get_mut(a)
+        {
+            plan.sent = false;
         }
         if let Some(slot) = self.nodes.get_mut(usize::from(i)) {
             let old = std::mem::replace(slot, fresh);
@@ -533,15 +583,32 @@ fn store_faults() -> StoreFaults {
     }
 }
 
-/// One to three extends, at increasing random times between 5% and 40% of the run.
-fn extend_plan(seed: u64) -> Vec<u64> {
+/// About 30% of seeds have a second admin that asks for the same rounds a little later: for
+/// the same extension in half of them, for a different configuration in the rest.
+fn race_for(seed: u64) -> Race {
+    let mut rng = Rng::new(sub_seed(seed ^ 0x2ace));
+    match (rng.below(10) < 3, rng.below(2)) {
+        (false, _) => Race::Alone,
+        (true, 0) => Race::Same,
+        (true, _) => Race::Different,
+    }
+}
+
+/// One to three extends, at increasing random times between 5% and 40% of the run; a second
+/// admin gets the same times, each pushed back by a small random amount.
+fn extend_plan(seed: u64, race: Race) -> Vec<Vec<u64>> {
     let mut rng = Rng::new(sub_seed(seed ^ 0xe47e));
     let count = 1 + rng.below(3);
     let mut at: Vec<u64> = (0..count)
         .map(|_| rng.range(MAX_TIME / 20, MAX_TIME / 10 * 3))
         .collect();
     at.sort_unstable();
-    at
+    if race == Race::Alone {
+        return vec![at];
+    }
+    let jitter = rng.below(MAX_TIME / 50);
+    let second = at.iter().map(|t| t + jitter).collect();
+    vec![at, second]
 }
 
 struct Outcome {
@@ -549,6 +616,11 @@ struct Outcome {
     unanswered: u64,
     planned: usize,
     done: usize,
+    race: Race,
+    admins: usize,
+    same_ok: u64,
+    split: u64,
+    race_bad: bool,
     segments: usize,
     segments_read: usize,
     stats: VirtualStats,
@@ -558,10 +630,40 @@ struct Outcome {
     admin_crashes: u32,
 }
 
+/// For a racing seed, how many rounds both admins were told the extension is in the chain, how
+/// many rounds split into one success and one `Diverged`, and whether any round did neither
+/// (or was missing an answer).
+fn race_tally(world: &Cluster) -> (u64, u64, bool) {
+    let mut rounds: BTreeMap<LogletId, Vec<ExtendResult>> = BTreeMap::new();
+    for t in world.ledger.extends() {
+        rounds.entry(t.after).or_default().push(t.result);
+    }
+    let ok = |r: &ExtendResult| {
+        matches!(
+            r,
+            ExtendResult::Extended { .. } | ExtendResult::AlreadyExtended { .. }
+        )
+    };
+    let (mut same_ok, mut split, mut bad) = (0, 0, false);
+    if world.race == Race::Alone {
+        return (0, 0, false);
+    }
+    for results in rounds.values() {
+        match (world.race, results.as_slice()) {
+            (Race::Same, [a, b]) if ok(a) && ok(b) => same_ok += 1,
+            (Race::Different, [a, b]) if ok(a) != ok(b) && (ok(a) || ok(b)) => split += 1,
+            _ => bad = true,
+        }
+    }
+    (same_ok, split, bad)
+}
+
 fn run_seed(seed: u64, planted: Planted) -> Outcome {
     let writers = 3 + u8::try_from(seed % 3).unwrap_or(0);
     let observers = 1 + u8::try_from(seed / 3 % 2).unwrap_or(0);
-    let mut world = Cluster::new(seed, writers, observers, extend_plan(seed), planted);
+    let race = race_for(seed);
+    let plan = extend_plan(seed, race);
+    let mut world = Cluster::new(seed, writers, observers, plan, race, planted);
     world.set_faults(store_faults());
     let mut checker = Invariants {
         history: ChainHistory::new(),
@@ -582,18 +684,28 @@ fn run_seed(seed: u64, planted: Planted) -> Outcome {
             })
             .count()
     });
+    let (same_ok, split, race_bad) = race_tally(&world);
     Outcome {
         report,
         unanswered: world.issued.iter().flatten().count() as u64,
-        planned: world.plan.at.len(),
-        done: world.plan.done,
+        planned: world.plans.iter().map(|p| p.at.len()).sum(),
+        done: world.plans.iter().map(|p| p.done).sum(),
+        race,
+        admins: world.plans.len(),
+        same_ok,
+        split,
+        race_bad,
         segments,
         segments_read,
         stats: world.stats(),
         acked: world.ledger.acked().len() as u64,
         segment_ends: world.segment_ends,
         rerun_already: world.rerun_already,
-        admin_crashes: world.incarnations.last().copied().unwrap_or(0),
+        admin_crashes: world
+            .incarnations
+            .iter()
+            .skip(usize::from(world.writers) + usize::from(world.observers))
+            .sum(),
     }
 }
 
@@ -638,6 +750,7 @@ fn correct_virtual_log_holds_and_completes() {
     let (mut done, mut segments, mut read2) = (Vec::new(), Vec::new(), 0u64);
     let (mut unanswered, mut acked, mut events) = (0u64, 0u64, 0u64);
     let (mut ends, mut reruns, mut admin_crash_seeds) = (0u64, 0u64, 0u64);
+    let (mut racing, mut same_ok, mut split) = (0u64, 0u64, 0u64);
     for seed in 0..n {
         let o = run_seed(seed, Planted::None);
         assert!(
@@ -647,10 +760,21 @@ fn correct_virtual_log_holds_and_completes() {
         );
         assert_eq!(o.report.stop, Stop::MaxTime, "seed {seed}");
         assert_eq!(o.done, o.planned, "seed {seed}: an extend did not complete");
+        assert!(
+            !o.race_bad,
+            "seed {seed}: racing admins were told {:?}",
+            o.race
+        );
+        assert_eq!(o.segments, o.planned / o.admins + 1, "seed {seed}");
+        racing += u64::from(o.admins == 2);
+        same_ok += o.same_ok;
+        split += o.split;
         add(&mut stats, o.stats);
         faults.dropped += o.report.faults.dropped;
         faults.duplicated += o.report.faults.duplicated;
         faults.crashed += o.report.faults.crashed;
+        faults.delayed += o.report.faults.delayed;
+        faults.lost_while_down += o.report.faults.lost_while_down;
         done.push(o.done);
         segments.push(o.segments);
         read2 += u64::from(o.segments_read >= 2);
@@ -671,12 +795,24 @@ fn correct_virtual_log_holds_and_completes() {
     eprintln!(
         "SegmentEnd told {ends}; AlreadyExtended after a rerun {reruns}; seeds with an admin crash {admin_crash_seeds}; seeds whose reads span 2+ segments {read2}; faults {faults:?}"
     );
+    eprintln!(
+        "seeds with two admins {racing}; same-request rounds with both extended {same_ok}; different-target rounds split into one success and one Diverged {split}; chain writes refused on a version mismatch {}",
+        stats.mismatched
+    );
+    eprintln!(
+        "delayed {}; lost while down {}",
+        faults.delayed, faults.lost_while_down
+    );
     assert_eq!(unanswered, 0);
     for n in [
         stats.moved,
         stats.polls,
         stats.chain_writes,
         stats.decided,
+        stats.mismatched,
+        racing,
+        same_ok,
+        split,
         ends,
         reruns,
         read2,
@@ -717,4 +853,9 @@ fn extend_without_seal_is_caught() {
 #[test]
 fn extend_with_end_plus_one_is_caught() {
     planted_sweep("extend-end-plus-one", VirtualBug::ExtendEndPlusOne);
+}
+
+#[test]
+fn lost_update_is_caught() {
+    planted_sweep("lost-update", VirtualBug::LostUpdate);
 }

@@ -50,8 +50,8 @@ Next:            what the next checkpoint would do
 | E1 | Core types (the design in code) | Sonnet | C1 | **done**: C1 approved, 641 LOC |
 | E2 | DST harness | Sonnet | C2a, C2b | **done**: C2a and C2b approved |
 | E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | **done**: all checkpoints approved; loglet.rs 545 lines |
-| E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | C4-0 in progress |
-| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5a, C5b | not started |
+| E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | **done**: all approved; core 2,042 |
+| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b | C5-0 in progress |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
 
 Later, not planned in detail yet:
@@ -188,8 +188,9 @@ Later, not planned in detail yet:
   - no entry exceeds 350 KiB
   - a full queue answers `UNAVAILABLE`
   - a retry while the transaction is pending takes over the waiting reply
-- [ ] `core` is at most 3k LOC (D26).
+- [ ] `core` is at most 2,900 LOC after E5.
 
+**C5-0:** types only, covering the replica state machine, client messages, the batcher, the dedup window, the read modes and the invariant signatures.
 **C5a:** transaction apply and the model check, with one replica and no batching.
 **C5b:** batching, several replicas, dedup and reads.
 
