@@ -202,7 +202,7 @@ impl Replica {
     pub fn new(log: VirtualLog) -> Self {
         Self {
             log,
-            kv: KvState::new(),
+            kv: KvState::default(),
             batcher: Batcher {
                 next_seq: 0,
                 queue: VecDeque::new(),
