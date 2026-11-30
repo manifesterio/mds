@@ -8,8 +8,8 @@
 //! restart together, as a process does.
 use crate::{
     DataEntry, EncodedEntry, Entry, EntryV, Instant, ListLimit, LogPos, LogletId, Outbox,
-    PutIfAbsentOutcome, ReplicaId, StateMachine, StoreKey, StoreRequest, StoreResponse, StoreValue,
-    Stored, decode_entry,
+    PutIfAbsentOutcome, ReplicaId, StateMachine, StoreKey, StoreRequest, StoreResponse, Stored,
+    decode_entry, seal_marker,
 };
 use std::num::NonZeroU32;
 
@@ -391,7 +391,7 @@ impl CasLoglet {
                 key,
                 value: match what {
                     Placing::Data(entry) => entry.bytes().clone(),
-                    Placing::Seal => StoreValue::seal_marker(),
+                    Placing::Seal => seal_marker(),
                 },
             },
             Step::Read => StoreRequest::Get { key },
@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn seal_marker_is_the_encoded_seal() {
         let encoded = encode_entry(&EntryV::V1(Entry::Seal)).unwrap();
-        assert_eq!(StoreValue::seal_marker().as_bytes(), encoded.as_slice());
+        assert_eq!(seal_marker().as_bytes(), encoded.as_slice());
     }
 
     #[test]

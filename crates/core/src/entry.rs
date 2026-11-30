@@ -1,5 +1,5 @@
 //! Log entries.
-use crate::{BatchId, StoreValue, Txn, encode_entry};
+use crate::{BatchId, Txn};
 
 pub const MAX_TXNS_PER_ENTRY: usize = 256;
 
@@ -73,53 +73,10 @@ pub enum EntryV {
     V1(Entry),
 }
 
-/// The encoding of `EntryV::V1(Entry::Seal)`: the envelope's variant index, then the entry's.
-pub(crate) const SEAL_BYTES: [u8; 2] = [0, 1];
-
-/// The largest encoded entry a loglet accepts, below the store's value limit.
-pub const MAX_ENTRY_BYTES: usize = 350 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EncodedEntryError {
-    /// The encoding is longer than [`MAX_ENTRY_BYTES`].
-    TooLarge,
-    /// The entry could not be encoded.
-    Encode,
-}
-
-display_as_debug!(EncodedEntryError);
-
-/// A data entry encoded once, ready to be stored. It keeps the batch id so a slot read back
-/// can be compared with it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedEntry {
-    batch: BatchId,
-    bytes: StoreValue,
-}
-
-impl EncodedEntry {
-    pub fn new(entry: DataEntry) -> Result<Self, EncodedEntryError> {
-        let batch = entry.batch();
-        let bytes =
-            encode_entry(&EntryV::V1(Entry::Data(entry))).map_err(|_| EncodedEntryError::Encode)?;
-        if bytes.len() > MAX_ENTRY_BYTES {
-            return Err(EncodedEntryError::TooLarge);
-        }
-        let bytes = StoreValue::try_from(bytes).map_err(|_| EncodedEntryError::TooLarge)?;
-        Ok(Self { batch, bytes })
-    }
-    pub fn batch(&self) -> BatchId {
-        self.batch
-    }
-    pub fn bytes(&self) -> &StoreValue {
-        &self.bytes
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Condition, Key, Op, ReplicaId, TxnId, Value};
+    use crate::{Condition, Key, Op, ReplicaId, TxnId};
 
     fn txn() -> Txn {
         let key = Key::try_from(vec![1]).unwrap();
@@ -141,31 +98,6 @@ mod tests {
         assert_eq!(
             DataEntry::new(b, vec![txn(); 257]),
             Err(EntryError::TooManyTxns)
-        );
-    }
-
-    fn entry_of_puts(n: u8) -> DataEntry {
-        let txns = (0..n)
-            .map(|i| {
-                let put = Op::Put {
-                    key: Key::try_from(vec![i]).unwrap(),
-                    value: Value::try_from(vec![7; 64 * 1024]).unwrap(),
-                    cond: None,
-                };
-                Txn::new(TxnId::new([i; 16]), vec![put]).unwrap()
-            })
-            .collect();
-        DataEntry::new(BatchId::new(ReplicaId::new(1), 0), txns).unwrap()
-    }
-
-    #[test]
-    fn encoded_entry_size_limit() {
-        let ok = EncodedEntry::new(entry_of_puts(5)).unwrap();
-        assert!(ok.bytes().as_bytes().len() <= MAX_ENTRY_BYTES);
-        assert_eq!(ok.batch(), BatchId::new(ReplicaId::new(1), 0));
-        assert_eq!(
-            EncodedEntry::new(entry_of_puts(6)),
-            Err(EncodedEntryError::TooLarge)
         );
     }
 }

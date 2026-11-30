@@ -16,9 +16,11 @@ bounded_bytes!(
 );
 
 impl StoreValue {
-    /// The stored form of a seal marker: a fixed value, so it cannot fail to build.
-    pub(crate) fn seal_marker() -> Self {
-        Self(crate::SEAL_BYTES.to_vec())
+    /// A value from a fixed-size array. The length is checked when the code is compiled, so this
+    /// cannot produce an out-of-bounds value.
+    pub(crate) fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
+        const { assert!(N <= 400 * 1024) };
+        Self(bytes.to_vec())
     }
 }
 

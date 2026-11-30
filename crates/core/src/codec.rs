@@ -1,5 +1,5 @@
 //! Byte encoding of stored records (postcard). Decoding runs every validation check.
-use crate::{Chain, EntryV};
+use crate::{BatchId, Chain, DataEntry, Entry, EntryV, StoreValue};
 
 /// Encoding failed (not expected for these types).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +39,54 @@ pub fn encode_chain(chain: &Chain) -> Result<Vec<u8>, EncodeError> {
 
 pub fn decode_chain(bytes: &[u8]) -> Result<Chain, DecodeError> {
     decode(bytes)
+}
+
+/// The encoding of `EntryV::V1(Entry::Seal)`: the envelope's variant index, then the entry's.
+pub(crate) const SEAL_BYTES: [u8; 2] = [0, 1];
+
+/// The largest encoded entry a loglet accepts, below the store's value limit.
+pub const MAX_ENTRY_BYTES: usize = 350 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodedEntryError {
+    /// The encoding is longer than [`MAX_ENTRY_BYTES`].
+    TooLarge,
+    /// The entry could not be encoded.
+    Encode,
+}
+
+display_as_debug!(EncodedEntryError);
+
+/// A data entry encoded once, ready to be stored. It keeps the batch id so a slot read back
+/// can be compared with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedEntry {
+    batch: BatchId,
+    bytes: StoreValue,
+}
+
+impl EncodedEntry {
+    pub fn new(entry: DataEntry) -> Result<Self, EncodedEntryError> {
+        let batch = entry.batch();
+        let bytes =
+            encode_entry(&EntryV::V1(Entry::Data(entry))).map_err(|_| EncodedEntryError::Encode)?;
+        if bytes.len() > MAX_ENTRY_BYTES {
+            return Err(EncodedEntryError::TooLarge);
+        }
+        let bytes = StoreValue::try_from(bytes).map_err(|_| EncodedEntryError::TooLarge)?;
+        Ok(Self { batch, bytes })
+    }
+    pub fn batch(&self) -> BatchId {
+        self.batch
+    }
+    pub fn bytes(&self) -> &StoreValue {
+        &self.bytes
+    }
+}
+
+/// The stored form of a seal marker: a fixed value, so it cannot fail to build.
+pub(crate) fn seal_marker() -> StoreValue {
+    StoreValue::from_array(SEAL_BYTES)
 }
 
 #[cfg(test)]
@@ -124,5 +172,30 @@ mod tests {
         let mut bytes = encode_entry(&EntryV::V1(Entry::Seal)).unwrap();
         bytes.push(0);
         assert_eq!(decode_entry(&bytes), Err(DecodeError::TrailingBytes));
+    }
+
+    fn entry_of_puts(n: u8) -> DataEntry {
+        let txns = (0..n)
+            .map(|i| {
+                let put = Op::Put {
+                    key: Key::try_from(vec![i]).unwrap(),
+                    value: Value::try_from(vec![7; 64 * 1024]).unwrap(),
+                    cond: None,
+                };
+                Txn::new(TxnId::new([i; 16]), vec![put]).unwrap()
+            })
+            .collect();
+        DataEntry::new(BatchId::new(ReplicaId::new(1), 0), txns).unwrap()
+    }
+
+    #[test]
+    fn encoded_entry_size_limit() {
+        let ok = EncodedEntry::new(entry_of_puts(5)).unwrap();
+        assert!(ok.bytes().as_bytes().len() <= MAX_ENTRY_BYTES);
+        assert_eq!(ok.batch(), BatchId::new(ReplicaId::new(1), 0));
+        assert_eq!(
+            EncodedEntry::new(entry_of_puts(6)),
+            Err(EncodedEntryError::TooLarge)
+        );
     }
 }

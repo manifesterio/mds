@@ -52,8 +52,8 @@ Next:            what the next checkpoint would do
 | E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | **done**: all checkpoints approved; loglet.rs 545 lines |
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | **done**: all approved; core 2,042 |
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | **done**: all approved; core 2,797 |
-| E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | C5r in progress |
-| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
+| E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | **done**: cycle check in make check |
+| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6a, C6b | C6-0 in progress |
 
 Later, not planned in detail yet:
 - E7: S3 (`object_store`) and Postgres adapters
@@ -212,4 +212,6 @@ Later, not planned in detail yet:
 - [ ] **The server is a pure adapter (D23):** it only decodes, feeds and encodes, with no protocol branching. This is checked in review.
 - [ ] Total LOC is at most 6k (D26).
 
-**C6.**
+**C6-0:** types only, covering the `.proto`, the DynamoDB `CasStore` adapter signatures, the server driver design, and the dependency and make-target choices.
+**C6a:** the DynamoDB adapter, tested against DynamoDB Local.
+**C6b:** the server driver and gRPC, with an end-to-end smoke test.

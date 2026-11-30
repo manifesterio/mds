@@ -538,5 +538,10 @@ These are worked through in the design review that follows. Answers will be reco
 - **Long byte values in the trace.** Values over 32 bytes appear in the simulation trace as their length plus a 64-bit digest.
 - **Sweep time.** The 10k-seed replica sweep runs in about 3 minutes.
 
+**D46. How E6 runs against real backends.**
+- DynamoDB Local runs as a Podman container (`amazon/dynamodb-local`).
+- `make check` stays the fast loop: `core` and `sim` only, at most 20 s.
+- A new `make check-all` also builds and tests `adapters` and `server`, including the tests against DynamoDB Local. It has no time limit.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
