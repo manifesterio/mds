@@ -1,8 +1,8 @@
 //! An in-memory backend with the semantics of the storage contract, plus injectable faults.
 use crate::{Rng, sub_seed};
 use pulicat_core::{
-    PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey, StoreRequest, StoreResponse,
-    StoreValue, StoreVersion, Stored, WriteError,
+    Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey, StoreRequest,
+    StoreResponse, StoreValue, StoreVersion, Stored, WriteError,
 };
 use std::collections::BTreeMap;
 
@@ -40,6 +40,8 @@ pub struct MemStore {
     rng: Rng,
     faults: StoreFaults,
     counts: StoreFaultCounts,
+    short_page_ppm: u32,
+    short_pages: u64,
 }
 
 fn bump(n: &mut u64) {
@@ -55,7 +57,22 @@ impl MemStore {
             rng: Rng::new(sub_seed(seed)),
             faults,
             counts: StoreFaultCounts::default(),
+            short_page_ppm: 0,
+            short_pages: 0,
         }
+    }
+
+    /// Sets how often a listing that has more items than it returns cuts its page short, in parts
+    /// per million. A short page is legal behaviour, not a fault, so `set_faults` leaves it alone.
+    #[must_use]
+    pub const fn with_short_pages(mut self, ppm: u32) -> Self {
+        self.short_page_ppm = ppm;
+        self
+    }
+
+    /// How many listings returned fewer items than they could have.
+    pub const fn short_pages(&self) -> u64 {
+        self.short_pages
     }
 
     /// Replaces the fault rates from now on.
@@ -96,16 +113,33 @@ impl MemStore {
                 StoreResponse::Get(self.read().map(|()| self.data.get(&key).cloned()))
             }
             StoreRequest::ListFrom { from, limit } => {
-                StoreResponse::ListFrom(self.read().map(|()| {
-                    let take = usize::try_from(limit.get().get()).unwrap_or(usize::MAX);
-                    self.data
-                        .range(from..)
-                        .take(take)
-                        .map(|(_, v)| v.clone())
-                        .collect()
-                }))
+                StoreResponse::ListFrom(self.read().map(|()| self.list(&from, limit.get().get())))
             }
         }
+    }
+
+    /// One page: up to `limit` items from `from`. Sometimes a non-empty prefix of what would fit.
+    fn list(&mut self, from: &StoreKey, limit: u32) -> Page {
+        let take = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut items: Vec<Stored> = self
+            .data
+            .range(from..)
+            .take(take.saturating_add(1))
+            .map(|(_, v)| v.clone())
+            .collect();
+        let mut more = items.len() > take;
+        if more {
+            items.pop();
+        }
+        if items.len() > 1 && self.rng.chance(self.short_page_ppm) {
+            bump(&mut self.short_pages);
+            // Keep between one item and all but one.
+            let spare = u64::try_from(items.len().saturating_sub(1)).unwrap_or(1);
+            let keep = self.rng.below(spare).saturating_add(1);
+            items.truncate(usize::try_from(keep).unwrap_or(1));
+            more = true;
+        }
+        Page::new(items, !more)
     }
 
     /// Fails before applying, or applies and then maybe reports `Indeterminate`.

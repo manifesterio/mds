@@ -177,6 +177,8 @@ struct Counts {
     ignored_calls: u64,
     /// Calls to the nested log that it answered busy.
     busy_retries: u64,
+    /// Listings that went on to another page because the page was not exhausted.
+    paged_on: u64,
 }
 
 struct Cluster {
@@ -218,7 +220,10 @@ impl Cluster {
         bug: Option<ReplicaBug>,
     ) -> Self {
         let configs = [config_named("log-a"), config_named("log-b")];
-        let quiet_store = |n: u64| MemStore::new(seed.wrapping_add(n), StoreFaults::default());
+        let quiet_store = |n: u64| {
+            MemStore::new(seed.wrapping_add(n), StoreFaults::default())
+                .with_short_pages(SHORT_PAGE_PPM)
+        };
         let mut stores = VirtualStores::new(
             quiet_store(1),
             configs
@@ -816,6 +821,7 @@ impl World for Cluster {
                 let old = &self.replicas[usize::from(i)];
                 self.counts.ignored_calls += old.ignored_calls();
                 self.counts.busy_retries += old.busy_retries();
+                self.counts.paged_on += old.log().stats().paged_on;
                 let fresh = self.spawn(i);
                 self.replicas[usize::from(i)] = fresh;
             }
@@ -1070,6 +1076,9 @@ fn config() -> SimConfig {
     }
 }
 
+/// How often a listing with more items than it returns is cut short, in parts per million.
+const SHORT_PAGE_PPM: u32 = 150_000;
+
 fn store_faults() -> StoreFaults {
     StoreFaults {
         write_unavailable_ppm: 30_000,
@@ -1096,6 +1105,7 @@ struct Outcome {
     report: RunReport,
     late: Option<String>,
     counts: Counts,
+    short_pages: u64,
     model: RefStats,
     entries: u64,
     txns_in_entries: u64,
@@ -1128,6 +1138,7 @@ fn run_seed(seed: u64, bug: Option<ReplicaBug>) -> Outcome {
     for r in &world.replicas {
         world.counts.ignored_calls += r.ignored_calls();
         world.counts.busy_retries += r.busy_retries();
+        world.counts.paged_on += r.log().stats().paged_on;
     }
     let late = if report.failure.is_none() {
         checker
@@ -1150,6 +1161,7 @@ fn run_seed(seed: u64, bug: Option<ReplicaBug>) -> Outcome {
     Outcome {
         late,
         counts: world.counts,
+        short_pages: world.stores.short_pages(),
         model: checker.watch.model().stats(),
         entries: checker.log.len() as u64,
         txns_in_entries: checker.log.iter().map(|(_, e)| e.txns().len() as u64).sum(),
@@ -1235,7 +1247,7 @@ fn correct_replicas_hold_and_complete() {
     let mut faults = FaultCounts::default();
     let (mut counts, mut model) = (Counts::default(), RefStats::default());
     let (mut entries, mut txns, mut multi, mut events) = (0u64, 0u64, 0u64, 0u64);
-    let (mut largest, mut big) = (0usize, 0u64);
+    let (mut largest, mut big, mut short_pages) = (0usize, 0u64, 0u64);
     let (mut superseded, mut lost, mut crash_seeds, mut replay_seeds) = (0u64, 0u64, 0u64, 0u64);
     let (mut segments2, mut extends, mut planned) = (0u64, 0usize, 0usize);
     for seed in 0..n {
@@ -1287,6 +1299,8 @@ fn correct_replicas_hold_and_complete() {
         counts.already += c.already;
         counts.ignored_calls += c.ignored_calls;
         counts.busy_retries += c.busy_retries;
+        counts.paged_on += c.paged_on;
+        short_pages += o.short_pages;
         add_model(&mut model, &o.model);
         entries += o.entries;
         txns += o.txns_in_entries;
@@ -1304,6 +1318,11 @@ fn correct_replicas_hold_and_complete() {
     }
     eprintln!("seeds {n}: events {events}, faults {faults:?}");
     eprintln!("counts {counts:?}");
+    eprintln!(
+        "short pages returned {short_pages}; listings that went on because a page was not exhausted {}",
+        counts.paged_on
+    );
+    assert!(short_pages > 0 && counts.paged_on > 0);
     eprintln!("reference model {model:?}");
     eprintln!(
         "entries {entries}, txns in entries {txns} (avg {:.2} per entry), entries with 2+ txns {multi}",

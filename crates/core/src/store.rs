@@ -38,6 +38,31 @@ newtype!(
     ListLimit(NonZeroU32)
 );
 
+/// One reply to a listing: items in ascending key order, and whether the listing is finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    items: Vec<Stored>,
+    exhausted: bool,
+}
+
+impl Page {
+    /// `exhausted` says that no item exists after the last one in `items`. A page with no items
+    /// is always exhausted, so a caller that reads on while pages are not exhausted always ends.
+    pub fn new(items: Vec<Stored>, exhausted: bool) -> Self {
+        let exhausted = exhausted || items.is_empty();
+        Self { items, exhausted }
+    }
+    pub fn items(&self) -> &[Stored] {
+        &self.items
+    }
+    pub fn into_items(self) -> Vec<Stored> {
+        self.items
+    }
+    pub const fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+}
+
 /// A value as stored, with the version token the backend gave it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -80,7 +105,7 @@ pub enum StoreRequest {
     Get {
         key: StoreKey,
     },
-    /// Items with key >= `from`, ascending, at most `limit`.
+    /// One page of items with key >= `from`; see [`CasStore::list_from`].
     ListFrom {
         from: StoreKey,
         limit: ListLimit,
@@ -136,7 +161,7 @@ pub enum StoreResponse {
     PutIfAbsent(Result<PutIfAbsentOutcome, WriteError>),
     PutIfVersion(Result<PutIfVersionOutcome, WriteError>),
     Get(Result<Option<Stored>, ReadError>),
-    ListFrom(Result<Vec<Stored>, ReadError>),
+    ListFrom(Result<Page, ReadError>),
 }
 
 /// What every backend adapter implements; the four methods mirror [`StoreRequest`].
@@ -153,9 +178,14 @@ pub trait CasStore: Send + Sync {
         expected: StoreVersion,
     ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send;
     fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send;
+    /// Makes exactly one backend request and returns one [`Page`]: the items with key >= `from`,
+    /// ascending, at most `limit`. A page may hold fewer than `limit` items even though more
+    /// exist; it is exhausted only when no item exists after the last one returned. A caller
+    /// that wants more reads on from the key after the last item while the page is not
+    /// exhausted.
     fn list_from(
         &self,
         from: StoreKey,
         limit: ListLimit,
-    ) -> impl Future<Output = Result<Vec<Stored>, ReadError>> + Send;
+    ) -> impl Future<Output = Result<Page, ReadError>> + Send;
 }

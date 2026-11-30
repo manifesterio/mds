@@ -146,8 +146,8 @@ impl StateMachine for Client {
             _ => return Vec::new(),
         }
         match (self.phase.clone(), resp) {
-            (Phase::Listing, StoreResponse::ListFrom(Ok(items))) => {
-                return self.on_list(&items, now);
+            (Phase::Listing, StoreResponse::ListFrom(Ok(page))) => {
+                return self.on_list(page.items(), now);
             }
             (
                 Phase::Listing,

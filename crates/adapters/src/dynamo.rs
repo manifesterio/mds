@@ -24,8 +24,8 @@
 use crate::{ItemAddress, KeyShapeError};
 use aws_sdk_dynamodb::Client;
 use pulicat_core::{
-    CasStore, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey, StoreValue,
-    StoreVersion, Stored, TableName, VirtualTableId, WriteError,
+    CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
+    StoreValue, StoreVersion, Stored, TableName, VirtualTableId, WriteError,
 };
 
 /// A `CasStore` over one DynamoDB table, for one virtual table.
@@ -105,11 +105,7 @@ impl CasStore for DynamoStore {
         todo!()
     }
 
-    async fn list_from(
-        &self,
-        _from: StoreKey,
-        _limit: ListLimit,
-    ) -> Result<Vec<Stored>, ReadError> {
+    async fn list_from(&self, _from: StoreKey, _limit: ListLimit) -> Result<Page, ReadError> {
         todo!()
     }
 }

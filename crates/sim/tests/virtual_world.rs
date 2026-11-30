@@ -114,6 +114,7 @@ fn add(a: &mut VirtualStats, b: VirtualStats) {
     a.chain_writes += b.chain_writes;
     a.decided += b.decided;
     a.mismatched += b.mismatched;
+    a.paged_on += b.paged_on;
 }
 
 impl Cluster {
@@ -126,7 +127,10 @@ impl Cluster {
         planted: Planted,
     ) -> Self {
         let configs = [config_named("log-a"), config_named("log-b")];
-        let quiet_store = |n: u64| MemStore::new(seed.wrapping_add(n), StoreFaults::default());
+        let quiet_store = |n: u64| {
+            MemStore::new(seed.wrapping_add(n), StoreFaults::default())
+                .with_short_pages(SHORT_PAGE_PPM)
+        };
         let mut stores = VirtualStores::new(
             quiet_store(1),
             configs
@@ -572,6 +576,9 @@ fn config() -> SimConfig {
     }
 }
 
+/// How often a listing with more items than it returns is cut short, in parts per million.
+const SHORT_PAGE_PPM: u32 = 150_000;
+
 fn store_faults() -> StoreFaults {
     StoreFaults {
         write_unavailable_ppm: 30_000,
@@ -628,6 +635,7 @@ struct Outcome {
     segment_ends: u64,
     rerun_already: u64,
     admin_crashes: u32,
+    short_pages: u64,
 }
 
 /// For a racing seed, how many rounds both admins were told the extension is in the chain, how
@@ -699,6 +707,7 @@ fn run_seed(seed: u64, planted: Planted) -> Outcome {
         segments_read,
         stats: world.stats(),
         acked: world.ledger.acked().len() as u64,
+        short_pages: world.stores.short_pages(),
         segment_ends: world.segment_ends,
         rerun_already: world.rerun_already,
         admin_crashes: world
@@ -750,7 +759,7 @@ fn correct_virtual_log_holds_and_completes() {
     let (mut done, mut segments, mut read2) = (Vec::new(), Vec::new(), 0u64);
     let (mut unanswered, mut acked, mut events) = (0u64, 0u64, 0u64);
     let (mut ends, mut reruns, mut admin_crash_seeds) = (0u64, 0u64, 0u64);
-    let (mut racing, mut same_ok, mut split) = (0u64, 0u64, 0u64);
+    let (mut racing, mut same_ok, mut split, mut short_pages) = (0u64, 0u64, 0u64, 0u64);
     for seed in 0..n {
         let o = run_seed(seed, Planted::None);
         assert!(
@@ -780,6 +789,7 @@ fn correct_virtual_log_holds_and_completes() {
         read2 += u64::from(o.segments_read >= 2);
         unanswered += o.unanswered;
         acked += o.acked;
+        short_pages += o.short_pages;
         events += o.report.event_count;
         ends += o.segment_ends;
         reruns += o.rerun_already;
@@ -792,6 +802,11 @@ fn correct_virtual_log_holds_and_completes() {
         histogram(&segments)
     );
     eprintln!("virtual log stats {stats:?}");
+    eprintln!(
+        "short pages returned {short_pages}; listings that went on because a page was not exhausted {}",
+        stats.paged_on
+    );
+    assert!(short_pages > 0 && stats.paged_on > 0);
     eprintln!(
         "SegmentEnd told {ends}; AlreadyExtended after a rerun {reruns}; seeds with an admin crash {admin_crash_seeds}; seeds whose reads span 2+ segments {read2}; faults {faults:?}"
     );

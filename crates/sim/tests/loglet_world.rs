@@ -101,6 +101,7 @@ fn add(a: &mut Stats, b: Stats) {
     a.seal_read_empty += b.seal_read_empty;
     a.append_sealed += b.append_sealed;
     a.read_sealed += b.read_sealed;
+    a.paged_on += b.paged_on;
     a.reasked += b.reasked;
     a.stale_ignored += b.stale_ignored;
 }
@@ -118,7 +119,7 @@ impl Cluster {
         let mut cluster = Self {
             layout,
             nodes: Vec::new(),
-            store: MemStore::new(seed, faults),
+            store: MemStore::new(seed, faults).with_short_pages(SHORT_PAGE_PPM),
             ledger: Ledger::new(),
             incarnations: vec![0; usize::from(writers) + usize::from(observers) + seal_at.len()],
             retired: Stats::default(),
@@ -455,6 +456,9 @@ fn config() -> SimConfig {
     }
 }
 
+/// How often a listing with more items than it returns is cut short, in parts per million.
+const SHORT_PAGE_PPM: u32 = 150_000;
+
 fn store_faults() -> StoreFaults {
     StoreFaults {
         write_unavailable_ppm: 30_000,
@@ -482,6 +486,7 @@ struct Outcome {
     stats: Stats,
     acked: u64,
     store_calls: u64,
+    short_pages: u64,
     store_faults: pulicat_sim::StoreFaultCounts,
 }
 
@@ -533,6 +538,7 @@ fn run_seed(seed: u64, planted: Planted) -> Outcome {
         stats: world.stats(),
         acked: world.ledger.acked().len() as u64,
         store_calls: world.store_calls,
+        short_pages: world.store.short_pages(),
         store_faults: world.store.counts(),
     }
 }
@@ -584,7 +590,7 @@ fn correct_loglet_holds_and_makes_progress() {
     let (mut acks, mut calls, mut sf) = (Vec::new(), 0u64, (0u64, 0u64, 0u64));
     let (mut sealing, mut racing, mut told, mut events) = (0u64, 0u64, 0u64, 0u64);
     let (mut latencies, mut quiet_latencies) = (Vec::new(), Vec::new());
-    let (mut missed, mut unanswered) = (Vec::new(), 0u64);
+    let (mut missed, mut unanswered, mut short_pages) = (Vec::new(), 0u64, 0u64);
     for seed in 0..n {
         let o = run_seed(seed, Planted::None);
         assert!(
@@ -613,6 +619,7 @@ fn correct_loglet_holds_and_makes_progress() {
             missed.push((seed, o.seal_req.unwrap_or(0) / 1_000_000, o.admin_crashes));
         }
         calls += o.store_calls;
+        short_pages += o.short_pages;
         sf = (
             sf.0 + o.store_faults.unavailable,
             sf.1 + o.store_faults.throttled,
@@ -637,6 +644,11 @@ fn correct_loglet_holds_and_makes_progress() {
         stats.over_three_writes
     );
     eprintln!("loglet stats {stats:?}");
+    eprintln!(
+        "short pages returned {short_pages}; listings that went on because a page was not exhausted {}",
+        stats.paged_on
+    );
+    assert!(short_pages > 0 && stats.paged_on > 0);
     eprintln!(
         "seeds with an admin {sealing}, with two racing admins {racing}, where a seal was told {told}; events {events}"
     );
@@ -721,4 +733,9 @@ fn seal_read_as_data_is_caught() {
 #[test]
 fn exists_taken_as_sealed_is_caught() {
     planted_sweep("exists-is-sealed", Bug::ExistsIsSealed);
+}
+
+#[test]
+fn short_page_is_end_is_caught() {
+    planted_sweep("short-page-is-end", Bug::ShortPageIsEnd);
 }

@@ -1,6 +1,7 @@
 //! Protocol defects that a test build can switch on, to show the invariant checks catch them.
 //! Without the `planted-bugs` feature these hooks always answer no.
 use super::{CasLoglet, PutIfAbsentOutcome};
+use crate::Page;
 use crate::WriteError;
 
 #[cfg(feature = "planted-bugs")]
@@ -19,6 +20,8 @@ pub enum Bug {
     SealAsData,
     /// The sealer takes `AlreadyExists` as its own success and reports that position.
     ExistsIsSealed,
+    /// A listing goes on only when it returned a full page; a shorter page is taken as the end.
+    ShortPageIsEnd,
 }
 
 #[cfg(feature = "planted-bugs")]
@@ -47,6 +50,13 @@ impl CasLoglet {
     pub(super) fn exists_is_sealed(&self) -> bool {
         self.bug == Some(Bug::ExistsIsSealed)
     }
+    /// Whether to list on: `covered` items from the start of `page` were the run of data.
+    pub(super) fn more_pages(&self, page: &Page, covered: usize) -> bool {
+        if self.bug == Some(Bug::ShortPageIsEnd) {
+            return covered >= usize::try_from(super::PAGE.get()).unwrap_or(usize::MAX);
+        }
+        covered == page.items().len() && !page.exhausted()
+    }
 }
 
 #[cfg(not(feature = "planted-bugs"))]
@@ -69,5 +79,9 @@ impl CasLoglet {
     }
     pub(super) const fn exists_is_sealed(&self) -> bool {
         false
+    }
+    /// Whether to list on: `covered` items from the start of `page` were the run of data.
+    pub(super) fn more_pages(&self, page: &Page, covered: usize) -> bool {
+        covered == page.items().len() && !page.exhausted()
     }
 }

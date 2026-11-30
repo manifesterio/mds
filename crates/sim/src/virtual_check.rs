@@ -193,6 +193,14 @@ impl VirtualStores {
             .values()
             .fold(self.meta.writes(), |sum, s| sum.saturating_add(s.writes()))
     }
+    /// How many listings in all returned fewer items than they could have.
+    pub fn short_pages(&self) -> u64 {
+        self.loglets
+            .values()
+            .fold(self.meta.short_pages(), |sum, s| {
+                sum.saturating_add(s.short_pages())
+            })
+    }
     /// Points `snapshot` at `chain` and brings the contents of every loglet it names up to date,
     /// each from the store of its configuration.
     pub fn refresh(

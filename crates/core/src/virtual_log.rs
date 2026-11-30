@@ -130,6 +130,8 @@ pub struct VirtualStats {
     pub decided: u64,
     /// Chain writes the store refused because the record had changed since it was read.
     pub mismatched: u64,
+    /// Loglet listings that went on to another page because the page was not exhausted.
+    pub paged_on: u64,
 }
 
 /// A loglet segment of the chain, copied out so the chain can be used while it is borrowed.
@@ -258,8 +260,10 @@ impl VirtualLog {
     pub const fn replica(&self) -> ReplicaId {
         self.replica
     }
-    pub const fn stats(&self) -> VirtualStats {
-        self.stats
+    pub fn stats(&self) -> VirtualStats {
+        let mut stats = self.stats;
+        stats.paged_on = self.loglets.values().map(|(_, l)| l.stats().paged_on).sum();
+        stats
     }
     #[cfg(feature = "planted-bugs")]
     #[must_use]

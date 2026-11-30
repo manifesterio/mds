@@ -17,9 +17,8 @@ mod planted;
 #[cfg(feature = "planted-bugs")]
 pub use planted::Bug;
 
-/// Entries fetched per `ListFrom` page when scanning for the tail.
+/// Entries asked for per `ListFrom` page when scanning for the tail.
 const PAGE: NonZeroU32 = NonZeroU32::MIN.saturating_add(15);
-const PAGE_LEN: usize = 16;
 
 /// Ticks to wait for a store reply before asking again.
 pub const REASK_TICKS: u32 = 20;
@@ -216,6 +215,8 @@ pub struct Stats {
     pub append_sealed: u64,
     /// Tail or read requests answered `Sealed`.
     pub read_sealed: u64,
+    /// Scans and tail checks that went on to another page because the page was not exhausted.
+    pub paged_on: u64,
     /// Calls asked again because no reply came in time.
     pub reasked: u64,
     /// Store replies ignored because they were not for the outstanding call.
@@ -491,14 +492,17 @@ impl CasLoglet {
     fn on_claim(&mut self, mut c: Claim, resp: StoreResponse, out: &mut Outbox<LogletMsg, Dest>) {
         let is_seal = matches!(c.what, Placing::Seal);
         match (c.step, resp) {
-            (Step::Scan, StoreResponse::ListFrom(Ok(items))) => {
-                let (found, seal) = self.walk(&items, c.pos);
+            (Step::Scan, StoreResponse::ListFrom(Ok(page))) => {
+                let (found, seal) = self.walk(page.items(), c.pos);
                 c.pos = plus(c.pos, found.len());
                 self.floor = self.floor.max(c.pos);
                 match seal {
                     // A seal already stands at the end of the data.
                     Some(end) => self.finish(&c, end, true, out),
-                    None if found.len() >= PAGE_LEN => self.resume(c, Step::Scan, out),
+                    None if self.more_pages(&page, found.len()) => {
+                        bump(&mut self.stats.paged_on);
+                        self.resume(c, Step::Scan, out);
+                    }
                     None => {
                         // The run of data ends just below `c.pos`, so the write may go there.
                         self.synced = true;
@@ -592,12 +596,12 @@ impl CasLoglet {
         resp: StoreResponse,
         out: &mut Outbox<LogletMsg, Dest>,
     ) {
-        let StoreResponse::ListFrom(Ok(items)) = resp else {
+        let StoreResponse::ListFrom(Ok(page)) = resp else {
             r.pending.errored = matches!(resp, StoreResponse::ListFrom(Err(_)));
             self.reader = Some(r);
             return;
         };
-        let (found, seal) = self.walk(&items, r.from);
+        let (found, seal) = self.walk(page.items(), r.from);
         if r.limit.is_some() {
             // Only the run of data that starts at `from` is returned.
             let result = match seal {
@@ -617,7 +621,10 @@ impl CasLoglet {
                 bump(&mut self.stats.read_sealed);
                 Self::reply(r.call, LogletResult::Tail(Tail::Sealed { end }), out);
             }
-            None if found.len() >= PAGE_LEN => self.resume_read(r, out),
+            None if self.more_pages(&page, found.len()) => {
+                bump(&mut self.stats.paged_on);
+                self.resume_read(r, out);
+            }
             None => Self::reply(r.call, LogletResult::Tail(Tail::Open { next: r.from }), out),
         }
     }
