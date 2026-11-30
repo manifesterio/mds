@@ -2,8 +2,8 @@
 //! log, and a ledger of what clients were told. The reference model replays the log the
 //! slowest, simplest way, so it can be trusted more than the code it checks.
 use pulicat_core::{
-    AbortReason, Condition, DataEntry, Instant, Key, KvState, LogPos, Op, OpIndex, ReadConsistency,
-    ReplicaId, Txn, TxnId, TxnOutcome, Value, Version,
+    AbortReason, Condition, DEDUP_WINDOW, DataEntry, Instant, Key, KvState, LogPos, Op, OpIndex,
+    ReadConsistency, ReplicaId, Txn, TxnId, TxnOutcome, Value, Version,
 };
 use std::collections::BTreeMap;
 
@@ -12,8 +12,10 @@ use std::collections::BTreeMap;
 pub struct ReadTold {
     pub replica: ReplicaId,
     pub consistency: ReadConsistency,
-    /// When the client sent the read.
+    /// When the client sent the call that was answered.
     pub started: Instant,
+    /// When the client received the answer.
+    pub told: Instant,
     /// The applied position the answer reflects (the first position not applied).
     pub at: LogPos,
     pub keys: Vec<Key>,
@@ -60,38 +62,38 @@ impl ReplicaLedger {
 }
 
 /// A replica's applied state at one moment.
-#[derive(Clone, Debug)]
-pub struct ReplicaView {
+#[derive(Clone, Copy, Debug)]
+pub struct ReplicaView<'a> {
     pub replica: ReplicaId,
-    pub state: KvState,
+    pub state: &'a KvState,
 }
 
 /// Every replica's state, and the log they apply, at one moment of a run.
 #[derive(Clone, Debug)]
-pub struct ReplicaSnapshot {
+pub struct ReplicaSnapshot<'a> {
     window: u64,
-    views: Vec<ReplicaView>,
-    log: Vec<(LogPos, DataEntry)>,
+    views: Vec<ReplicaView<'a>>,
+    log: &'a [(LogPos, DataEntry)],
 }
 
-impl ReplicaSnapshot {
+impl<'a> ReplicaSnapshot<'a> {
     /// `window` is the dedup window the replicas use.
-    pub fn new(log: Vec<(LogPos, DataEntry)>, window: u64) -> Self {
+    pub fn new(log: &'a [(LogPos, DataEntry)], window: u64) -> Self {
         Self {
             window,
             views: Vec::new(),
             log,
         }
     }
-    pub fn add_view(&mut self, view: ReplicaView) {
+    pub fn add_view(&mut self, view: ReplicaView<'a>) {
         self.views.push(view);
     }
-    pub fn views(&self) -> &[ReplicaView] {
+    pub fn views(&self) -> &[ReplicaView<'a>] {
         &self.views
     }
     /// The committed entries in position order, with no gaps from the first position.
     pub fn log(&self) -> &[(LogPos, DataEntry)] {
-        &self.log
+        self.log
     }
 }
 
@@ -325,20 +327,36 @@ fn violation(
 
 /// Replicas that have applied up to the same position hold equal state, dedup table included.
 pub fn replicas_converge(snapshot: &ReplicaSnapshot) -> ReplicaCheck {
-    todo!("{snapshot:?}")
+    let mut at: BTreeMap<LogPos, &KvState> = BTreeMap::new();
+    for view in &snapshot.views {
+        match at.get(&view.state.applied()) {
+            Some(other) if *other != view.state => {
+                return Err(violation(
+                    ReplicaViolationKind::Diverged,
+                    Some(view.replica),
+                    Some(view.state.applied()),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                at.insert(view.state.applied(), view.state);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every answer told for one transaction id, through any replica, is the same outcome.
 pub fn outcomes_agree(ledger: &ReplicaLedger) -> ReplicaCheck {
-    todo!("{ledger:?}")
+    ReplicaWatch::new(DEDUP_WINDOW).outcomes(ledger)
 }
 
 /// Each replica's state equals the reference model's at the replica's applied position, and
 /// every outcome told to a client is one the model gave that transaction.
 pub fn matches_reference(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> ReplicaCheck {
     for view in &snapshot.views {
-        let model = RefModel::replay(&snapshot.log, view.state.applied(), snapshot.window);
-        if !model.agrees(&view.state) {
+        let model = RefModel::replay(snapshot.log, view.state.applied(), snapshot.window);
+        if !model.agrees(view.state) {
             return Err(violation(
                 ReplicaViolationKind::ModelMismatch,
                 Some(view.replica),
@@ -349,7 +367,7 @@ pub fn matches_reference(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> 
     let end = snapshot.log.last().map_or(LogPos::new(0), |(p, _)| {
         LogPos::new(p.get().saturating_add(1))
     });
-    let model = RefModel::replay(&snapshot.log, end, snapshot.window);
+    let model = RefModel::replay(snapshot.log, end, snapshot.window);
     match ledger
         .txns
         .iter()
@@ -388,19 +406,258 @@ pub fn commits_at_most_once(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) 
     Ok(())
 }
 
-/// A linearizable read reflects every transaction acknowledged before the read started: its
-/// position is above the version of each such commit.
+/// A linearizable read reflects every transaction acknowledged before the read started.
+///
+/// For a read started at `t`, take every transaction told `Committed` at a time before `t`. The
+/// read's position must be above the position of each one's version, so the read's state
+/// includes it. Each key's answer is also checked against the reference model's state at that
+/// position, so for every key read the answer is the value of the last write to it that had been
+/// acknowledged before `t`, or of a later one. The rule is about acknowledgements, not about
+/// which keys the transaction wrote, so a read of other keys is held to it too.
 pub fn linearizable_reads_fresh(ledger: &ReplicaLedger) -> ReplicaCheck {
-    todo!("{ledger:?}")
+    ReplicaWatch::new(DEDUP_WINDOW).linearizable(ledger)
 }
 
-/// An at-least read reflects a state at a position of at least the one it asked for, and the
-/// values it returned are the model's at that position.
-pub fn at_least_reads_fresh(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> ReplicaCheck {
-    todo!("{snapshot:?} {ledger:?}")
+/// An at-least read reflects a state at a position above the one it asked for.
+pub fn at_least_reads_fresh(ledger: &ReplicaLedger) -> ReplicaCheck {
+    ReplicaWatch::new(DEDUP_WINDOW).at_least(ledger)
 }
 
-/// Stale reads of one replica, in the order they were told, never reflect a lower position.
+/// A stale read of one replica incarnation never reflects a lower position than a stale read
+/// of the same replica that was told before it started.
 pub fn stale_reads_monotonic(ledger: &ReplicaLedger) -> ReplicaCheck {
-    todo!("{ledger:?}")
+    ReplicaWatch::new(DEDUP_WINDOW).stale(ledger)
+}
+
+/// How many answers of each kind a watch has already looked at.
+#[derive(Clone, Copy, Debug, Default)]
+struct Seen {
+    outcomes: usize,
+    commits: usize,
+    linearizable: usize,
+    at_least: usize,
+    stale: usize,
+    model_txns: usize,
+    model_reads: usize,
+}
+
+type KeyState = Option<(Version, Value)>;
+
+/// The same checks as the functions above, done incrementally: every method looks only at
+/// what was added to the ledger and the log since its last call, and keeps what it needs from
+/// before. Ledger entries must be appended in time order.
+#[derive(Clone, Debug)]
+pub struct ReplicaWatch {
+    window: u64,
+    seen: Seen,
+    first: BTreeMap<TxnId, TxnOutcome>,
+    /// Running maximum of committed positions, with the time each commit was told.
+    commits: Vec<(Instant, LogPos)>,
+    /// Per replica: running maximum of the positions its stale reads reflected, by time told.
+    stale: BTreeMap<ReplicaId, Vec<(Instant, LogPos)>>,
+    global: RefModel,
+    /// For each key, its state after each entry that changed it, in log order.
+    keys: BTreeMap<Key, Vec<(LogPos, KeyState)>>,
+    /// Per replica: its reference model, and the position at which the state last agreed.
+    views: BTreeMap<ReplicaId, (RefModel, Option<LogPos>)>,
+}
+
+impl ReplicaWatch {
+    pub fn new(window: u64) -> Self {
+        Self {
+            window,
+            seen: Seen::default(),
+            first: BTreeMap::new(),
+            commits: Vec::new(),
+            stale: BTreeMap::new(),
+            global: RefModel::new(window),
+            keys: BTreeMap::new(),
+            views: BTreeMap::new(),
+        }
+    }
+    /// The reference model over the whole log seen so far.
+    pub fn model(&self) -> &RefModel {
+        &self.global
+    }
+
+    pub fn outcomes(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
+        for t in ledger.txns.iter().skip(self.seen.outcomes) {
+            match self.first.get(&t.txn) {
+                Some(first) if *first != t.outcome => {
+                    return Err(violation(
+                        ReplicaViolationKind::OutcomeDisagrees,
+                        Some(t.replica),
+                        None,
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.first.insert(t.txn, t.outcome);
+                }
+            }
+        }
+        self.seen.outcomes = ledger.txns.len();
+        Ok(())
+    }
+
+    pub fn linearizable(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
+        for t in ledger.txns.iter().skip(self.seen.commits) {
+            if let TxnOutcome::Committed(v) = t.outcome {
+                let high = self.commits.last().map_or(v.pos(), |c| c.1.max(v.pos()));
+                self.commits.push((t.at, high));
+            }
+        }
+        self.seen.commits = ledger.txns.len();
+        for r in ledger.reads.iter().skip(self.seen.linearizable) {
+            if r.consistency != ReadConsistency::Linearizable {
+                continue;
+            }
+            let n = self.commits.partition_point(|(at, _)| *at < r.started);
+            let acked = n.checked_sub(1).and_then(|i| self.commits.get(i));
+            if let Some((_, pos)) = acked
+                && r.at <= *pos
+            {
+                return Err(violation(
+                    ReplicaViolationKind::MissedAck,
+                    Some(r.replica),
+                    Some(*pos),
+                ));
+            }
+        }
+        self.seen.linearizable = ledger.reads.len();
+        Ok(())
+    }
+
+    pub fn at_least(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
+        for r in ledger.reads.iter().skip(self.seen.at_least) {
+            if let ReadConsistency::AtLeast(pos) = r.consistency
+                && r.at <= pos
+            {
+                return Err(violation(
+                    ReplicaViolationKind::BehindRequested,
+                    Some(r.replica),
+                    Some(pos),
+                ));
+            }
+        }
+        self.seen.at_least = ledger.reads.len();
+        Ok(())
+    }
+
+    pub fn stale(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
+        for r in ledger.reads.iter().skip(self.seen.stale) {
+            if r.consistency != ReadConsistency::Stale {
+                continue;
+            }
+            let earlier = self.stale.entry(r.replica).or_default();
+            let n = earlier.partition_point(|(told, _)| *told < r.started);
+            let high = n.checked_sub(1).and_then(|i| earlier.get(i));
+            if let Some((_, pos)) = high
+                && r.at < *pos
+            {
+                return Err(violation(
+                    ReplicaViolationKind::WentBackwards,
+                    Some(r.replica),
+                    Some(r.at),
+                ));
+            }
+            let top = earlier.last().map_or(r.at, |e| e.1.max(r.at));
+            earlier.push((r.told, top));
+        }
+        self.seen.stale = ledger.reads.len();
+        Ok(())
+    }
+
+    /// The state of `key` with every entry below `at` applied.
+    fn key_at(&self, key: &Key, at: LogPos) -> KeyState {
+        let history = self.keys.get(key)?;
+        let n = history.partition_point(|(pos, _)| *pos < at);
+        n.checked_sub(1)
+            .and_then(|i| history.get(i))
+            .and_then(|(_, state)| state.clone())
+    }
+
+    /// Takes the log's new entries into the reference model.
+    fn advance(&mut self, log: &[(LogPos, DataEntry)]) {
+        while let Some((pos, entry)) = usize::try_from(self.global.next().get())
+            .ok()
+            .and_then(|i| log.get(i))
+        {
+            self.global.apply(*pos, entry);
+            for key in entry.txns().iter().flat_map(Txn::ops).map(Op::key) {
+                let state = self.global.state().get(key).cloned();
+                let history = self.keys.entry(key.clone()).or_default();
+                if history.last().is_none_or(|(_, last)| *last != state) {
+                    history.push((*pos, state));
+                }
+            }
+        }
+    }
+
+    /// Compares every replica, and every answer told so far, with the reference model of
+    /// `log`, which must hold the whole committed log. Replicas and answers are compared
+    /// only if they are new or changed.
+    pub fn against_model(
+        &mut self,
+        log: &[(LogPos, DataEntry)],
+        views: &[ReplicaView],
+        ledger: &ReplicaLedger,
+    ) -> ReplicaCheck {
+        self.advance(log);
+        self.views
+            .retain(|id, _| views.iter().any(|v| v.replica == *id));
+        for view in views {
+            let applied = view.state.applied();
+            let (model, agreed) = self
+                .views
+                .entry(view.replica)
+                .or_insert_with(|| (RefModel::new(self.window), None));
+            while model.next() < applied {
+                let entry = usize::try_from(model.next().get())
+                    .ok()
+                    .and_then(|i| log.get(i));
+                let Some((pos, entry)) = entry else {
+                    break;
+                };
+                model.apply(*pos, entry);
+            }
+            if *agreed != Some(applied) {
+                if model.next() != applied || !model.agrees(view.state) {
+                    return Err(violation(
+                        ReplicaViolationKind::ModelMismatch,
+                        Some(view.replica),
+                        Some(applied),
+                    ));
+                }
+                *agreed = Some(applied);
+            }
+        }
+        for t in ledger.txns.iter().skip(self.seen.model_txns) {
+            if !self.global.applied_outcomes(&t.txn).any(|o| o == t.outcome) {
+                return Err(violation(
+                    ReplicaViolationKind::ModelMismatch,
+                    Some(t.replica),
+                    None,
+                ));
+            }
+        }
+        self.seen.model_txns = ledger.txns.len();
+        for r in ledger.reads.iter().skip(self.seen.model_reads) {
+            let wrong = r.at > self.global.next()
+                || r.keys.len() != r.found.len()
+                || r.keys
+                    .iter()
+                    .zip(&r.found)
+                    .any(|(k, f)| self.key_at(k, r.at) != *f);
+            if wrong {
+                return Err(violation(
+                    ReplicaViolationKind::ModelMismatch,
+                    Some(r.replica),
+                    Some(r.at),
+                ));
+            }
+        }
+        self.seen.model_reads = ledger.reads.len();
+        Ok(())
+    }
 }

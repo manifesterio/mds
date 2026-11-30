@@ -185,8 +185,11 @@ fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
         }
         log.push((at, entry));
     }
-    let mut snapshot = ReplicaSnapshot::new(log, window);
-    snapshot.add_view(ReplicaView { replica, state: kv });
+    let mut snapshot = ReplicaSnapshot::new(&log, window);
+    snapshot.add_view(ReplicaView {
+        replica,
+        state: &kv,
+    });
     matches_reference(&snapshot, &ledger).map_err(|_| Fail {
         pos: entries,
         what: "matches_reference",

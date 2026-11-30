@@ -51,7 +51,8 @@ Next:            what the next checkpoint would do
 | E2 | DST harness | Sonnet | C2a, C2b | **done**: C2a and C2b approved |
 | E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | **done**: all checkpoints approved; loglet.rs 545 lines |
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | **done**: all approved; core 2,042 |
-| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b | C5-0, C5a approved; C5b in progress |
+| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | C5-0, C5a, C5b approved; C5c in progress |
+| E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | planned, after E5 |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
 
 Later, not planned in detail yet:
@@ -59,6 +60,7 @@ Later, not planned in detail yet:
 - E8: snapshot and trim admin RPCs
 - E9: turmoil layer
 - E10: CasStore conformance suite (P2)
+- At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
 
 ---
 
@@ -193,6 +195,11 @@ Later, not planned in detail yet:
 **C5-0:** types only, covering the replica state machine, client messages, the batcher, the dedup window, the read modes and the invariant signatures.
 **C5a:** transaction apply and the model check, with one replica and no batching.
 **C5b:** batching, several replicas, dedup and reads.
+**C5c (added after C5b):**
+- Fix the `RefModel::state()` leak.
+- Bring the 10k-seed replica sweep down to 5 minutes or less without weakening the checks.
+- Recover from `Busy` instead of stalling.
+- Answer each call exactly once, ignoring duplicate call ids.
 
 ## E6. DynamoDB adapter, thin gRPC server and e2e smoke (Sonnet)
 

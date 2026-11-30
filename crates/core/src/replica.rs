@@ -6,14 +6,14 @@
 //! same call id. The replica drives its `VirtualLog` by direct calls; whatever that log sends
 //! to the chain store or a loglet store leaves as [`ReplicaMsg::Log`] to
 //! [`ReplicaDest::Log`], and the stores' replies come back the same way.
-// Private state is declared with its types and read by the code that drives it.
-#![allow(dead_code)]
 use crate::{
-    BatchId, BoundsError, CallId, ExtendResult, Instant, Key, KvState, LogPos, LogletConfig,
-    LogletId, MAX_OPS_PER_TXN, ReadConsistency, ReplicaId, Txn, TxnId, TxnOutcome, Value, Version,
-    VirtualDest, VirtualLog, VirtualMsg, check_len,
+    BatchId, BoundsError, CallId, DataEntry, EncodedEntry, ExtendResult, Instant, Key, KvState,
+    ListLimit, LogPos, LogletConfig, LogletId, MAX_OPS_PER_TXN, MAX_TXNS_PER_ENTRY, Outbox,
+    ReadConsistency, ReplicaId, StateMachine, Txn, TxnId, TxnOutcome, Value, Version, VirtualDest,
+    VirtualLog, VirtualMsg, VirtualRead, VirtualRequest, VirtualResult, check_len,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU32;
 
 /// The most transactions waiting to be batched. A submit that finds the queue full is
 /// refused with [`Refusal::Unavailable`].
@@ -117,30 +117,17 @@ pub enum ReplicaDest {
     Log(VirtualDest),
 }
 
-/// Where one submitted transaction is on its way to being answered.
+/// A defect to inject into the replica, to show the checks catch it.
+#[cfg(feature = "planted-bugs")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
-    Queued,
-    /// In the entry being appended.
-    InFlight,
-    /// Appended at this position; waiting to be applied locally.
-    Appended(LogPos),
-}
-
-/// The caller to answer for a pending transaction. A retry with the same id replaces `caller`,
-/// so the answer goes to the newest asker and the transaction is never queued twice. The
-/// earlier caller is not answered by this replica.
-#[derive(Clone, Copy, Debug)]
-struct Waiter {
-    caller: CallId,
-    stage: Stage,
-}
-
-/// The one append in flight.
-#[derive(Clone, Copy, Debug)]
-struct InFlight {
-    batch: BatchId,
-    call: CallId,
+pub enum ReplicaBug {
+    /// Answer a transaction `Committed` as soon as its entry is appended, before it is
+    /// applied, even if it would abort.
+    EarlyCommit,
+    /// Serve a linearizable read from local state without checking the tail.
+    SkipTailCheck,
+    /// Serve `AtLeast(pos)` once `applied() >= pos` instead of `applied() > pos`.
+    AtLeastOffByOne,
 }
 
 /// Group commit: transactions queue while an append is in flight, and the next entry takes as
@@ -149,17 +136,23 @@ struct InFlight {
 struct Batcher {
     next_seq: u64,
     queue: VecDeque<Txn>,
-    in_flight: Option<InFlight>,
-    /// Every transaction that has been accepted and not yet answered, by id.
-    waiters: BTreeMap<TxnId, Waiter>,
+    /// The ids in the entry being appended, in entry order.
+    in_flight: Option<Vec<TxnId>>,
+    /// Every transaction that has been accepted and not yet answered, with the caller to
+    /// answer. A retry with the same id replaces the caller, so the answer goes to the newest
+    /// asker and the transaction is never queued twice. The earlier caller is not answered by
+    /// this replica.
+    waiters: BTreeMap<TxnId, CallId>,
 }
 
 /// What a waiting read needs before it can be served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
-    /// The tail check has not answered yet.
+    /// A tail check has not been sent yet.
     Tail,
-    /// Applied position must be above this one.
+    /// The tail check that was sent after the read arrived has not answered yet.
+    Checking,
+    /// The applied position must reach this one.
     Applied(LogPos),
 }
 
@@ -183,6 +176,13 @@ enum ReadRole {
     CheckingTail,
 }
 
+/// How many entries one read of the log asks for.
+const READ_PAGE: u32 = 64;
+
+fn done(call: CallId, result: ReplicaResult, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+    out.push((ReplicaMsg::Done { call, result }, ReplicaDest::Caller));
+}
+
 /// One replica of a table. A fresh value is the whole state after a crash: it knows nothing
 /// but the stores and starts applying from the first position.
 #[derive(Debug)]
@@ -195,6 +195,10 @@ pub struct Replica {
     held: VecDeque<HeldRead>,
     role: ReadRole,
     next_call: u64,
+    /// The extend in progress: the id used with the log, and the client's call to answer.
+    extend: Option<(CallId, CallId)>,
+    #[cfg(feature = "planted-bugs")]
+    bug: Option<ReplicaBug>,
 }
 
 impl Replica {
@@ -212,7 +216,16 @@ impl Replica {
             held: VecDeque::new(),
             role: ReadRole::Idle,
             next_call: 0,
+            extend: None,
+            #[cfg(feature = "planted-bugs")]
+            bug: None,
         }
+    }
+    #[cfg(feature = "planted-bugs")]
+    #[must_use]
+    pub fn with_bug(mut self, bug: ReplicaBug) -> Self {
+        self.bug = Some(bug);
+        self
     }
     pub const fn id(&self) -> ReplicaId {
         self.log.replica()
@@ -232,5 +245,455 @@ impl Replica {
     /// Reads waiting for a tail check or a position.
     pub fn waiting_reads(&self) -> usize {
         self.held.len()
+    }
+    /// Transactions accepted and not yet answered.
+    pub fn pending_txns(&self) -> usize {
+        self.batcher.waiters.len()
+    }
+
+    /// Calls the nested log and handles everything it sends back.
+    fn call_log(
+        &mut self,
+        req: VirtualRequest,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) -> CallId {
+        let call = CallId::new(self.next_call);
+        self.next_call = self.next_call.saturating_add(1);
+        let sent = self.log.receive(VirtualMsg::Call { call, req }, now);
+        self.dispatch(sent, now, out);
+        call
+    }
+
+    /// Store requests of the log leave the replica; its answers are handled here.
+    fn dispatch(
+        &mut self,
+        sent: Outbox<VirtualMsg, VirtualDest>,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) {
+        for (msg, dest) in sent {
+            match msg {
+                VirtualMsg::Done { call, result } => self.on_done(call, result, now, out),
+                msg @ (VirtualMsg::ToMeta { .. } | VirtualMsg::ToLoglet { .. }) => {
+                    out.push((ReplicaMsg::Log(msg), ReplicaDest::Log(dest)));
+                }
+                VirtualMsg::Call { .. }
+                | VirtualMsg::FromMeta { .. }
+                | VirtualMsg::FromLoglet { .. } => {}
+            }
+        }
+    }
+
+    fn on_done(
+        &mut self,
+        call: CallId,
+        result: VirtualResult,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) {
+        match result {
+            VirtualResult::Appended(pos) => self.on_appended(pos, now, out),
+            VirtualResult::Read(read) => self.on_read(read, now, out),
+            VirtualResult::Tail(tail) => self.on_tail(tail, now, out),
+            VirtualResult::Extend(result) => {
+                if let Some((_, client)) = self.extend.take() {
+                    done(client, ReplicaResult::Extend(result), out);
+                }
+            }
+            // Each role gets one call at a time, so a busy answer can only come from an
+            // extend that was started elsewhere; the caller may try again.
+            VirtualResult::Busy => match self.extend.take() {
+                Some((ours, client)) if ours == call => {
+                    done(client, ReplicaResult::Refused(Refusal::Unavailable), out);
+                }
+                other => {
+                    self.extend = other;
+                    self.role = ReadRole::Idle;
+                }
+            },
+        }
+    }
+
+    /// Starts the next append if none is in flight: as many queued transactions as fit.
+    fn flush(&mut self, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        if self.batcher.in_flight.is_none() {
+            let batch = BatchId::new(self.log.replica(), self.batcher.next_seq);
+            let mut txns = Vec::new();
+            let mut built = None;
+            while txns.len() < MAX_TXNS_PER_ENTRY {
+                let Some(next) = self.batcher.queue.front() else {
+                    break;
+                };
+                if !self.batcher.waiters.contains_key(&next.id()) {
+                    self.batcher.queue.pop_front();
+                    continue;
+                }
+                txns.push(next.clone());
+                let encoded = DataEntry::new(batch, txns.clone())
+                    .ok()
+                    .and_then(|entry| EncodedEntry::new(entry).ok());
+                let Some(encoded) = encoded else {
+                    let rejected = txns.pop();
+                    if let (true, Some(txn)) = (txns.is_empty(), rejected) {
+                        self.batcher.queue.pop_front();
+                        if let Some(call) = self.batcher.waiters.remove(&txn.id()) {
+                            done(call, ReplicaResult::Refused(Refusal::TooLarge), out);
+                        }
+                        continue;
+                    }
+                    break;
+                };
+                built = Some(encoded);
+                self.batcher.queue.pop_front();
+            }
+            let Some(entry) = built else {
+                return;
+            };
+            self.batcher.next_seq = self.batcher.next_seq.saturating_add(1);
+            self.batcher.in_flight = Some(txns.iter().map(Txn::id).collect());
+            self.call_log(VirtualRequest::Append(entry), now, out);
+        }
+    }
+
+    fn on_appended(
+        &mut self,
+        pos: LogPos,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) {
+        let ids = self.batcher.in_flight.take().unwrap_or_default();
+        if self.planted_early_commit() {
+            for (idx, id) in ids.iter().enumerate() {
+                let version = Version::new(pos, u16::try_from(idx).unwrap_or(u16::MAX));
+                if let Some(call) = self.batcher.waiters.remove(id) {
+                    let outcome = TxnOutcome::Committed(version);
+                    done(call, ReplicaResult::Txn(outcome), out);
+                }
+            }
+        }
+        self.flush(now, out);
+        self.drive(true, now, out);
+    }
+
+    /// Starts the log's reading role on something useful if it is idle. `poll` asks for a
+    /// read of the log from the applied position; otherwise only a pending tail check starts.
+    fn drive(&mut self, poll: bool, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        if self.role != ReadRole::Idle {
+            return;
+        }
+        if poll {
+            self.role = ReadRole::Applying;
+            let limit = ListLimit::new(NonZeroU32::MIN.saturating_add(READ_PAGE.saturating_sub(1)));
+            let from = self.kv.applied();
+            self.call_log(VirtualRequest::ReadNext { from, limit }, now, out);
+        } else if self.held.iter().any(|h| h.gate == Gate::Tail) {
+            self.role = ReadRole::CheckingTail;
+            for h in self.held.iter_mut().filter(|h| h.gate == Gate::Tail) {
+                h.gate = Gate::Checking;
+            }
+            self.call_log(VirtualRequest::CheckTail, now, out);
+        }
+    }
+
+    fn on_read(
+        &mut self,
+        read: VirtualRead,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) {
+        self.role = ReadRole::Idle;
+        let VirtualRead::Entries(entries) = read else {
+            // The log is refreshing its chain; the next read starts from the applied position,
+            // which is where the next segment begins.
+            return self.drive(true, now, out);
+        };
+        let more = !entries.is_empty();
+        for (pos, entry) in entries {
+            // An entry that is not the next one means the read and the state disagree; stop
+            // and read again from the applied position.
+            let Ok(outcomes) = self.kv.apply_entry(pos, &entry) else {
+                break;
+            };
+            for (txn, outcome) in entry.txns().iter().zip(outcomes) {
+                if let Some(call) = self.batcher.waiters.remove(&txn.id()) {
+                    done(call, ReplicaResult::Txn(outcome), out);
+                }
+            }
+        }
+        self.serve(out);
+        self.drive(more, now, out);
+        self.drive(false, now, out);
+    }
+
+    fn on_tail(&mut self, tail: LogPos, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        self.role = ReadRole::Idle;
+        for h in self.held.iter_mut().filter(|h| h.gate == Gate::Checking) {
+            h.gate = Gate::Applied(tail);
+        }
+        self.serve(out);
+        self.drive(self.kv.applied() < tail, now, out);
+        self.drive(false, now, out);
+    }
+
+    fn answer(&self, h: &HeldRead) -> ReplicaResult {
+        let at = self.kv.applied();
+        let mut found = h.keys.iter().map(|k| self.kv.get(k).cloned());
+        match (h.single, found.next()) {
+            (true, Some(found)) => ReplicaResult::Got { at, found },
+            _ => ReplicaResult::GotMany {
+                at,
+                found: h.keys.iter().map(|k| self.kv.get(k).cloned()).collect(),
+            },
+        }
+    }
+
+    /// Answers the held reads whose position has been applied.
+    fn serve(&mut self, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        let applied = self.kv.applied();
+        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|h| matches!(h.gate, Gate::Applied(at) if applied >= at));
+        self.held = rest.into();
+        for h in ready {
+            done(h.call, self.answer(&h), out);
+        }
+    }
+
+    fn submit(
+        &mut self,
+        call: CallId,
+        txn: Txn,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) {
+        let id = txn.id();
+        if let Some(outcome) = self.kv.outcome(&id) {
+            return done(call, ReplicaResult::Txn(outcome), out);
+        }
+        if let Some(waiting) = self.batcher.waiters.get_mut(&id) {
+            *waiting = call;
+        } else if self.batcher.queue.len() >= MAX_QUEUED_TXNS {
+            done(call, ReplicaResult::Refused(Refusal::Unavailable), out);
+        } else {
+            self.batcher.waiters.insert(id, call);
+            self.batcher.queue.push_back(txn);
+            self.flush(now, out);
+        }
+    }
+
+    fn read(
+        &mut self,
+        call: CallId,
+        keys: Vec<Key>,
+        single: bool,
+        consistency: ReadConsistency,
+        now: Instant,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) {
+        let applied = self.kv.applied();
+        let gate = match consistency {
+            ReadConsistency::Stale => Gate::Applied(applied),
+            ReadConsistency::Linearizable if self.planted_skip_tail_check() => {
+                Gate::Applied(applied)
+            }
+            ReadConsistency::Linearizable => Gate::Tail,
+            ReadConsistency::AtLeast(pos) => {
+                let above = if self.planted_at_least_off_by_one() {
+                    pos
+                } else {
+                    LogPos::new(pos.get().saturating_add(1))
+                };
+                Gate::Applied(above)
+            }
+        };
+        let held = HeldRead {
+            call,
+            keys,
+            single,
+            gate,
+            expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
+        };
+        if matches!(gate, Gate::Applied(at) if applied >= at) {
+            return done(call, self.answer(&held), out);
+        }
+        if self.held.len() >= MAX_WAITING_READS {
+            return done(call, ReplicaResult::Refused(Refusal::Unavailable), out);
+        }
+        self.held.push_back(held);
+        self.drive(false, now, out);
+    }
+}
+
+#[cfg(feature = "planted-bugs")]
+impl Replica {
+    fn planted_early_commit(&self) -> bool {
+        self.bug == Some(ReplicaBug::EarlyCommit)
+    }
+    fn planted_skip_tail_check(&self) -> bool {
+        self.bug == Some(ReplicaBug::SkipTailCheck)
+    }
+    fn planted_at_least_off_by_one(&self) -> bool {
+        self.bug == Some(ReplicaBug::AtLeastOffByOne)
+    }
+}
+
+#[cfg(not(feature = "planted-bugs"))]
+#[allow(clippy::unused_self)]
+impl Replica {
+    const fn planted_early_commit(&self) -> bool {
+        false
+    }
+    const fn planted_skip_tail_check(&self) -> bool {
+        false
+    }
+    const fn planted_at_least_off_by_one(&self) -> bool {
+        false
+    }
+}
+
+impl StateMachine for Replica {
+    type Msg = ReplicaMsg;
+    type Addr = ReplicaDest;
+
+    fn receive(&mut self, msg: ReplicaMsg, now: Instant) -> Outbox<ReplicaMsg, ReplicaDest> {
+        let mut out = Vec::new();
+        match msg {
+            ReplicaMsg::Call { call, req } => match req {
+                ReplicaRequest::Submit(txn) => self.submit(call, txn, now, &mut out),
+                ReplicaRequest::Get { key, consistency } => {
+                    self.read(call, vec![key], true, consistency, now, &mut out);
+                }
+                ReplicaRequest::TransactGet { keys, consistency } => {
+                    self.read(call, keys.0, false, consistency, now, &mut out);
+                }
+                ReplicaRequest::Extend { after, new } => {
+                    if self.extend.is_some() {
+                        let refused = ReplicaResult::Refused(Refusal::Unavailable);
+                        done(call, refused, &mut out);
+                    } else {
+                        let ours = self.next_call;
+                        self.extend = Some((CallId::new(ours), call));
+                        self.call_log(VirtualRequest::Extend { after, new }, now, &mut out);
+                    }
+                }
+            },
+            ReplicaMsg::Log(
+                inner @ (VirtualMsg::FromMeta { .. } | VirtualMsg::FromLoglet { .. }),
+            ) => {
+                let sent = self.log.receive(inner, now);
+                self.dispatch(sent, now, &mut out);
+            }
+            ReplicaMsg::Log(_) | ReplicaMsg::Done { .. } => {}
+        }
+        out
+    }
+
+    fn tick(&mut self, now: Instant) -> Outbox<ReplicaMsg, ReplicaDest> {
+        let mut out = Vec::new();
+        let sent = self.log.tick(now);
+        self.dispatch(sent, now, &mut out);
+        let (late, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|h| h.expires <= now);
+        self.held = rest.into();
+        for h in late {
+            done(
+                h.call,
+                ReplicaResult::Refused(Refusal::Unavailable),
+                &mut out,
+            );
+        }
+        self.flush(now, &mut out);
+        self.drive(true, now, &mut out);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Op;
+
+    fn txn(id: u64, ops: usize, size: usize) -> Txn {
+        let mut raw = [0; 16];
+        raw[..8].copy_from_slice(&id.to_le_bytes());
+        let ops = (0..ops)
+            .map(|k| Op::Put {
+                key: Key::try_from(vec![u8::try_from(k).unwrap()]).unwrap(),
+                value: Value::try_from(vec![0; size]).unwrap(),
+                cond: None,
+            })
+            .collect();
+        Txn::new(TxnId::new(raw), ops).unwrap()
+    }
+
+    fn replica() -> Replica {
+        Replica::new(VirtualLog::new(ReplicaId::new(1)))
+    }
+
+    fn call(r: &mut Replica, n: u64, req: ReplicaRequest, at: u64) -> Vec<ReplicaResult> {
+        let msg = ReplicaMsg::Call {
+            call: CallId::new(n),
+            req,
+        };
+        let out = r.receive(msg, Instant::new(at));
+        out.into_iter()
+            .filter_map(|(m, _)| match m {
+                ReplicaMsg::Done { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn full_queue_is_refused() {
+        let mut r = replica();
+        let mut refused = 0;
+        for n in 0..(MAX_QUEUED_TXNS as u64 + 2) {
+            let got = call(&mut r, n, ReplicaRequest::Submit(txn(n, 1, 1)), 0);
+            refused += got
+                .iter()
+                .filter(|g| **g == ReplicaResult::Refused(Refusal::Unavailable))
+                .count();
+        }
+        assert_eq!((refused, r.queued()), (1, MAX_QUEUED_TXNS));
+    }
+
+    #[test]
+    fn retry_takes_over_the_reply() {
+        let mut r = replica();
+        assert!(call(&mut r, 1, ReplicaRequest::Submit(txn(7, 1, 1)), 0).is_empty());
+        assert!(call(&mut r, 2, ReplicaRequest::Submit(txn(7, 1, 1)), 0).is_empty());
+        let id = txn(7, 1, 1).id();
+        assert_eq!(r.batcher.waiters.get(&id), Some(&CallId::new(2)));
+        assert_eq!((r.pending_txns(), r.queued()), (1, 0));
+    }
+
+    #[test]
+    fn oversized_transaction_is_refused() {
+        let mut r = replica();
+        let got = call(&mut r, 1, ReplicaRequest::Submit(txn(1, 6, 64 * 1024)), 0);
+        assert_eq!(got, vec![ReplicaResult::Refused(Refusal::TooLarge)]);
+        assert_eq!(r.pending_txns(), 0);
+    }
+
+    #[test]
+    fn waiting_read_times_out() {
+        let mut r = replica();
+        let key = Key::try_from(vec![1]).unwrap();
+        let req = ReplicaRequest::Get {
+            key,
+            consistency: ReadConsistency::AtLeast(LogPos::new(5)),
+        };
+        assert!(call(&mut r, 1, req, 0).is_empty());
+        assert_eq!(r.waiting_reads(), 1);
+        let out = r.tick(Instant::new(READ_WAIT_NANOS));
+        let refused = ReplicaMsg::Done {
+            call: CallId::new(1),
+            result: ReplicaResult::Refused(Refusal::Unavailable),
+        };
+        assert!(out.iter().any(|(m, _)| *m == refused));
+        assert_eq!(r.waiting_reads(), 0);
     }
 }
