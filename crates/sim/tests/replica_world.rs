@@ -17,8 +17,8 @@ use pulicat_core::{
 use pulicat_sim::{
     ChainHistory, Checker, Event, FaultCounts, MemStore, ReadTold, RefStats, ReplicaLedger,
     ReplicaSnapshot, ReplicaView, ReplicaViolation, ReplicaWatch, Rng, RunReport, SimConfig, Stop,
-    StoreFaults, TxnTold, Violation, VirtualStores, World, commits_at_most_once, matches_reference,
-    replicas_converge, run, sub_seed,
+    StoreFaults, TxnTold, Violation, VirtualStores, World, answered_once, commits_at_most_once,
+    matches_reference, replicas_converge, run, sub_seed,
 };
 use std::collections::BTreeMap;
 
@@ -173,6 +173,10 @@ struct Counts {
     at_least_waited: u64,
     extended: u64,
     already: u64,
+    /// Calls a replica ignored because the same call id was still waiting there.
+    ignored_calls: u64,
+    /// Calls to the nested log that it answered busy.
+    busy_retries: u64,
 }
 
 struct Cluster {
@@ -763,6 +767,10 @@ impl Cluster {
             match (dest, msg) {
                 (ReplicaDest::Caller, ReplicaMsg::Done { call, result }) => {
                     let immediate = in_reply_to == Some(call);
+                    if !immediate {
+                        self.ledger
+                            .answer_sent_later(replica, self.incarnations[i], call);
+                    }
                     let to = Addr::Client(client_of(call));
                     bus.push((
                         Msg::Done {
@@ -805,6 +813,9 @@ impl World for Cluster {
         match addr {
             Addr::Replica(i) => {
                 self.incarnations[usize::from(i)] += 1;
+                let old = &self.replicas[usize::from(i)];
+                self.counts.ignored_calls += old.ignored_calls();
+                self.counts.busy_retries += old.busy_retries();
                 let fresh = self.spawn(i);
                 self.replicas[usize::from(i)] = fresh;
             }
@@ -833,9 +844,18 @@ impl World for Cluster {
     fn receive(&mut self, to: Addr, msg: Msg, now: Instant) -> Outbox<Msg, Addr> {
         match (to, msg) {
             (Addr::Replica(i), Msg::Call { call, req }) => {
+                let submit = matches!(req, ReplicaRequest::Submit(_));
                 let out =
                     self.replicas[usize::from(i)].receive(ReplicaMsg::Call { call, req }, now);
-                self.route(usize::from(i), out, Some(call))
+                let sent = self.route(usize::from(i), out, Some(call));
+                let answered = sent
+                    .iter()
+                    .any(|(m, _)| matches!(m, Msg::Done { call: c, .. } if *c == call));
+                let replica = self.replicas[usize::from(i)].id();
+                let incarnation = self.incarnations[usize::from(i)];
+                self.ledger
+                    .call_delivered(replica, incarnation, call, submit, answered);
+                sent
             }
             (Addr::Replica(i), Msg::FromStore(m)) => {
                 let out = self.replicas[usize::from(i)].receive(ReplicaMsg::Log(m), now);
@@ -987,6 +1007,7 @@ impl Checker<Cluster> for Invariants {
         if let Some(r) = world.bad_extend {
             return Err(Violation(format!("admin extend answered {r:?}")));
         }
+        answered_once(&world.ledger).map_err(violated)?;
         self.events += 1;
         let writes = world.stores.writes();
         let applied: Vec<_> = world
@@ -996,8 +1017,10 @@ impl Checker<Cluster> for Invariants {
             .collect();
         let now = (writes, world.ledger.records(), applied);
         let periodic = self.events.is_multiple_of(2048);
-        self.refresh_log(world)?;
         let prev = self.last.replace(now.clone());
+        if prev.as_ref().is_none_or(|p| p.0 != writes) {
+            self.refresh_log(world)?;
+        }
         let applied_moved = prev.as_ref().map(|p| &p.2) != Some(&now.2);
         if prev.as_ref() == Some(&now) && !periodic {
             return Ok(());
@@ -1028,7 +1051,7 @@ fn seed_count() -> u64 {
     std::env::var("SIM_SEEDS")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(20)
+        .unwrap_or(150)
 }
 
 fn config() -> SimConfig {
@@ -1102,6 +1125,10 @@ fn run_seed(seed: u64, bug: Option<ReplicaBug>) -> Outcome {
     world.set_faults(store_faults());
     let mut checker = Invariants::new();
     let report = run(seed, &config(), &mut world, &mut checker);
+    for r in &world.replicas {
+        world.counts.ignored_calls += r.ignored_calls();
+        world.counts.busy_retries += r.busy_retries();
+    }
     let late = if report.failure.is_none() {
         checker
             .full(&world)
@@ -1168,9 +1195,11 @@ fn run_seed(seed: u64, bug: Option<ReplicaBug>) -> Outcome {
     }
 }
 
-#[test]
-fn faulty_runs_are_deterministic() {
-    for seed in 0..seed_count() {
+/// Runs each seed of one parity twice and requires the same trace hash, event count, final
+/// time, fault counts, client counts and log length. The two halves are separate tests so the
+/// test runner can run them side by side.
+fn deterministic_seeds(parity: u64) {
+    for seed in (parity..seed_count()).step_by(2) {
         let (a, b) = (run_seed(seed, None), run_seed(seed, None));
         let key = |o: &Outcome| {
             (
@@ -1184,6 +1213,16 @@ fn faulty_runs_are_deterministic() {
         };
         assert_eq!(key(&a), key(&b), "seed {seed}");
     }
+}
+
+#[test]
+fn faulty_runs_are_deterministic_even_seeds() {
+    deterministic_seeds(0);
+}
+
+#[test]
+fn faulty_runs_are_deterministic_odd_seeds() {
+    deterministic_seeds(1);
 }
 
 fn add_model(total: &mut RefStats, s: &RefStats) {
@@ -1246,6 +1285,8 @@ fn correct_replicas_hold_and_complete() {
         counts.at_least_waited += c.at_least_waited;
         counts.extended += c.extended;
         counts.already += c.already;
+        counts.ignored_calls += c.ignored_calls;
+        counts.busy_retries += c.busy_retries;
         add_model(&mut model, &o.model);
         entries += o.entries;
         txns += o.txns_in_entries;
@@ -1291,6 +1332,7 @@ fn correct_replicas_hold_and_complete() {
         ("at least waited", counts.at_least_waited),
         ("stale", counts.stale),
         ("extended", counts.extended),
+        ("ignored duplicate calls", counts.ignored_calls),
         ("crash then replay", replay_seeds),
     ] {
         assert!(v > 0, "no coverage: {name}");

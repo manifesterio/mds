@@ -17,7 +17,7 @@ macro_rules! newtype {
 macro_rules! bounded_bytes {
     ($(#[$m:meta])* $name:ident, $min:expr, $max:expr) => {
         $(#[$m])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
         #[serde(try_from = "Vec<u8>")]
         pub struct $name(Vec<u8>);
         impl TryFrom<Vec<u8>> for $name {
@@ -29,6 +29,27 @@ macro_rules! bounded_bytes {
         }
         impl $name {
             pub fn as_bytes(&self) -> &[u8] { &self.0 }
+        }
+        /// Short values are shown in hex. A long one is shown as its length and a 64-bit digest of
+        /// its bytes, so printing a large entry stays cheap and two different values still differ.
+        impl core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                use core::fmt::Write;
+                f.write_str(stringify!($name))?;
+                if self.0.len() > 32 {
+                    let digest = self.0.chunks(8).fold(0xcbf2_9ce4_8422_2325_u64, |h, c| {
+                        let mut word = [0_u8; 8];
+                        word.iter_mut().zip(c).for_each(|(w, b)| *w = *b);
+                        (h ^ u64::from_le_bytes(word)).wrapping_mul(0x0000_0100_0000_01b3)
+                    });
+                    return write!(f, "(len {} digest {digest:016x})", self.0.len());
+                }
+                f.write_char('(')?;
+                for b in &self.0 {
+                    write!(f, "{b:02x}")?;
+                }
+                f.write_char(')')
+            }
         }
     };
 }

@@ -2,10 +2,10 @@
 //! log, and a ledger of what clients were told. The reference model replays the log the
 //! slowest, simplest way, so it can be trusted more than the code it checks.
 use pulicat_core::{
-    AbortReason, Condition, DEDUP_WINDOW, DataEntry, Instant, Key, KvState, LogPos, Op, OpIndex,
-    ReadConsistency, ReplicaId, Txn, TxnId, TxnOutcome, Value, Version,
+    AbortReason, CallId, Condition, DEDUP_WINDOW, DataEntry, Instant, Key, KvState, LogPos, Op,
+    OpIndex, ReadConsistency, ReplicaId, Txn, TxnId, TxnOutcome, Value, Version,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One answer to a client's read, with when the read started.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +37,10 @@ pub struct TxnTold {
 pub struct ReplicaLedger {
     txns: Vec<TxnTold>,
     reads: Vec<ReadTold>,
+    /// Calls a replica incarnation has accepted and not answered yet, as seen from outside.
+    waiting: BTreeSet<(ReplicaId, u32, CallId)>,
+    /// The first call answered more than once for one acceptance.
+    resent: Option<ReplicaViolation>,
 }
 
 impl ReplicaLedger {
@@ -48,6 +52,41 @@ impl ReplicaLedger {
     }
     pub fn read_told(&mut self, told: ReadTold) {
         self.reads.push(told);
+    }
+    /// Notes that `call` reached `replica`, in its `incarnation`, and whether the replica
+    /// answered it in the same step. A call that is not answered at once is waiting until its
+    /// answer comes. A call that arrives while waiting must not be answered again, except a
+    /// transaction submit, which a client's retry under a new call id may have taken over.
+    pub fn call_delivered(
+        &mut self,
+        replica: ReplicaId,
+        incarnation: u32,
+        call: CallId,
+        submit: bool,
+        answered: bool,
+    ) {
+        let key = (replica, incarnation, call);
+        if !answered {
+            self.waiting.insert(key);
+        } else if self.waiting.remove(&key) && !submit {
+            self.answered_twice(replica);
+        }
+    }
+    /// Notes an answer to `call` that `replica` sent in a step that did not deliver that call.
+    /// The call must be waiting.
+    pub fn answer_sent_later(&mut self, replica: ReplicaId, incarnation: u32, call: CallId) {
+        if !self.waiting.remove(&(replica, incarnation, call)) {
+            self.answered_twice(replica);
+        }
+    }
+    fn answered_twice(&mut self, replica: ReplicaId) {
+        if self.resent.is_none() {
+            self.resent = Some(violation(
+                ReplicaViolationKind::AnsweredTwice,
+                Some(replica),
+                None,
+            ));
+        }
     }
     pub fn txns(&self) -> &[TxnTold] {
         &self.txns
@@ -147,6 +186,8 @@ pub struct RefModel {
     state: BTreeMap<Key, (Version, Value)>,
     /// Every transaction applied (not answered from a record), in log order.
     history: Vec<(LogPos, TxnId, TxnOutcome)>,
+    /// The records in `history`, by id, oldest first: the same records, found without a scan.
+    by_id: BTreeMap<TxnId, Vec<(LogPos, TxnOutcome)>>,
     stats: RefStats,
 }
 
@@ -157,6 +198,7 @@ impl RefModel {
             next: LogPos::new(0),
             state: BTreeMap::new(),
             history: Vec::new(),
+            by_id: BTreeMap::new(),
             stats: RefStats::default(),
         }
     }
@@ -174,13 +216,12 @@ impl RefModel {
         for (i, txn) in entry.txns().iter().enumerate() {
             let id = txn.id();
             let repeat = self
-                .history
-                .iter()
-                .rev()
-                .take_while(|(q, _, _)| q.get().saturating_add(self.window) > pos.get())
-                .find(|(_, t, _)| *t == id)
+                .by_id
+                .get(&id)
+                .and_then(|records| records.last())
+                .filter(|(q, _)| q.get().saturating_add(self.window) > pos.get())
                 .copied();
-            if let Some((q, _, outcome)) = repeat {
+            if let Some((q, outcome)) = repeat {
                 if q == pos {
                     self.stats.dup_same_entry = self.stats.dup_same_entry.saturating_add(1);
                 } else {
@@ -189,22 +230,23 @@ impl RefModel {
                 outcomes.push(outcome);
                 continue;
             }
-            if self.history.iter().any(|(_, t, _)| *t == id) {
+            if self.by_id.contains_key(&id) {
                 self.stats.reapplied_after_expiry =
                     self.stats.reapplied_after_expiry.saturating_add(1);
             }
             let outcome =
                 self.apply_txn(txn, Version::new(pos, u16::try_from(i).unwrap_or(u16::MAX)));
             self.history.push((pos, id, outcome));
+            self.by_id.entry(id).or_default().push((pos, outcome));
             outcomes.push(outcome);
         }
         self.next = LogPos::new(pos.get().saturating_add(1));
         outcomes
     }
-    /// Runs the ops in order on a copy of the state; the copy replaces the state only if no
-    /// op failed.
+    /// Runs the ops in order, holding their writes aside; they reach the state only if no op
+    /// failed. A key written earlier in the transaction is read from the writes held aside.
     fn apply_txn(&mut self, txn: &Txn, version: Version) -> TxnOutcome {
-        let mut scratch = self.state.clone();
+        let mut staged: BTreeMap<&Key, Option<(Version, Value)>> = BTreeMap::new();
         let mut missing_deletes = 0_u64;
         for (i, op) in txn.ops().iter().enumerate() {
             let (key, cond) = match op {
@@ -214,7 +256,11 @@ impl RefModel {
             if matches!(op, Op::Check { .. }) {
                 self.stats.checks = self.stats.checks.saturating_add(1);
             }
-            let actual = scratch.get(key).map(|(v, _)| *v);
+            let current = match staged.get(key) {
+                Some(held) => held.as_ref(),
+                None => self.state.get(key),
+            };
+            let actual = current.map(|(v, _)| *v);
             let reason = match cond {
                 Some(Condition::Exists) if actual.is_none() => Some(AbortReason::KeyMissing),
                 Some(Condition::NotExists) if actual.is_some() => Some(AbortReason::KeyExists),
@@ -237,17 +283,27 @@ impl RefModel {
             }
             match op {
                 Op::Put { key, value, .. } => {
-                    scratch.insert(key.clone(), (version, value.clone()));
+                    staged.insert(key, Some((version, value.clone())));
                 }
                 Op::Delete { key, .. } => {
-                    if scratch.remove(key).is_none() {
+                    if actual.is_none() {
                         missing_deletes = missing_deletes.saturating_add(1);
                     }
+                    staged.insert(key, None);
                 }
                 Op::Check { .. } => {}
             }
         }
-        self.state = scratch;
+        for (key, write) in staged {
+            match write {
+                Some(entry) => {
+                    self.state.insert(key.clone(), entry);
+                }
+                None => {
+                    self.state.remove(key);
+                }
+            }
+        }
         self.stats.commits = self.stats.commits.saturating_add(1);
         self.stats.delete_missing = self.stats.delete_missing.saturating_add(missing_deletes);
         TxnOutcome::Committed(version)
@@ -259,15 +315,13 @@ impl RefModel {
     pub fn next(&self) -> LogPos {
         self.next
     }
-    pub fn state(&self) -> &BTreeMap<Key, (Version, Value)> {
-        &self.state
+    /// The version and value of `key` in the model's state, if it is present.
+    pub fn get(&self, key: &Key) -> Option<&(Version, Value)> {
+        self.state.get(key)
     }
     /// Every outcome the model gave `id` by applying it, oldest first.
-    pub fn applied_outcomes<'a>(&'a self, id: &'a TxnId) -> impl Iterator<Item = TxnOutcome> + 'a {
-        self.history
-            .iter()
-            .filter(move |(_, t, _)| t == id)
-            .map(|(_, _, o)| *o)
+    pub fn applied_outcomes(&self, id: &TxnId) -> impl Iterator<Item = TxnOutcome> + '_ {
+        self.by_id.get(id).into_iter().flatten().map(|(_, o)| *o)
     }
     /// Records still inside the window for the next entry: those applied at `q` with
     /// `q + window >= next`, newest first.
@@ -303,6 +357,8 @@ pub enum ReplicaViolationKind {
     MissedAck,
     /// An at-least read reflects a position below the one it asked for.
     BehindRequested,
+    /// A replica answered one accepted call twice, or answered a call that was not waiting.
+    AnsweredTwice,
     /// A stale read reflects a lower position than an earlier read of the same replica.
     WentBackwards,
 }
@@ -344,6 +400,14 @@ pub fn replicas_converge(snapshot: &ReplicaSnapshot) -> ReplicaCheck {
         }
     }
     Ok(())
+}
+
+/// A replica answers each call it accepts exactly once, whatever the kind of request. A call
+/// that reaches a replica while still waiting there (a duplicate) draws no answer, and a call
+/// is answered later only if it was waiting. A copy that arrives after the answer is a new
+/// call to the replica and may be answered again.
+pub fn answered_once(ledger: &ReplicaLedger) -> ReplicaCheck {
+    ledger.resent.map_or(Ok(()), Err)
 }
 
 /// Every answer told for one transaction id, through any replica, is the same outcome.
@@ -585,7 +649,7 @@ impl ReplicaWatch {
         {
             self.global.apply(*pos, entry);
             for key in entry.txns().iter().flat_map(Txn::ops).map(Op::key) {
-                let state = self.global.state().get(key).cloned();
+                let state = self.global.get(key).cloned();
                 let history = self.keys.entry(key.clone()).or_default();
                 if history.last().is_none_or(|(_, last)| *last != state) {
                     history.push((*pos, state));

@@ -51,8 +51,8 @@ Next:            what the next checkpoint would do
 | E2 | DST harness | Sonnet | C2a, C2b | **done**: C2a and C2b approved |
 | E3 | CasLoglet (leaderless append + seal) | Sonnet | C3-0, C3a, C3b, C3c | **done**: all checkpoints approved; loglet.rs 545 lines |
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | **done**: all approved; core 2,042 |
-| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | C5-0, C5a, C5b approved; C5c in progress |
-| E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | planned, after E5 |
+| E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | **done**: all approved; core 2,797 |
+| E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | C5r in progress |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6 | not started |
 
 Later, not planned in detail yet:

@@ -533,5 +533,10 @@ These are worked through in the design review that follows. Answers will be reco
 - A retry with the same `txn_id` while the transaction is pending moves the reply to the new caller. The earlier caller is not answered by this replica.
 - The 2,900-line cap for `core` stays a target for E5. It is not enforced in CI.
 
+**D45. Settled at the end of E5.**
+- **Each call is answered once.** A duplicate that arrives while its call is still waiting is ignored and never answered. A copy that arrives after the answer counts as a new call, so the replica keeps no memory of answered call ids.
+- **Long byte values in the trace.** Values over 32 bytes appear in the simulation trace as their length plus a 64-bit digest.
+- **Sweep time.** The 10k-seed replica sweep runs in about 3 minutes.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

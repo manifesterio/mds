@@ -136,13 +136,25 @@ pub enum ReplicaBug {
 struct Batcher {
     next_seq: u64,
     queue: VecDeque<Txn>,
-    /// The ids in the entry being appended, in entry order.
-    in_flight: Option<Vec<TxnId>>,
+    /// The entry being appended.
+    in_flight: Option<InFlight>,
     /// Every transaction that has been accepted and not yet answered, with the caller to
     /// answer. A retry with the same id replaces the caller, so the answer goes to the newest
     /// asker and the transaction is never queued twice. The earlier caller is not answered by
     /// this replica.
     waiters: BTreeMap<TxnId, CallId>,
+}
+
+/// An entry handed to the log and not yet acknowledged.
+#[derive(Debug)]
+struct InFlight {
+    /// The ids in the entry, in entry order.
+    ids: Vec<TxnId>,
+    entry: EncodedEntry,
+    /// The call to the log that carries the entry.
+    call: CallId,
+    /// The log refused the call as busy; the next flush sends the entry again.
+    refused: bool,
 }
 
 /// What a waiting read needs before it can be served.
@@ -197,6 +209,10 @@ pub struct Replica {
     next_call: u64,
     /// The extend in progress: the id used with the log, and the client's call to answer.
     extend: Option<(CallId, CallId)>,
+    /// Calls to the log's append or read role that it answered busy.
+    busy_retries: u64,
+    /// Client calls ignored because the same call id was already waiting for its answer.
+    ignored_calls: u64,
     #[cfg(feature = "planted-bugs")]
     bug: Option<ReplicaBug>,
 }
@@ -217,6 +233,8 @@ impl Replica {
             role: ReadRole::Idle,
             next_call: 0,
             extend: None,
+            busy_retries: 0,
+            ignored_calls: 0,
             #[cfg(feature = "planted-bugs")]
             bug: None,
         }
@@ -249,6 +267,22 @@ impl Replica {
     /// Transactions accepted and not yet answered.
     pub fn pending_txns(&self) -> usize {
         self.batcher.waiters.len()
+    }
+
+    /// Calls to the nested log's append or read role that it answered busy; each is tried again
+    /// on a later tick.
+    pub const fn busy_retries(&self) -> u64 {
+        self.busy_retries
+    }
+    /// Client calls ignored because the same call id was still waiting for its answer.
+    pub const fn ignored_calls(&self) -> u64 {
+        self.ignored_calls
+    }
+    /// True if `call` is a client call that has been accepted and not yet answered.
+    fn is_pending(&self, call: CallId) -> bool {
+        self.batcher.waiters.values().any(|c| *c == call)
+            || self.held.iter().any(|h| h.call == call)
+            || self.extend.is_some_and(|(_, client)| client == call)
     }
 
     /// Calls the nested log and handles everything it sends back.
@@ -301,22 +335,48 @@ impl Replica {
                     done(client, ReplicaResult::Extend(result), out);
                 }
             }
-            // Each role gets one call at a time, so a busy answer can only come from an
-            // extend that was started elsewhere; the caller may try again.
+            // Each role gets one call at a time, so a busy answer means the log still holds an
+            // earlier call of ours. The call had no effect: an extend is refused to its
+            // client, and an append or a read is sent again on a later tick.
             VirtualResult::Busy => match self.extend.take() {
                 Some((ours, client)) if ours == call => {
                     done(client, ReplicaResult::Refused(Refusal::Unavailable), out);
                 }
                 other => {
                     self.extend = other;
-                    self.role = ReadRole::Idle;
+                    self.busy_retries = self.busy_retries.saturating_add(1);
+                    match self.batcher.in_flight.as_mut() {
+                        Some(flight) if flight.call == call => flight.refused = true,
+                        _ => self.read_refused(),
+                    }
                 }
             },
         }
     }
 
-    /// Starts the next append if none is in flight: as many queued transactions as fit.
+    /// The reading role's call was refused: free the role, and let reads that were waiting
+    /// on that tail check ask for a new one.
+    fn read_refused(&mut self) {
+        if self.role == ReadRole::CheckingTail {
+            for h in self.held.iter_mut().filter(|h| h.gate == Gate::Checking) {
+                h.gate = Gate::Tail;
+            }
+        }
+        self.role = ReadRole::Idle;
+    }
+
+    /// Starts the next append if none is in flight: as many queued transactions as fit. An
+    /// entry the log refused as busy is sent again first.
     fn flush(&mut self, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        if let Some(flight) = self.batcher.in_flight.as_mut()
+            && flight.refused
+        {
+            flight.refused = false;
+            flight.call = CallId::new(self.next_call);
+            let entry = flight.entry.clone();
+            self.call_log(VirtualRequest::Append(entry), now, out);
+            return;
+        }
         if self.batcher.in_flight.is_none() {
             let batch = BatchId::new(self.log.replica(), self.batcher.next_seq);
             let mut txns = Vec::new();
@@ -351,7 +411,12 @@ impl Replica {
                 return;
             };
             self.batcher.next_seq = self.batcher.next_seq.saturating_add(1);
-            self.batcher.in_flight = Some(txns.iter().map(Txn::id).collect());
+            self.batcher.in_flight = Some(InFlight {
+                ids: txns.iter().map(Txn::id).collect(),
+                entry: entry.clone(),
+                call: CallId::new(self.next_call),
+                refused: false,
+            });
             self.call_log(VirtualRequest::Append(entry), now, out);
         }
     }
@@ -362,7 +427,12 @@ impl Replica {
         now: Instant,
         out: &mut Outbox<ReplicaMsg, ReplicaDest>,
     ) {
-        let ids = self.batcher.in_flight.take().unwrap_or_default();
+        let ids = self
+            .batcher
+            .in_flight
+            .take()
+            .map(|flight| flight.ids)
+            .unwrap_or_default();
         if self.planted_early_commit() {
             for (idx, id) in ids.iter().enumerate() {
                 let version = Version::new(pos, u16::try_from(idx).unwrap_or(u16::MAX));
@@ -559,6 +629,9 @@ impl StateMachine for Replica {
     fn receive(&mut self, msg: ReplicaMsg, now: Instant) -> Outbox<ReplicaMsg, ReplicaDest> {
         let mut out = Vec::new();
         match msg {
+            ReplicaMsg::Call { call, .. } if self.is_pending(call) => {
+                self.ignored_calls = self.ignored_calls.saturating_add(1);
+            }
             ReplicaMsg::Call { call, req } => match req {
                 ReplicaRequest::Submit(txn) => self.submit(call, txn, now, &mut out),
                 ReplicaRequest::Get { key, consistency } => {
@@ -676,6 +749,86 @@ mod tests {
         let got = call(&mut r, 1, ReplicaRequest::Submit(txn(1, 6, 64 * 1024)), 0);
         assert_eq!(got, vec![ReplicaResult::Refused(Refusal::TooLarge)]);
         assert_eq!(r.pending_txns(), 0);
+    }
+
+    fn occupy_append_role(r: &mut Replica) {
+        let batch = BatchId::new(ReplicaId::new(9), 0);
+        let entry = EncodedEntry::new(DataEntry::new(batch, vec![txn(99, 1, 1)]).unwrap()).unwrap();
+        let held = VirtualMsg::Call {
+            call: CallId::new(1000),
+            req: VirtualRequest::Append(entry),
+        };
+        r.log.receive(held, Instant::new(0));
+    }
+
+    fn occupy_read_role(r: &mut Replica) {
+        let limit = ListLimit::new(NonZeroU32::MIN);
+        let held = VirtualMsg::Call {
+            call: CallId::new(1001),
+            req: VirtualRequest::ReadNext {
+                from: LogPos::new(0),
+                limit,
+            },
+        };
+        r.log.receive(held, Instant::new(0));
+    }
+
+    #[test]
+    fn busy_append_is_sent_again() {
+        let mut r = replica();
+        occupy_append_role(&mut r);
+        assert!(call(&mut r, 1, ReplicaRequest::Submit(txn(7, 1, 1)), 0).is_empty());
+        assert_eq!(r.busy_retries(), 1);
+        r.tick(Instant::new(1));
+        assert_eq!(r.busy_retries(), 2);
+        assert_eq!((r.pending_txns(), r.queued()), (1, 0));
+    }
+
+    #[test]
+    fn busy_read_is_asked_again() {
+        let mut r = replica();
+        occupy_read_role(&mut r);
+        let key = Key::try_from(vec![1]).unwrap();
+        let req = ReplicaRequest::Get {
+            key,
+            consistency: ReadConsistency::Linearizable,
+        };
+        assert!(call(&mut r, 1, req, 0).is_empty());
+        assert_eq!(r.busy_retries(), 1);
+        assert_eq!(r.held.front().map(|h| h.gate), Some(Gate::Tail));
+        assert_eq!(r.role, ReadRole::Idle);
+        r.tick(Instant::new(1));
+        assert!(r.busy_retries() > 1);
+        assert_eq!(r.waiting_reads(), 1);
+    }
+
+    #[test]
+    fn duplicate_of_a_waiting_call_is_ignored() {
+        let mut r = replica();
+        let key = Key::try_from(vec![1]).unwrap();
+        let get = ReplicaRequest::Get {
+            key,
+            consistency: ReadConsistency::AtLeast(LogPos::new(5)),
+        };
+        let extend = ReplicaRequest::Extend {
+            after: LogletId::new(0),
+            new: LogletConfig::Dynamo {
+                table: crate::TableName::try_from("t".to_string()).unwrap(),
+            },
+        };
+        let calls = [
+            (1, ReplicaRequest::Submit(txn(7, 1, 1))),
+            (2, get),
+            (3, extend),
+        ];
+        for (n, req) in calls {
+            call(&mut r, n, req.clone(), 0);
+            let before = (r.pending_txns(), r.waiting_reads(), r.extend);
+            let ignored = r.ignored_calls();
+            assert!(call(&mut r, n, req, 0).is_empty());
+            assert_eq!((r.pending_txns(), r.waiting_reads(), r.extend), before);
+            assert_eq!(r.ignored_calls(), ignored + 1);
+        }
     }
 
     #[test]

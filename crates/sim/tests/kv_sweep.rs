@@ -68,7 +68,7 @@ impl Gen {
             2 => Some(Condition::Exists),
             3 => Some(Condition::NotExists),
             _ => {
-                let current = model.state().get(key).map(|e| e.0);
+                let current = model.get(key).map(|e| e.0);
                 Some(Condition::VersionEq(match current {
                     Some(v) if self.rng.chance(600_000) => v,
                     _ => Version::new(

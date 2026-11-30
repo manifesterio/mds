@@ -193,23 +193,38 @@ pub fn seed_from_env() -> Option<u64> {
 struct Recorder {
     hash: u64,
     keep: bool,
-    line: String,
     log: Vec<LogEntry>,
 }
 
-impl Recorder {
-    fn add(&mut self, time: Instant, kind: EventKind, to: String, msg: String) {
-        self.line.clear();
-        let _ = writeln!(self.line, "{} {kind} {to} {msg}", time.get());
-        for b in self.line.bytes() {
-            self.hash = (self.hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+/// Folds the text written to it into a 64-bit FNV-1a hash, without building the text.
+struct Fnv(u64);
+
+impl fmt::Write for Fnv {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
         }
+        Ok(())
+    }
+}
+
+impl Recorder {
+    /// Records one event. The hash covers the line `<time> <kind> <to> <msg>` and a newline, with
+    /// `to` and `msg` as their `Debug` text; `None` for a message leaves it empty.
+    fn add(&mut self, time: Instant, kind: EventKind, to: &dyn Debug, msg: Option<&dyn Debug>) {
+        let mut fnv = Fnv(self.hash);
+        let _ = write!(fnv, "{} {kind} {to:?} ", time.get());
+        if let Some(msg) = msg {
+            let _ = write!(fnv, "{msg:?}");
+        }
+        let _ = writeln!(fnv);
+        self.hash = fnv.0;
         if self.keep {
             self.log.push(LogEntry {
                 time,
                 kind,
-                to,
-                msg,
+                to: format!("{to:?}"),
+                msg: msg.map(|m| format!("{m:?}")).unwrap_or_default(),
             });
         }
     }
@@ -237,8 +252,7 @@ impl<M: Clone + Debug, A: Copy + Ord + Debug> Sim<M, A> {
         if now.get() < self.config.faults_until && self.rng.chance(self.config.delay_ppm) {
             delay = delay.saturating_add(self.rng.range(0, self.config.extra_delay_max));
             self.faults.delayed = self.faults.delayed.saturating_add(1);
-            self.rec
-                .add(now, EventKind::Delay, format!("{to:?}"), format!("{msg:?}"));
+            self.rec.add(now, EventKind::Delay, &to, Some(msg));
         }
         delay
     }
@@ -248,15 +262,13 @@ impl<M: Clone + Debug, A: Copy + Ord + Debug> Sim<M, A> {
         for (msg, to) in outbox {
             if faulty && self.rng.chance(self.config.drop_ppm) {
                 self.faults.dropped = self.faults.dropped.saturating_add(1);
-                self.rec
-                    .add(now, EventKind::Drop, format!("{to:?}"), format!("{msg:?}"));
+                self.rec.add(now, EventKind::Drop, &to, Some(&msg));
                 continue;
             }
             let delay = self.delay(now, to, &msg);
             if faulty && self.rng.chance(self.config.dup_ppm) {
                 self.faults.duplicated = self.faults.duplicated.saturating_add(1);
-                self.rec
-                    .add(now, EventKind::Dup, format!("{to:?}"), format!("{msg:?}"));
+                self.rec.add(now, EventKind::Dup, &to, Some(&msg));
                 let copy_delay = self.delay(now, to, &msg);
                 self.push(
                     now.get().saturating_add(copy_delay),
@@ -274,14 +286,6 @@ impl<M: Clone + Debug, A: Copy + Ord + Debug> Sim<M, A> {
         let jitter = self.rng.range(0, self.config.tick_jitter);
         let delay = self.config.tick_interval.saturating_add(jitter);
         self.push(now.get().saturating_add(delay), Event::Tick { to });
-    }
-}
-
-fn describe<M: Debug, A: Debug>(event: &Event<M, A>) -> (EventKind, String, String) {
-    match event {
-        Event::Deliver { to, msg } => (EventKind::Deliver, format!("{to:?}"), format!("{msg:?}")),
-        Event::Tick { to } => (EventKind::Tick, format!("{to:?}"), String::new()),
-        Event::Restart { to } => (EventKind::Restart, format!("{to:?}"), String::new()),
     }
 }
 
@@ -312,7 +316,6 @@ pub fn run<W: World, C: Checker<W>>(
     let rec = Recorder {
         hash: 0xcbf2_9ce4_8422_2325,
         keep: config.keep_log,
-        line: String::new(),
         log: Vec::new(),
     };
     let mut sim: Sim<W::Msg, W::Addr> = Sim {
@@ -344,13 +347,15 @@ pub fn run<W: World, C: Checker<W>>(
         }
         let event = entry.remove();
         final_time = now;
-        let (kind, to, msg) = describe(&event);
-        sim.rec.add(now, kind, to, msg);
+        match &event {
+            Event::Deliver { to, msg } => sim.rec.add(now, EventKind::Deliver, to, Some(msg)),
+            Event::Tick { to } => sim.rec.add(now, EventKind::Tick, to, None),
+            Event::Restart { to } => sim.rec.add(now, EventKind::Restart, to, None),
+        }
         let outbox = match &event {
             Event::Deliver { to, msg } if sim.down.contains(to) => {
                 sim.faults.lost_while_down = sim.faults.lost_while_down.saturating_add(1);
-                sim.rec
-                    .add(now, EventKind::Lost, format!("{to:?}"), format!("{msg:?}"));
+                sim.rec.add(now, EventKind::Lost, to, Some(msg));
                 Vec::new()
             }
             Event::Deliver { to, msg } => world.receive(*to, msg.clone(), now),
@@ -362,8 +367,7 @@ pub fn run<W: World, C: Checker<W>>(
                 world.crash(*to);
                 sim.down.insert(*to);
                 sim.faults.crashed = sim.faults.crashed.saturating_add(1);
-                sim.rec
-                    .add(now, EventKind::Crash, format!("{to:?}"), String::new());
+                sim.rec.add(now, EventKind::Crash, to, None);
                 let down = sim.rng.range(config.down_min, config.down_max);
                 sim.push(now.get().saturating_add(down), Event::Restart { to: *to });
                 Vec::new()
