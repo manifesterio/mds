@@ -567,5 +567,13 @@ These are worked through in the design review that follows. Answers will be reco
 - A malformed stored item or key gives `Unavailable` plus a log line. Core gets no corruption error.
 - Logs go to `eprintln!` for now. No logging crate yet.
 
+**D50. Decisions taken at the E6 pause.**
+- `make check` at about 31 s is accepted.
+- The `core` budget becomes 3,300 lines once E8 starts.
+- E8 shape: snapshot bytes are `Vec<u8>`, trim is its own trait (`TrimLog::trim(SnapshotRef)`), and `SnapshotRef` gets a checksum, only a placeholder for now.
+- **Deferred work is tracked in code:**
+  - Every item not built yet is an `unimplemented!("plain description")` placeholder at the place where it will live.
+  - `make check` prints the list of these placeholders on every run, so the list can't go stale.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
