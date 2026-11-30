@@ -8,6 +8,7 @@ license.workspace = true
 pulicat-core = { path = "../core" }
 
 [dev-dependencies]
+pulicat-contract = { path = "../contract" }
 pulicat-core = { path = "../core", features = ["planted-bugs"] }
 
 [lints]

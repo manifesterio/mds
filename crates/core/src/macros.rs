@@ -28,6 +28,8 @@ macro_rules! bounded_bytes {
             }
         }
         impl $name {
+            /// The largest length allowed, in bytes.
+            pub const MAX_LEN: usize = $max;
             pub fn as_bytes(&self) -> &[u8] { &self.0 }
         }
         /// Short values are shown in hex. A long one is shown as its length and a 64-bit digest of

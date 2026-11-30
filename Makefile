@@ -1,10 +1,10 @@
 .PHONY: check check-all sim
 
-# Fast loop: core and sim only.
+# Fast loop: core, sim and the store contract.
 check:
-	cargo fmt -p pulicat-core -p pulicat-sim -- --check
-	cargo clippy -p pulicat-core -p pulicat-sim --all-targets -- -D warnings
-	cargo test -p pulicat-core -p pulicat-sim
+	cargo fmt -p pulicat-core -p pulicat-sim -p pulicat-contract -- --check
+	cargo clippy -p pulicat-core -p pulicat-sim -p pulicat-contract --all-targets -- -D warnings
+	cargo test -p pulicat-core -p pulicat-sim -p pulicat-contract
 	ops/check-deps.sh
 	ops/check-module-cycles.sh
 	ops/loc.sh

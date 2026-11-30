@@ -2,8 +2,8 @@
 mod common;
 
 use pulicat_core::{
-    Instant, ListLimit, LogPos, Outbox, PutIfAbsentOutcome, ReadError, StateMachine, StoreKey,
-    StoreRequest, StoreResponse, StoreValue, WriteError,
+    Instant, ListLimit, LogPos, LogletId, LogletLayout, Outbox, PutIfAbsentOutcome, ReadError,
+    StateMachine, StoreKey, StoreRequest, StoreResponse, StoreValue, WriteError,
 };
 use pulicat_sim::{
     Checker, Event, FaultCounts, MemStore, RunReport, SimConfig, Stop, StoreFaults, Violation,
@@ -31,15 +31,16 @@ enum Msg {
     },
 }
 
+fn layout() -> LogletLayout {
+    LogletLayout::new(LogletId::new(1), LogPos::new(0))
+}
+
 fn key(slot: u64) -> StoreKey {
-    StoreKey::try_from(LogPos::new(slot).as_key().to_vec()).unwrap()
+    layout().slot_key(LogPos::new(slot))
 }
 
 fn slot_of(key: &StoreKey) -> u64 {
-    std::str::from_utf8(key.as_bytes())
-        .unwrap()
-        .parse()
-        .unwrap()
+    layout().pos_of(key).unwrap().get()
 }
 
 const PAGE: u32 = 8;

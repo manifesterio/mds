@@ -3,7 +3,10 @@
 #   pulicat-core                  : normal dependencies are exactly serde and postcard (no dev or
 #                                   build dependencies), and its whole normal dependency tree
 #                                   contains none of the denied crates (async runtimes, rand, clocks, uuid)
-#   pulicat-sim, pulicat-adapters : may depend on pulicat-core only (no other internal crate)
+#   pulicat-contract              : normal dependencies are exactly pulicat-core (no dev or build
+#                                   dependencies)
+#   pulicat-sim, pulicat-adapters : the only internal crates they may depend on are pulicat-core
+#                                   (any kind) and pulicat-contract (dev-dependency only)
 #   pulicat-server                : must not depend on pulicat-sim
 set -euo pipefail
 
@@ -48,9 +51,20 @@ while read -r pkg dep kind; do
                 fail "pulicat-core may only depend on serde and postcard, found '$dep'"
             fi
             ;;
+        pulicat-contract)
+            if [[ "$kind" != "normal" ]]; then
+                fail "pulicat-contract must have no $kind dependencies, found '$dep'"
+            elif [[ "$dep" != "pulicat-core" ]]; then
+                fail "pulicat-contract may only depend on pulicat-core, found '$dep'"
+            fi
+            ;;
         pulicat-sim|pulicat-adapters)
-            if is_internal "$dep" && [[ "$dep" != "pulicat-core" ]]; then
-                fail "$pkg must depend only on pulicat-core, found internal crate '$dep' ($kind)"
+            if [[ "$dep" == "pulicat-contract" ]]; then
+                if [[ "$kind" != "dev" ]]; then
+                    fail "$pkg may use pulicat-contract only as a dev-dependency, found it as a $kind dependency"
+                fi
+            elif is_internal "$dep" && [[ "$dep" != "pulicat-core" ]]; then
+                fail "$pkg must depend only on pulicat-core and (as a dev-dependency) pulicat-contract, found internal crate '$dep' ($kind)"
             fi
             ;;
         pulicat-server)

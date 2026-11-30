@@ -118,12 +118,14 @@ impl MemStore {
         }
     }
 
-    /// One page: up to `limit` items from `from`. Sometimes a non-empty prefix of what would fit.
+    /// One page: up to `limit` items of `from`'s group, starting at `from`. Sometimes a non-empty
+    /// prefix of what would fit. A page that reaches the end of the group is exhausted.
     fn list(&mut self, from: &StoreKey, limit: u32) -> Page {
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut items: Vec<Stored> = self
             .data
             .range(from..)
+            .take_while(|(k, _)| k.group() == from.group())
             .take(take.saturating_add(1))
             .map(|(_, v)| v.clone())
             .collect();

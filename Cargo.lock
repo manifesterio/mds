@@ -1554,6 +1554,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulicat-contract"
+version = "0.1.0"
+dependencies = [
+ "pulicat-core",
+]
+
+[[package]]
 name = "pulicat-core"
 version = "0.1.0"
 dependencies = [
@@ -1580,6 +1587,7 @@ dependencies = [
 name = "pulicat-sim"
 version = "0.1.0"
 dependencies = [
+ "pulicat-contract",
  "pulicat-core",
 ]
 

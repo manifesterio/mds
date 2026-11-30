@@ -7,8 +7,9 @@ bounded_bytes!(
     StoreKey, 1, 1024
 );
 bounded_bytes!(
-    /// Backend value, up to 400 KiB (Dynamo's item limit; entries stay under ~350 KB).
-    StoreValue, 0, 400 * 1024
+    /// Backend value, up to 399 KiB. `DynamoDB`'s 400 KB item limit also counts keys and attribute
+    /// names, which get the remaining 1 KiB; entries stay under 350 KiB.
+    StoreValue, 0, 399 * 1024
 );
 bounded_bytes!(
     /// Opaque version token: an S3 entity tag, a Dynamo `version` attribute, a Postgres version column.
@@ -19,12 +20,23 @@ impl StoreValue {
     /// A value from a fixed-size array. The length is checked when the code is compiled, so this
     /// cannot produce an out-of-bounds value.
     pub(crate) fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
-        const { assert!(N <= 400 * 1024) };
+        const { assert!(N <= Self::MAX_LEN) };
         Self(bytes.to_vec())
     }
 }
 
 impl StoreKey {
+    /// The key's group: its bytes up to and including the first `/`, or the whole key when it has
+    /// none. All slot keys of one loglet share a group; the chain key is a group of its own.
+    /// A listing never goes past the group of its start key.
+    pub fn group(&self) -> &[u8] {
+        let bytes = self.as_bytes();
+        bytes
+            .split_inclusive(|b| *b == b'/')
+            .next()
+            .unwrap_or(bytes)
+    }
+
     /// A key from a fixed-size array. The length is checked when the code is compiled, so this
     /// cannot produce an out-of-bounds key.
     pub(crate) fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
@@ -46,8 +58,9 @@ pub struct Page {
 }
 
 impl Page {
-    /// `exhausted` says that no item exists after the last one in `items`. A page with no items
-    /// is always exhausted, so a caller that reads on while pages are not exhausted always ends.
+    /// `exhausted` says that no item of the listing's group exists after the last one in `items`.
+    /// A page with no items is always exhausted, so a caller that reads on while pages are not
+    /// exhausted always ends.
     pub fn new(items: Vec<Stored>, exhausted: bool) -> Self {
         let exhausted = exhausted || items.is_empty();
         Self { items, exhausted }
@@ -105,7 +118,9 @@ pub enum StoreRequest {
     Get {
         key: StoreKey,
     },
-    /// One page of items with key >= `from`; see [`CasStore::list_from`].
+    /// One page of the items of `from`'s group with key >= `from`, and no other items; see
+    /// [`CasStore::list_from`]. `exhausted` means no item of that group exists after the last
+    /// one in the page.
     ListFrom {
         from: StoreKey,
         limit: ListLimit,
@@ -178,14 +193,45 @@ pub trait CasStore: Send + Sync {
         expected: StoreVersion,
     ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send;
     fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send;
-    /// Makes exactly one backend request and returns one [`Page`]: the items with key >= `from`,
-    /// ascending, at most `limit`. A page may hold fewer than `limit` items even though more
-    /// exist; it is exhausted only when no item exists after the last one returned. A caller
-    /// that wants more reads on from the key after the last item while the page is not
-    /// exhausted.
+    /// Makes exactly one backend request and returns one [`Page`]: the first items of the group
+    /// of `from` (see [`StoreKey::group`]) from `from` on, ascending, none skipped, at most
+    /// `limit`. A listing never returns an item of another group. A page may hold fewer than
+    /// `limit` items even though more of the group exist; it is exhausted only when no item of
+    /// the group exists after the last one returned. A caller that wants more reads on from the
+    /// key after the last item while the page is not exhausted.
     fn list_from(
         &self,
         from: StoreKey,
         limit: ListLimit,
     ) -> impl Future<Output = Result<Page, ReadError>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(bytes: &[u8]) -> StoreKey {
+        StoreKey::try_from(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn slot_key_group_is_its_loglet_prefix() {
+        let k = key(b"00000000000000000007/00000000000000000042");
+        assert_eq!(k.group(), b"00000000000000000007/");
+        assert_eq!(k.group().len(), 21);
+    }
+
+    #[test]
+    fn positions_of_one_loglet_share_a_group_and_loglets_differ() {
+        let a = key(b"00000000000000000007/00000000000000000001");
+        let b = key(b"00000000000000000007/00000000000000000002");
+        let c = key(b"00000000000000000008/00000000000000000001");
+        assert_eq!(a.group(), b.group());
+        assert_ne!(a.group(), c.group());
+    }
+
+    #[test]
+    fn a_key_without_a_slash_is_its_own_group() {
+        assert_eq!(key(b"chain").group(), b"chain");
+    }
 }

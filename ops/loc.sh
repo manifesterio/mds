@@ -2,7 +2,7 @@
 # Counts lines of code per crate.
 # Counted: non-blank lines in crates/<name>/src/**/*.rs that are not pure comment lines
 # (//, ///, //!). Each file stops counting at its first line that is exactly #[cfg(test)].
-# Excluded: crates/*/tests/ and the sim crate (from the total).
+# Excluded: crates/*/tests/, and the sim and contract crates (from the total).
 # Budgets: ops/loc-budget.txt (lines "core N" and "total N"); LOC_BUDGET_FILE overrides the path.
 set -euo pipefail
 
@@ -54,6 +54,7 @@ core_loc="$(count_crate core)"
 adapters_loc="$(count_crate adapters)"
 server_loc="$(count_crate server)"
 sim_loc="$(count_crate sim)"
+contract_loc="$(count_crate contract)"
 total_loc=$((core_loc + adapters_loc + server_loc))
 
 printf '%-10s %8s %8s\n' "crate" "loc" "budget"
@@ -61,6 +62,7 @@ printf '%-10s %8s %8s\n' "core" "$core_loc" "$core_budget"
 printf '%-10s %8s %8s\n' "adapters" "$adapters_loc" "-"
 printf '%-10s %8s %8s\n' "server" "$server_loc" "-"
 printf '%-10s %8s %8s\n' "sim" "$sim_loc" "(excluded)"
+printf '%-10s %8s %8s\n' "contract" "$contract_loc" "(excluded)"
 printf '%-10s %8s %8s\n' "total" "$total_loc" "$total_budget"
 
 status=0

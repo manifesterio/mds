@@ -575,5 +575,42 @@ These are worked through in the design review that follows. Answers will be reco
   - Every item not built yet is an `unimplemented!("plain description")` placeholder at the place where it will live.
   - `make check` prints the list of these placeholders on every run, so the list can't go stale.
 
+**D51. The store contract lives in its own crate.**
+- `crates/contract` (`pulicat-contract`) holds `check_store_contract`, and depends on `pulicat-core` only.
+- `pulicat-sim` and `pulicat-adapters` take it as a dev-dependency only, and `check-deps` allows exactly that edge. Sim and adapters still never see each other.
+- It ships in no binary, so it stays out of the product LOC total and is shown on its own line, like sim.
+- The sim `MemStore` runs the contract in `make check`. Real backends run it in `make check-all`.
+
+**D52. A listing covers the group of its start key.**
+- A key's group is its bytes up to and including the first `/`, or the whole key when it has none. So a group is one loglet's slot keys, or `chain` on its own.
+- `list_from` returns only items of the start key's group: the first ones from `from` on, ascending, none skipped. It never returns an item of another group.
+- `exhausted` means nothing more of that group remains. A page may say "not exhausted" and the next page be empty; DynamoDB does this when a page fills exactly to its limit.
+- This matches DynamoDB, where one `Query` reads one partition, and one partition is one group.
+- The sim `MemStore` also stops at the end of the group. S3 and Postgres must bound each listing to the group within its one request, with an S3 prefix or a Postgres upper key bound.
+
+**D53. The largest stored value is 399 KiB.**
+- `StoreValue` allows at most 408,576 bytes: 400 KiB less 1 KiB.
+- DynamoDB counts keys and attribute names toward its 400 KB item limit. On DynamoDB Local a 409,520-byte value was stored and a 409,540-byte one rejected. The 1 KiB margin covers the keys, even with a 64-character virtual table name.
+- Entries stay capped at 350 KiB, so only the chain could come near the limit.
+
+**D54. Shape of the store contract.**
+- `check_store_contract(&Stores<S>) -> Result<Observed, Vec<ContractViolation>>`.
+- A backend supplies four stores:
+  - `main`: over empty storage
+  - `neighbour`: the same storage, another virtual table
+  - `missing`: storage that does not exist
+  - `impatient`: the same storage as `main`, but answers never arrive in time
+- **14 checks:**
+  - creates, replaces, and races of each
+  - the smallest and largest values
+  - the chain key
+  - read-your-writes
+  - listing order, bounds, paging and group scope
+  - virtual-table isolation
+  - `Unavailable` for missing storage, and `Indeterminate` for lost answers
+- It returns every violation, not only the first. `Observed` counts short pages, and each backend's test asserts it saw some.
+- It needs no async runtime. The race checks use a small join of futures inside the crate.
+- The DynamoDB integration tests move into the contract run. Only the test of `execute` stays on its own, because it tests adapter code rather than a store.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

@@ -1,0 +1,241 @@
+//! The in-memory store held to the shared store contract, and a check that the contract notices
+//! a store that overwrites existing keys.
+use pulicat_contract::{ContractViolation, Observed, Stores, check_store_contract};
+use pulicat_core::{
+    CasStore, ListLimit, LogPos, LogletId, LogletLayout, Page, PutIfAbsentOutcome,
+    PutIfVersionOutcome, ReadError, StoreKey, StoreRequest, StoreResponse, StoreValue,
+    StoreVersion, Stored, WriteError, chain_key,
+};
+use pulicat_sim::{MemStore, StoreFaults};
+use std::future::{Future, ready};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
+
+const ALWAYS: u32 = 1_000_000;
+
+/// A handle on a `MemStore` that applies its own fault rates to every call. Handles can share one
+/// store, as two clients of one table do.
+struct Shared {
+    store: Arc<Mutex<MemStore>>,
+    faults: StoreFaults,
+    /// Defect for checking the contract: a listing from any other group also returns the chain item.
+    leak_chain: bool,
+}
+
+impl Shared {
+    fn call(&self, request: StoreRequest) -> StoreResponse {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.set_faults(self.faults);
+        store.handle(request)
+    }
+}
+
+impl Shared {
+    /// `result` with the chain item, if there is one, added after its items.
+    fn with_chain(&self, result: Result<Page, ReadError>) -> Result<Page, ReadError> {
+        let page = result?;
+        let StoreResponse::Get(chain) = self.call(StoreRequest::Get { key: chain_key() }) else {
+            panic!("the store did not answer a Get with a Get answer");
+        };
+        let exhausted = page.exhausted();
+        let mut items = page.into_items();
+        items.extend(chain?);
+        Ok(Page::new(items, exhausted))
+    }
+}
+
+fn mismatch(expected: &str, got: &StoreResponse) -> ! {
+    panic!("the store answered {got:?} where a {expected} answer was expected")
+}
+
+impl CasStore for Shared {
+    fn put_if_absent(
+        &self,
+        key: StoreKey,
+        value: StoreValue,
+    ) -> impl Future<Output = Result<PutIfAbsentOutcome, WriteError>> + Send {
+        match self.call(StoreRequest::PutIfAbsent { key, value }) {
+            StoreResponse::PutIfAbsent(result) => ready(result),
+            other => mismatch("PutIfAbsent", &other),
+        }
+    }
+
+    fn put_if_version(
+        &self,
+        key: StoreKey,
+        value: StoreValue,
+        expected: StoreVersion,
+    ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send {
+        match self.call(StoreRequest::PutIfVersion {
+            key,
+            value,
+            expected,
+        }) {
+            StoreResponse::PutIfVersion(result) => ready(result),
+            other => mismatch("PutIfVersion", &other),
+        }
+    }
+
+    fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send {
+        match self.call(StoreRequest::Get { key }) {
+            StoreResponse::Get(result) => ready(result),
+            other => mismatch("Get", &other),
+        }
+    }
+
+    fn list_from(
+        &self,
+        from: StoreKey,
+        limit: ListLimit,
+    ) -> impl Future<Output = Result<Page, ReadError>> + Send {
+        let leak = self.leak_chain && from != chain_key();
+        match self.call(StoreRequest::ListFrom { from, limit }) {
+            StoreResponse::ListFrom(result) => ready(if leak {
+                self.with_chain(result)
+            } else {
+                result
+            }),
+            other => mismatch("ListFrom", &other),
+        }
+    }
+}
+
+/// Runs a future that never waits: the in-memory store answers on the first poll.
+fn run_now<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("a check waited, but the in-memory store never does"),
+    }
+}
+
+fn shared(store: MemStore, faults: StoreFaults) -> Shared {
+    Shared {
+        store: Arc::new(Mutex::new(store)),
+        faults,
+        leak_chain: false,
+    }
+}
+
+fn stores(main_faults: StoreFaults, leak_chain: bool) -> Stores<Shared> {
+    let mut main = shared(
+        MemStore::new(1, StoreFaults::default()).with_short_pages(500_000),
+        main_faults,
+    );
+    main.leak_chain = leak_chain;
+    let impatient = Shared {
+        store: Arc::clone(&main.store),
+        faults: StoreFaults {
+            write_indeterminate_ppm: ALWAYS,
+            read_unavailable_ppm: ALWAYS,
+            ..StoreFaults::default()
+        },
+        leak_chain: false,
+    };
+    let missing_faults = StoreFaults {
+        write_unavailable_ppm: ALWAYS,
+        read_unavailable_ppm: ALWAYS,
+        ..StoreFaults::default()
+    };
+    Stores {
+        main,
+        neighbour: shared(
+            MemStore::new(2, StoreFaults::default()),
+            StoreFaults::default(),
+        ),
+        missing: shared(MemStore::new(3, StoreFaults::default()), missing_faults),
+        impatient,
+    }
+}
+
+fn run_contract(
+    main_faults: StoreFaults,
+    leak_chain: bool,
+) -> Result<Observed, Vec<ContractViolation>> {
+    run_now(check_store_contract(&stores(main_faults, leak_chain)))
+}
+
+#[test]
+fn mem_store_meets_the_store_contract() {
+    match run_contract(StoreFaults::default(), false) {
+        Ok(observed) => {
+            eprintln!("contract met; observed {observed:?}");
+            assert!(observed.short_pages > 0, "no short page was ever returned");
+        }
+        Err(violations) => {
+            for v in &violations {
+                eprintln!("violation: {v}");
+            }
+            panic!("{} contract violation(s)", violations.len());
+        }
+    }
+}
+
+#[test]
+fn the_contract_catches_a_store_that_overwrites() {
+    let faults = StoreFaults {
+        overwrite_ppm: ALWAYS,
+        ..StoreFaults::default()
+    };
+    let violations =
+        run_contract(faults, false).expect_err("an overwriting store must violate the contract");
+    for v in &violations {
+        eprintln!("violation: {v}");
+    }
+    for check in ["create_once", "create_race_one_winner"] {
+        assert!(
+            violations.iter().any(|v| v.check == check),
+            "{check} did not fail"
+        );
+    }
+}
+
+#[test]
+fn the_contract_catches_a_listing_that_leaves_its_group() {
+    let violations = run_contract(StoreFaults::default(), true)
+        .expect_err("a listing that returns the chain item must violate the contract");
+    for v in &violations {
+        eprintln!("violation: {v}");
+    }
+    assert!(
+        violations.iter().any(|v| matches!(
+            v.check,
+            "listing_keeps_to_its_loglet" | "listing_ordered_and_bounded"
+        )),
+        "no listing check failed"
+    );
+}
+
+#[test]
+fn listings_never_leave_their_loglet() {
+    let mut mem = MemStore::new(1, StoreFaults::default());
+    let layout = |loglet| LogletLayout::new(LogletId::new(loglet), LogPos::new(0));
+    let slot = |loglet, pos| layout(loglet).slot_key(LogPos::new(pos));
+    let mut keys = vec![slot(1, 1), slot(1, 2), slot(1, 3), slot(2, 1), slot(2, 2)];
+    keys.push(chain_key());
+    for (n, key) in keys.into_iter().enumerate() {
+        let value = StoreValue::try_from(vec![u8::try_from(n).unwrap()]).unwrap();
+        mem.handle(StoreRequest::PutIfAbsent { key, value });
+    }
+    let limit = |n| ListLimit::new(std::num::NonZeroU32::new(n).unwrap());
+    let cases = [
+        (slot(1, 2), 10, vec![slot(1, 2), slot(1, 3)], true),
+        (slot(1, 4), 10, vec![], true),
+        (slot(3, 1), 10, vec![], true),
+        (chain_key(), 10, vec![chain_key()], true),
+        (slot(1, 1), 2, vec![slot(1, 1), slot(1, 2)], false),
+    ];
+    for (from, n, want, exhausted) in cases {
+        let StoreResponse::ListFrom(Ok(page)) = mem.handle(StoreRequest::ListFrom {
+            from: from.clone(),
+            limit: limit(n),
+        }) else {
+            panic!("listing from {from:?} failed");
+        };
+        let got: Vec<&StoreKey> = page.items().iter().map(Stored::key).collect();
+        assert_eq!(got, want.iter().collect::<Vec<_>>(), "from {from:?}");
+        assert_eq!(page.exhausted(), exhausted, "from {from:?}");
+    }
+}
