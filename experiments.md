@@ -54,7 +54,7 @@ Next:            what the next checkpoint would do
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | **done**: all approved; core 2,797 |
 | E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | **done**: cycle check in make check |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | **done**: all approved; total 4,095 LOC |
-| E10 | Store-contract suite | Sonnet | C10-0, C10a, C10b | **in progress**: C10-0 and C10a approved |
+| E10 | Store-contract suite | Sonnet | C10-0, C10a, C10b | **done**: all approved; MemStore and DynamoDB pass all 14 checks |
 
 Later, not planned in detail yet:
 - E7: S3 (`object_store`) and Postgres adapters (interfaces only)
@@ -226,13 +226,15 @@ Later, not planned in detail yet:
 **Hypothesis:** one set of contract checks, written once, holds the sim `MemStore` and every real backend to the same definition of `CasStore`. That is what makes simulation results apply to the real backends.
 
 **Success criteria:**
-- [ ] `check_store_contract` runs 14 checks (D54) and reports every violation.
-- [ ] The sim `MemStore` passes it in `make check`, and `DynamoStore` passes it on DynamoDB Local in `make check-all`.
-- [ ] `dynamo_local.rs` is gone. Each of its tests is covered by a contract check, except the test of `execute`, which stays on its own.
-- [ ] `MemStore` stops listings at the end of the group (D52), and a full `make sim` passes, with every invariant held and every planted bug caught.
-- [ ] `StoreValue` is capped at 399 KiB (D53).
-- [ ] `check-deps` allows `pulicat-contract` only as a dev-dependency of sim and adapters (D51).
+- [x] `check_store_contract` runs 14 checks (D54) and reports every violation.
+- [x] The sim `MemStore` passes it in `make check`, and `DynamoStore` passes it on DynamoDB Local in `make check-all`.
+- [x] `dynamo_local.rs` is gone. Each of its tests is covered by a contract check, except the test of `execute`, which stays on its own.
+- [x] `MemStore` stops listings at the end of the group (D52), and a full `make sim` passes, with every invariant held and every planted bug caught.
+- [x] `StoreValue` is capped at 399 KiB (D53).
+- [x] `check-deps` allows `pulicat-contract` only as a dev-dependency of sim and adapters (D51).
 
 **C10-0:** types only: the contract's types, the list of checks, and how each backend plugs in. Approved with D51–D54.
 **C10a:** the contract crate; the `MemStore` run in `make check`; the core changes (key groups, the `list_from` doc, the value cap); `MemStore` listings stop at the group's end; a full `make sim`.
 **C10b:** the DynamoDB run, `dynamo_local.rs` removed, and `make check-all` against DynamoDB Local.
+- Check 10 pages with a limit of 4, not 3. DynamoDB keeps the item that crosses its 1 MB page cap, so three 350 KiB items fill a limit-3 page exactly and no page is short. With limit 4 it returns 3 of 4.
+- Listings are strict: a listing never returns an item outside its start key's group. The approved examples are pinned as exact tests on `MemStore`.

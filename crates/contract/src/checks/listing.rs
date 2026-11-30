@@ -48,7 +48,9 @@ pub(crate) async fn listing_pages_cover_everything_once<S: CasStore>(cx: &Ctx<'_
         created(store, &item.key, &item.value).await?;
         expected.push(item);
     }
-    page_through(cx, store, &slot(1001, 1), 3, &expected).await
+    // Items of about 350 KiB: a backend that caps a page by size near 1 MB returns 3 of the 4
+    // asked for, so this check exercises a short page.
+    page_through(cx, store, &slot(1001, 1), 4, &expected).await
 }
 
 pub(crate) async fn listing_keeps_to_its_loglet<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {

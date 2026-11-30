@@ -17,10 +17,11 @@
 //!   token that is not 8 bytes cannot match any item and answers `VersionMismatch`.
 //! - `get`: `GetItem` with `ConsistentRead`.
 //! - `list_from`: `Query` on the partition of `from` with `sk >= :from`, `ConsistentRead`,
-//!   `ScanIndexForward = true` and `Limit = limit`. It returns the one page the service gives
-//!   (at most `limit` items, at most 1 MB) and does not follow `LastEvaluatedKey`, so a page may
-//!   be shorter than `limit` while more items exist. An empty page means nothing at or after
-//!   `from`.
+//!   `ScanIndexForward = true` and `Limit = limit`. A query reads one partition, and one
+//!   partition is exactly one key group (one loglet's slots, or the chain), so a listing never
+//!   leaves its group. It returns the one page the service gives (at most `limit` items, at most
+//!   1 MB) and does not follow `LastEvaluatedKey`, so a page may be shorter than `limit` while
+//!   more items exist. An empty page means nothing of the group at or after `from`.
 use crate::errors::{Failure, classify, read_error, write_error};
 use crate::{ItemAddress, KeyShapeError};
 use aws_sdk_dynamodb::Client;

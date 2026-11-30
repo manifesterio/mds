@@ -10,6 +10,7 @@ aws-config = { version = "1", default-features = false, features = ["behavior-ve
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 
 [dev-dependencies]
+pulicat-contract = { path = "../contract" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]
