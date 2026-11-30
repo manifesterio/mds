@@ -73,4 +73,18 @@ impl pb::admin_server::Admin for AdminService {
     ) -> Result<Response<pb::ExtendResponse>, Status> {
         serve(&self.driver, request).await
     }
+
+    async fn snapshot(
+        &self,
+        _request: Request<pb::SnapshotRequest>,
+    ) -> Result<Response<pb::SnapshotResponse>, Status> {
+        Err(Status::unimplemented("snapshots are not implemented yet"))
+    }
+
+    async fn trim(
+        &self,
+        _request: Request<pb::TrimRequest>,
+    ) -> Result<Response<pb::TrimResponse>, Status> {
+        Err(Status::unimplemented("trimming is not implemented yet"))
+    }
 }

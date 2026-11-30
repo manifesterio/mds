@@ -11,9 +11,13 @@ mod config;
 mod dynamo;
 pub mod errors;
 mod exec;
+mod postgres;
+mod s3;
 
 pub use address::{ItemAddress, KeyShapeError};
 pub use aws_sdk_dynamodb::Client as DynamoClient;
 pub use config::{DynamoEndpoint, StaticCredentials, connect};
 pub use dynamo::{DynamoStore, Item, ItemError, create_table};
 pub use exec::execute;
+pub use postgres::PostgresStore;
+pub use s3::S3Store;

@@ -56,8 +56,8 @@ Next:            what the next checkpoint would do
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | **done**: all approved; total 4,095 LOC |
 
 Later, not planned in detail yet:
-- E7: S3 (`object_store`) and Postgres adapters
-- E8: snapshot and trim admin RPCs
+- E7: S3 (`object_store`) and Postgres adapters (interfaces only)
+- E8: snapshot and trim admin RPCs (interfaces only)
 - E9: turmoil layer
 - E10: CasStore conformance suite (P2)
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.

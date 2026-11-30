@@ -44,6 +44,12 @@ service Kv {
 service Admin {
   // Adds a loglet to the end of the table's chain, after the loglet `after`.
   rpc Extend(ExtendRequest) returns (ExtendResponse);
+  // Writes a snapshot of the table's state and returns the position it covers. The snapshot
+  // covers every log position below `covers`.
+  rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+  // Removes log entries below `covers`, which must be the position of a stored snapshot.
+  // Trimming at a position no snapshot covers is refused. Trimming again is harmless.
+  rpc Trim(TrimRequest) returns (TrimResponse);
 }
 
 // Identifies the transaction that last wrote a key: the position of its log entry and its index
@@ -208,6 +214,17 @@ message DynamoLoglet {
 message PostgresLoglet {
   string table = 1;
 }
+
+message SnapshotRequest {}
+message SnapshotResponse {
+  // The snapshot covers every log position below this one.
+  uint64 covers = 1;
+}
+message TrimRequest {
+  // The position returned by a Snapshot call.
+  uint64 covers = 1;
+}
+message TrimResponse {}
 
 message ExtendRequest {
   // The loglet that must currently be the last one of the chain.
