@@ -12,7 +12,8 @@ check:
 
 # Everything, including adapters and server. Tests that need DynamoDB Local run only when
 # DYNAMO_ENDPOINT is set (for example DYNAMO_ENDPOINT=http://localhost:8000); otherwise they
-# print that they were skipped and pass.
+# print that they were skipped and pass. The PostgreSQL tests run only when POSTGRES_URL is set
+# (for example POSTGRES_URL=postgres://postgres:pulicat@localhost:5432/postgres), likewise.
 # Separate build folder so this target does not force the fast check to rebuild.
 check-all:
 	CARGO_TARGET_DIR=target/all cargo fmt --all -- --check

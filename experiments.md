@@ -55,7 +55,7 @@ Next:            what the next checkpoint would do
 | E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | **done**: cycle check in make check |
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | **done**: all approved; total 4,095 LOC |
 | E10 | Store-contract suite | Sonnet | C10-0, C10a, C10b | **done**: all approved; MemStore and DynamoDB pass all 14 checks |
-| E7b | Postgres store (`tokio-postgres`, `deadpool-postgres`) | Sonnet | C7b-0, C7b-c, C7b-1, C7b-2 | C7b-0 (one-table draft) reviewed and replaced by the two-table design; C7b-c (narrow the contract to chain-only replaces) in progress; next C7b-1 (two-table types) and C7b-2 (calls and contract run) |
+| E7b | Postgres store (`tokio-postgres`, `deadpool-postgres`) | Sonnet | C7b-0, C7b-c, C7b-1/2 | **done**: one store over two tables (`<name>_log` with no version column, `<name>_meta` with `ver`); the contract now promises replaces only on `chain`; MemStore, DynamoDB and Postgres pass all 15 checks; total 4,681 LOC |
 
 Later, not planned in detail yet:
 - E7: S3 (`object_store`) and Postgres adapters (interfaces only)

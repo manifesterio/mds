@@ -23,6 +23,7 @@
 //!   1 MB) and does not follow `LastEvaluatedKey`, so a page may be shorter than `limit` while
 //!   more items exist. An empty page means nothing of the group at or after `from`.
 use crate::errors::{Failure, classify, read_error, write_error};
+use crate::version::{counter_of, version_of};
 use crate::{ItemAddress, KeyShapeError};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::operation::create_table::CreateTableError;
@@ -57,16 +58,6 @@ fn s(text: &str) -> AttributeValue {
 
 fn n(counter: u64) -> AttributeValue {
     AttributeValue::N(counter.to_string())
-}
-
-/// The version token for write counter `counter`: 8 big-endian bytes.
-fn version_of(counter: u64) -> StoreVersion {
-    StoreVersion::try_from(counter.to_be_bytes().to_vec()).expect("8 bytes is a valid version")
-}
-
-/// The write counter a version token stands for, or `None` if it is not one of ours.
-fn counter_of(version: &StoreVersion) -> Option<u64> {
-    version.as_bytes().try_into().ok().map(u64::from_be_bytes)
 }
 
 impl DynamoStore {
@@ -285,26 +276,6 @@ impl CasStore for DynamoStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn version(bytes: &[u8]) -> StoreVersion {
-        StoreVersion::try_from(bytes.to_vec()).unwrap()
-    }
-
-    #[test]
-    fn version_is_eight_big_endian_bytes() {
-        assert_eq!(version_of(1).as_bytes(), [0, 0, 0, 0, 0, 0, 0, 1]);
-        assert_eq!(version_of(258).as_bytes(), [0, 0, 0, 0, 0, 0, 1, 2]);
-        for c in [1, 2, 255, 256, u64::MAX] {
-            assert_eq!(counter_of(&version_of(c)), Some(c));
-        }
-    }
-
-    #[test]
-    fn foreign_version_tokens_are_not_counters() {
-        assert_eq!(counter_of(&version(b"x")), None);
-        assert_eq!(counter_of(&version(&[0; 7])), None);
-        assert_eq!(counter_of(&version(&[0; 9])), None);
-    }
 
     fn item(pk: &str, sk: &str, val: &[u8], ver: &str) -> Item {
         Item::from([

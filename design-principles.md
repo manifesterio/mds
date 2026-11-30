@@ -626,8 +626,8 @@ These are worked through in the design review that follows. Answers will be reco
 **D56. Postgres connections come from a `deadpool-postgres` pool over `tokio-postgres`.**
 - One per-call deadline covers taking a connection and running the statement.
 
-**D57. A Postgres table name over 63 bytes is refused when the store is built.**
-- PostgreSQL silently cuts longer identifiers, so two names could collide.
+**D57. A Postgres store's configured name gives two tables, `<name>_log` and `<name>_meta`. A name over 58 bytes is refused when the store is built.**
+- PostgreSQL silently cuts identifiers longer than 63 bytes, so two names could collide. 58 leaves room for the `_meta` suffix.
 - A `.` is part of the name, not a schema separator.
 
 **D58. TLS to Postgres is deferred.** E7b connects without TLS.

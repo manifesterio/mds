@@ -8,10 +8,13 @@ license.workspace = true
 pulicat-core = { path = "../core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
+tokio-postgres = "0.7.18"
+deadpool-postgres = "0.14.2"
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 pulicat-contract = { path = "../contract" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "rt"] }
 
 [lints]
 workspace = true

@@ -1,6 +1,8 @@
 //! The `DynamoDB` store held to the shared store contract, on `DynamoDB` Local. These tests run
 //! only when `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`); otherwise each test
 //! says so and passes.
+mod common;
+
 use aws_sdk_dynamodb::Client;
 use pulicat_adapters::{
     DynamoEndpoint, DynamoStore, StaticCredentials, connect, create_table, execute,
@@ -79,7 +81,9 @@ async fn dynamo_store_meets_the_store_contract() {
     let patient = client(&url, Duration::from_secs(30)).await;
     let table = table_name();
     create_table(&patient, &table).await.unwrap();
-    let impatient = client(&url, Duration::from_micros(1)).await;
+    // The impatient stores talk to a server that never answers.
+    let silent = common::black_hole().await;
+    let impatient = client(&format!("http://{silent}"), Duration::from_millis(200)).await;
     let (open_client, open_table) = (patient.clone(), table.clone());
     let stores = Stores {
         open: Box::new(move |vt| {

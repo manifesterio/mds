@@ -1,6 +1,8 @@
-//! Where a core `StoreKey` lives in a `DynamoDB` table.
+//! Where a core `StoreKey` lives in a `DynamoDB` table or a `PostgreSQL` table.
 //!
-//! Every item has two string attributes: partition key `pk` and sort key `sk`.
+//! Every item has two string attributes: `pk` and `sk`. DynamoDB uses them as the partition key
+//! and the sort key; PostgreSQL stores them as two text columns that together form the primary
+//! key.
 //!
 //! | core key                                  | `pk`                            | `sk`                 |
 //! |-------------------------------------------|---------------------------------|----------------------|
