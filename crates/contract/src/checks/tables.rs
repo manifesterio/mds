@@ -5,7 +5,8 @@ use crate::page::{Want, expect_page};
 use pulicat_core::{CasStore, ReadError, WriteError, chain_key};
 
 pub(crate) async fn virtual_tables_isolated<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let (main, neighbour) = (&cx.stores.main, &cx.stores.neighbour);
+    let neighbour = cx.open("other")?;
+    let (main, neighbour) = (&cx.main, &neighbour);
     let key = slot(1200, 1);
     let (mine, theirs) = (value(b"main table")?, value(b"neighbour table")?);
     let main_version = created(main, &key, &mine).await?;
@@ -50,7 +51,7 @@ pub(crate) async fn missing_storage_unavailable<S: CasStore>(cx: &Ctx<'_, S>) ->
         ));
     }
     let replaced = store
-        .put_if_version(key.clone(), item, token(&[0; 8])?)
+        .put_if_version(chain_key(), item, token(&[0; 8])?)
         .await;
     if replaced != Err(WriteError::Unavailable) {
         return Err(format!(
@@ -77,8 +78,9 @@ fn one_to_five() -> pulicat_core::ListLimit {
 }
 
 pub(crate) async fn lost_answer_indeterminate<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let (main, impatient) = (&cx.stores.main, &cx.stores.impatient);
-    let (k1, k2) = (slot(1400, 1), slot(1400, 2));
+    let main = &cx.main;
+    let impatient = cx.impatient("main")?;
+    let k1 = slot(1400, 1);
     let lost = value(b"lost")?;
     let wrote = impatient.put_if_absent(k1.clone(), lost.clone()).await;
     if wrote != Err(WriteError::Indeterminate) {
@@ -97,9 +99,11 @@ pub(crate) async fn lost_answer_indeterminate<S: CasStore>(cx: &Ctx<'_, S>) -> O
         ));
     }
 
+    let (patient, impatient_chain) = (cx.open("c-lost")?, cx.impatient("c-lost")?);
+    let k2 = chain_key();
     let (original, lost2) = (value(b"original")?, value(b"lost2")?);
-    let version = created(main, &k2, &original).await?;
-    let replaced = impatient
+    let version = created(&patient, &k2, &original).await?;
+    let replaced = impatient_chain
         .put_if_version(k2.clone(), lost2.clone(), version.clone())
         .await;
     if replaced != Err(WriteError::Indeterminate) {
@@ -108,7 +112,7 @@ pub(crate) async fn lost_answer_indeterminate<S: CasStore>(cx: &Ctx<'_, S>) -> O
             show(&k2)
         ));
     }
-    let (now, now_version) = stored_at(main, &k2).await?;
+    let (now, now_version) = stored_at(&patient, &k2).await?;
     let unchanged = now == original && now_version == version;
     let applied = now == lost2 && now_version != version;
     if !unchanged && !applied {

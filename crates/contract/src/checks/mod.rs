@@ -4,8 +4,8 @@ mod tables;
 mod writes;
 
 pub(crate) use listing::{
-    listing_keeps_to_its_loglet, listing_ordered_and_bounded, listing_pages_cover_everything_once,
-    reads_see_acknowledged_writes,
+    large_entries_page_through, listing_keeps_to_its_loglet, listing_ordered_and_bounded,
+    listing_pages_cover_everything_once, reads_see_acknowledged_writes,
 };
 pub(crate) use tables::{
     lost_answer_indeterminate, missing_storage_unavailable, virtual_tables_isolated,

@@ -4,25 +4,41 @@ use crate::Observed;
 use crate::Stores;
 use pulicat_core::{
     CasStore, LogPos, LogletId, LogletLayout, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey,
-    StoreValue, StoreVersion, Stored,
+    StoreValue, StoreVersion, Stored, VirtualTableId,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// What every check returns: `Ok`, or a message saying what went wrong.
 pub(crate) type Outcome = Result<(), String>;
 
-/// The stores of one run, and what the run has observed so far.
+/// The virtual table most checks use, for slot keys.
+const MAIN: &str = "main";
+
+/// The stores of one run, the `main` store opened once, and what the run has observed so far.
 pub(crate) struct Ctx<'a, S> {
     pub(crate) stores: &'a Stores<S>,
+    pub(crate) main: S,
     short_pages: AtomicU32,
 }
 
 impl<'a, S> Ctx<'a, S> {
-    pub(crate) const fn new(stores: &'a Stores<S>) -> Self {
-        Self {
+    pub(crate) fn new(stores: &'a Stores<S>) -> Result<Self, String> {
+        let main = (stores.open)(&table(MAIN)?);
+        Ok(Self {
             stores,
+            main,
             short_pages: AtomicU32::new(0),
-        }
+        })
+    }
+
+    /// A store for virtual table `name` over the storage under test.
+    pub(crate) fn open(&self, name: &str) -> Result<S, String> {
+        Ok((self.stores.open)(&table(name)?))
+    }
+
+    /// A store for virtual table `name` over the same storage, but no answer arrives in time.
+    pub(crate) fn impatient(&self, name: &str) -> Result<S, String> {
+        Ok((self.stores.impatient)(&table(name)?))
     }
 
     pub(crate) fn count_short_page(&self) {
@@ -34,6 +50,11 @@ impl<'a, S> Ctx<'a, S> {
             short_pages: self.short_pages.load(Ordering::Relaxed),
         }
     }
+}
+
+fn table(name: &str) -> Result<VirtualTableId, String> {
+    VirtualTableId::try_from(name.to_owned())
+        .map_err(|e| format!("test virtual table {name} rejected: {e:?}"))
 }
 
 /// The key of position `pos` in loglet `loglet`.

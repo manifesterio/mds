@@ -79,15 +79,16 @@ async fn dynamo_store_meets_the_store_contract() {
     let patient = client(&url, Duration::from_secs(30)).await;
     let table = table_name();
     create_table(&patient, &table).await.unwrap();
+    let impatient = client(&url, Duration::from_micros(1)).await;
+    let (open_client, open_table) = (patient.clone(), table.clone());
     let stores = Stores {
-        main: DynamoStore::new(patient.clone(), table.clone(), vt("main")),
-        neighbour: DynamoStore::new(patient.clone(), table.clone(), vt("other")),
+        open: Box::new(move |vt| {
+            DynamoStore::new(open_client.clone(), open_table.clone(), vt.clone())
+        }),
+        impatient: Box::new(move |vt| {
+            DynamoStore::new(impatient.clone(), table.clone(), vt.clone())
+        }),
         missing: DynamoStore::new(patient, table_name(), vt("main")),
-        impatient: DynamoStore::new(
-            client(&url, Duration::from_micros(1)).await,
-            table,
-            vt("main"),
-        ),
     };
     let started = std::time::Instant::now();
     let result = check_store_contract(&stores).await;

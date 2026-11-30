@@ -1,13 +1,18 @@
 //! The store contract: one set of checks that every `CasStore` backend must pass.
 //!
-//! The checks cover conditional creates and replaces (including races between concurrent
-//! callers), reads that see acknowledged writes, ordered and group-scoped listings with short
-//! pages, large and empty values, the chain key, isolation between virtual tables, and the
-//! errors a missing table or a lost answer must produce. They use only the keys the core really
-//! writes: slot keys and the chain key.
+//! The checks cover conditional creates (including races between concurrent callers), reads that
+//! see acknowledged writes, ordered and group-scoped listings with short pages, large and empty
+//! values, the chain key, isolation between virtual tables, and the errors a missing table or a
+//! lost answer must produce. They use only the keys the core really writes: slot keys and the
+//! chain key.
 //!
-//! A backend runs the contract by building a [`Stores`], one store per role, and calling
-//! [`check_store_contract`]. The crate needs no async runtime: it only awaits the store's own
+//! Log slots are write-once: the contract only ever creates them, with `put_if_absent`. The
+//! version-checked replace, `put_if_version`, is checked only on the chain key, of which a
+//! virtual table has one, so each check that replaces it uses a virtual table of its own. What a
+//! store does when asked to replace a slot key is not specified.
+//!
+//! A backend runs the contract by building a [`Stores`], which opens a store for any virtual
+//! table, and calling [`check_store_contract`]. The crate needs no async runtime: it only awaits the store's own
 //! futures, so any executor can drive it.
 #![forbid(unsafe_code)]
 
@@ -17,20 +22,29 @@ mod kit;
 mod page;
 
 use kit::Ctx;
-use pulicat_core::CasStore;
+use pulicat_core::{CasStore, VirtualTableId};
 use std::fmt;
 
 /// The stores one contract run needs, all built by the backend under test.
-#[derive(Debug)]
+///
+/// Checks that only create slots share virtual table `main`, each on loglets no other check uses.
+/// Each check that replaces the chain key opens a virtual table of its own, so the storage must
+/// hold any number of virtual tables, all empty when the run starts.
 pub struct Stores<S> {
-    /// Over empty storage. Every check runs here, each on keys no other check uses.
-    pub main: S,
-    /// Over the same storage as `main`, for another virtual table.
-    pub neighbour: S,
-    /// Over storage that does not exist, such as a missing table or bucket.
+    /// A store for virtual table `vt` over the storage under test, which is empty when the run starts.
+    pub open: Box<dyn Fn(&VirtualTableId) -> S>,
+    /// A store for virtual table `vt` over the same storage, but no answer ever arrives in time.
+    pub impatient: Box<dyn Fn(&VirtualTableId) -> S>,
+    /// A store over storage that does not exist, such as a missing table or bucket.
     pub missing: S,
-    /// Over the same storage as `main`, but no answer arrives in time.
-    pub impatient: S,
+}
+
+impl<S: fmt::Debug> fmt::Debug for Stores<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stores")
+            .field("missing", &self.missing)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a run saw that the contract allows but does not require.
@@ -76,8 +90,17 @@ macro_rules! run_checks {
 pub async fn check_store_contract<S: CasStore>(
     stores: &Stores<S>,
 ) -> Result<Observed, Vec<ContractViolation>> {
-    let cx = Ctx::new(stores);
     let mut found = Vec::new();
+    let cx = match Ctx::new(stores) {
+        Ok(cx) => cx,
+        Err(what) => {
+            found.push(ContractViolation {
+                check: "open_main",
+                what,
+            });
+            return Err(found);
+        }
+    };
     run_checks!(
         &cx,
         found,
@@ -95,6 +118,7 @@ pub async fn check_store_contract<S: CasStore>(
         virtual_tables_isolated,
         missing_storage_unavailable,
         lost_answer_indeterminate,
+        large_entries_page_through,
     );
     if found.is_empty() {
         Ok(cx.observed())

@@ -612,5 +612,31 @@ These are worked through in the design review that follows. Answers will be reco
 - It needs no async runtime. The race checks use a small join of futures inside the crate.
 - The DynamoDB integration tests move into the contract run. Only the test of `execute` stays on its own, because it tests adapter code rather than a store.
 
+**D55. One Postgres store over two tables: an append-only log table and a chain table.**
+- `PostgresStore` implements the unchanged `CasStore` and picks the table by key. The split is internal to Postgres; DynamoDB keeps one table.
+- **Log table** `(pk text COLLATE "C", sk text COLLATE "C", val bytea)`, primary key `(pk, sk)`, holding the same `pk`/`sk` strings as DynamoDB. It has no version column and is only ever written by `INSERT … ON CONFLICT DO NOTHING`, so it can be granted `SELECT, INSERT` only. A log row's version token is constant, because the row is never replaced.
+- **Chain table** `(vt, val, ver bigint)`: one row per virtual table. It is created by `INSERT … ON CONFLICT DO NOTHING` and replaced by `UPDATE … SET ver = ver + 1 WHERE vt = $1 AND ver = $v`. The version token is `ver` as 8 big-endian bytes.
+- `list_from` on slots is one statement, `pk = $1 AND sk >= $2 ORDER BY sk`. It never leaves the group, and it stops at about 1 MB of values (always at least one row), like DynamoDB.
+- Each statement runs alone in autocommit at READ COMMITTED, against the primary.
+- Errors are sorted by SQLSTATE:
+  - Possibly applied: connection, shutdown and internal errors, I/O errors, and an elapsed per-call deadline.
+  - Throttled: resource, serialization, deadlock, lock and statement-timeout errors.
+  - Unavailable: everything else.
+
+**D56. Postgres connections come from a `deadpool-postgres` pool over `tokio-postgres`.**
+- One per-call deadline covers taking a connection and running the statement.
+
+**D57. A Postgres table name over 63 bytes is refused when the store is built.**
+- PostgreSQL silently cuts longer identifiers, so two names could collide.
+- A `.` is part of the name, not a schema separator.
+
+**D58. TLS to Postgres is deferred.** E7b connects without TLS.
+
+**D59. The store contract promises a version-checked replace only for the `chain` key.**
+- Log slots are write-once: the core only creates them, and the contract never replaces one. What a store does when asked to replace a slot is unspecified.
+- `CasStore` is unchanged, and there is still one `check_store_contract`.
+- `Stores` hands out stores per virtual table, `{ open(vt), impatient(vt), missing }`, because each replace check needs its own `chain`. This replaces the fixed `main` and `neighbour` stores of D54.
+- A new check pages through four largest-size entries, so a backend whose pages stop at about 1 MB shows a short page.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

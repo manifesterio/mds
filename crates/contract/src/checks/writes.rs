@@ -1,4 +1,4 @@
-//! Conditional creates and replaces, races, sizes, and the chain key.
+//! Conditional creates on slots, and creates and replaces on the chain key, with races and sizes.
 use crate::join::join_all;
 use crate::kit::{
     Ctx, Outcome, blob, create, created, expect_absent, expect_item, refused_create,
@@ -17,7 +17,7 @@ fn racer_values() -> Result<Vec<StoreValue>, String> {
 }
 
 pub(crate) async fn create_once<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
+    let store = &cx.main;
     let key = slot(101, 1);
     let (first, second) = (value(b"first")?, value(b"second")?);
     expect_absent(store, &key).await?;
@@ -28,7 +28,7 @@ pub(crate) async fn create_once<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
 }
 
 pub(crate) async fn create_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
+    let store = &cx.main;
     let key = slot(102, 1);
     let values = racer_values()?;
     let results = join_all(
@@ -55,8 +55,8 @@ pub(crate) async fn create_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outc
 }
 
 pub(crate) async fn replace_on_matching_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
-    let key = slot(103, 1);
+    let store = &cx.open("c-replace")?;
+    let key = chain_key();
     let first = value(b"first")?;
     let mut versions = vec![created(store, &key, &first).await?];
     let mut latest = first;
@@ -80,8 +80,8 @@ pub(crate) async fn replace_on_matching_version<S: CasStore>(cx: &Ctx<'_, S>) ->
 }
 
 pub(crate) async fn replace_refuses_wrong_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
-    let key = slot(104, 1);
+    let store = &cx.open("c-stale")?;
+    let key = chain_key();
     let (first, second, other) = (value(b"first")?, value(b"second")?, value(b"other")?);
     let v1 = created(store, &key, &first).await?;
     let v2 = replaced(store, &key, &second, &v1).await?;
@@ -95,22 +95,23 @@ pub(crate) async fn replace_refuses_wrong_version<S: CasStore>(cx: &Ctx<'_, S>) 
         "a token the store never issued",
     )
     .await?;
-    let absent = slot(104, 2);
+    expect_item(store, &key, &second, Some(&v2)).await?;
+
+    let empty = &cx.open("c-absent")?;
     refused_replace(
-        store,
-        &absent,
+        empty,
+        &key,
         &other,
         &v2,
         "a version, on a key never written",
     )
     .await?;
-    expect_absent(store, &absent).await?;
-    expect_item(store, &key, &second, Some(&v2)).await
+    expect_absent(empty, &key).await
 }
 
 pub(crate) async fn replace_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
-    let key = slot(105, 1);
+    let store = &cx.open("c-replace-race")?;
+    let key = chain_key();
     let version = created(store, &key, &value(b"first")?).await?;
     let values = racer_values()?;
     let results = join_all(
@@ -139,6 +140,7 @@ pub(crate) async fn replace_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Out
 /// A listing from `key` must show exactly the one item there.
 async fn expect_listed<S: CasStore>(
     cx: &Ctx<'_, S>,
+    store: &S,
     key: &StoreKey,
     value: &StoreValue,
 ) -> Outcome {
@@ -146,36 +148,40 @@ async fn expect_listed<S: CasStore>(
         key: key.clone(),
         value: value.clone(),
     };
-    expect_page(cx, &cx.stores.main, key, 5, &[want]).await
+    expect_page(cx, store, key, 5, &[want]).await
 }
 
 pub(crate) async fn value_sizes_round_trip<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
+    let store = &cx.main;
     let empty_key = slot(106, 1);
     let empty = value(b"")?;
     let version = created(store, &empty_key, &empty).await?;
     expect_item(store, &empty_key, &empty, Some(&version)).await?;
-    expect_listed(cx, &empty_key, &empty).await?;
+    expect_listed(cx, store, &empty_key, &empty).await?;
 
     let big_key = slot(107, 1);
     let big = value(&blob(StoreValue::MAX_LEN, 0))?;
     let version = created(store, &big_key, &big).await?;
     expect_item(store, &big_key, &big, Some(&version)).await?;
-    expect_listed(cx, &big_key, &big).await?;
+    expect_listed(cx, store, &big_key, &big).await?;
 
+    let chains = &cx.open("c-sizes")?;
+    let chain = chain_key();
+    let version = created(chains, &chain, &big).await?;
+    expect_item(chains, &chain, &big, Some(&version)).await?;
     let bigger = value(&blob(StoreValue::MAX_LEN, 1))?;
-    let version = replaced(store, &big_key, &bigger, &version).await?;
-    expect_item(store, &big_key, &bigger, Some(&version)).await?;
-    expect_listed(cx, &big_key, &bigger).await
+    let version = replaced(chains, &chain, &bigger, &version).await?;
+    expect_item(chains, &chain, &bigger, Some(&version)).await?;
+    expect_listed(cx, chains, &chain, &bigger).await
 }
 
 pub(crate) async fn chain_key_works<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.main;
+    let store = &cx.open("c-chain")?;
     let key = chain_key();
     let (first, second) = (value(b"first chain")?, value(b"second chain")?);
     let c1 = created(store, &key, &first).await?;
     refused_create(store, &key, &first).await?;
     let c2 = replaced(store, &key, &second, &c1).await?;
     expect_item(store, &key, &second, Some(&c2)).await?;
-    expect_listed(cx, &key, &second).await
+    expect_listed(cx, store, &key, &second).await
 }

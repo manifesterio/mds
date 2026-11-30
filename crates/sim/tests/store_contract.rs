@@ -4,11 +4,13 @@ use pulicat_contract::{ContractViolation, Observed, Stores, check_store_contract
 use pulicat_core::{
     CasStore, ListLimit, LogPos, LogletId, LogletLayout, Page, PutIfAbsentOutcome,
     PutIfVersionOutcome, ReadError, StoreKey, StoreRequest, StoreResponse, StoreValue,
-    StoreVersion, Stored, WriteError, chain_key,
+    StoreVersion, Stored, VirtualTableId, WriteError, chain_key,
 };
 use pulicat_sim::{MemStore, StoreFaults};
+use std::collections::BTreeMap;
 use std::future::{Future, ready};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -119,34 +121,52 @@ fn shared(store: MemStore, faults: StoreFaults) -> Shared {
     }
 }
 
+/// One store per virtual table, all kept in memory. Handles for the same table share its store.
+struct Tables {
+    tables: Mutex<BTreeMap<VirtualTableId, Arc<Mutex<MemStore>>>>,
+    seeds: AtomicU64,
+}
+
+impl Tables {
+    fn store_for(&self, vt: &VirtualTableId) -> Arc<Mutex<MemStore>> {
+        let mut tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(tables.entry(vt.clone()).or_insert_with(|| {
+            let seed = self.seeds.fetch_add(1, Ordering::Relaxed);
+            let mem = MemStore::new(seed, StoreFaults::default()).with_short_pages(500_000);
+            Arc::new(Mutex::new(mem))
+        }))
+    }
+}
+
 fn stores(main_faults: StoreFaults, leak_chain: bool) -> Stores<Shared> {
-    let mut main = shared(
-        MemStore::new(1, StoreFaults::default()).with_short_pages(500_000),
-        main_faults,
-    );
-    main.leak_chain = leak_chain;
-    let impatient = Shared {
-        store: Arc::clone(&main.store),
-        faults: StoreFaults {
-            write_indeterminate_ppm: ALWAYS,
-            read_unavailable_ppm: ALWAYS,
-            ..StoreFaults::default()
-        },
-        leak_chain: false,
+    let tables = Arc::new(Tables {
+        tables: Mutex::new(BTreeMap::new()),
+        seeds: AtomicU64::new(1),
+    });
+    let impatient_faults = StoreFaults {
+        write_indeterminate_ppm: ALWAYS,
+        read_unavailable_ppm: ALWAYS,
+        ..StoreFaults::default()
     };
     let missing_faults = StoreFaults {
         write_unavailable_ppm: ALWAYS,
         read_unavailable_ppm: ALWAYS,
         ..StoreFaults::default()
     };
+    let for_open = Arc::clone(&tables);
+    let for_impatient = tables;
     Stores {
-        main,
-        neighbour: shared(
-            MemStore::new(2, StoreFaults::default()),
-            StoreFaults::default(),
-        ),
+        open: Box::new(move |vt| Shared {
+            store: for_open.store_for(vt),
+            faults: main_faults,
+            leak_chain,
+        }),
+        impatient: Box::new(move |vt| Shared {
+            store: for_impatient.store_for(vt),
+            faults: impatient_faults,
+            leak_chain: false,
+        }),
         missing: shared(MemStore::new(3, StoreFaults::default()), missing_faults),
-        impatient,
     }
 }
 
