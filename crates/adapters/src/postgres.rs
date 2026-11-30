@@ -40,7 +40,7 @@ impl CasStore for PostgresStore {
         _key: StoreKey,
         _value: StoreValue,
     ) -> Result<PutIfAbsentOutcome, WriteError> {
-        unimplemented!("PostgresStore::put_if_absent")
+        unimplemented!("create-if-absent writes in PostgreSQL")
     }
     async fn put_if_version(
         &self,
@@ -48,12 +48,12 @@ impl CasStore for PostgresStore {
         _value: StoreValue,
         _expected: StoreVersion,
     ) -> Result<PutIfVersionOutcome, WriteError> {
-        unimplemented!("PostgresStore::put_if_version")
+        unimplemented!("version-checked replace writes in PostgreSQL")
     }
     async fn get(&self, _key: StoreKey) -> Result<Option<Stored>, ReadError> {
-        unimplemented!("PostgresStore::get")
+        unimplemented!("reading one item from PostgreSQL")
     }
     async fn list_from(&self, _from: StoreKey, _limit: ListLimit) -> Result<Page, ReadError> {
-        unimplemented!("PostgresStore::list_from")
+        unimplemented!("listing items in key order from PostgreSQL")
     }
 }

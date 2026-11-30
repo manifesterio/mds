@@ -47,7 +47,7 @@ impl CasStore for S3Store {
         _key: StoreKey,
         _value: StoreValue,
     ) -> Result<PutIfAbsentOutcome, WriteError> {
-        unimplemented!("S3Store::put_if_absent")
+        unimplemented!("create-if-absent writes in S3")
     }
     async fn put_if_version(
         &self,
@@ -55,12 +55,12 @@ impl CasStore for S3Store {
         _value: StoreValue,
         _expected: StoreVersion,
     ) -> Result<PutIfVersionOutcome, WriteError> {
-        unimplemented!("S3Store::put_if_version")
+        unimplemented!("version-checked replace writes in S3")
     }
     async fn get(&self, _key: StoreKey) -> Result<Option<Stored>, ReadError> {
-        unimplemented!("S3Store::get")
+        unimplemented!("reading one item from S3")
     }
     async fn list_from(&self, _from: StoreKey, _limit: ListLimit) -> Result<Page, ReadError> {
-        unimplemented!("S3Store::list_from")
+        unimplemented!("listing items in key order from S3")
     }
 }

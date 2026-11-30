@@ -117,8 +117,47 @@ impl Contents {
         Ok(())
     }
 
-    pub fn entries(&self) -> &BTreeMap<LogPos, Entry> {
-        &self.entries
+    /// The batch of the data entry at `pos`; `None` when the position is empty or holds a seal.
+    pub fn batch_at(&self, pos: LogPos) -> Option<BatchId> {
+        match self.entries.get(&pos) {
+            Some(Entry::Data(data)) => Some(data.batch()),
+            _ => None,
+        }
+    }
+
+    /// Every data entry's position and batch, lowest position first.
+    pub fn data_batches(&self) -> impl Iterator<Item = (LogPos, BatchId)> + '_ {
+        self.entries.iter().filter_map(|(pos, entry)| match entry {
+            Entry::Data(data) => Some((*pos, data.batch())),
+            Entry::Seal => None,
+        })
+    }
+
+    /// The positions of all seal markers, lowest first.
+    pub fn seals(&self) -> Vec<LogPos> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| matches!(e, Entry::Seal))
+            .map(|(pos, _)| *pos)
+            .collect()
+    }
+
+    /// The first empty position that has a stored position above it, counting from the loglet's
+    /// start.
+    pub fn first_hole(&self) -> Option<LogPos> {
+        let mut expected = self.layout.start();
+        for pos in self.entries.range(expected..).map(|(pos, _)| *pos) {
+            if pos != expected {
+                return Some(expected);
+            }
+            expected = LogPos::new(expected.get().saturating_add(1));
+        }
+        None
+    }
+
+    /// The second stored position at or above `end`: the first one that is past a seal at `end`.
+    pub fn first_stored_above(&self, end: LogPos) -> Option<LogPos> {
+        self.entries.range(end..).nth(1).map(|(pos, _)| *pos)
     }
 }
 
@@ -159,19 +198,12 @@ fn fail(kind: ViolationKind, pos: Option<LogPos>) -> Check {
     Err(LogletViolation { kind, pos })
 }
 
-fn batch_at(contents: &Contents, pos: LogPos) -> Option<BatchId> {
-    match contents.entries.get(&pos) {
-        Some(Entry::Data(data)) => Some(data.batch()),
-        _ => None,
-    }
-}
-
 /// Every acknowledged append is at its position with the same batch id.
 pub fn acked_stay_put(contents: &Contents, ledger: &Ledger) -> Check {
     match ledger
         .acked
         .iter()
-        .find(|(pos, batch)| batch_at(contents, *pos) != Some(*batch))
+        .find(|(pos, batch)| contents.batch_at(*pos) != Some(*batch))
     {
         Some((pos, _)) => fail(ViolationKind::AckedLost, Some(*pos)),
         None => Ok(()),
@@ -183,7 +215,7 @@ pub fn readers_agree(contents: &Contents, ledger: &Ledger) -> Check {
     match ledger
         .reads
         .iter()
-        .find(|(pos, batch)| batch_at(contents, *pos) != Some(*batch))
+        .find(|(pos, batch)| contents.batch_at(*pos) != Some(*batch))
     {
         Some((pos, _)) => fail(ViolationKind::ReadersDisagree, Some(*pos)),
         None => Ok(()),
@@ -192,14 +224,10 @@ pub fn readers_agree(contents: &Contents, ledger: &Ledger) -> Check {
 
 /// Every position from the loglet's start up to the highest stored one is filled.
 pub fn no_holes(contents: &Contents) -> Check {
-    let mut expected = contents.layout.start();
-    for pos in contents.entries.range(expected..).map(|(pos, _)| *pos) {
-        if pos != expected {
-            return fail(ViolationKind::Hole, Some(expected));
-        }
-        expected = LogPos::new(expected.get().saturating_add(1));
+    match contents.first_hole() {
+        Some(pos) => fail(ViolationKind::Hole, Some(pos)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// For each observer, the tails it saw never decrease, and a sealed tail never reopens.
@@ -222,28 +250,17 @@ pub fn tails_never_decrease(ledger: &Ledger) -> Check {
 /// No batch id is stored twice.
 pub fn batch_ids_unique(contents: &Contents) -> Check {
     let mut seen = BTreeSet::new();
-    for (pos, entry) in &contents.entries {
-        if let Entry::Data(data) = entry
-            && !seen.insert(data.batch())
-        {
-            return fail(ViolationKind::DuplicateBatch, Some(*pos));
+    for (pos, batch) in contents.data_batches() {
+        if !seen.insert(batch) {
+            return fail(ViolationKind::DuplicateBatch, Some(pos));
         }
     }
     Ok(())
 }
 
-fn seals(contents: &Contents) -> Vec<LogPos> {
-    contents
-        .entries
-        .iter()
-        .filter(|(_, e)| matches!(e, Entry::Seal))
-        .map(|(pos, _)| *pos)
-        .collect()
-}
-
 /// At most one seal marker exists.
 pub fn single_seal(contents: &Contents) -> Check {
-    match seals(contents).get(1) {
+    match contents.seals().get(1) {
         Some(pos) => fail(ViolationKind::MultipleSeals, Some(*pos)),
         None => Ok(()),
     }
@@ -251,10 +268,10 @@ pub fn single_seal(contents: &Contents) -> Check {
 
 /// Nothing is stored above the seal position.
 pub fn nothing_above_seal(contents: &Contents) -> Check {
-    if let Some(end) = seals(contents).first()
-        && let Some((pos, _)) = contents.entries.range(*end..).nth(1)
+    if let Some(end) = contents.seals().first()
+        && let Some(pos) = contents.first_stored_above(*end)
     {
-        return fail(ViolationKind::WrittenAfterSeal, Some(*pos));
+        return fail(ViolationKind::WrittenAfterSeal, Some(pos));
     }
     Ok(())
 }
@@ -262,7 +279,7 @@ pub fn nothing_above_seal(contents: &Contents) -> Check {
 /// Every seal position told to any caller (sealer, writer or reader) is the one position where
 /// the seal is stored.
 pub fn seal_agreement(contents: &Contents, ledger: &Ledger) -> Check {
-    let stored = seals(contents).first().copied();
+    let stored = contents.seals().first().copied();
     match ledger.seals.iter().find(|told| Some(**told) != stored) {
         Some(told) => fail(ViolationKind::SealDisagree, Some(*told)),
         None => Ok(()),
@@ -272,9 +289,9 @@ pub fn seal_agreement(contents: &Contents, ledger: &Ledger) -> Check {
 /// No append answered `Sealed` is in the loglet.
 pub fn rejected_absent(contents: &Contents, ledger: &Ledger) -> Check {
     let rejected: BTreeSet<&BatchId> = ledger.rejected.iter().collect();
-    for (pos, entry) in &contents.entries {
-        if matches!(entry, Entry::Data(d) if rejected.contains(&d.batch())) {
-            return fail(ViolationKind::RejectedPresent, Some(*pos));
+    for (pos, batch) in contents.data_batches() {
+        if rejected.contains(&batch) {
+            return fail(ViolationKind::RejectedPresent, Some(pos));
         }
     }
     Ok(())

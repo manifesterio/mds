@@ -5,9 +5,11 @@ use crate::driver::{AnyStore, Driver, StoreFactory, Stores, bootstrap, random_re
 use crate::pb::{admin_server::AdminServer, kv_server::KvServer};
 use crate::service::{AdminService, KvService};
 use pulicat_adapters::{DynamoStore, connect};
+use pulicat_core::{CasStore, LogletConfig};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tonic::transport::Server;
@@ -76,6 +78,29 @@ pub async fn start(config: Config) -> Result<Running, BoxError> {
         stop,
         tasks,
     })
+}
+
+/// Hands out the stores a server runs on, so a test can supply in-memory ones.
+pub trait StoreProvider {
+    type Store: CasStore + 'static;
+    /// The store that holds the chain record.
+    fn meta_store(&self) -> Arc<Self::Store>;
+    /// The store for the loglet with this configuration.
+    fn loglet_store(&self, config: &LogletConfig) -> Arc<Self::Store>;
+}
+
+/// Like [`start`], but serves on the given incoming connections (client service first, admin
+/// service second) and takes its stores from `stores`, so a whole server can run in simulation.
+#[allow(clippy::unused_async)]
+pub async fn start_with<S: StoreProvider, I>(
+    _stores: S,
+    _client_incoming: I,
+    _admin_incoming: I,
+    _tick: Duration,
+) -> Result<Running, BoxError> {
+    unimplemented!(
+        "starting a server on injected connections and stores, for whole-server simulation"
+    )
 }
 
 async fn wait_for(mut stopped: watch::Receiver<bool>) {

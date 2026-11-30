@@ -1,6 +1,11 @@
 //! Snapshots of the state machine and the rule for trimming the log.
 use crate::{LogPos, ReadError, WriteError};
 
+newtype!(
+    /// A checksum of a snapshot's stored bytes.
+    SnapshotChecksum(u64)
+);
+
 /// Proof that a snapshot covering every position below `at` is durably stored. Only a
 /// [`SnapshotStore`] can produce one, so the log cannot be trimmed past what a snapshot covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +21,10 @@ impl SnapshotRef {
     /// The snapshot covers every position below this one.
     pub const fn at(&self) -> LogPos {
         self.at
+    }
+    /// The checksum of the stored snapshot bytes.
+    pub fn checksum(&self) -> SnapshotChecksum {
+        unimplemented!("computing the checksum of a stored snapshot")
     }
 }
 

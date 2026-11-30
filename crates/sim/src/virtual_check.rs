@@ -5,7 +5,7 @@ use crate::{
     nothing_above_seal, single_seal,
 };
 use pulicat_core::{
-    BatchId, Chain, Entry, ExtendResult, LogPos, LogletConfig, LogletId, LogletLayout, Stored,
+    BatchId, Chain, ExtendResult, LogPos, LogletConfig, LogletId, LogletLayout, Stored,
     StoredChain, VirtualDest, VirtualRead,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,12 +315,9 @@ pub fn chain_prefix_stable(history: &ChainHistory) -> VirtualCheck {
 /// Each sealed segment's `end` is the position of the one seal marker stored in its loglet.
 pub fn sealed_ends_match_seals(snapshot: &VirtualSnapshot) -> VirtualCheck {
     for seg in snapshot.chain.sealed() {
-        let seal = snapshot.contents(seg.loglet()).and_then(|c| {
-            c.entries()
-                .iter()
-                .find(|(_, e)| matches!(e, Entry::Seal))
-                .map(|(pos, _)| *pos)
-        });
+        let seal = snapshot
+            .contents(seg.loglet())
+            .and_then(|c| c.seals().first().copied());
         if seal != Some(seg.end()) {
             return Err(fail(
                 VirtualViolationKind::SealMismatch,
@@ -339,8 +336,7 @@ pub fn no_unfilled_below_seals(snapshot: &VirtualSnapshot) -> VirtualCheck {
         let contents = snapshot.contents(seg.loglet());
         for p in seg.start().get()..seg.end().get() {
             let pos = LogPos::new(p);
-            let filled = contents.and_then(|c| c.entries().get(&pos));
-            if !matches!(filled, Some(Entry::Data(_))) {
+            if contents.and_then(|c| c.batch_at(pos)).is_none() {
                 return Err(fail(
                     VirtualViolationKind::Unfilled,
                     Some(seg.loglet()),
@@ -356,14 +352,12 @@ pub fn no_unfilled_below_seals(snapshot: &VirtualSnapshot) -> VirtualCheck {
 pub fn batch_ids_unique_across(snapshot: &VirtualSnapshot) -> VirtualCheck {
     let mut seen = BTreeSet::new();
     for (id, contents) in &snapshot.loglets {
-        for (pos, entry) in contents.entries() {
-            if let Entry::Data(data) = entry
-                && !seen.insert(data.batch())
-            {
+        for (pos, batch) in contents.data_batches() {
+            if !seen.insert(batch) {
                 return Err(fail(
                     VirtualViolationKind::DuplicateBatch,
                     Some(*id),
-                    Some(*pos),
+                    Some(pos),
                 ));
             }
         }
@@ -374,10 +368,7 @@ pub fn batch_ids_unique_across(snapshot: &VirtualSnapshot) -> VirtualCheck {
 /// The batch stored at a virtual position, found through the chain.
 fn batch_at(snapshot: &VirtualSnapshot, pos: LogPos) -> Option<BatchId> {
     let seg = snapshot.chain.locate(pos)?;
-    match snapshot.contents(seg.loglet())?.entries().get(&pos) {
-        Some(Entry::Data(data)) => Some(data.batch()),
-        _ => None,
-    }
+    snapshot.contents(seg.loglet())?.batch_at(pos)
 }
 
 /// Every acknowledged append is stored at its virtual position, in the loglet of the segment

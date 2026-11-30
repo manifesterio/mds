@@ -8,6 +8,7 @@ check:
 	ops/check-deps.sh
 	ops/check-module-cycles.sh
 	ops/loc.sh
+	ops/not-built.sh
 
 # Everything, including adapters and server. Tests that need DynamoDB Local run only when
 # DYNAMO_ENDPOINT is set (for example DYNAMO_ENDPOINT=http://localhost:8000); otherwise they
@@ -20,6 +21,7 @@ check-all:
 	ops/check-deps.sh
 	ops/check-module-cycles.sh
 	ops/loc.sh
+	ops/not-built.sh
 
 sim:
 	SIM_SEEDS=10000 cargo test --release -p pulicat-sim -- --nocapture
