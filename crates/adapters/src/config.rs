@@ -1,5 +1,6 @@
 //! How to reach DynamoDB. One client serves every table; each table is named by the store that
 //! uses it.
+use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_dynamodb::Client;
 use std::time::Duration;
 
@@ -19,6 +20,17 @@ pub struct DynamoEndpoint {
 /// Builds a client from `endpoint`. Credentials come from the standard AWS provider chain
 /// (environment, shared config, instance role). The SDK's own retries are turned off: every
 /// failure reaches the caller, which decides whether and when to retry.
-pub async fn connect(_endpoint: &DynamoEndpoint) -> Client {
-    todo!()
+pub async fn connect(endpoint: &DynamoEndpoint) -> Client {
+    let mut loader = aws_config::defaults(BehaviorVersion::latest())
+        .region(Region::new(endpoint.region.clone()))
+        .retry_config(RetryConfig::disabled())
+        .timeout_config(
+            TimeoutConfig::builder()
+                .operation_timeout(endpoint.request_timeout)
+                .build(),
+        );
+    if let Some(url) = &endpoint.endpoint_url {
+        loader = loader.endpoint_url(url);
+    }
+    Client::new(&loader.load().await)
 }

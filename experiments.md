@@ -53,7 +53,7 @@ Next:            what the next checkpoint would do
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | **done**: all approved; core 2,042 |
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | **done**: all approved; core 2,797 |
 | E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | **done**: cycle check in make check |
-| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | C6-0, C6p approved; planting (p) in the replica world and C6a in progress |
+| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | C6-0, C6p, C6a approved; C6b in progress |
 
 Later, not planned in detail yet:
 - E7: S3 (`object_store`) and Postgres adapters

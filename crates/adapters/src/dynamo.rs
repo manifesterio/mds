@@ -21,12 +21,26 @@
 //!   (at most `limit` items, at most 1 MB) and does not follow `LastEvaluatedKey`, so a page may
 //!   be shorter than `limit` while more items exist. An empty page means nothing at or after
 //!   `from`.
+use crate::errors::{Failure, classify, read_error, write_error};
 use crate::{ItemAddress, KeyShapeError};
 use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::operation::create_table::CreateTableError;
+use aws_sdk_dynamodb::primitives::Blob;
+use aws_sdk_dynamodb::types::{
+    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+    ScalarAttributeType,
+};
 use pulicat_core::{
     CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
     StoreValue, StoreVersion, Stored, TableName, VirtualTableId, WriteError,
 };
+
+/// An item as returned by the service.
+pub type Item = std::collections::HashMap<String, AttributeValue>;
+
+/// An item that lacks an attribute or has one of the wrong type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemError;
 
 /// A `CasStore` over one DynamoDB table, for one virtual table.
 #[derive(Clone, Debug)]
@@ -34,6 +48,24 @@ pub struct DynamoStore {
     client: Client,
     table: TableName,
     virtual_table: VirtualTableId,
+}
+
+fn s(text: &str) -> AttributeValue {
+    AttributeValue::S(text.to_owned())
+}
+
+fn n(counter: u64) -> AttributeValue {
+    AttributeValue::N(counter.to_string())
+}
+
+/// The version token for write counter `counter`: 8 big-endian bytes.
+fn version_of(counter: u64) -> StoreVersion {
+    StoreVersion::try_from(counter.to_be_bytes().to_vec()).expect("8 bytes is a valid version")
+}
+
+/// The write counter a version token stands for, or `None` if it is not one of ours.
+fn counter_of(version: &StoreVersion) -> Option<u64> {
+    version.as_bytes().try_into().ok().map(u64::from_be_bytes)
 }
 
 impl DynamoStore {
@@ -57,55 +89,256 @@ impl DynamoStore {
 
     /// The item address of `key`. A key of an unknown shape is a bug of the caller; the store
     /// methods answer such a call as definitely not applied.
-    pub fn address(&self, _key: &StoreKey) -> Result<ItemAddress, KeyShapeError> {
-        todo!()
+    pub fn address(&self, key: &StoreKey) -> Result<ItemAddress, KeyShapeError> {
+        ItemAddress::of(&self.virtual_table, key)
     }
 
-    pub fn stored(&self, _item: Item) -> Result<Stored, ItemError> {
-        todo!()
+    /// Decodes a stored item.
+    pub fn stored(item: &Item) -> Result<Stored, ItemError> {
+        let text = |name: &str| match item.get(name) {
+            Some(AttributeValue::S(v)) => Ok(v.as_str()),
+            _ => Err(ItemError),
+        };
+        let key = ItemAddress::from_parts(text("pk")?, text("sk")?)
+            .key()
+            .ok_or(ItemError)?;
+        let value = match item.get("val") {
+            Some(AttributeValue::B(b)) => StoreValue::try_from(b.as_ref().to_vec()),
+            _ => return Err(ItemError),
+        };
+        let counter = match item.get("ver") {
+            Some(AttributeValue::N(v)) => v.parse().map_err(|_| ItemError)?,
+            _ => return Err(ItemError),
+        };
+        Ok(Stored::new(
+            key,
+            value.map_err(|_| ItemError)?,
+            version_of(counter),
+        ))
+    }
+
+    /// One `PutItem` that writes counter `expected + 1` (or 1 when `expected` is `None`, which
+    /// also requires the item to be absent). `Ok(None)` means the condition did not hold.
+    async fn put(
+        &self,
+        key: &StoreKey,
+        value: &StoreValue,
+        expected: Option<u64>,
+    ) -> Result<Option<StoreVersion>, WriteError> {
+        let address = self.address(key).map_err(|_| {
+            eprintln!("dynamodb write with a key of unknown shape: {key:?}");
+            WriteError::Unavailable
+        })?;
+        let Some(next) = expected.map_or(Some(1), |e| e.checked_add(1)) else {
+            return Ok(None);
+        };
+        let request = self
+            .client
+            .put_item()
+            .table_name(self.table.as_str())
+            .item("pk", s(address.pk()))
+            .item("sk", s(address.sk()))
+            .item("val", AttributeValue::B(Blob::new(value.as_bytes())))
+            .item("ver", n(next));
+        let request = match expected {
+            None => request.condition_expression("attribute_not_exists(pk)"),
+            Some(e) => request
+                .condition_expression("ver = :expected")
+                .expression_attribute_values(":expected", n(e)),
+        };
+        match request.send().await {
+            Ok(_) => Ok(Some(version_of(next))),
+            Err(e) => match classify(&e) {
+                Failure::ConditionFailed => Ok(None),
+                failure => Err(write_error(failure)),
+            },
+        }
     }
 }
-
-/// An item as returned by the service.
-pub type Item = std::collections::HashMap<String, aws_sdk_dynamodb::types::AttributeValue>;
-
-/// An item that lacks an attribute or has one of the wrong type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ItemError;
 
 /// Creates `table` with the schema above (`pk` hash key, `sk` range key, on-demand billing)
 /// if it does not exist. Used by tests and by operators setting up a backend; the server never
 /// calls it.
 pub async fn create_table(
-    _client: &Client,
-    _table: &TableName,
+    client: &Client,
+    table: &TableName,
 ) -> Result<(), aws_sdk_dynamodb::Error> {
-    todo!()
+    let attribute = |name: &str| {
+        AttributeDefinition::builder()
+            .attribute_name(name)
+            .attribute_type(ScalarAttributeType::S)
+            .build()
+    };
+    let key = |name: &str, kind| {
+        KeySchemaElement::builder()
+            .attribute_name(name)
+            .key_type(kind)
+            .build()
+    };
+    let result = client
+        .create_table()
+        .table_name(table.as_str())
+        .attribute_definitions(attribute("pk")?)
+        .attribute_definitions(attribute("sk")?)
+        .key_schema(key("pk", KeyType::Hash)?)
+        .key_schema(key("sk", KeyType::Range)?)
+        .billing_mode(BillingMode::PayPerRequest)
+        .send()
+        .await;
+    match result {
+        Err(e)
+            if !e
+                .as_service_error()
+                .is_some_and(CreateTableError::is_resource_in_use_exception) =>
+        {
+            Err(e.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 impl CasStore for DynamoStore {
     async fn put_if_absent(
         &self,
-        _key: StoreKey,
-        _value: StoreValue,
+        key: StoreKey,
+        value: StoreValue,
     ) -> Result<PutIfAbsentOutcome, WriteError> {
-        todo!()
+        Ok(match self.put(&key, &value, None).await? {
+            Some(version) => PutIfAbsentOutcome::Written(version),
+            None => PutIfAbsentOutcome::AlreadyExists,
+        })
     }
 
     async fn put_if_version(
         &self,
-        _key: StoreKey,
-        _value: StoreValue,
-        _expected: StoreVersion,
+        key: StoreKey,
+        value: StoreValue,
+        expected: StoreVersion,
     ) -> Result<PutIfVersionOutcome, WriteError> {
-        todo!()
+        let Some(expected) = counter_of(&expected) else {
+            return Ok(PutIfVersionOutcome::VersionMismatch);
+        };
+        Ok(match self.put(&key, &value, Some(expected)).await? {
+            Some(version) => PutIfVersionOutcome::Written(version),
+            None => PutIfVersionOutcome::VersionMismatch,
+        })
     }
 
-    async fn get(&self, _key: StoreKey) -> Result<Option<Stored>, ReadError> {
-        todo!()
+    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
+        let address = self.address(&key).map_err(|_| {
+            eprintln!("dynamodb read with a key of unknown shape: {key:?}");
+            ReadError::Unavailable
+        })?;
+        let output = self
+            .client
+            .get_item()
+            .table_name(self.table.as_str())
+            .key("pk", s(address.pk()))
+            .key("sk", s(address.sk()))
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|e| read_error(classify(&e)))?;
+        output
+            .item()
+            .map(|item| {
+                Self::stored(item).map_err(|_| {
+                    eprintln!("dynamodb item is malformed: {key:?}");
+                    ReadError::Unavailable
+                })
+            })
+            .transpose()
     }
 
-    async fn list_from(&self, _from: StoreKey, _limit: ListLimit) -> Result<Page, ReadError> {
-        todo!()
+    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Result<Page, ReadError> {
+        let address = self.address(&from).map_err(|_| {
+            eprintln!("dynamodb listing from a key of unknown shape: {from:?}");
+            ReadError::Unavailable
+        })?;
+        let output = self
+            .client
+            .query()
+            .table_name(self.table.as_str())
+            .key_condition_expression("pk = :pk AND sk >= :from")
+            .expression_attribute_values(":pk", s(address.pk()))
+            .expression_attribute_values(":from", s(address.sk()))
+            .consistent_read(true)
+            .scan_index_forward(true)
+            .limit(i32::try_from(limit.get().get()).unwrap_or(i32::MAX))
+            .send()
+            .await
+            .map_err(|e| read_error(classify(&e)))?;
+        let items = output
+            .items()
+            .iter()
+            .map(Self::stored)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                eprintln!("dynamodb listing holds a malformed item, from {from:?}");
+                ReadError::Unavailable
+            })?;
+        Ok(Page::new(items, output.last_evaluated_key().is_none()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(bytes: &[u8]) -> StoreVersion {
+        StoreVersion::try_from(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn version_is_eight_big_endian_bytes() {
+        assert_eq!(version_of(1).as_bytes(), [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(version_of(258).as_bytes(), [0, 0, 0, 0, 0, 0, 1, 2]);
+        for c in [1, 2, 255, 256, u64::MAX] {
+            assert_eq!(counter_of(&version_of(c)), Some(c));
+        }
+    }
+
+    #[test]
+    fn foreign_version_tokens_are_not_counters() {
+        assert_eq!(counter_of(&version(b"x")), None);
+        assert_eq!(counter_of(&version(&[0; 7])), None);
+        assert_eq!(counter_of(&version(&[0; 9])), None);
+    }
+
+    fn item(pk: &str, sk: &str, val: &[u8], ver: &str) -> Item {
+        Item::from([
+            ("pk".into(), s(pk)),
+            ("sk".into(), s(sk)),
+            ("val".into(), AttributeValue::B(Blob::new(val))),
+            ("ver".into(), AttributeValue::N(ver.into())),
+        ])
+    }
+
+    #[test]
+    fn decodes_a_stored_item() {
+        let pk = "vt#t#ll#00000000000000000003";
+        let got = DynamoStore::stored(&item(pk, "00000000000000000009", b"hi", "5")).unwrap();
+        assert_eq!(
+            got.key().as_bytes(),
+            b"00000000000000000003/00000000000000000009"
+        );
+        assert_eq!(got.value().as_bytes(), b"hi");
+        assert_eq!(got.version(), &version_of(5));
+    }
+
+    #[test]
+    fn rejects_malformed_items() {
+        let good = item("vt#t#meta", "chain", b"x", "1");
+        assert!(DynamoStore::stored(&good).is_ok());
+        for name in ["pk", "sk", "val", "ver"] {
+            let mut bad = good.clone();
+            bad.remove(name);
+            assert_eq!(DynamoStore::stored(&bad), Err(ItemError), "{name}");
+        }
+        let mut bad = good.clone();
+        bad.insert("ver".into(), s("1"));
+        assert_eq!(DynamoStore::stored(&bad), Err(ItemError));
+        let bad = item("vt#t#meta", "chain", b"x", "many");
+        assert_eq!(DynamoStore::stored(&bad), Err(ItemError));
     }
 }

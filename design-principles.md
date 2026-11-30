@@ -562,5 +562,10 @@ These are worked through in the design review that follows. Answers will be reco
 - Core keeps paging only while `exhausted` is false. A short page never means the end of the log.
 - The simulated store returns random short pages, so this path is tested in simulation.
 
+**D49. Adapter details, settled at the C6a review.**
+- `DynamoEndpoint` takes optional static credentials, for DynamoDB Local and tests. Otherwise it uses the standard AWS chain.
+- A malformed stored item or key gives `Unavailable` plus a log line. Core gets no corruption error.
+- Logs go to `eprintln!` for now. No logging crate yet.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
