@@ -556,7 +556,11 @@ These are worked through in the design review that follows. Answers will be reco
   - The server writes the genesis chain at startup.
   - Admin is served on its own port.
 - **Builds:** `make check-all` uses its own build directory, so `make check` stays fast.
-- **Open:** how `list_from` pages work, which depends on DynamoDB's 1 MB page limit.
+
+**D48. `list_from` returns one page with an explicit `exhausted` flag.**
+- Each store call makes exactly one backend request. For DynamoDB that is one `Query`, with `exhausted` true when no `LastEvaluatedKey` comes back.
+- Core keeps paging only while `exhausted` is false. A short page never means the end of the log.
+- The simulated store returns random short pages, so this path is tested in simulation.
 
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

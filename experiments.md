@@ -53,7 +53,7 @@ Next:            what the next checkpoint would do
 | E4 | VirtualLog, MetaStore, manual reconfig | Sonnet | C4-0, C4a, C4b | **done**: all approved; core 2,042 |
 | E5 | Replica: transactions, batching, dedup, reads | Sonnet | C5-0, C5a, C5b, C5c | **done**: all approved; core 2,797 |
 | E5r | Core refactor: break the codec, entry and store module cycle | Sonnet | C5r | **done**: cycle check in make check |
-| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6a, C6b | C6-0 approved; paused on the paging design |
+| E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | C6-0 approved; C6p next |
 
 Later, not planned in detail yet:
 - E7: S3 (`object_store`) and Postgres adapters
@@ -213,5 +213,10 @@ Later, not planned in detail yet:
 - [ ] Total LOC is at most 6k (D26).
 
 **C6-0:** types only, covering the `.proto`, the DynamoDB `CasStore` adapter signatures, the server driver design, and the dependency and make-target choices.
+**C6p (added):**
+- `ListFrom` returns `Page { items, exhausted }`, and core pages on that flag.
+- The sim fake returns random short pages.
+- A planted bug that ignores the flag must be caught.
+- Full `make sim`, with all previous results unchanged.
 **C6a:** the DynamoDB adapter, tested against DynamoDB Local.
 **C6b:** the server driver and gRPC, with an end-to-end smoke test.
