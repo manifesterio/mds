@@ -14,6 +14,6 @@ mod exec;
 
 pub use address::{ItemAddress, KeyShapeError};
 pub use aws_sdk_dynamodb::Client as DynamoClient;
-pub use config::{DynamoEndpoint, connect};
+pub use config::{DynamoEndpoint, StaticCredentials, connect};
 pub use dynamo::{DynamoStore, Item, ItemError, create_table};
 pub use exec::execute;

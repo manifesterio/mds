@@ -7,10 +7,10 @@ license.workspace = true
 [dependencies]
 pulicat-core = { path = "../core" }
 pulicat-adapters = { path = "../adapters" }
-tonic = { version = "0.14", default-features = false, features = ["transport", "codegen"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
 tonic-prost = "0.14"
 prost = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 getrandom = "0.3"
 
 [build-dependencies]

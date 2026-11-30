@@ -2,7 +2,24 @@
 //! uses it.
 use aws_config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig};
 use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::config::Credentials;
 use std::time::Duration;
+
+/// A fixed access key pair, for DynamoDB Local and similar setups.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StaticCredentials {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl std::fmt::Debug for StaticCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticCredentials")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"<hidden>")
+            .finish()
+    }
+}
 
 /// Connection settings shared by every DynamoDB table the process uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,10 +32,12 @@ pub struct DynamoEndpoint {
     /// The longest one request may take, from sending it to receiving the whole answer. A
     /// request that runs past it ends as a timeout.
     pub request_timeout: Duration,
+    /// Credentials to use instead of the standard provider chain. `None` uses the chain.
+    pub static_credentials: Option<StaticCredentials>,
 }
 
-/// Builds a client from `endpoint`. Credentials come from the standard AWS provider chain
-/// (environment, shared config, instance role). The SDK's own retries are turned off: every
+/// Builds a client from `endpoint`. Credentials are `static_credentials` when set, else come from the
+/// standard AWS provider chain (environment, shared config, instance role). The SDK's own retries are turned off: every
 /// failure reaches the caller, which decides whether and when to retry.
 pub async fn connect(endpoint: &DynamoEndpoint) -> Client {
     let mut loader = aws_config::defaults(BehaviorVersion::latest())
@@ -31,6 +50,11 @@ pub async fn connect(endpoint: &DynamoEndpoint) -> Client {
         );
     if let Some(url) = &endpoint.endpoint_url {
         loader = loader.endpoint_url(url);
+    }
+    if let Some(fixed) = &endpoint.static_credentials {
+        let credentials =
+            Credentials::new(&fixed.access_key, &fixed.secret_key, None, None, "static");
+        loader = loader.credentials_provider(credentials);
     }
     Client::new(&loader.load().await)
 }

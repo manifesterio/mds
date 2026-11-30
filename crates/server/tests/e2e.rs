@@ -1,0 +1,408 @@
+//! End-to-end tests: real servers over real gRPC, against `DynamoDB` Local. They run only when
+//! `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`); otherwise the test says so
+//! and passes.
+//!
+//! Two servers share the same tables, which makes two replicas of one virtual table.
+#![allow(clippy::too_many_lines)]
+use pulicat_adapters::{DynamoEndpoint, StaticCredentials, connect, create_table};
+use pulicat_core::{TableName, VirtualTableId};
+use pulicat_server::config::Config;
+use pulicat_server::pb;
+use pulicat_server::pb::admin_client::AdminClient;
+use pulicat_server::pb::kv_client::KvClient;
+use pulicat_server::run::{Running, start};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+
+struct Tables {
+    endpoint: DynamoEndpoint,
+    meta: TableName,
+    a: TableName,
+    b: TableName,
+}
+
+struct Node {
+    running: Running,
+    kv: KvClient<Channel>,
+    admin: AdminClient<Channel>,
+}
+
+fn table(name: &str, stamp: u128) -> TableName {
+    TableName::try_from(format!("e2e-{name}-{stamp}")).unwrap()
+}
+
+async fn tables(url: &str) -> Tables {
+    let endpoint = DynamoEndpoint {
+        endpoint_url: Some(url.to_owned()),
+        region: "us-east-1".to_owned(),
+        request_timeout: Duration::from_secs(10),
+        static_credentials: Some(StaticCredentials {
+            access_key: "test".to_owned(),
+            secret_key: "test".to_owned(),
+        }),
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tables = Tables {
+        meta: table("meta", stamp),
+        a: table("loglet-a", stamp),
+        b: table("loglet-b", stamp),
+        endpoint,
+    };
+    let client = connect(&tables.endpoint).await;
+    for name in [&tables.meta, &tables.a, &tables.b] {
+        create_table(&client, name).await.unwrap();
+    }
+    tables
+}
+
+async fn node(tables: &Tables) -> Node {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        admin_listen: "127.0.0.1:0".parse().unwrap(),
+        virtual_table: VirtualTableId::try_from("e2e".to_owned()).unwrap(),
+        meta_table: tables.meta.clone(),
+        first_loglet_table: tables.a.clone(),
+        dynamo: tables.endpoint.clone(),
+        tick: Duration::from_millis(20),
+    };
+    let running = start(config).await.unwrap();
+    let channel = |addr| async move {
+        Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap()
+    };
+    let kv = KvClient::new(channel(running.client_addr).await);
+    let admin = AdminClient::new(channel(running.admin_addr).await);
+    Node { running, kv, admin }
+}
+
+// ----- request builders -----
+
+fn version(v: &pb::Version) -> pb::Condition {
+    cond(pb::condition::Kind::VersionEq(*v))
+}
+fn cond(kind: pb::condition::Kind) -> pb::Condition {
+    pb::Condition { kind: Some(kind) }
+}
+fn exists() -> pb::Condition {
+    cond(pb::condition::Kind::Exists(pb::Exists {}))
+}
+fn not_exists() -> pb::Condition {
+    cond(pb::condition::Kind::NotExists(pb::NotExists {}))
+}
+fn put(key: &str, value: &[u8], cond: Option<pb::Condition>) -> pb::Op {
+    let put = pb::Put {
+        key: key.as_bytes().to_vec(),
+        value: value.to_vec(),
+        cond,
+    };
+    pb::Op {
+        op: Some(pb::op::Op::Put(put)),
+    }
+}
+fn check(key: &str, cond: pb::Condition) -> pb::Op {
+    let check = pb::Check {
+        key: key.as_bytes().to_vec(),
+        cond: Some(cond),
+    };
+    pb::Op {
+        op: Some(pb::op::Op::Check(check)),
+    }
+}
+fn submit_request(id: u8, ops: Vec<pb::Op>) -> pb::SubmitRequest {
+    pb::SubmitRequest {
+        txn_id: vec![id; 16],
+        ops,
+    }
+}
+fn level(level: pb::read_consistency::Level) -> pb::ReadConsistency {
+    pb::ReadConsistency { level: Some(level) }
+}
+fn linearizable() -> pb::ReadConsistency {
+    level(pb::read_consistency::Level::Linearizable(
+        pb::Linearizable {},
+    ))
+}
+
+// ----- calls -----
+
+impl Node {
+    /// Sends a submit, sending it again with the same id while the server says `UNAVAILABLE`.
+    async fn submit(
+        &mut self,
+        request: &pb::SubmitRequest,
+    ) -> Result<pb::submit_response::Outcome, Status> {
+        for _ in 0..50 {
+            match self.kv.submit(request.clone()).await {
+                Ok(response) => return Ok(response.into_inner().outcome.unwrap()),
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(status) => return Err(status),
+            }
+        }
+        panic!("the server stayed unavailable");
+    }
+
+    async fn commit(&mut self, request: &pb::SubmitRequest) -> pb::Version {
+        match self.submit(request).await.unwrap() {
+            pb::submit_response::Outcome::Committed(c) => c.version.unwrap(),
+            other @ pb::submit_response::Outcome::Aborted(_) => {
+                panic!("expected a commit, got {other:?}")
+            }
+        }
+    }
+
+    async fn abort(&mut self, request: &pb::SubmitRequest) -> pb::Aborted {
+        match self.submit(request).await.unwrap() {
+            pb::submit_response::Outcome::Aborted(a) => a,
+            other @ pb::submit_response::Outcome::Committed(_) => {
+                panic!("expected an abort, got {other:?}")
+            }
+        }
+    }
+
+    async fn get(&mut self, key: &str, consistency: pb::ReadConsistency) -> pb::GetResponse {
+        let request = pb::GetRequest {
+            key: key.as_bytes().to_vec(),
+            consistency: Some(consistency),
+        };
+        self.kv.get(request).await.unwrap().into_inner()
+    }
+
+    async fn found(&mut self, key: &str) -> Option<pb::Found> {
+        self.get(key, linearizable()).await.state.unwrap().found
+    }
+
+    async fn extend(&mut self, after: u64, table: &TableName) -> pb::extend_response::Result {
+        let new = pb::LogletConfig {
+            backend: Some(pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet {
+                table: table.as_str().to_owned(),
+            })),
+        };
+        let request = pb::ExtendRequest {
+            after,
+            new: Some(new),
+        };
+        self.admin
+            .extend(request)
+            .await
+            .unwrap()
+            .into_inner()
+            .result
+            .unwrap()
+    }
+}
+
+fn reason(aborted: &pb::Aborted) -> &pb::abort_reason::Reason {
+    aborted.reason.as_ref().unwrap().reason.as_ref().unwrap()
+}
+
+fn say(n: u32, what: &str) {
+    println!("scenario {n}: {what}: ok");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_over_dynamodb() {
+    let Ok(url) = std::env::var("DYNAMO_ENDPOINT") else {
+        println!("skipped two_replicas_over_dynamodb: DYNAMO_ENDPOINT is not set");
+        return;
+    };
+    let tables = tables(&url).await;
+    let mut one = node(&tables).await;
+    let mut two = node(&tables).await;
+
+    // 1. A write through one replica is read linearizably through the other.
+    let v1 = one
+        .commit(&submit_request(1, vec![put("k1", b"v1", None)]))
+        .await;
+    let got = two.get("k1", linearizable()).await;
+    let found = got.state.unwrap().found.unwrap();
+    assert_eq!(found.value, b"v1");
+    assert_eq!(found.version, Some(v1));
+    assert!(got.at > v1.pos);
+    say(1, "put via replica 1, linearizable get via replica 2");
+
+    // 2. A stale version aborts with the actual version; the right one commits.
+    let first = one
+        .commit(&submit_request(2, vec![put("k2", b"a", None)]))
+        .await;
+    let second = one
+        .commit(&submit_request(
+            3,
+            vec![put("k2", b"b", Some(version(&first)))],
+        ))
+        .await;
+    assert_ne!(first, second);
+    let aborted = one
+        .abort(&submit_request(
+            4,
+            vec![put("k2", b"c", Some(version(&first)))],
+        ))
+        .await;
+    assert_eq!(aborted.failed_op, 0);
+    assert_eq!(
+        reason(&aborted),
+        &pb::abort_reason::Reason::VersionMismatch(pb::VersionMismatch {
+            actual: Some(second)
+        })
+    );
+    let third = one
+        .commit(&submit_request(
+            5,
+            vec![put("k2", b"c", Some(version(&second)))],
+        ))
+        .await;
+    assert_eq!(two.found("k2").await.unwrap().version, Some(third));
+    say(
+        2,
+        "conditional put: stale VersionEq aborts, current commits",
+    );
+
+    // 3. NotExists on an existing key and Check Exists on a missing key.
+    let aborted = one
+        .abort(&submit_request(
+            6,
+            vec![put("k2", b"x", Some(not_exists()))],
+        ))
+        .await;
+    assert_eq!(
+        reason(&aborted),
+        &pb::abort_reason::Reason::KeyExists(pb::KeyExists {})
+    );
+    let aborted = one
+        .abort(&submit_request(
+            7,
+            vec![put("k3", b"x", None), check("missing", exists())],
+        ))
+        .await;
+    assert_eq!(aborted.failed_op, 1);
+    assert_eq!(
+        reason(&aborted),
+        &pb::abort_reason::Reason::KeyMissing(pb::KeyMissing {})
+    );
+    assert_eq!(one.found("k3").await, None);
+    say(3, "KeyExists and KeyMissing; an aborted txn writes nothing");
+
+    // 4. The same request sent to both replicas is applied once.
+    let retry = submit_request(8, vec![put("k4", b"once", None)]);
+    let first = one.submit(&retry).await.unwrap();
+    let second = two.submit(&retry).await.unwrap();
+    assert_eq!(first, second);
+    let pb::submit_response::Outcome::Committed(c) = first else {
+        panic!("{first:?}");
+    };
+    assert_eq!(one.found("k4").await.unwrap().version, c.version);
+    assert_eq!(two.found("k4").await.unwrap().version, c.version);
+    say(
+        4,
+        "retry with the same txn_id on both replicas, applied once",
+    );
+
+    // 5. Read modes on replica 2.
+    let stale = two
+        .get(
+            "k1",
+            level(pb::read_consistency::Level::Stale(pb::Stale {})),
+        )
+        .await;
+    println!("  stale read at {}", stale.at);
+    let v5 = one
+        .commit(&submit_request(9, vec![put("k5", b"five", None)]))
+        .await;
+    let at_least = two
+        .get("k5", level(pb::read_consistency::Level::AtLeast(v5.pos)))
+        .await;
+    assert!(at_least.at > v5.pos);
+    assert_eq!(at_least.state.unwrap().found.unwrap().value, b"five");
+    let linear = two.get("k5", linearizable()).await;
+    assert!(linear.at > v5.pos);
+    let many = two
+        .kv
+        .transact_get(pb::TransactGetRequest {
+            keys: ["k1", "k2", "missing", "k5"]
+                .map(|k| k.as_bytes().to_vec())
+                .to_vec(),
+            consistency: Some(linearizable()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(many.at > v5.pos);
+    let present: Vec<bool> = many.states.iter().map(|s| s.found.is_some()).collect();
+    assert_eq!(present, [true, true, false, true]);
+    say(
+        5,
+        "stale, linearizable, at_least and transact_get on replica 2",
+    );
+
+    // 6. Extend the chain; writes after it commit and both replicas read them.
+    assert_eq!(
+        one.extend(1, &tables.b).await,
+        pb::extend_response::Result::Extended(pb::ChainVersion { chain_version: 2 })
+    );
+    assert_eq!(
+        one.extend(1, &tables.b).await,
+        pb::extend_response::Result::AlreadyExtended(pb::ChainVersion { chain_version: 2 })
+    );
+    let elsewhere = table("elsewhere", 0);
+    assert_eq!(
+        one.extend(1, &elsewhere).await,
+        pb::extend_response::Result::Diverged(pb::ChainVersion { chain_version: 2 })
+    );
+    let v6 = one
+        .commit(&submit_request(10, vec![put("k6", b"after", None)]))
+        .await;
+    let v7 = two
+        .commit(&submit_request(11, vec![put("k7", b"after-2", None)]))
+        .await;
+    for node in [&mut one, &mut two] {
+        assert_eq!(node.found("k6").await.unwrap().version, Some(v6));
+        assert_eq!(node.found("k7").await.unwrap().version, Some(v7));
+        assert_eq!(node.found("k1").await.unwrap().value, b"v1");
+    }
+    say(
+        6,
+        "extend: Extended, AlreadyExtended, Diverged; writes after it commit",
+    );
+
+    // 7. A fresh replica on the same tables replays the whole log.
+    two.running.stop().await;
+    let mut three = node(&tables).await;
+    for (key, value) in [
+        ("k1", &b"v1"[..]),
+        ("k2", b"c"),
+        ("k4", b"once"),
+        ("k6", b"after"),
+        ("k7", b"after-2"),
+    ] {
+        assert_eq!(three.found(key).await.unwrap().value, value, "{key}");
+    }
+    assert_eq!(three.found("k3").await, None);
+    say(7, "restart: a new replica replays the log");
+
+    // 8. Bad input is INVALID_ARGUMENT.
+    let short_id = pb::SubmitRequest {
+        txn_id: vec![1; 15],
+        ops: vec![put("k8", b"x", None)],
+    };
+    let status = three.kv.submit(short_id).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    let big = vec![0_u8; 64 * 1024 + 1];
+    let status = three
+        .kv
+        .submit(submit_request(12, vec![put("k8", &big, None)]))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    say(8, "15-byte txn_id and 64 KiB + 1 value: INVALID_ARGUMENT");
+
+    one.running.stop().await;
+    three.running.stop().await;
+}

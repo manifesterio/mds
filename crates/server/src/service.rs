@@ -1,7 +1,9 @@
 //! The tonic services. Each method converts the request, hands it to the driver, waits for the
 //! answer and converts it back.
+use crate::convert::ConvertError;
 use crate::driver::Handle;
 use crate::pb;
+use pulicat_core::{ReplicaRequest, ReplicaResult};
 use tonic::{Request, Response, Status};
 
 /// Serves the `Kv` service.
@@ -28,28 +30,38 @@ impl AdminService {
     }
 }
 
+/// Decodes `request`, runs it on the replica and encodes the answer.
+async fn serve<Req, Resp>(driver: &Handle, request: Request<Req>) -> Result<Response<Resp>, Status>
+where
+    ReplicaRequest: TryFrom<Req, Error = ConvertError>,
+    Resp: TryFrom<ReplicaResult, Error = Status>,
+{
+    let req = ReplicaRequest::try_from(request.into_inner())?;
+    let result = driver.call(req).await?;
+    Ok(Response::new(Resp::try_from(result)?))
+}
+
 #[tonic::async_trait]
 impl pb::kv_server::Kv for KvService {
     async fn submit(
         &self,
-        _request: Request<pb::SubmitRequest>,
+        request: Request<pb::SubmitRequest>,
     ) -> Result<Response<pb::SubmitResponse>, Status> {
-        let _ = &self.driver;
-        todo!()
+        serve(&self.driver, request).await
     }
 
     async fn get(
         &self,
-        _request: Request<pb::GetRequest>,
+        request: Request<pb::GetRequest>,
     ) -> Result<Response<pb::GetResponse>, Status> {
-        todo!()
+        serve(&self.driver, request).await
     }
 
     async fn transact_get(
         &self,
-        _request: Request<pb::TransactGetRequest>,
+        request: Request<pb::TransactGetRequest>,
     ) -> Result<Response<pb::TransactGetResponse>, Status> {
-        todo!()
+        serve(&self.driver, request).await
     }
 }
 
@@ -57,9 +69,8 @@ impl pb::kv_server::Kv for KvService {
 impl pb::admin_server::Admin for AdminService {
     async fn extend(
         &self,
-        _request: Request<pb::ExtendRequest>,
+        request: Request<pb::ExtendRequest>,
     ) -> Result<Response<pb::ExtendResponse>, Status> {
-        let _ = &self.driver;
-        todo!()
+        serve(&self.driver, request).await
     }
 }

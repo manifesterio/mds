@@ -40,12 +40,12 @@
 //!
 //! A dropped responder makes the waiting handler get [`CallError::Abandoned`], which is
 //! `UNAVAILABLE`. For a submit that is safe, because the client retries with the same `txn_id`.
-#![allow(dead_code, clippy::unused_async)]
-
 use pulicat_adapters::DynamoStore;
 use pulicat_core::{
-    CallId, Instant, LogletConfig, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult,
-    StoreRequest, StoreResponse, TableName,
+    CallId, Chain, Instant, LogletConfig, Outbox, PutIfAbsentOutcome, ReadError, Replica,
+    ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest,
+    StoreResponse, TableName, VirtualDest, VirtualLog, VirtualMsg, WriteError,
+    chain_create_request,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -89,8 +89,12 @@ pub enum CallError {
 }
 
 impl From<CallError> for Status {
-    fn from(_error: CallError) -> Self {
-        todo!()
+    fn from(error: CallError) -> Self {
+        Status::unavailable(match error {
+            CallError::Overloaded => "the replica's request queue is full",
+            CallError::Closed => "the server is shutting down",
+            CallError::Abandoned => "the request was dropped before it was answered",
+        })
     }
 }
 
@@ -102,9 +106,15 @@ pub struct Handle {
 
 impl Handle {
     /// Sends `req` to the driver and waits for its answer. Does not wait for room in the queue.
-    pub async fn call(&self, _req: ReplicaRequest) -> Result<ReplicaResult, CallError> {
-        let _ = &self.events;
-        todo!()
+    pub async fn call(&self, req: ReplicaRequest) -> Result<ReplicaResult, CallError> {
+        let (reply, answer) = oneshot::channel();
+        self.events
+            .try_send(Event::Call { req, reply })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => CallError::Overloaded,
+                mpsc::error::TrySendError::Closed(_) => CallError::Closed,
+            })?;
+        answer.await.map_err(|_| CallError::Abandoned)
     }
 }
 
@@ -130,8 +140,13 @@ impl Clock {
 
 /// A random id for this run of the process. Uses the `getrandom` crate (operating-system
 /// randomness, 16 bytes).
+///
+/// # Panics
+/// If the operating system cannot provide random bytes.
 pub fn random_replica_id() -> ReplicaId {
-    todo!()
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system provides random bytes");
+    ReplicaId::new(u128::from_le_bytes(bytes))
 }
 
 /// One backend client. A new backend is a new variant, and the compiler then lists every
@@ -143,8 +158,10 @@ pub enum AnyStore {
 
 impl AnyStore {
     /// Runs `req` and wraps the result as the matching response.
-    pub async fn execute(&self, _req: StoreRequest) -> StoreResponse {
-        todo!()
+    pub async fn execute(&self, req: StoreRequest) -> StoreResponse {
+        match self {
+            Self::Dynamo(store) => pulicat_adapters::execute(store, req).await,
+        }
     }
 }
 
@@ -167,15 +184,56 @@ pub struct StoreFactory {
 
 impl Stores {
     /// The store for `config`; `None` for a backend with no adapter.
-    pub fn for_loglet(&mut self, _config: &LogletConfig) -> Option<Arc<AnyStore>> {
-        todo!()
+    pub fn for_loglet(&mut self, config: &LogletConfig) -> Option<Arc<AnyStore>> {
+        let LogletConfig::Dynamo { table } = config else {
+            return None;
+        };
+        let factory = &self.factory;
+        let store = self.loglets.entry(config.clone()).or_insert_with(|| {
+            let dynamo = DynamoStore::new(
+                factory.client.clone(),
+                table.clone(),
+                factory.virtual_table.clone(),
+            );
+            Arc::new(AnyStore::Dynamo(dynamo))
+        });
+        Some(Arc::clone(store))
     }
 }
 
 /// Creates the chain record, holding one loglet in `first_loglet_table`, if it does not exist.
 /// Run once before serving; when another process created it first, that record stands.
-pub async fn bootstrap(_meta: &AnyStore, _first_loglet_table: &TableName) -> Result<(), Status> {
-    todo!()
+pub async fn bootstrap(meta: &AnyStore, first_loglet_table: &TableName) -> Result<(), Status> {
+    let genesis = Chain::genesis(LogletConfig::Dynamo {
+        table: first_loglet_table.clone(),
+    });
+    let create = chain_create_request(&genesis)
+        .map_err(|e| Status::internal(format!("cannot encode the first chain: {e}")))?;
+    match meta.execute(create).await {
+        StoreResponse::PutIfAbsent(Ok(
+            PutIfAbsentOutcome::Written(_) | PutIfAbsentOutcome::AlreadyExists,
+        )) => Ok(()),
+        StoreResponse::PutIfAbsent(Err(e)) => Err(Status::unavailable(format!(
+            "cannot create the chain record: {e:?}"
+        ))),
+        other => Err(Status::internal(format!(
+            "unexpected store answer: {other:?}"
+        ))),
+    }
+}
+
+/// The answer for a store call that cannot be made because no adapter exists for its backend.
+fn backend_unavailable(req: &StoreRequest) -> StoreResponse {
+    match req {
+        StoreRequest::PutIfAbsent { .. } => {
+            StoreResponse::PutIfAbsent(Err(WriteError::Unavailable))
+        }
+        StoreRequest::PutIfVersion { .. } => {
+            StoreResponse::PutIfVersion(Err(WriteError::Unavailable))
+        }
+        StoreRequest::Get { .. } => StoreResponse::Get(Err(ReadError::Unavailable)),
+        StoreRequest::ListFrom { .. } => StoreResponse::ListFrom(Err(ReadError::Unavailable)),
+    }
 }
 
 /// The task that owns the replica.
@@ -186,8 +244,9 @@ pub struct Driver {
     stores: Stores,
     tick: Duration,
     events: mpsc::Receiver<Event>,
-    /// Sender for the timer and the store tasks to report back on.
-    events_tx: mpsc::Sender<Event>,
+    /// Lets the timer and the store tasks report back without keeping the channel open: the
+    /// driver stops once every `Handle` is gone.
+    events_tx: mpsc::WeakSender<Event>,
     responders: BTreeMap<CallId, Responder>,
     next_call: u64,
     ticks_since_sweep: u32,
@@ -202,26 +261,127 @@ struct Responder {
 
 impl Driver {
     /// A driver over a fresh replica with id `replica`, and the handle that reaches it.
-    pub fn new(_replica: ReplicaId, _stores: Stores, _tick: Duration) -> (Self, Handle) {
-        todo!()
+    pub fn new(replica: ReplicaId, stores: Stores, tick: Duration) -> (Self, Handle) {
+        let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
+        let driver = Self {
+            replica: Replica::new(VirtualLog::new(replica)),
+            clock: Clock::start(),
+            stores,
+            tick,
+            events,
+            events_tx: events_tx.downgrade(),
+            responders: BTreeMap::new(),
+            next_call: 0,
+            ticks_since_sweep: 0,
+        };
+        (driver, Handle { events: events_tx })
     }
 
     /// Runs until every `Handle` is dropped. Spawns the timer, then loops over events.
-    pub async fn run(self) {
-        todo!()
+    pub async fn run(mut self) {
+        tokio::spawn(timer(self.events_tx.clone(), self.tick));
+        while let Some(event) = self.events.recv().await {
+            self.on_event(event);
+        }
     }
 
-    fn on_event(&mut self, _event: Event) {
-        todo!()
+    fn on_event(&mut self, event: Event) {
+        let now = self.clock.now();
+        let outbox = match event {
+            Event::Call { req, reply } => {
+                let call = CallId::new(self.next_call);
+                self.next_call = self.next_call.wrapping_add(1);
+                let deadline = tokio::time::Instant::now() + RESPONDER_TTL;
+                self.responders.insert(call, Responder { reply, deadline });
+                self.replica.receive(ReplicaMsg::Call { call, req }, now)
+            }
+            Event::Store(msg) => self.replica.receive(msg, now),
+            Event::Tick => {
+                self.ticks_since_sweep += 1;
+                if self.ticks_since_sweep >= SWEEP_EVERY_TICKS {
+                    self.ticks_since_sweep = 0;
+                    self.sweep();
+                }
+                self.replica.tick(now)
+            }
+        };
+        self.route(outbox);
     }
 
     /// Delivers `Done` messages to responders and starts store calls, one spawned task each.
-    fn route(&mut self, _outbox: pulicat_core::Outbox<ReplicaMsg, pulicat_core::ReplicaDest>) {
-        todo!()
+    fn route(&mut self, outbox: Outbox<ReplicaMsg, ReplicaDest>) {
+        for (msg, dest) in outbox {
+            match (dest, msg) {
+                (ReplicaDest::Caller, ReplicaMsg::Done { call, result }) => {
+                    if let Some(responder) = self.responders.remove(&call) {
+                        // A closed receiver means the client left; there is nobody to tell.
+                        let _ = responder.reply.send(result);
+                    }
+                }
+                (
+                    ReplicaDest::Log(VirtualDest::Meta),
+                    ReplicaMsg::Log(VirtualMsg::ToMeta { id, req }),
+                ) => {
+                    let store = Some(Arc::clone(&self.stores.meta));
+                    self.spawn_call(store, req, move |resp| VirtualMsg::FromMeta { id, resp });
+                }
+                (
+                    ReplicaDest::Log(VirtualDest::Loglet(config)),
+                    ReplicaMsg::Log(VirtualMsg::ToLoglet { loglet, id, req }),
+                ) => {
+                    let store = self.stores.for_loglet(&config);
+                    self.spawn_call(store, req, move |resp| VirtualMsg::FromLoglet {
+                        loglet,
+                        id,
+                        resp,
+                    });
+                }
+                // The replica sends nothing else.
+                _ => {}
+            }
+        }
+    }
+
+    /// Runs `req` on `store` in its own task and reports the answer, wrapped by `reply`, as an
+    /// event. Without a store, the answer is the backend-unavailable error.
+    fn spawn_call(
+        &self,
+        store: Option<Arc<AnyStore>>,
+        req: StoreRequest,
+        reply: impl FnOnce(StoreResponse) -> VirtualMsg + Send + 'static,
+    ) {
+        let Some(events) = self.events_tx.upgrade() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let resp = match store {
+                Some(store) => store.execute(req).await,
+                None => backend_unavailable(&req),
+            };
+            let _ = events
+                .send(Event::Store(ReplicaMsg::Log(reply(resp))))
+                .await;
+        });
     }
 
     /// Drops responders whose client has gone or whose deadline has passed.
     fn sweep(&mut self) {
-        todo!()
+        let now = tokio::time::Instant::now();
+        self.responders
+            .retain(|_, r| !r.reply.is_closed() && r.deadline > now);
+    }
+}
+
+/// Sends a tick event every `period` until the driver is gone. A tick that finds the queue full
+/// is skipped.
+async fn timer(events: mpsc::WeakSender<Event>, period: Duration) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let Some(events) = events.upgrade() else {
+            return;
+        };
+        let _ = events.try_send(Event::Tick);
     }
 }

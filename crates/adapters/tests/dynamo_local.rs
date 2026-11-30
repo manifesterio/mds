@@ -2,10 +2,9 @@
 //! set (for example `http://localhost:8000`); otherwise each test says so and passes.
 #![allow(clippy::cast_possible_truncation)]
 use aws_sdk_dynamodb::Client;
-use aws_sdk_dynamodb::config::retry::RetryConfig;
-use aws_sdk_dynamodb::config::timeout::TimeoutConfig;
-use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
-use pulicat_adapters::{DynamoStore, create_table, execute};
+use pulicat_adapters::{
+    DynamoEndpoint, DynamoStore, StaticCredentials, connect, create_table, execute,
+};
 use pulicat_core::{
     CasStore, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
     StoreRequest, StoreResponse, StoreValue, StoreVersion, TableName, VirtualTableId, WriteError,
@@ -15,16 +14,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SIZE: usize = 350 * 1024;
 
-fn client(url: &str, timeout: Duration) -> Client {
-    let config = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new("us-east-1"))
-        .endpoint_url(url)
-        .credentials_provider(Credentials::new("test", "test", None, None, "static"))
-        .retry_config(RetryConfig::disabled())
-        .timeout_config(TimeoutConfig::builder().operation_timeout(timeout).build())
-        .build();
-    Client::from_conf(config)
+async fn client(url: &str, timeout: Duration) -> Client {
+    connect(&DynamoEndpoint {
+        endpoint_url: Some(url.to_owned()),
+        region: "us-east-1".to_owned(),
+        request_timeout: timeout,
+        static_credentials: Some(StaticCredentials {
+            access_key: "test".to_owned(),
+            secret_key: "test".to_owned(),
+        }),
+    })
+    .await
 }
 
 fn table_name() -> TableName {
@@ -59,7 +59,7 @@ async fn setup(test: &str) -> Option<(DynamoStore, String)> {
         println!("skipped {test}: DYNAMO_ENDPOINT is not set");
         return None;
     };
-    let client = client(&url, Duration::from_secs(30));
+    let client = client(&url, Duration::from_secs(30)).await;
     let table = table_name();
     create_table(&client, &table).await.unwrap();
     Some((DynamoStore::new(client, table, vt("main")), url))
@@ -376,7 +376,7 @@ async fn a_timed_out_write_is_indeterminate() {
     let Some((store, url)) = setup("timeout").await else {
         return;
     };
-    let impatient = client(&url, Duration::from_micros(1));
+    let impatient = client(&url, Duration::from_micros(1)).await;
     let slow = DynamoStore::new(impatient, store.table().clone(), vt("main"));
     assert_eq!(
         slow.put_if_absent(slot(1, 1), value(b"x")).await,
