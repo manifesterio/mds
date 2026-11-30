@@ -1,1 +1,19 @@
-//! Pulicat storage adapters: `object_store`, `DynamoDB` and Postgres implementations.
+//! Backend adapters: implementations of the core `CasStore` trait over real storage services.
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::must_use_candidate,
+    clippy::missing_errors_doc,
+    clippy::doc_markdown
+)]
+
+mod address;
+mod config;
+mod dynamo;
+pub mod errors;
+mod exec;
+
+pub use address::{ItemAddress, KeyShapeError};
+pub use aws_sdk_dynamodb::Client as DynamoClient;
+pub use config::{DynamoEndpoint, connect};
+pub use dynamo::{DynamoStore, Item, ItemError, create_table};
+pub use exec::execute;

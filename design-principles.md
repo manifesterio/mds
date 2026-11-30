@@ -543,5 +543,20 @@ These are worked through in the design review that follows. Answers will be reco
 - `make check` stays the fast loop: `core` and `sim` only, at most 20 s.
 - A new `make check-all` also builds and tests `adapters` and `server`, including the tests against DynamoDB Local. It has no time limit.
 
+**D47. E6 shape, settled at the C6-0 review.**
+- **Proto pipeline:** `protox` (pure Rust), so no system `protoc` is needed.
+- **Status codes:**
+  - An aborted transaction is a normal result.
+  - `Unavailable` maps to UNAVAILABLE.
+  - `TooLarge` and invalid input map to INVALID_ARGUMENT.
+- **DynamoDB writes:** anything that fails after a write may have been sent counts as `Indeterminate`, including timeouts, connection drops and 5xx. Misconfiguration counts as `Unavailable`, with a loud log. SDK retries are off.
+- **Driver:**
+  - One tokio task owns the replica.
+  - Ticks every 50 ms, and an unanswered responder times out after 30 s.
+  - The server writes the genesis chain at startup.
+  - Admin is served on its own port.
+- **Builds:** `make check-all` uses its own build directory, so `make check` stays fast.
+- **Open:** how `list_from` pages work, which depends on DynamoDB's 1 MB page limit.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

@@ -1,0 +1,234 @@
+syntax = "proto3";
+
+package pulicat.v1;
+
+// Transactional key-value API. One server process serves one virtual table.
+//
+// Retry contract
+// --------------
+// Every transaction carries a `txn_id` chosen by the client: exactly 16 bytes, unique per
+// logical transaction. If a Submit fails with UNAVAILABLE or DEADLINE_EXCEEDED, the client does
+// not know whether the transaction was applied. It may send the same request again, with the
+// same `txn_id`, to any replica, as long as the retry reaches a replica within the dedup window
+// (the most recent 8192 transactions of the table). The transaction is applied at most once
+// however many times it is sent, and every attempt that is answered returns the same outcome.
+// A retry sent after the id has left the dedup window may be applied a second time.
+//
+// Reads and Extend can be retried freely.
+//
+// Status codes
+// ------------
+// A transaction that aborts (a condition did not hold) is a normal answer: the call succeeds
+// and the response says `aborted`. Status codes are used only when the request was not served:
+//
+//   INVALID_ARGUMENT   The request is malformed or over a limit: a missing field, a txn_id that
+//                      is not 16 bytes, a key over 1 KiB, a value over 64 KiB, no ops or more
+//                      than 100 ops, the same key twice in one transaction, or a transaction
+//                      too large to fit in one log entry. Retrying the same request cannot help.
+//   UNAVAILABLE        The replica could not take the request now: its queues are full, a read
+//                      waited too long, the log was busy or the server is shutting down. Nothing
+//                      was applied by this attempt, but an earlier attempt of the same Submit
+//                      may have been. Retry after a short backoff.
+//   DEADLINE_EXCEEDED  The client's deadline passed. For Submit the outcome is unknown.
+//   INTERNAL           A bug in the server. Do not retry.
+service Kv {
+  // Applies the transaction atomically, at most once per txn_id.
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  // Reads one key.
+  rpc Get(GetRequest) returns (GetResponse);
+  // Reads 1..=100 keys, all at the same log position.
+  rpc TransactGet(TransactGetRequest) returns (TransactGetResponse);
+}
+
+// Operator calls. Serve this on a port that ordinary clients cannot reach.
+service Admin {
+  // Adds a loglet to the end of the table's chain, after the loglet `after`.
+  rpc Extend(ExtendRequest) returns (ExtendResponse);
+}
+
+// Identifies the transaction that last wrote a key: the position of its log entry and its index
+// within that entry. Versions are unique within a table. Compare them only for equality.
+message Version {
+  uint64 pos = 1;
+  // At most 65535.
+  uint32 idx = 2;
+}
+
+// What must hold for a key when the transaction is applied.
+message Condition {
+  oneof kind {
+    Exists exists = 1;
+    NotExists not_exists = 2;
+    Version version_eq = 3;
+  }
+}
+message Exists {}
+message NotExists {}
+
+// One operation. A key may appear in at most one op of a transaction.
+message Op {
+  oneof op {
+    Put put = 1;
+    Delete delete = 2;
+    Check check = 3;
+  }
+}
+
+message Put {
+  // 1..=1024 bytes.
+  bytes key = 1;
+  // 0..=65536 bytes.
+  bytes value = 2;
+  // If unset, the put is unconditional.
+  Condition cond = 3;
+}
+
+message Delete {
+  bytes key = 1;
+  // If unset, the delete is unconditional.
+  Condition cond = 2;
+}
+
+// Writes nothing; aborts the transaction unless the condition holds.
+message Check {
+  bytes key = 1;
+  // Required.
+  Condition cond = 2;
+}
+
+message SubmitRequest {
+  // Required: exactly 16 bytes. See the retry contract above.
+  bytes txn_id = 1;
+  // 1..=100 ops.
+  repeated Op ops = 2;
+}
+
+message SubmitResponse {
+  oneof outcome {
+    Committed committed = 1;
+    Aborted aborted = 2;
+  }
+}
+
+message Committed {
+  // The new version of every key the transaction wrote. `version.pos` can be passed as
+  // `at_least` in a later read to see this write.
+  Version version = 1;
+}
+
+message Aborted {
+  // Index into the request's `ops` of the first op whose condition failed.
+  uint32 failed_op = 1;
+  AbortReason reason = 2;
+}
+
+message AbortReason {
+  oneof reason {
+    // The key was expected to be absent but exists.
+    KeyExists key_exists = 1;
+    // The key was expected to exist but is absent.
+    KeyMissing key_missing = 2;
+    VersionMismatch version_mismatch = 3;
+  }
+}
+message KeyExists {}
+message KeyMissing {}
+message VersionMismatch {
+  // The key's current version. Unset if the key is absent.
+  Version actual = 1;
+}
+
+// How fresh a read must be. Required.
+message ReadConsistency {
+  oneof level {
+    // Answer from the replica's local state as it is. May be behind the log.
+    Stale stale = 1;
+    // Answer from state that includes every write that finished before the read started.
+    Linearizable linearizable = 2;
+    // Wait until the replica has applied the entry at this position, then answer.
+    uint64 at_least = 3;
+  }
+}
+message Stale {}
+message Linearizable {}
+
+message GetRequest {
+  bytes key = 1;
+  ReadConsistency consistency = 2;
+}
+
+message GetResponse {
+  // The first log position the replica had not applied when it served the read. The answer
+  // reflects every entry before it.
+  uint64 at = 1;
+  KeyState state = 2;
+}
+
+message TransactGetRequest {
+  // 1..=100 keys.
+  repeated bytes keys = 1;
+  ReadConsistency consistency = 2;
+}
+
+message TransactGetResponse {
+  // The position all states were read at; see GetResponse.at.
+  uint64 at = 1;
+  // One per requested key, in request order.
+  repeated KeyState states = 2;
+}
+
+// A key as read. `found` is unset if the key is absent.
+message KeyState {
+  Found found = 1;
+}
+
+message Found {
+  Version version = 1;
+  bytes value = 2;
+}
+
+// Where a loglet lives.
+message LogletConfig {
+  oneof backend {
+    S3Loglet s3 = 1;
+    DynamoLoglet dynamo = 2;
+    PostgresLoglet postgres = 3;
+  }
+}
+message S3Loglet {
+  // 3..=63 characters of [a-z0-9.-].
+  string bucket = 1;
+  // 0..=512 characters of [A-Za-z0-9/_.-].
+  string prefix = 2;
+}
+message DynamoLoglet {
+  // 1..=255 characters of [A-Za-z0-9_.-].
+  string table = 1;
+}
+message PostgresLoglet {
+  string table = 1;
+}
+
+message ExtendRequest {
+  // The loglet that must currently be the last one of the chain.
+  uint64 after = 1;
+  // Where the new loglet lives.
+  LogletConfig new = 2;
+}
+
+message ExtendResponse {
+  oneof result {
+    // This call wrote the chain, now at `chain_version`.
+    ChainVersion extended = 1;
+    // The chain already held exactly this extension; it is at `chain_version`.
+    ChainVersion already_extended = 2;
+    // The chain moved on in a different way; nothing was written.
+    ChainVersion diverged = 3;
+    // A chain version or loglet id would no longer fit in 64 bits.
+    Exhausted exhausted = 4;
+  }
+}
+message ChainVersion {
+  uint64 chain_version = 1;
+}
+message Exhausted {}
