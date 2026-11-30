@@ -8,11 +8,12 @@
     clippy::too_many_arguments
 )]
 use pulicat_core::{
-    CallId, Chain, Condition, DEDUP_WINDOW, DataEntry, Entry, EntryV, ExtendResult, Instant, Key,
-    LogPos, LogletConfig, LogletId, LogletLayout, MAX_ENTRY_BYTES, Op, Outbox, ReadConsistency,
-    ReadKeys, Refusal, Replica, ReplicaBug, ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest,
-    ReplicaResult, StateMachine, StoredChain, TableName, Txn, TxnId, TxnOutcome, Value, Version,
-    VirtualDest, VirtualLog, VirtualMsg, chain_create_request, chain_key, decode_entry,
+    Bug, CallId, Chain, Condition, DEDUP_WINDOW, DataEntry, Entry, EntryV, ExtendResult, Instant,
+    Key, LogPos, LogletConfig, LogletId, LogletLayout, MAX_ENTRY_BYTES, Op, Outbox,
+    ReadConsistency, ReadKeys, Refusal, Replica, ReplicaBug, ReplicaDest, ReplicaId, ReplicaMsg,
+    ReplicaRequest, ReplicaResult, StateMachine, StoredChain, TableName, Txn, TxnId, TxnOutcome,
+    Value, Version, VirtualDest, VirtualLog, VirtualMsg, chain_create_request, chain_key,
+    decode_entry,
 };
 use pulicat_sim::{
     ChainHistory, Checker, Event, FaultCounts, MemStore, ReadTold, RefStats, ReplicaLedger,
@@ -21,6 +22,14 @@ use pulicat_sim::{
     matches_reference, replicas_converge, run, sub_seed,
 };
 use std::collections::BTreeMap;
+
+/// A defect to inject, if any.
+#[derive(Clone, Copy, Debug)]
+enum Planted {
+    None,
+    Replica(ReplicaBug),
+    Loglet(Bug),
+}
 
 const MAX_TIME: u64 = 2_000_000_000;
 /// Network and store faults stop at this time; the rest of the run is quiet.
@@ -191,7 +200,7 @@ struct Cluster {
     ledger: ReplicaLedger,
     calls: BTreeMap<CallId, CallInfo>,
     rng: Rng,
-    bug: Option<ReplicaBug>,
+    bug: Planted,
     counts: Counts,
     bad_extend: Option<ExtendResult>,
 }
@@ -211,14 +220,7 @@ fn client_of(call: CallId) -> u8 {
 }
 
 impl Cluster {
-    fn new(
-        seed: u64,
-        replicas: u8,
-        writers: u8,
-        readers: u8,
-        at: Vec<u64>,
-        bug: Option<ReplicaBug>,
-    ) -> Self {
+    fn new(seed: u64, replicas: u8, writers: u8, readers: u8, at: Vec<u64>, bug: Planted) -> Self {
         let configs = [config_named("log-a"), config_named("log-b")];
         let quiet_store = |n: u64| {
             MemStore::new(seed.wrapping_add(n), StoreFaults::default())
@@ -281,8 +283,9 @@ impl Cluster {
         let id = ReplicaId::new((u128::from(i) << 32) | u128::from(incarnation));
         let replica = Replica::new(VirtualLog::new(id));
         match self.bug {
-            Some(bug) => replica.with_bug(bug),
-            None => replica,
+            Planted::Replica(bug) => replica.with_bug(bug),
+            Planted::Loglet(bug) => replica.with_loglet_bug(bug),
+            Planted::None => replica,
         }
     }
 
@@ -1125,7 +1128,7 @@ struct Outcome {
     drained: bool,
 }
 
-fn run_seed(seed: u64, bug: Option<ReplicaBug>) -> Outcome {
+fn run_seed(seed: u64, bug: Planted) -> Outcome {
     let replicas = 3 + u8::try_from(seed % 3).unwrap_or(0);
     let writers = 4 + u8::try_from(seed / 3 % 3).unwrap_or(0);
     let readers = 2 + u8::try_from(seed / 9 % 2).unwrap_or(0);
@@ -1212,7 +1215,7 @@ fn run_seed(seed: u64, bug: Option<ReplicaBug>) -> Outcome {
 /// test runner can run them side by side.
 fn deterministic_seeds(parity: u64) {
     for seed in (parity..seed_count()).step_by(2) {
-        let (a, b) = (run_seed(seed, None), run_seed(seed, None));
+        let (a, b) = (run_seed(seed, Planted::None), run_seed(seed, Planted::None));
         let key = |o: &Outcome| {
             (
                 o.report.hash,
@@ -1251,7 +1254,7 @@ fn correct_replicas_hold_and_complete() {
     let (mut superseded, mut lost, mut crash_seeds, mut replay_seeds) = (0u64, 0u64, 0u64, 0u64);
     let (mut segments2, mut extends, mut planned) = (0u64, 0usize, 0usize);
     for seed in 0..n {
-        let o = run_seed(seed, None);
+        let o = run_seed(seed, Planted::None);
         assert!(
             o.report.failure.is_none(),
             "seed {seed}: {:?}",
@@ -1358,10 +1361,10 @@ fn correct_replicas_hold_and_complete() {
     }
 }
 
-fn planted_sweep(name: &str, bug: ReplicaBug) {
+fn planted_sweep(name: &str, bug: Planted) {
     let n = seed_count();
     let hits: Vec<_> = (0..n)
-        .map(|s| run_seed(s, Some(bug)))
+        .map(|s| run_seed(s, bug))
         .filter(|o| o.report.failure.is_some() || o.late.is_some())
         .collect();
     eprintln!(
@@ -1377,7 +1380,7 @@ fn planted_sweep(name: &str, bug: ReplicaBug) {
         .map(|f| format!("event_index={} {}", f.event_index, f.message))
         .or(first.late.clone());
     eprintln!("{name}: first seed={} {what:?}", first.report.seed);
-    let again = run_seed(first.report.seed, Some(bug));
+    let again = run_seed(first.report.seed, bug);
     assert_eq!(
         (
             again.report.failure.clone(),
@@ -1394,15 +1397,26 @@ fn planted_sweep(name: &str, bug: ReplicaBug) {
 
 #[test]
 fn early_commit_is_caught() {
-    planted_sweep("early-commit", ReplicaBug::EarlyCommit);
+    planted_sweep("early-commit", Planted::Replica(ReplicaBug::EarlyCommit));
 }
 
 #[test]
 fn unsynced_linearizable_read_is_caught() {
-    planted_sweep("skip-tail-check", ReplicaBug::SkipTailCheck);
+    planted_sweep(
+        "skip-tail-check",
+        Planted::Replica(ReplicaBug::SkipTailCheck),
+    );
 }
 
 #[test]
 fn at_least_off_by_one_is_caught() {
-    planted_sweep("at-least-off-by-one", ReplicaBug::AtLeastOffByOne);
+    planted_sweep(
+        "at-least-off-by-one",
+        Planted::Replica(ReplicaBug::AtLeastOffByOne),
+    );
+}
+
+#[test]
+fn short_page_is_end_is_caught() {
+    planted_sweep("short-page-is-end", Planted::Loglet(Bug::ShortPageIsEnd));
 }

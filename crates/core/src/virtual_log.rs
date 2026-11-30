@@ -232,6 +232,9 @@ pub struct VirtualLog {
     stats: VirtualStats,
     #[cfg(feature = "planted-bugs")]
     bug: Option<VirtualBug>,
+    /// A defect given to every loglet this machine creates.
+    #[cfg(feature = "planted-bugs")]
+    loglet_bug: Option<crate::Bug>,
     /// The chain the last refused write tried to store (only used by `LostUpdate`).
     #[cfg(feature = "planted-bugs")]
     stale: Option<Chain>,
@@ -254,6 +257,8 @@ impl VirtualLog {
             #[cfg(feature = "planted-bugs")]
             bug: None,
             #[cfg(feature = "planted-bugs")]
+            loglet_bug: None,
+            #[cfg(feature = "planted-bugs")]
             stale: None,
         }
     }
@@ -269,6 +274,12 @@ impl VirtualLog {
     #[must_use]
     pub fn with_bug(mut self, bug: VirtualBug) -> Self {
         self.bug = Some(bug);
+        self
+    }
+    #[cfg(feature = "planted-bugs")]
+    #[must_use]
+    pub fn with_loglet_bug(mut self, bug: crate::Bug) -> Self {
+        self.loglet_bug = Some(bug);
         self
     }
 
@@ -333,9 +344,17 @@ impl VirtualLog {
         out: &mut Outbox<VirtualMsg, VirtualDest>,
     ) {
         let replica = self.replica;
+        #[cfg(feature = "planted-bugs")]
+        let bug = self.loglet_bug;
         let (_, loglet) = self.loglets.entry(seg.id).or_insert_with(|| {
             let layout = LogletLayout::new(seg.id, seg.start);
-            (seg.config.clone(), CasLoglet::new(layout, replica))
+            let loglet = CasLoglet::new(layout, replica);
+            #[cfg(feature = "planted-bugs")]
+            let loglet = match bug {
+                Some(b) => loglet.with_bug(b),
+                None => loglet,
+            };
+            (seg.config.clone(), loglet)
         });
         let inner = loglet.receive(LogletMsg::Call { call, req }, now);
         self.pump(seg.id, inner, out);

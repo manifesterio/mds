@@ -245,6 +245,13 @@ impl Replica {
         self.bug = Some(bug);
         self
     }
+    /// Runs the nested loglets with `bug`.
+    #[cfg(feature = "planted-bugs")]
+    #[must_use]
+    pub fn with_loglet_bug(mut self, bug: crate::Bug) -> Self {
+        self.log = self.log.with_loglet_bug(bug);
+        self
+    }
     pub const fn id(&self) -> ReplicaId {
         self.log.replica()
     }
