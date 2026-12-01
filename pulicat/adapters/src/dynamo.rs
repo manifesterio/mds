@@ -146,7 +146,7 @@ impl DynamoStore {
         expected: Option<u64>,
     ) -> Result<Option<StoreVersion>, WriteError> {
         let address = self.address(key).map_err(|_| {
-            eprintln!("dynamodb write with a key of unknown shape: {key:?}");
+            tracing::warn!(key = ?key, "dynamodb write with a key of unknown shape");
             WriteError::Unavailable
         })?;
         let Some(next) = expected.map_or(Some(1), |e| e.checked_add(1)) else {
@@ -236,7 +236,7 @@ impl CasStore for DynamoStore {
         expected: StoreVersion,
     ) -> Result<PutIfVersionOutcome, WriteError> {
         if key != chain_key() {
-            eprintln!("dynamodb replace of a log slot refused: log slots are write-once");
+            tracing::warn!("dynamodb replace of a log slot refused: log slots are write-once");
             return Err(WriteError::Unavailable);
         }
         let Some(expected) = counter_of(&expected) else {
@@ -250,7 +250,7 @@ impl CasStore for DynamoStore {
 
     async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
         let address = self.address(&key).map_err(|_| {
-            eprintln!("dynamodb read with a key of unknown shape: {key:?}");
+            tracing::warn!(key = ?key, "dynamodb read with a key of unknown shape");
             ReadError::Unavailable
         })?;
         let output = self
@@ -267,7 +267,7 @@ impl CasStore for DynamoStore {
             .item()
             .map(|item| {
                 Self::stored(item).map_err(|_| {
-                    eprintln!("dynamodb item is malformed: {key:?}");
+                    tracing::warn!(key = ?key, "dynamodb item is malformed");
                     ReadError::Unavailable
                 })
             })
@@ -276,7 +276,7 @@ impl CasStore for DynamoStore {
 
     async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Result<Page, ReadError> {
         let address = self.address(&from).map_err(|_| {
-            eprintln!("dynamodb listing from a key of unknown shape: {from:?}");
+            tracing::warn!(from = ?from, "dynamodb listing from a key of unknown shape");
             ReadError::Unavailable
         })?;
         let output = self
@@ -298,7 +298,7 @@ impl CasStore for DynamoStore {
             .map(Self::stored)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| {
-                eprintln!("dynamodb listing holds a malformed item, from {from:?}");
+                tracing::warn!(from = ?from, "dynamodb listing holds a malformed item");
                 ReadError::Unavailable
             })?;
         Ok(Page::new(items, output.last_evaluated_key().is_none()))

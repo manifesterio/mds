@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpIncoming};
+use tracing::{Instrument, Span};
 
 /// The error type of the start-up calls.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -29,6 +30,7 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct Running {
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
+    span: Span,
 }
 
 /// Incoming connections for the two services. Any stream tonic's `serve_with_incoming` accepts.
@@ -64,9 +66,33 @@ impl Connections<TcpIncoming, TcpIncoming> {
 
 /// Brings a server up on `connections`. Returns once the driver runs and both services are
 /// started.
+///
+/// Logs go through `tracing`; the host process installs the subscriber. Every event the server
+/// emits while serving is inside a `pulicat` span with the `virtual_table` field.
 pub async fn serve<C, A, CIo, CErr, AIo, AErr>(
     connections: Connections<C, A>,
     config: Config,
+) -> Result<Running, BoxError>
+where
+    C: Stream<Item = Result<CIo, CErr>> + Send + 'static,
+    CIo: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    CIo::ConnectInfo: Clone + Send + Sync + 'static,
+    CErr: Into<BoxError> + Send + 'static,
+    A: Stream<Item = Result<AIo, AErr>> + Send + 'static,
+    AIo: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    AIo::ConnectInfo: Clone + Send + Sync + 'static,
+    AErr: Into<BoxError> + Send + 'static,
+{
+    let span = tracing::info_span!("pulicat", virtual_table = config.virtual_table.as_str());
+    start(connections, config, span.clone())
+        .instrument(span)
+        .await
+}
+
+async fn start<C, A, CIo, CErr, AIo, AErr>(
+    connections: Connections<C, A>,
+    config: Config,
+    span: Span,
 ) -> Result<Running, BoxError>
 where
     C: Stream<Item = Result<CIo, CErr>> + Send + 'static,
@@ -124,19 +150,26 @@ where
         .add_service(AdminServer::new(AdminService::new(handle)))
         .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
     let tasks = vec![
-        tokio::spawn(driver.run()),
-        tokio::spawn(async move {
-            if let Err(e) = kv.await {
-                eprintln!("client service stopped: {e}");
+        tokio::spawn(driver.run().instrument(span.clone())),
+        tokio::spawn(
+            async move {
+                if let Err(e) = kv.await {
+                    tracing::error!(service = "client", error = %e, "service stopped with an error");
+                }
             }
-        }),
-        tokio::spawn(async move {
-            if let Err(e) = admin.await {
-                eprintln!("admin service stopped: {e}");
+            .instrument(span.clone()),
+        ),
+        tokio::spawn(
+            async move {
+                if let Err(e) = admin.await {
+                    tracing::error!(service = "admin", error = %e, "service stopped with an error");
+                }
             }
-        }),
+            .instrument(span.clone()),
+        ),
     ];
-    Ok(Running { stop, tasks })
+    tracing::info!("serving");
+    Ok(Running { stop, tasks, span })
 }
 
 /// Hands out the stores a server runs on, so a test can supply in-memory ones.
@@ -167,9 +200,14 @@ impl Running {
     /// Stops accepting requests, lets requests in progress finish, and waits for the driver to
     /// exit.
     pub async fn stop(self) {
-        let _ = self.stop.send(true);
-        for task in self.tasks {
-            let _ = task.await;
+        async {
+            let _ = self.stop.send(true);
+            for task in self.tasks {
+                let _ = task.await;
+            }
+            tracing::info!("stopped");
         }
+        .instrument(self.span)
+        .await;
     }
 }

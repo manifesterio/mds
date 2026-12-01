@@ -35,17 +35,18 @@ pub(crate) fn classify_state(state: Option<&SqlState>) -> Failure {
     }
 }
 
-/// Sorts a failed statement into a [`Failure`]. A rejection is logged to standard error: it
+/// Sorts a failed statement into a [`Failure`]. A rejection is logged as a warning: it
 /// means the caller or the setup is wrong.
 pub(crate) fn classify(error: &tokio_postgres::Error) -> Failure {
     let failure = classify_state(error.code());
     if failure == Failure::Rejected {
-        eprintln!(
-            "postgres statement rejected: {error}, sqlstate {:?}, message {:?}",
-            error.code().map(SqlState::code),
-            error
+        tracing::warn!(
+            error = %error,
+            sqlstate = ?error.code().map(SqlState::code),
+            detail = ?error
                 .as_db_error()
-                .map(tokio_postgres::error::DbError::message)
+                .map(tokio_postgres::error::DbError::message),
+            "postgres statement rejected"
         );
     }
     failure
@@ -57,7 +58,7 @@ pub(crate) fn classify(error: &tokio_postgres::Error) -> Failure {
 /// statement is handed to a connection. A connection that fails its recycle check is dropped
 /// by the pool and replaced, so it never reaches the caller.
 pub(crate) fn classify_pool(error: &PoolError) -> Failure {
-    eprintln!("postgres connection unavailable: {error}");
+    tracing::warn!(error = %error, "postgres connection unavailable");
     Failure::NotSent
 }
 

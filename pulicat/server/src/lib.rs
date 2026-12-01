@@ -5,6 +5,9 @@
 //! This is a library: [`run::serve`] serves on whatever connections the caller supplies, so a
 //! process can embed the server and talk to it over an in-process channel
 //! (`pulicat_proto::in_process`), or bind TCP listeners with [`run::Connections::bind`].
+//!
+//! Logs are `tracing` events, all inside a `pulicat` span with a `virtual_table` field. The
+//! library installs no subscriber; the host process does.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::must_use_candidate,

@@ -10,6 +10,8 @@
 #   pulicat-server                : must not depend on pulicat-sim
 #   pulicat-proto                 : depends on no other pulicat crate
 #   pulicat-cli                   : no crate depends on it
+#   tracing-subscriber            : only the binary packages listed in log_installers may have it
+#                                   as a normal dependency (dev-dependencies are fine)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,6 +33,9 @@ import json, sys
 meta = json.load(sys.stdin)
 print("\n".join(p["name"] for p in meta["packages"]))
 ')"
+
+# The packages that install a log subscriber. Add a binary package here.
+log_installers="pulicat-cli"
 
 failures=0
 
@@ -80,6 +85,9 @@ while read -r pkg dep kind; do
             fi
             ;;
     esac
+    if [[ "$dep" == "tracing-subscriber" && "$kind" == "normal" && " $log_installers " != *" $pkg "* ]]; then
+        fail "$pkg must not have tracing-subscriber as a normal dependency; only binaries install a subscriber ($log_installers)"
+    fi
     if [[ "$dep" == "pulicat-cli" ]]; then
         fail "$pkg must not depend on pulicat-cli ($kind)"
     fi

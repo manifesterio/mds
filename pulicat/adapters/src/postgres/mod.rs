@@ -112,7 +112,7 @@ fn decode_value(bytes: Vec<u8>) -> Result<StoreValue, ()> {
 
 /// A row that does not decode: logged, and answered as unavailable.
 fn malformed(what: &str) -> ReadError {
-    eprintln!("postgres row is malformed: {what}");
+    tracing::warn!(what, "postgres row is malformed");
     ReadError::Unavailable
 }
 
@@ -152,7 +152,7 @@ impl PostgresStore {
     }
 
     fn unknown_shape(key: &StoreKey) {
-        eprintln!("postgres call with a key of unknown shape: {key:?}");
+        tracing::warn!(key = ?key, "postgres call with a key of unknown shape");
     }
 
     /// Runs one statement that changes rows and returns how many it changed.
@@ -298,7 +298,7 @@ impl CasStore for PostgresStore {
         match self.target(&key) {
             Ok(Target::Chain) => {}
             Ok(Target::Slot(_)) => {
-                eprintln!("postgres replace of a log slot refused: log slots are write-once");
+                tracing::warn!("postgres replace of a log slot refused: log slots are write-once");
                 return Err(WriteError::Unavailable);
             }
             Err(KeyShapeError) => {

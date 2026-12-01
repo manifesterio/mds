@@ -52,6 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
+use tracing::Instrument;
 
 /// Capacity of the event channel. When it is full, new calls are refused with
 /// [`CallError::Overloaded`].
@@ -201,7 +202,7 @@ impl StoreFactory {
                 match DynamoStore::new(client.clone(), table.clone(), virtual_table) {
                     Ok(store) => Some(AnyStore::Dynamo(store)),
                     Err(e) => {
-                        eprintln!("dynamo loglet table {table:?} cannot be used: {e}");
+                        tracing::warn!(table = ?table, error = %e, "dynamo loglet table cannot be used");
                         None
                     }
                 }
@@ -210,19 +211,19 @@ impl StoreFactory {
                 match PostgresStore::new(client.clone(), table.clone(), virtual_table) {
                     Ok(store) => Some(AnyStore::Postgres(store)),
                     Err(e) => {
-                        eprintln!("postgres loglet table {table:?} cannot be used: {e}");
+                        tracing::warn!(table = ?table, error = %e, "postgres loglet table cannot be used");
                         None
                     }
                 }
             }
             (BackendClient::Dynamo(_), _) => {
-                eprintln!(
+                tracing::warn!(
                     "loglet backend postgres is not configured in this process; it runs dynamo"
                 );
                 None
             }
             (BackendClient::Postgres(_), _) => {
-                eprintln!(
+                tracing::warn!(
                     "loglet backend dynamo is not configured in this process; it runs postgres"
                 );
                 None
@@ -402,15 +403,19 @@ impl Driver {
         let Some(events) = self.events_tx.upgrade() else {
             return;
         };
-        tokio::spawn(async move {
-            let resp = match store {
-                Some(store) => store.execute(req).await,
-                None => backend_unavailable(&req),
-            };
-            let _ = events
-                .send(Event::Store(ReplicaMsg::Log(reply(resp))))
-                .await;
-        });
+        // Runs in the span of the driver, so the store's events carry its fields.
+        tokio::spawn(
+            async move {
+                let resp = match store {
+                    Some(store) => store.execute(req).await,
+                    None => backend_unavailable(&req),
+                };
+                let _ = events
+                    .send(Event::Store(ReplicaMsg::Log(reply(resp))))
+                    .await;
+            }
+            .instrument(tracing::Span::current()),
+        );
     }
 
     /// Drops responders whose client has gone or whose deadline has passed.

@@ -1,4 +1,6 @@
 //! Backend adapters: implementations of the core `CasStore` trait over real storage services.
+//!
+//! Logs are `tracing` events. The library installs no subscriber; the host process does.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::must_use_candidate,

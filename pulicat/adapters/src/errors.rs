@@ -49,10 +49,11 @@ where
         _ => Failure::MaybeSent,
     };
     if matches!(failure, Failure::NotSent | Failure::Rejected) {
-        eprintln!(
-            "dynamodb request rejected: {error}, code {:?}, message {:?}",
-            error.code(),
-            error.message()
+        tracing::warn!(
+            error = %error,
+            code = ?error.code(),
+            detail = ?error.message(),
+            "dynamodb request rejected"
         );
     }
     failure

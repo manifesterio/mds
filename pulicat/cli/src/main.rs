@@ -1,7 +1,8 @@
 //! The `pulicat` command.
 //!
 //! `pulicat serve` reads the configuration from the environment (see
-//! `pulicat_server::config`), serves both gRPC services on TCP and runs until interrupted.
+//! `pulicat_server::config`), serves both gRPC services on TCP and runs until interrupted. It
+//! logs through `tracing` to standard error, filtered by `RUST_LOG` (default `info`).
 //!
 //! # Debugging stored values
 //!
@@ -44,17 +45,29 @@ fn decode_command(args: &[String]) -> ExitCode {
     }
 }
 
+/// Sends the process's `tracing` events to standard error, filtered by `RUST_LOG` (default `info`).
+fn install_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .init();
+}
+
 async fn serve_command() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    install_logging();
     let config = Config::from_env()?;
     let listen = Listen::from_env()?;
     let (connections, bound) = Connections::bind(&listen)?;
     let running = serve(connections, config).await?;
-    eprintln!(
-        "serving clients on {} and admin on {}",
-        bound.client_addr, bound.admin_addr
+    tracing::info!(
+        client_addr = %bound.client_addr,
+        admin_addr = %bound.admin_addr,
+        "serving clients and admin"
     );
     tokio::signal::ctrl_c().await?;
-    eprintln!("shutting down");
+    tracing::info!("shutting down");
     running.stop().await;
     Ok(())
 }

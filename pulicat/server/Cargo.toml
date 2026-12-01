@@ -11,9 +11,11 @@ pulicat-proto = { path = "../proto" }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 tokio-stream = "0.1"
+tracing = "0.1"
 getrandom = "0.3"
 
 [dev-dependencies]
+tracing-subscriber = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]
