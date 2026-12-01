@@ -193,13 +193,19 @@ pub struct StoreFactory {
 
 impl StoreFactory {
     /// The store for a loglet on `table` of the backend this process runs; `None` when `config`
-    /// names the other backend, or a Postgres name that is too long.
+    /// names the other backend, or a table name the backend cannot hold.
     fn build(&self, config: &LogletConfig, table: &TableName) -> Option<AnyStore> {
         let virtual_table = self.virtual_table.clone();
         match (&self.client, config) {
-            (BackendClient::Dynamo(client), LogletConfig::Dynamo { .. }) => Some(AnyStore::Dynamo(
-                DynamoStore::new(client.clone(), table.clone(), virtual_table),
-            )),
+            (BackendClient::Dynamo(client), LogletConfig::Dynamo { .. }) => {
+                match DynamoStore::new(client.clone(), table.clone(), virtual_table) {
+                    Ok(store) => Some(AnyStore::Dynamo(store)),
+                    Err(e) => {
+                        eprintln!("dynamo loglet table {table:?} cannot be used: {e}");
+                        None
+                    }
+                }
+            }
             (BackendClient::Postgres(client), LogletConfig::Postgres { .. }) => {
                 match PostgresStore::new(client.clone(), table.clone(), virtual_table) {
                     Ok(store) => Some(AnyStore::Postgres(store)),
@@ -227,7 +233,7 @@ impl StoreFactory {
 
 impl Stores {
     /// The store for `config`; `None` when this process cannot serve it: S3 is not built, and a
-    /// loglet on the backend the process does not run, or with a name the backend cannot hold,
+    /// loglet on the backend the process does not run, or with a name the backend cannot hold (under 3 characters for DynamoDB, too long for PostgreSQL),
     /// has no store.
     pub fn for_loglet(&mut self, config: &LogletConfig) -> Option<Arc<AnyStore>> {
         let table = match config {

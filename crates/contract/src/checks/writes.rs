@@ -6,7 +6,7 @@ use crate::kit::{
 };
 use crate::page::{Want, expect_page};
 use pulicat_core::{
-    CasStore, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey, StoreValue, chain_key,
+    CasStore, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey, StoreValue, WriteError, chain_key,
 };
 
 /// Concurrent callers per race.
@@ -52,6 +52,26 @@ pub(crate) async fn create_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outc
         ));
     };
     expect_item(store, &key, &values[*index], Some(version)).await
+}
+
+pub(crate) async fn slot_replace_refused<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
+    let store = &cx.main;
+    let key = slot(103, 1);
+    let (first, second) = (value(b"first")?, value(b"second")?);
+    let version = created(store, &key, &first).await?;
+    match store
+        .put_if_version(key.clone(), second, version.clone())
+        .await
+    {
+        Err(WriteError::Unavailable) => {}
+        other => {
+            return Err(format!(
+                "put_if_version {} on a slot with its current version: expected Err(Unavailable), got {other:?}",
+                show(&key)
+            ));
+        }
+    }
+    expect_item(store, &key, &first, Some(&version)).await
 }
 
 pub(crate) async fn replace_on_matching_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {

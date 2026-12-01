@@ -13,8 +13,10 @@
 //! The core's `StoreVersion` is the counter as 8 big-endian bytes.
 //!
 //! - `put_if_absent`: `PutItem` with `attribute_not_exists(pk)` and `ver = 1`.
-//! - `put_if_version`: `PutItem` with condition `ver = :expected` and `ver = :expected + 1`. A
-//!   token that is not 8 bytes cannot match any item and answers `VersionMismatch`.
+//! - `put_if_version` on the chain key: `PutItem` with condition `ver = :expected` and `ver =
+//!   :expected + 1`. A token that is not 8 bytes cannot match any item and answers
+//!   `VersionMismatch`. On a slot key it is logged and answers `Unavailable` without a request,
+//!   since slots are write-once.
 //! - `get`: `GetItem` with `ConsistentRead`.
 //! - `list_from`: `Query` on the partition of `from` with `sk >= :from`, `ConsistentRead`,
 //!   `ScanIndexForward = true` and `Limit = limit`. A query reads one partition, and one
@@ -34,7 +36,7 @@ use aws_sdk_dynamodb::types::{
 };
 use pulicat_core::{
     CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
-    StoreValue, StoreVersion, Stored, TableName, VirtualTableId, WriteError,
+    StoreValue, StoreVersion, Stored, TableName, VirtualTableId, WriteError, chain_key,
 };
 
 /// An item as returned by the service.
@@ -43,6 +45,24 @@ pub type Item = std::collections::HashMap<String, AttributeValue>;
 /// An item that lacks an attribute or has one of the wrong type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ItemError;
+
+/// The fewest characters DynamoDB accepts in a table name.
+const MIN_TABLE_NAME: usize = 3;
+
+/// A table name shorter than the 3 characters DynamoDB requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableNameTooShort;
+
+impl std::fmt::Display for TableNameTooShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "table name is shorter than {MIN_TABLE_NAME} characters, which DynamoDB does not accept"
+        )
+    }
+}
+
+impl std::error::Error for TableNameTooShort {}
 
 /// A `CasStore` over one DynamoDB table, for one virtual table.
 #[derive(Clone, Debug)]
@@ -61,12 +81,20 @@ fn n(counter: u64) -> AttributeValue {
 }
 
 impl DynamoStore {
-    pub fn new(client: Client, table: TableName, virtual_table: VirtualTableId) -> Self {
-        Self {
+    /// Builds the store. Fails if `table` is shorter than the 3 characters DynamoDB requires.
+    pub fn new(
+        client: Client,
+        table: TableName,
+        virtual_table: VirtualTableId,
+    ) -> Result<Self, TableNameTooShort> {
+        if table.as_str().chars().count() < MIN_TABLE_NAME {
+            return Err(TableNameTooShort);
+        }
+        Ok(Self {
             client,
             table,
             virtual_table,
-        }
+        })
     }
 
     pub fn client(&self) -> &Client {
@@ -207,6 +235,10 @@ impl CasStore for DynamoStore {
         value: StoreValue,
         expected: StoreVersion,
     ) -> Result<PutIfVersionOutcome, WriteError> {
+        if key != chain_key() {
+            eprintln!("dynamodb replace of a log slot refused: log slots are write-once");
+            return Err(WriteError::Unavailable);
+        }
         let Some(expected) = counter_of(&expected) else {
             return Ok(PutIfVersionOutcome::VersionMismatch);
         };
@@ -284,6 +316,24 @@ mod tests {
             ("val".into(), AttributeValue::B(Blob::new(val))),
             ("ver".into(), AttributeValue::N(ver.into())),
         ])
+    }
+
+    fn store_on(table: &str) -> Result<DynamoStore, TableNameTooShort> {
+        let config = aws_sdk_dynamodb::Config::builder()
+            .behavior_version_latest()
+            .build();
+        DynamoStore::new(
+            Client::from_conf(config),
+            TableName::try_from(table.to_owned()).unwrap(),
+            VirtualTableId::try_from("main".to_owned()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_table_name_needs_three_characters() {
+        assert_eq!(store_on("ab").unwrap_err(), TableNameTooShort);
+        assert!(store_on("abc").is_ok());
+        assert!(TableNameTooShort.to_string().contains("shorter than 3"));
     }
 
     #[test]

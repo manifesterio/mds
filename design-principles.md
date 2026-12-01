@@ -633,8 +633,8 @@ These are worked through in the design review that follows. Answers will be reco
 **D58. TLS to Postgres is deferred.** E7b connects without TLS.
 
 **D59. The store contract promises a version-checked replace only for the `chain` key.**
-- Log slots are write-once: the core only creates them, and the contract never replaces one. What a store does when asked to replace a slot is unspecified.
-- `CasStore` is unchanged, and there is still one `check_store_contract`.
+- Log slots are write-once: the core only creates them. A replace on a slot key is refused as `Unavailable` and changes nothing. Every store must do this, and the contract checks it (`slot_replace_refused`, its 16th check).
+- `CasStore` keeps its signature, and there is still one `check_store_contract`. The doc of `put_if_version` states the rule.
 - `Stores` hands out stores per virtual table, `{ open(vt), impatient(vt), missing }`, because each replace check needs its own `chain`. This replaces the fixed `main` and `neighbour` stores of D54.
 - A new check pages through four largest-size entries, so a backend whose pages stop at about 1 MB shows a short page.
 

@@ -9,8 +9,8 @@ use pulicat_adapters::{
 };
 use pulicat_contract::{Stores, check_store_contract};
 use pulicat_core::{
-    ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey, StoreRequest, StoreResponse,
-    StoreValue, TableName, VirtualTableId,
+    ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreRequest, StoreResponse, StoreValue,
+    TableName, VirtualTableId, chain_key,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,12 +41,6 @@ fn table_name() -> TableName {
 fn vt(name: &str) -> VirtualTableId {
     VirtualTableId::try_from(name.to_owned()).unwrap()
 }
-fn key(text: &str) -> StoreKey {
-    StoreKey::try_from(text.as_bytes().to_vec()).unwrap()
-}
-fn slot(loglet: u64, pos: u64) -> StoreKey {
-    key(&format!("{loglet:020}/{pos:020}"))
-}
 fn value(bytes: &[u8]) -> StoreValue {
     StoreValue::try_from(bytes.to_vec()).unwrap()
 }
@@ -69,7 +63,7 @@ async fn setup(test: &str) -> Option<DynamoStore> {
     let client = client(&url, Duration::from_secs(30)).await;
     let table = table_name();
     create_table(&client, &table).await.unwrap();
-    Some(DynamoStore::new(client, table, vt("main")))
+    Some(DynamoStore::new(client, table, vt("main")).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -87,12 +81,12 @@ async fn dynamo_store_meets_the_store_contract() {
     let (open_client, open_table) = (patient.clone(), table.clone());
     let stores = Stores {
         open: Box::new(move |vt| {
-            DynamoStore::new(open_client.clone(), open_table.clone(), vt.clone())
+            DynamoStore::new(open_client.clone(), open_table.clone(), vt.clone()).unwrap()
         }),
         impatient: Box::new(move |vt| {
-            DynamoStore::new(impatient.clone(), table.clone(), vt.clone())
+            DynamoStore::new(impatient.clone(), table.clone(), vt.clone()).unwrap()
         }),
-        missing: DynamoStore::new(patient, table_name(), vt("main")),
+        missing: DynamoStore::new(patient, table_name(), vt("main")).unwrap(),
     };
     let started = std::time::Instant::now();
     let result = check_store_contract(&stores).await;
@@ -116,7 +110,7 @@ async fn execute_runs_each_request_kind() {
     let Some(store) = setup("execute").await else {
         return;
     };
-    let k = slot(1, 1);
+    let k = chain_key();
     let put = StoreRequest::PutIfAbsent {
         key: k.clone(),
         value: value(b"a"),

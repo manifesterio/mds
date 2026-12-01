@@ -1,9 +1,11 @@
 //! How to reach PostgreSQL. One client (a connection pool) serves every table; each table is
-//! named by the store that uses it.
+//! named by the store that uses it. The store requires the primary and durable commits, and
+//! [`pg_config`] enforces both on every connection.
 use crate::not_built;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use std::time::Duration;
 use tokio_postgres::NoTls;
+use tokio_postgres::config::TargetSessionAttrs;
 
 /// Whether the connection to PostgreSQL uses TLS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -78,6 +80,27 @@ impl std::fmt::Display for PostgresConfigError {
 
 impl std::error::Error for PostgresConfigError {}
 
+/// Parses `url` and adds what the store requires of every connection: a server that accepts
+/// writes (a read-only standby is refused when connecting), and `synchronous_commit=on`, so a
+/// commit is acknowledged only once it is durable, whatever the server's or role's default.
+/// Options already in the URL are kept; the setting is appended after them, so it wins.
+pub fn pg_config(url: &str) -> Result<tokio_postgres::Config, PostgresConfigError> {
+    let mut config: tokio_postgres::Config =
+        url.parse()
+            .map_err(|e: tokio_postgres::Error| PostgresConfigError {
+                message: e.to_string(),
+            })?;
+    config.target_session_attrs(TargetSessionAttrs::ReadWrite);
+    let options = match config.get_options() {
+        Some(existing) if !existing.trim().is_empty() => {
+            format!("{existing} -c synchronous_commit=on")
+        }
+        _ => "-c synchronous_commit=on".to_owned(),
+    };
+    config.options(&options);
+    Ok(config)
+}
+
 /// Builds a pool from `endpoint`, in plain text (TLS is not built) and with deadpool's fast recycling. No connection
 /// is opened until the first call.
 pub fn connect_postgres(
@@ -92,10 +115,7 @@ pub fn connect_postgres(
             message: "TLS is not built yet".to_owned(),
         });
     }
-    let config: tokio_postgres::Config = endpoint
-        .url
-        .parse()
-        .map_err(|e: tokio_postgres::Error| fail(&e))?;
+    let config = pg_config(&endpoint.url)?;
     let manager = Manager::from_config(
         config,
         NoTls,
@@ -154,6 +174,36 @@ mod tests {
         assert!(err.to_string().contains("TLS is not built yet"), "{err}");
         endpoint.tls = PostgresTls::Off;
         assert!(connect_postgres(&endpoint).is_ok());
+    }
+
+    #[test]
+    fn a_plain_url_gets_both_settings() {
+        let config = pg_config("postgres://user@localhost/db").unwrap();
+        assert_eq!(
+            config.get_target_session_attrs(),
+            TargetSessionAttrs::ReadWrite
+        );
+        assert_eq!(config.get_options(), Some("-c synchronous_commit=on"));
+    }
+
+    #[test]
+    fn existing_options_are_kept() {
+        let config =
+            pg_config("postgres://user@localhost/db?options=-c%20statement_timeout%3D5000")
+                .unwrap();
+        assert_eq!(
+            config.get_options(),
+            Some("-c statement_timeout=5000 -c synchronous_commit=on")
+        );
+    }
+
+    #[test]
+    fn an_explicit_any_is_overridden_to_read_write() {
+        let config = pg_config("postgres://user@localhost/db?target_session_attrs=any").unwrap();
+        assert_eq!(
+            config.get_target_session_attrs(),
+            TargetSessionAttrs::ReadWrite
+        );
     }
 
     #[test]

@@ -6,10 +6,10 @@
 //! lost answer must produce. They use only the keys the core really writes: slot keys and the
 //! chain key.
 //!
-//! Log slots are write-once: the contract only ever creates them, with `put_if_absent`. The
-//! version-checked replace, `put_if_version`, is checked only on the chain key, of which a
-//! virtual table has one, so each check that replaces it uses a virtual table of its own. What a
-//! store does when asked to replace a slot key is not specified.
+//! Log slots are write-once: the contract creates them with `put_if_absent`. The version-checked
+//! replace, `put_if_version`, succeeds only on the chain key, of which a virtual table has one,
+//! so each check that replaces it uses a virtual table of its own. A replace on a slot key is
+//! refused as `Unavailable` and changes nothing.
 //!
 //! A backend runs the contract by building a [`Stores`], which opens a store for any virtual
 //! table, and calling [`check_store_contract`]. The crate needs no async runtime: it only awaits the store's own
@@ -109,6 +109,7 @@ pub async fn check_store_contract<S: CasStore>(
         replace_on_matching_version,
         replace_refuses_wrong_version,
         replace_race_one_winner,
+        slot_replace_refused,
         value_sizes_round_trip,
         chain_key_works,
         reads_see_acknowledged_writes,

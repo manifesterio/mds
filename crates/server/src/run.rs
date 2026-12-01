@@ -39,7 +39,7 @@ pub async fn start(config: Config) -> Result<Running, BoxError> {
                 client.clone(),
                 config.meta_table.clone(),
                 config.virtual_table.clone(),
-            ));
+            )?);
             let first = LogletConfig::Dynamo {
                 table: config.first_loglet_table.clone(),
             };

@@ -5,7 +5,7 @@ mod common;
 
 use pulicat_adapters::{
     PostgresClient, PostgresEndpoint, PostgresStore, PostgresTls, connect_postgres,
-    create_postgres_tables, execute,
+    create_postgres_tables, execute, pg_config,
 };
 use pulicat_contract::{Stores, check_store_contract};
 use pulicat_core::{
@@ -110,6 +110,29 @@ async fn postgres_store_meets_the_store_contract() {
             panic!("{} contract violation(s)", violations.len());
         }
     }
+}
+
+#[tokio::test]
+async fn connections_commit_synchronously() {
+    let Some((url, _, store)) = setup("connections_commit_synchronously").await else {
+        return;
+    };
+    // A store built through `connect_postgres` works end to end.
+    let k = slot(1, 1);
+    assert!(matches!(
+        store.put_if_absent(k, value(b"a")).await,
+        Ok(PutIfAbsentOutcome::Written(_))
+    ));
+    let (db, connection) = pg_config(&url)
+        .unwrap()
+        .connect(tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    let row = db.query_one("SHOW synchronous_commit", &[]).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), "on");
+    drop(db);
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -23,6 +23,8 @@ struct Shared {
     faults: StoreFaults,
     /// Defect for checking the contract: a listing from any other group also returns the chain item.
     leak_chain: bool,
+    /// Defect for checking the contract: a replace on a slot key is accepted instead of refused.
+    accept_slot_replace: bool,
 }
 
 impl Shared {
@@ -69,6 +71,9 @@ impl CasStore for Shared {
         value: StoreValue,
         expected: StoreVersion,
     ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send {
+        if self.accept_slot_replace && key != chain_key() {
+            return ready(Ok(PutIfVersionOutcome::Written(expected)));
+        }
         match self.call(StoreRequest::PutIfVersion {
             key,
             value,
@@ -118,6 +123,7 @@ fn shared(store: MemStore, faults: StoreFaults) -> Shared {
         store: Arc::new(Mutex::new(store)),
         faults,
         leak_chain: false,
+        accept_slot_replace: false,
     }
 }
 
@@ -138,7 +144,7 @@ impl Tables {
     }
 }
 
-fn stores(main_faults: StoreFaults, leak_chain: bool) -> Stores<Shared> {
+fn stores(main_faults: StoreFaults, leak_chain: bool, accept_slot_replace: bool) -> Stores<Shared> {
     let tables = Arc::new(Tables {
         tables: Mutex::new(BTreeMap::new()),
         seeds: AtomicU64::new(1),
@@ -160,11 +166,13 @@ fn stores(main_faults: StoreFaults, leak_chain: bool) -> Stores<Shared> {
             store: for_open.store_for(vt),
             faults: main_faults,
             leak_chain,
+            accept_slot_replace,
         }),
         impatient: Box::new(move |vt| Shared {
             store: for_impatient.store_for(vt),
             faults: impatient_faults,
             leak_chain: false,
+            accept_slot_replace: false,
         }),
         missing: shared(MemStore::new(3, StoreFaults::default()), missing_faults),
     }
@@ -173,13 +181,18 @@ fn stores(main_faults: StoreFaults, leak_chain: bool) -> Stores<Shared> {
 fn run_contract(
     main_faults: StoreFaults,
     leak_chain: bool,
+    accept_slot_replace: bool,
 ) -> Result<Observed, Vec<ContractViolation>> {
-    run_now(check_store_contract(&stores(main_faults, leak_chain)))
+    run_now(check_store_contract(&stores(
+        main_faults,
+        leak_chain,
+        accept_slot_replace,
+    )))
 }
 
 #[test]
 fn mem_store_meets_the_store_contract() {
-    match run_contract(StoreFaults::default(), false) {
+    match run_contract(StoreFaults::default(), false, false) {
         Ok(observed) => {
             eprintln!("contract met; observed {observed:?}");
             assert!(observed.short_pages > 0, "no short page was ever returned");
@@ -199,8 +212,8 @@ fn the_contract_catches_a_store_that_overwrites() {
         overwrite_ppm: ALWAYS,
         ..StoreFaults::default()
     };
-    let violations =
-        run_contract(faults, false).expect_err("an overwriting store must violate the contract");
+    let violations = run_contract(faults, false, false)
+        .expect_err("an overwriting store must violate the contract");
     for v in &violations {
         eprintln!("violation: {v}");
     }
@@ -214,7 +227,7 @@ fn the_contract_catches_a_store_that_overwrites() {
 
 #[test]
 fn the_contract_catches_a_listing_that_leaves_its_group() {
-    let violations = run_contract(StoreFaults::default(), true)
+    let violations = run_contract(StoreFaults::default(), true, false)
         .expect_err("a listing that returns the chain item must violate the contract");
     for v in &violations {
         eprintln!("violation: {v}");
@@ -226,6 +239,47 @@ fn the_contract_catches_a_listing_that_leaves_its_group() {
         )),
         "no listing check failed"
     );
+}
+
+#[test]
+fn the_contract_catches_a_store_that_replaces_slots() {
+    let violations = run_contract(StoreFaults::default(), false, true)
+        .expect_err("a store that accepts a slot replace must violate the contract");
+    for v in &violations {
+        eprintln!("violation: {v}");
+    }
+    assert!(
+        violations.iter().any(|v| v.check == "slot_replace_refused"),
+        "slot_replace_refused did not fail"
+    );
+}
+
+#[test]
+fn a_slot_replace_changes_nothing_in_the_mem_store() {
+    let mut mem = MemStore::new(1, StoreFaults::default());
+    let key = LogletLayout::new(LogletId::new(1), LogPos::new(0)).slot_key(LogPos::new(1));
+    let value = |b: &[u8]| StoreValue::try_from(b.to_vec()).unwrap();
+    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(version))) =
+        mem.handle(StoreRequest::PutIfAbsent {
+            key: key.clone(),
+            value: value(b"a"),
+        })
+    else {
+        panic!("create failed");
+    };
+    let writes = mem.writes();
+    let StoreResponse::PutIfVersion(answer) = mem.handle(StoreRequest::PutIfVersion {
+        key: key.clone(),
+        value: value(b"b"),
+        expected: version.clone(),
+    }) else {
+        panic!("not a PutIfVersion answer");
+    };
+    assert_eq!(answer, Err(WriteError::Unavailable));
+    assert_eq!(mem.writes(), writes);
+    let kept = mem.peek(&key).unwrap();
+    assert_eq!(kept.value().as_bytes(), b"a");
+    assert_eq!(kept.version(), &version);
 }
 
 #[test]

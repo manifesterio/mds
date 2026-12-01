@@ -2,7 +2,7 @@
 use crate::{Rng, sub_seed};
 use pulicat_core::{
     Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey, StoreRequest,
-    StoreResponse, StoreValue, StoreVersion, Stored, WriteError,
+    StoreResponse, StoreValue, StoreVersion, Stored, WriteError, chain_key,
 };
 use std::collections::BTreeMap;
 
@@ -201,13 +201,17 @@ impl MemStore {
         self.store(key, value).map(PutIfAbsentOutcome::Written)
     }
 
-    /// A missing key counts as a version mismatch.
+    /// Only the chain key is replaced: a slot is write-once, so a replace on any other key is
+    /// refused as `Unavailable` and changes nothing. A missing chain counts as a version mismatch.
     fn put_if_version(
         &mut self,
         key: StoreKey,
         value: StoreValue,
         expected: &StoreVersion,
     ) -> Result<PutIfVersionOutcome, WriteError> {
+        if key != chain_key() {
+            return Err(WriteError::Unavailable);
+        }
         match self.data.get(&key) {
             Some(stored) if stored.version() == expected => {
                 self.store(key, value).map(PutIfVersionOutcome::Written)

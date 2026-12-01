@@ -33,8 +33,12 @@
 //!
 //! Each statement runs alone in autocommit at the server's default isolation level (READ
 //! COMMITTED). A single-row `INSERT ... ON CONFLICT DO NOTHING` and an `UPDATE ... WHERE ver =
-//! $3` are atomic compare-and-set under it. The endpoint must be the primary: a replica would
-//! serve stale reads.
+//! $3` are atomic compare-and-set under it.
+//!
+//! The store requires the primary and durable commits, and enforces both when it connects (see
+//! [`pg_config`]): a connection to a read-only server, such as a standby replica, is refused, and
+//! every connection sets `synchronous_commit=on`, so a commit is acknowledged only once it is
+//! durable, whatever the server's or role's default.
 //!
 //! Each store call runs under the client's `request_timeout`, which covers taking a connection
 //! from the pool and the statement. When it elapses the statement may have been applied, so it
@@ -57,7 +61,7 @@ use tokio_postgres::types::ToSql;
 
 use crate::errors::{Failure, read_error, write_error};
 pub use config::{
-    PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresTls, connect_postgres,
+    PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresTls, connect_postgres, pg_config,
 };
 pub use sql::TableNameTooLong;
 

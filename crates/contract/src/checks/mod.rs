@@ -12,7 +12,8 @@ pub(crate) use tables::{
 };
 pub(crate) use writes::{
     chain_key_works, create_once, create_race_one_winner, replace_on_matching_version,
-    replace_race_one_winner, replace_refuses_wrong_version, value_sizes_round_trip,
+    replace_race_one_winner, replace_refuses_wrong_version, slot_replace_refused,
+    value_sizes_round_trip,
 };
 
 use crate::kit::{payload, slot, value};

@@ -186,6 +186,9 @@ pub trait CasStore: Send + Sync {
         key: StoreKey,
         value: StoreValue,
     ) -> impl Future<Output = Result<PutIfAbsentOutcome, WriteError>> + Send;
+    /// Replaces the value of `key` when its current version is `expected`. Only the chain key is
+    /// ever replaced; a log slot is written once, so a replace on a slot key answers
+    /// `Unavailable` and changes nothing.
     fn put_if_version(
         &self,
         key: StoreKey,

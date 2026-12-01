@@ -19,11 +19,11 @@ mod version;
 pub use address::{ItemAddress, KeyShapeError};
 pub use aws_sdk_dynamodb::Client as DynamoClient;
 pub use config::{DynamoEndpoint, StaticCredentials, connect};
-pub use dynamo::{DynamoStore, Item, ItemError, create_table};
+pub use dynamo::{DynamoStore, Item, ItemError, TableNameTooShort, create_table};
 pub use exec::execute;
 pub use not_built::not_built;
 pub use postgres::{
     PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresSetupError, PostgresStore,
-    PostgresTls, TableNameTooLong, connect_postgres, create_postgres_tables,
+    PostgresTls, TableNameTooLong, connect_postgres, create_postgres_tables, pg_config,
 };
 pub use s3::S3Store;
