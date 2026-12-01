@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod convert;
+pub mod decode;
 pub mod driver;
 pub mod pb;
 pub mod run;
