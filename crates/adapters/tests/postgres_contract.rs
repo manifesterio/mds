@@ -4,8 +4,8 @@
 mod common;
 
 use pulicat_adapters::{
-    PostgresClient, PostgresEndpoint, PostgresStore, connect_postgres, create_postgres_tables,
-    execute,
+    PostgresClient, PostgresEndpoint, PostgresStore, PostgresTls, connect_postgres,
+    create_postgres_tables, execute,
 };
 use pulicat_contract::{Stores, check_store_contract};
 use pulicat_core::{
@@ -20,6 +20,7 @@ fn client(url: &str, timeout: Duration) -> PostgresClient {
         url: url.to_owned(),
         request_timeout: timeout,
         max_connections: 8,
+        tls: PostgresTls::Off,
     })
     .unwrap()
 }

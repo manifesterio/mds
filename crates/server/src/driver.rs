@@ -40,7 +40,7 @@
 //!
 //! A dropped responder makes the waiting handler get [`CallError::Abandoned`], which is
 //! `UNAVAILABLE`. For a submit that is safe, because the client retries with the same `txn_id`.
-use pulicat_adapters::DynamoStore;
+use pulicat_adapters::{DynamoStore, not_built};
 use pulicat_core::{
     CallId, Chain, Instant, LogletConfig, Outbox, PutIfAbsentOutcome, ReadError, Replica,
     ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest,
@@ -183,10 +183,18 @@ pub struct StoreFactory {
 }
 
 impl Stores {
-    /// The store for `config`; `None` for a backend with no adapter.
+    /// The store for `config`; `None` when that backend is not served yet.
     pub fn for_loglet(&mut self, config: &LogletConfig) -> Option<Arc<AnyStore>> {
-        let LogletConfig::Dynamo { table } = config else {
-            return None;
+        let table = match config {
+            LogletConfig::Dynamo { table } => table,
+            LogletConfig::Postgres { .. } => {
+                not_built("serving PostgreSQL loglets and a PostgreSQL meta store from the server");
+                return None;
+            }
+            LogletConfig::S3 { .. } => {
+                not_built("serving S3 loglets from the server");
+                return None;
+            }
         };
         let factory = &self.factory;
         let store = self.loglets.entry(config.clone()).or_insert_with(|| {

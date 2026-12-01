@@ -11,6 +11,7 @@ mod config;
 mod dynamo;
 pub mod errors;
 mod exec;
+mod not_built;
 mod postgres;
 mod s3;
 mod version;
@@ -20,8 +21,9 @@ pub use aws_sdk_dynamodb::Client as DynamoClient;
 pub use config::{DynamoEndpoint, StaticCredentials, connect};
 pub use dynamo::{DynamoStore, Item, ItemError, create_table};
 pub use exec::execute;
+pub use not_built::not_built;
 pub use postgres::{
     PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresSetupError, PostgresStore,
-    TableNameTooLong, connect_postgres, create_postgres_tables,
+    PostgresTls, TableNameTooLong, connect_postgres, create_postgres_tables,
 };
 pub use s3::S3Store;

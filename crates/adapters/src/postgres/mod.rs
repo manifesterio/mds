@@ -56,7 +56,9 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use crate::errors::{Failure, read_error, write_error};
-pub use config::{PostgresClient, PostgresConfigError, PostgresEndpoint, connect_postgres};
+pub use config::{
+    PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresTls, connect_postgres,
+};
 pub use sql::TableNameTooLong;
 
 /// The most value bytes one listing returns, past which a page ends after the row that crossed it.
