@@ -50,6 +50,10 @@ async fn backend() -> Option<(BackendConfig, [TableName; 2])> {
         };
         let client = connect_postgres(&endpoint).unwrap();
         for table in &tables {
+            common::must_not_exist(
+                common::existing_postgres_table(&endpoint.url, table).await,
+                table,
+            );
             create_postgres_tables(&client, table).await.unwrap();
         }
         return Some((BackendConfig::Postgres(endpoint), tables));
@@ -66,6 +70,7 @@ async fn backend() -> Option<(BackendConfig, [TableName; 2])> {
     };
     let client = connect(&endpoint).await;
     for table in &tables {
+        common::must_not_exist(common::existing_dynamo_table(&client, table).await, table);
         create_table(&client, table).await.unwrap();
     }
     Some((BackendConfig::Dynamo(endpoint), tables))

@@ -1359,6 +1359,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "manifester"
+version = "0.1.0"
+dependencies = [
+ "mds-kafka-broker-server",
+ "mds-kafka-controller-server",
+ "pulicat-proto",
+ "pulicat-server",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "manifester-e2e"
+version = "0.1.0"
+dependencies = [
+ "manifester",
+ "pulicat-adapters",
+ "pulicat-core",
+ "tokio",
+ "tokio-postgres",
+ "tonic",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1382,6 +1408,59 @@ dependencies = [
  "cfg-if",
  "digest",
 ]
+
+[[package]]
+name = "mds-kafka-broker-core"
+version = "0.1.0"
+
+[[package]]
+name = "mds-kafka-broker-server"
+version = "0.1.0"
+dependencies = [
+ "mds-kafka-proto",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
+name = "mds-kafka-broker-storage"
+version = "0.1.0"
+
+[[package]]
+name = "mds-kafka-controller-core"
+version = "0.1.0"
+
+[[package]]
+name = "mds-kafka-controller-server"
+version = "0.1.0"
+dependencies = [
+ "mds-kafka-proto",
+ "pulicat-proto",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
+name = "mds-kafka-proto"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "protox",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "mds-kafka-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "mds-kafka-sim"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"
@@ -1817,6 +1896,7 @@ dependencies = [
  "pulicat-core",
  "pulicat-proto",
  "tokio",
+ "tokio-postgres",
  "tokio-stream",
  "tonic",
  "tracing",

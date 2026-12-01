@@ -1,0 +1,15 @@
+FROM docker.io/library/rust:1.94-slim AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p manifester
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --shell /usr/sbin/nologin manifester
+COPY --from=builder /src/target/release/manifester /usr/local/bin/manifester
+USER manifester
+EXPOSE 9093
+ENTRYPOINT ["manifester"]
+CMD ["serve"]

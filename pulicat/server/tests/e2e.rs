@@ -59,6 +59,7 @@ async fn dynamo_tables(url: &str, tag: &str) -> Tables {
     let client = connect(&endpoint).await;
     let tables = names(BackendConfig::Dynamo(endpoint), tag);
     for name in [&tables.meta, &tables.a, &tables.b] {
+        common::must_not_exist(common::existing_dynamo_table(&client, name).await, name);
         create_table(&client, name).await.unwrap();
     }
     tables
@@ -75,6 +76,7 @@ async fn postgres_tables(url: &str, tag: &str) -> Tables {
     let client = connect_postgres(&endpoint).unwrap();
     let tables = names(BackendConfig::Postgres(endpoint), tag);
     for name in [&tables.meta, &tables.a, &tables.b] {
+        common::must_not_exist(common::existing_postgres_table(url, name).await, name);
         create_postgres_tables(&client, name).await.unwrap();
     }
     tables

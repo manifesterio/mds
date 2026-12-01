@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
-# Counts lines of code per crate.
-# Counted: non-blank lines in pulicat/<name>/src/**/*.rs that are not pure comment lines
-# (//, ///, //!). Each file stops counting at its first line that is exactly #[cfg(test)].
-# Excluded: pulicat/*/tests/, and the sim and contract crates (from the total).
-# Budgets: tools/loc-budget.txt (lines "core N" and "total N"); LOC_BUDGET_FILE overrides the path.
+# Counts lines of code per crate, grouped by system, and checks each system against its budget.
+# Counted: non-blank lines in <crate>/src/**/*.rs that are not pure comment lines (//, ///, //!).
+# Each file stops counting at its first line that is exactly #[cfg(test)]. Tests folders are not
+# counted, and generated code lives in target/, so it never is.
+# Systems:
+#   pulicat-core : pulicat/core
+#   pulicat      : every pulicat/*/src (core included) except sim and contract
+#   kafka        : every kafka/**/src except kafka/sim
+#   manifester   : every bin/*/src
+# Budgets: tools/loc-budget.txt (lines "<system> N"); LOC_BUDGET_FILE overrides the path.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -14,23 +19,27 @@ if [[ ! -f "$budget_file" ]]; then
     exit 1
 fi
 
-core_budget=""
-total_budget=""
+systems="pulicat-core pulicat kafka manifester"
+# Budgets and totals are kept in variables budget_<system> and total_<system> (hyphens become
+# underscores), since the macOS shell has no associative arrays.
+var() { echo "$1_${2//-/_}"; }
+get() { local v; v="$(var "$1" "$2")"; echo "${!v:-}"; }
+set_var() { printf -v "$(var "$1" "$2")" '%s' "$3"; }
 while read -r name value _; do
     case "$name" in
-        core) core_budget="$value" ;;
-        total) total_budget="$value" ;;
+        pulicat-core|pulicat|kafka|manifester) set_var budget "$name" "$value" ;;
         ""|\#*) ;;
         *) echo "loc: unknown budget key in $budget_file: $name" >&2; exit 1 ;;
     esac
 done <"$budget_file"
+for system in $systems; do
+    if [[ -z "$(get budget "$system")" ]]; then
+        echo "loc: $budget_file must define '$system'" >&2
+        exit 1
+    fi
+done
 
-if [[ -z "$core_budget" || -z "$total_budget" ]]; then
-    echo "loc: $budget_file must define both 'core' and 'total'" >&2
-    exit 1
-fi
-
-# Count LOC for one crate directory name.
+# Counts the lines of one crate folder.
 count_crate() {
     local crate="$1"
     local total=0
@@ -46,38 +55,80 @@ count_crate() {
             END { print count + 0 }
         ' "$file")"
         total=$((total + n))
-    done < <(find "pulicat/$crate/src" -name '*.rs' -print0 2>/dev/null)
+    done < <(find "$crate/src" -name '*.rs' -print0 2>/dev/null)
     echo "$total"
 }
 
-core_loc="$(count_crate core)"
-adapters_loc="$(count_crate adapters)"
-server_loc="$(count_crate server)"
-proto_loc="$(count_crate proto)"
-cli_loc="$(count_crate cli)"
-sim_loc="$(count_crate sim)"
-contract_loc="$(count_crate contract)"
-total_loc=$((core_loc + adapters_loc + server_loc + proto_loc + cli_loc))
+# The crate folders (those with a src folder), sorted.
+crates() {
+    find "$@" -name src -type d -prune 2>/dev/null | sed 's|/src$||' | sort
+}
 
-printf '%-10s %8s %8s\n' "crate" "loc" "budget"
-printf '%-10s %8s %8s\n' "core" "$core_loc" "$core_budget"
-printf '%-10s %8s %8s\n' "adapters" "$adapters_loc" "-"
-printf '%-10s %8s %8s\n' "server" "$server_loc" "-"
-printf '%-10s %8s %8s\n' "proto" "$proto_loc" "-"
-printf '%-10s %8s %8s\n' "cli" "$cli_loc" "-"
-printf '%-10s %8s %8s\n' "sim" "$sim_loc" "(excluded)"
-printf '%-10s %8s %8s\n' "contract" "$contract_loc" "(excluded)"
-printf '%-10s %8s %8s\n' "total" "$total_loc" "$total_budget"
+for system in $systems; do set_var total "$system" 0; done
 
+row() { printf '  %-28s %8s\n' "$1" "$2"; }
+
+# Prints the crates of one group. $1 group title, $2 system whose total they add to ("" for none),
+# the rest the crate folders.
+group() {
+    local title="$1" system="$2"
+    shift 2
+    local crate n
+    echo "$title"
+    for crate in "$@"; do
+        n="$(count_crate "$crate")"
+        if [[ -n "$system" ]]; then
+            row "$crate" "$n"
+            set_var total "$system" $(($(get total "$system") + n))
+        else
+            row "$crate" "$n (excluded)"
+        fi
+    done
+}
+
+pulicat_counted=()
+pulicat_excluded=()
+while IFS= read -r crate; do
+    case "$crate" in
+        pulicat/sim|pulicat/contract) pulicat_excluded+=("$crate") ;;
+        *) pulicat_counted+=("$crate") ;;
+    esac
+done < <(crates pulicat -maxdepth 2)
+kafka_counted=()
+kafka_excluded=()
+while IFS= read -r crate; do
+    case "$crate" in
+        kafka/sim) kafka_excluded+=("$crate") ;;
+        *) kafka_counted+=("$crate") ;;
+    esac
+done < <(crates kafka)
+manifester_counted=()
+while IFS= read -r crate; do
+    manifester_counted+=("$crate")
+done < <(crates bin -maxdepth 2)
+
+printf '%-30s %8s\n' "crate" "loc"
+group "pulicat" pulicat "${pulicat_counted[@]}"
+group "pulicat (not counted)" "" "${pulicat_excluded[@]}"
+group "kafka" kafka "${kafka_counted[@]}"
+group "kafka (not counted)" "" "${kafka_excluded[@]}"
+group "manifester" manifester "${manifester_counted[@]}"
+
+# pulicat-core is counted inside pulicat and also has a budget of its own.
+set_var total pulicat-core "$(count_crate pulicat/core)"
+
+echo
+printf '%-14s %8s %8s\n' "system" "loc" "budget"
 status=0
-if (( core_loc > core_budget )); then
-    echo "loc: FAIL core $core_loc > budget $core_budget" >&2
-    status=1
-fi
-if (( total_loc > total_budget )); then
-    echo "loc: FAIL total $total_loc > budget $total_budget" >&2
-    status=1
-fi
+for system in $systems; do
+    loc="$(get total "$system")"
+    limit="$(get budget "$system")"
+    printf '%-14s %8s %8s\n' "$system" "$loc" "$limit"
+    if (( loc > limit )); then
+        echo "loc: FAIL $system $loc > budget $limit" >&2
+        status=1
+    fi
+done
 if (( status == 0 )); then
     echo "loc: OK"
 fi

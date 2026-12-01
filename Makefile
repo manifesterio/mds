@@ -1,16 +1,22 @@
 .PHONY: check check-all sim
 
-# Fast loop: core, sim and the store contract.
+FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract
+# The kafka crates that do not pull in the pulicat server or its backends.
+KAFKA = -p mds-kafka-proto -p mds-kafka-protocol -p mds-kafka-controller-core \
+	-p mds-kafka-controller-server -p mds-kafka-broker-core -p mds-kafka-broker-storage \
+	-p mds-kafka-broker-server -p mds-kafka-sim
+
+# Fast loop: core, sim and the store contract, and the kafka crates.
 check:
-	cargo fmt -p pulicat-core -p pulicat-sim -p pulicat-contract -- --check
-	cargo clippy -p pulicat-core -p pulicat-sim -p pulicat-contract --all-targets -- -D warnings
-	cargo test -p pulicat-core -p pulicat-sim -p pulicat-contract
+	cargo fmt $(FAST) $(KAFKA) -- --check
+	cargo clippy $(FAST) $(KAFKA) --all-targets -- -D warnings
+	cargo test $(FAST) $(KAFKA)
 	tools/check-deps.sh
 	tools/check-module-cycles.sh
 	tools/loc.sh
 	tools/not-built.sh
 
-# Everything, including adapters and server. Tests that need DynamoDB Local run only when
+# Everything, including adapters, server, the manifester binary and its end-to-end tests. Tests that need DynamoDB Local run only when
 # DYNAMO_ENDPOINT is set (for example DYNAMO_ENDPOINT=http://localhost:8000); otherwise they
 # print that they were skipped and pass. The PostgreSQL tests run only when POSTGRES_URL is set
 # (for example POSTGRES_URL=postgres://postgres:pulicat@localhost:5432/postgres), likewise.

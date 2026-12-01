@@ -1,6 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["pulicat/*"]
+members = [
+    "pulicat/*",
+    "kafka/proto",
+    "kafka/protocol",
+    "kafka/controller/core",
+    "kafka/controller/server",
+    "kafka/broker/core",
+    "kafka/broker/storage",
+    "kafka/broker/server",
+    "kafka/sim",
+    "bin/manifester",
+    "tests/e2e",
+]
 
 [workspace.package]
 edition = "2024"

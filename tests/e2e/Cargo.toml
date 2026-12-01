@@ -1,0 +1,17 @@
+[package]
+name = "manifester-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+manifester = { path = "../../bin/manifester" }
+pulicat-adapters = { path = "../../pulicat/adapters" }
+pulicat-core = { path = "../../pulicat/core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7.18"
+tonic = { version = "0.14", default-features = false }
+
+[lints]
+workspace = true

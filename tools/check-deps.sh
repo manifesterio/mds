@@ -12,20 +12,35 @@
 #   pulicat-cli                   : no crate depends on it
 #   tracing-subscriber            : only the binary packages listed in log_installers may have it
 #                                   as a normal dependency (dev-dependencies are fine)
+#   pulicat-*                     : depends on no workspace crate outside pulicat/ (any kind)
+#   mds-kafka-controller-*        : the only pulicat crate they may depend on is pulicat-proto
+#   other mds-kafka-*             : depend on no pulicat crate
+#   outside pulicat/              : only manifester may depend on pulicat-server
+#   mds-kafka-controller-core,
+#   mds-kafka-broker-core         : no normal dependency on tokio, tonic, prost or any *-server crate
+#                                   (they stay sans-IO)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 metadata="$(cargo metadata --format-version 1 --no-deps)"
 
-# Prints one line per dependency edge: "<package> <dependency-name> <dep-kind>"
+# Prints one line per dependency edge:
+# "<package> <dependency-name> <dep-kind> <package-folder> <dependency-folder>"
+# Folders are relative to the workspace root; the dependency folder is "-" for a crate that is
+# not a path dependency.
 edges="$(printf '%s' "$metadata" | python3 -I -c '
-import json, sys
+import json, os, sys
 meta = json.load(sys.stdin)
+root = meta["workspace_root"]
+def rel(path):
+    return os.path.relpath(path, root)
 for pkg in meta["packages"]:
+    folder = rel(os.path.dirname(pkg["manifest_path"]))
     for dep in pkg["dependencies"]:
         kind = dep.get("kind") or "normal"
-        print(pkg["name"], dep["name"], kind)
+        dep_folder = rel(dep["path"]) if dep.get("path") else "-"
+        print(pkg["name"], dep["name"], kind, folder, dep_folder)
 ')"
 
 internal="$(printf '%s' "$metadata" | python3 -I -c '
@@ -35,7 +50,7 @@ print("\n".join(p["name"] for p in meta["packages"]))
 ')"
 
 # The packages that install a log subscriber. Add a binary package here.
-log_installers="pulicat-cli"
+log_installers="pulicat-cli manifester"
 
 failures=0
 
@@ -48,7 +63,7 @@ is_internal() {
     grep -qxF "$1" <<<"$internal"
 }
 
-while read -r pkg dep kind; do
+while read -r pkg dep kind pkg_folder dep_folder; do
     [[ -z "${pkg:-}" ]] && continue
     case "$pkg" in
         pulicat-core)
@@ -82,6 +97,31 @@ while read -r pkg dep kind; do
         pulicat-proto)
             if is_internal "$dep"; then
                 fail "pulicat-proto must not depend on a workspace crate, found '$dep' ($kind)"
+            fi
+            ;;
+    esac
+    if [[ "$pkg" == pulicat-* && "$dep_folder" != "-" && "$dep_folder" != pulicat/* ]]; then
+        fail "$pkg must not depend on a workspace crate outside pulicat/, found '$dep' ($kind)"
+    fi
+    case "$pkg" in
+        mds-kafka-controller-*)
+            if [[ "$dep" == pulicat-* && "$dep" != "pulicat-proto" ]]; then
+                fail "$pkg may use only pulicat-proto among the pulicat crates, found '$dep' ($kind)"
+            fi
+            ;;
+        mds-kafka-*)
+            if [[ "$dep" == pulicat-* ]]; then
+                fail "$pkg must not depend on a pulicat crate, found '$dep' ($kind)"
+            fi
+            ;;
+    esac
+    if [[ "$dep" == "pulicat-server" && "$pkg_folder" != pulicat/* && "$pkg" != "manifester" ]]; then
+        fail "$pkg must not depend on pulicat-server; only manifester may outside pulicat/ ($kind)"
+    fi
+    case "$pkg" in
+        mds-kafka-controller-core|mds-kafka-broker-core)
+            if [[ "$kind" == "normal" ]] && { [[ "$dep" =~ ^(tokio|tonic|prost)$ ]] || [[ "$dep" == *-server ]]; }; then
+                fail "$pkg must stay sans-IO: no normal dependency on '$dep'"
             fi
             ;;
     esac

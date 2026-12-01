@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package mds.kafka.controller.v1;
+
+// The controller's API, called by brokers.
+service Controller {
+  // A broker announces itself to the controller.
+  rpc RegisterBroker(RegisterBrokerRequest) returns (RegisterBrokerResponse);
+}
+
+message RegisterBrokerRequest {
+  uint64 broker_id = 1;
+}
+
+message RegisterBrokerResponse {}

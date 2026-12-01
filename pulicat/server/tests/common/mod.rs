@@ -1,5 +1,6 @@
 //! Helpers shared by the test binaries.
 #![allow(dead_code)]
+use pulicat_adapters::DynamoClient;
 use pulicat_core::TableName;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
@@ -35,4 +36,59 @@ pub fn unique_table(tag: &str, role: &str) -> TableName {
     let name = format!("{tag}-{role}-{}-{n}-{stamp}", std::process::id());
     assert!(name.len() <= 58, "table name too long: {name}");
     TableName::try_from(name).unwrap()
+}
+
+/// The name of the `DynamoDB` table if `table` already exists. The setup helpers create a missing
+/// table and silently reuse an existing one, so two tests that picked the same name would
+/// otherwise share state without anyone noticing. Pass the answer to [`must_not_exist`].
+// The service error type is not nameable here without depending on the AWS SDK directly.
+#[allow(clippy::redundant_closure_for_method_calls)]
+pub async fn existing_dynamo_table(client: &DynamoClient, table: &TableName) -> Option<String> {
+    match client
+        .describe_table()
+        .table_name(table.as_str())
+        .send()
+        .await
+    {
+        Ok(_) => Some(table.as_str().to_owned()),
+        Err(e)
+            if e.as_service_error()
+                .is_some_and(|e| e.is_resource_not_found_exception()) =>
+        {
+            None
+        }
+        Err(e) => panic!("could not check whether DynamoDB table {table:?} exists: {e:?}"),
+    }
+}
+
+/// The name of the first `PostgreSQL` table of `table` (`<table>_log` or `<table>_meta`) that
+/// already exists, if any. Pass the answer to [`must_not_exist`].
+pub async fn existing_postgres_table(url: &str, table: &TableName) -> Option<String> {
+    let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap_or_else(|e| panic!("could not connect to check for table {table:?}: {e}"));
+    let driver = tokio::spawn(connection);
+    let mut found = None;
+    for suffix in ["log", "meta"] {
+        let name = format!("{}_{suffix}", table.as_str());
+        let row = client
+            .query_one("select to_regclass($1)::text", &[&format!("\"{name}\"")])
+            .await
+            .unwrap_or_else(|e| panic!("could not check whether table {name:?} exists: {e}"));
+        if row.get::<_, Option<String>>(0).is_some() {
+            found = Some(name);
+            break;
+        }
+    }
+    drop(client);
+    let _ = driver.await;
+    found
+}
+
+/// Panics, naming the table, when `existing` says a table is already there.
+#[track_caller]
+pub fn must_not_exist(existing: Option<String>, table: &TableName) {
+    if let Some(name) = existing {
+        panic!("table {name:?} (of {table:?}) already exists before the test created it");
+    }
 }

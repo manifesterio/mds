@@ -17,6 +17,7 @@ getrandom = "0.3"
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7.18"
 
 [lints]
 workspace = true
