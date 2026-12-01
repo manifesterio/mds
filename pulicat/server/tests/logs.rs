@@ -2,6 +2,8 @@
 //! inside the `pulicat` span with its `virtual_table`. The test runs only when `POSTGRES_URL` or
 //! `DYNAMO_ENDPOINT` is set; otherwise it says so and passes. It is its own test binary because
 //! the subscriber is installed globally.
+mod common;
+
 use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials, connect, connect_postgres,
     create_postgres_tables, create_table,
@@ -12,7 +14,7 @@ use pulicat_server::config::{BackendConfig, Config};
 use pulicat_server::run::{Connections, serve};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tracing_subscriber::fmt::MakeWriter;
 
 #[derive(Clone, Debug, Default)]
@@ -37,11 +39,7 @@ impl<'a> MakeWriter<'a> for Sink {
 
 /// Creates the three tables on whichever backend the environment names.
 async fn backend() -> Option<(BackendConfig, [TableName; 2])> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let name = |n: &str| TableName::try_from(format!("logs-{n}-{stamp}")).unwrap();
+    let name = |n: &str| common::unique_table("logs", n);
     let tables = [name("meta"), name("loglet")];
     if let Ok(url) = std::env::var("POSTGRES_URL") {
         let endpoint = PostgresEndpoint {

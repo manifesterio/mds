@@ -6,6 +6,8 @@
 //! which makes two replicas of one virtual table. A second scenario serves one replica on
 //! in-process connections and calls it through in-process channels.
 #![allow(clippy::too_many_lines)]
+mod common;
+
 use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials, connect, connect_postgres,
     create_postgres_tables, create_table,
@@ -17,7 +19,7 @@ use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
 use pulicat_server::run::{Connections, Running, serve};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
@@ -34,28 +36,17 @@ struct Node {
     admin: AdminClient<Channel>,
 }
 
-fn table(name: &str, stamp: u128) -> TableName {
-    TableName::try_from(format!("e2e-{name}-{stamp}")).unwrap()
-}
-
-fn stamp() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos()
-}
-
-fn names(backend: BackendConfig) -> Tables {
-    let stamp = stamp();
+fn names(backend: BackendConfig, tag: &str) -> Tables {
     Tables {
-        meta: table("meta", stamp),
-        a: table("loglet-a", stamp),
-        b: table("loglet-b", stamp),
+        meta: common::unique_table(tag, "meta"),
+        a: common::unique_table(tag, "a"),
+        b: common::unique_table(tag, "b"),
         backend,
     }
 }
 
-async fn dynamo_tables(url: &str) -> Tables {
+async fn dynamo_tables(url: &str, tag: &str) -> Tables {
+    common::init_logging();
     let endpoint = DynamoEndpoint {
         endpoint_url: Some(url.to_owned()),
         region: "us-east-1".to_owned(),
@@ -66,14 +57,15 @@ async fn dynamo_tables(url: &str) -> Tables {
         }),
     };
     let client = connect(&endpoint).await;
-    let tables = names(BackendConfig::Dynamo(endpoint));
+    let tables = names(BackendConfig::Dynamo(endpoint), tag);
     for name in [&tables.meta, &tables.a, &tables.b] {
         create_table(&client, name).await.unwrap();
     }
     tables
 }
 
-async fn postgres_tables(url: &str) -> Tables {
+async fn postgres_tables(url: &str, tag: &str) -> Tables {
+    common::init_logging();
     let endpoint = PostgresEndpoint {
         url: url.to_owned(),
         request_timeout: Duration::from_secs(10),
@@ -81,7 +73,7 @@ async fn postgres_tables(url: &str) -> Tables {
         tls: PostgresTls::Off,
     };
     let client = connect_postgres(&endpoint).unwrap();
-    let tables = names(BackendConfig::Postgres(endpoint));
+    let tables = names(BackendConfig::Postgres(endpoint), tag);
     for name in [&tables.meta, &tables.a, &tables.b] {
         create_postgres_tables(&client, name).await.unwrap();
     }
@@ -276,7 +268,7 @@ async fn two_replicas_over_dynamodb() {
         println!("skipped two_replicas_over_dynamodb: DYNAMO_ENDPOINT is not set");
         return;
     };
-    two_replicas(dynamo_tables(&url).await).await;
+    two_replicas(dynamo_tables(&url, "two-dyn").await).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,7 +277,7 @@ async fn two_replicas_over_postgres() {
         println!("skipped two_replicas_over_postgres: POSTGRES_URL is not set");
         return;
     };
-    two_replicas(postgres_tables(&url).await).await;
+    two_replicas(postgres_tables(&url, "two-pg").await).await;
 }
 
 async fn two_replicas(tables: Tables) {
@@ -425,7 +417,7 @@ async fn two_replicas(tables: Tables) {
         one.extend(1, &tables.backend, &tables.b).await,
         pb::extend_response::Result::AlreadyExtended(pb::ChainVersion { chain_version: 2 })
     );
-    let elsewhere = table("elsewhere", 0);
+    let elsewhere = TableName::try_from("e2e-elsewhere".to_owned()).unwrap();
     assert_eq!(
         one.extend(1, &tables.backend, &elsewhere).await,
         pb::extend_response::Result::Diverged(pb::ChainVersion { chain_version: 2 })
@@ -487,7 +479,7 @@ async fn in_process_over_dynamodb() {
         println!("skipped in_process_over_dynamodb: DYNAMO_ENDPOINT is not set");
         return;
     };
-    in_process(dynamo_tables(&url).await).await;
+    in_process(dynamo_tables(&url, "inp-dyn").await).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -496,7 +488,7 @@ async fn in_process_over_postgres() {
         println!("skipped in_process_over_postgres: POSTGRES_URL is not set");
         return;
     };
-    in_process(postgres_tables(&url).await).await;
+    in_process(postgres_tables(&url, "inp-pg").await).await;
 }
 
 async fn in_process(tables: Tables) {
