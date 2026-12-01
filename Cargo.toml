@@ -29,3 +29,9 @@ pedantic = { level = "warn", priority = -1 }
 
 [profile.dev]
 opt-level = 1
+# File and line in backtraces, without full variable-level debug info: keeps target/ small.
+debug = "line-tables-only"
+
+# Dependencies carry no debug info at all.
+[profile.dev.package."*"]
+debug = false
