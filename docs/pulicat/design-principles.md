@@ -638,5 +638,14 @@ These are worked through in the design review that follows. Answers will be reco
 - `Stores` hands out stores per virtual table, `{ open(vt), impatient(vt), missing }`, because each replace check needs its own `chain`. This replaces the fixed `main` and `neighbour` stores of D54.
 - A new check pages through four largest-size entries, so a backend whose pages stop at about 1 MB shows a short page.
 
+**D60. Pulicat lives in a monorepo, extractable and embedded behind gRPC.**
+- This repo becomes the monorepo: `pulicat/{proto,core,sim,contract,adapters,server,cli}`, `kafka/...`, `bin/manifester`, `tests/e2e`, `tools`, `deploy`, `docs/{pulicat,kafka}`.
+- Binaries are `manifester` (the shipped one, `serve --roles=controller,broker|controller|broker`) and `pulicat`. Kafka crates are named `mds-kafka-*`.
+- Pulicat is embedded in each product for now. The Kafka controller runs it in-process and reaches it only through `pulicat-proto` over an in-process gRPC channel (`tokio::io::duplex`). The standalone `pulicat` binary keeps a shared service possible later; auth and quotas wait until then.
+- `pulicat-server` is a library: `serve(Connections, Config)` on injected connections; `Config` is buildable from code, and `from_env` is one constructor. Injected stores stay with the whole-server simulation.
+- Pulicat logs through `tracing`; only binaries install a subscriber, so a host captures pulicat's logs.
+- `check-deps` keeps pulicat extractable: pulicat crates depend only on `pulicat/`; controller crates see only `pulicat-proto`; outside `pulicat/`, only `manifester` depends on `pulicat-server`. Line budgets are per system.
+- New Kafka crates follow `docs/kafka/conventions.md`; existing pulicat code keeps its layout.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

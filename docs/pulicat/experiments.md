@@ -56,6 +56,7 @@ Next:            what the next checkpoint would do
 | E6 | DynamoDB adapter, thin gRPC server, e2e smoke | Sonnet | C6-0, C6p, C6a, C6b | **done**: all approved; total 4,095 LOC |
 | E10 | Store-contract suite | Sonnet | C10-0, C10a, C10b | **done**: all approved; MemStore and DynamoDB pass all 14 checks |
 | E7b | Postgres store (`tokio-postgres`, `deadpool-postgres`) | Sonnet | C7b-0, C7b-c, C7b-1/2 | **done**: one store over two tables (`<name>_log` with no version column, `<name>_meta` with `ver`); the contract now promises replaces only on `chain`; MemStore, DynamoDB and Postgres pass all 15 checks; total 4,681 LOC |
+| E11 | Monorepo layout and an extraction-ready pulicat | Haiku, Sonnet | C11-0, C11a, C11b, C11c, C11d | **done**: pulicat under `pulicat/`, server as a library on injected connections, in-process gRPC, `pulicat` CLI, `tracing`, Kafka skeleton and `manifester` binary, monorepo dependency rules (D60); pulicat 5,208 LOC, kafka 176, manifester 303 |
 
 Later, not planned in detail yet:
 - E7: S3 (`object_store`) and Postgres adapters (interfaces only)
@@ -239,3 +240,22 @@ Later, not planned in detail yet:
 **C10b:** the DynamoDB run, `dynamo_local.rs` removed, and `make check-all` against DynamoDB Local.
 - Check 10 pages with a limit of 4, not 3. DynamoDB keeps the item that crosses its 1 MB page cap, so three 350 KiB items fill a limit-3 page exactly and no page is short. With limit 4 it returns 3 of 4.
 - Listings are strict: a listing never returns an item outside its start key's group. The approved examples are pinned as exact tests on `MemStore`.
+
+## E11. Monorepo layout and an extraction-ready pulicat (Haiku, Sonnet)
+
+**Hypothesis:** pulicat can move under `pulicat/` and become a library that serves injected connections without any behaviour change, and a Kafka skeleton can embed it over in-process gRPC while `check-deps` keeps pulicat free of Kafka.
+
+**Success criteria:**
+- [x] The move changes no behaviour: every test passes and per-seed trace hashes for seeds 0..200 are byte-identical before and after (`core`, `sim` and `contract` trees are identical to `main`).
+- [x] `serve(Connections, Config)` serves TCP or in-process connections; a `KvClient` talks to an in-process server on DynamoDB and PostgreSQL.
+- [x] `pulicat` CLI: `serve` and `decode chain|entry`.
+- [x] No `eprintln!` logging in adapters or server; a host subscriber receives pulicat's events, which carry `virtual_table` while serving.
+- [x] `manifester serve --roles=...` wires controller (embedding pulicat) and broker (reaching the controller over gRPC), tested in one process and in two.
+- [x] `check-deps` enforces the monorepo rules, each shown to fire; line budgets per system.
+
+**C11-0:** plan and open questions; settled as D60.
+**C11a:** the pure move (`crates/` to `pulicat/`, docs to `docs/pulicat/`).
+**C11b:** `pulicat-proto` with the in-process transport, the server as a library, `Config::new` and `Listen`, the `pulicat` CLI. Conversions became plain functions, because the protobuf types now live in another crate.
+**C11c:** `tracing`. Then `ops/` became `tools/`.
+**C11d:** the Kafka skeleton, `bin/manifester`, `tests/e2e`, `deploy/Containerfile` (not built yet), the dependency rules and per-system budgets.
+- Parallel e2e tests once drew table names from a microsecond clock and silently shared tables. Names are now unique per test, and test setup fails when a table already exists.
