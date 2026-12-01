@@ -16,7 +16,7 @@
 //!   meta store in a spawned task, whose result comes back as `Event::Store(Log(FromMeta ..))`.
 //! - `ReplicaDest::Log(VirtualDest::Loglet(config))` with `ToLoglet { loglet, id, req }`: the
 //!   same, on the store for `config`, answered as `FromLoglet { loglet, id, resp }`. A config
-//!   with no adapter (S3, Postgres) is answered at once with the backend-unavailable error, so
+//!   with no adapter (S3, or a backend other than the one the process runs) is answered at once with the backend-unavailable error, so
 //!   the core retries and the problem shows up as `UNAVAILABLE` to clients.
 //!
 //! The replica never waits on a store, and the driver never inspects a message beyond routing it.
@@ -40,7 +40,7 @@
 //!
 //! A dropped responder makes the waiting handler get [`CallError::Abandoned`], which is
 //! `UNAVAILABLE`. For a submit that is safe, because the client retries with the same `txn_id`.
-use pulicat_adapters::{DynamoStore, not_built};
+use pulicat_adapters::{DynamoClient, DynamoStore, PostgresClient, PostgresStore, not_built};
 use pulicat_core::{
     CallId, Chain, Instant, LogletConfig, Outbox, PutIfAbsentOutcome, ReadError, Replica,
     ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest,
@@ -154,6 +154,7 @@ pub fn random_replica_id() -> ReplicaId {
 #[derive(Clone, Debug)]
 pub enum AnyStore {
     Dynamo(DynamoStore),
+    Postgres(PostgresStore),
 }
 
 impl AnyStore {
@@ -161,6 +162,7 @@ impl AnyStore {
     pub async fn execute(&self, req: StoreRequest) -> StoreResponse {
         match self {
             Self::Dynamo(store) => pulicat_adapters::execute(store, req).await,
+            Self::Postgres(store) => pulicat_adapters::execute(store, req).await,
         }
     }
 }
@@ -175,46 +177,79 @@ pub struct Stores {
     pub factory: StoreFactory,
 }
 
-/// Builds loglet stores that share one client and one virtual table.
+/// The one backend client a process runs on.
+#[derive(Clone, Debug)]
+pub enum BackendClient {
+    Dynamo(DynamoClient),
+    Postgres(PostgresClient),
+}
+
+/// Builds loglet stores that share one backend client and one virtual table.
 #[derive(Clone, Debug)]
 pub struct StoreFactory {
-    pub client: pulicat_adapters::DynamoClient,
+    pub client: BackendClient,
     pub virtual_table: pulicat_core::VirtualTableId,
 }
 
+impl StoreFactory {
+    /// The store for a loglet on `table` of the backend this process runs; `None` when `config`
+    /// names the other backend, or a Postgres name that is too long.
+    fn build(&self, config: &LogletConfig, table: &TableName) -> Option<AnyStore> {
+        let virtual_table = self.virtual_table.clone();
+        match (&self.client, config) {
+            (BackendClient::Dynamo(client), LogletConfig::Dynamo { .. }) => Some(AnyStore::Dynamo(
+                DynamoStore::new(client.clone(), table.clone(), virtual_table),
+            )),
+            (BackendClient::Postgres(client), LogletConfig::Postgres { .. }) => {
+                match PostgresStore::new(client.clone(), table.clone(), virtual_table) {
+                    Ok(store) => Some(AnyStore::Postgres(store)),
+                    Err(e) => {
+                        eprintln!("postgres loglet table {table:?} cannot be used: {e}");
+                        None
+                    }
+                }
+            }
+            (BackendClient::Dynamo(_), _) => {
+                eprintln!(
+                    "loglet backend postgres is not configured in this process; it runs dynamo"
+                );
+                None
+            }
+            (BackendClient::Postgres(_), _) => {
+                eprintln!(
+                    "loglet backend dynamo is not configured in this process; it runs postgres"
+                );
+                None
+            }
+        }
+    }
+}
+
 impl Stores {
-    /// The store for `config`; `None` when that backend is not served yet.
+    /// The store for `config`; `None` when this process cannot serve it: S3 is not built, and a
+    /// loglet on the backend the process does not run, or with a name the backend cannot hold,
+    /// has no store.
     pub fn for_loglet(&mut self, config: &LogletConfig) -> Option<Arc<AnyStore>> {
         let table = match config {
-            LogletConfig::Dynamo { table } => table,
-            LogletConfig::Postgres { .. } => {
-                not_built("serving PostgreSQL loglets and a PostgreSQL meta store from the server");
-                return None;
-            }
+            LogletConfig::Dynamo { table } | LogletConfig::Postgres { table } => table,
             LogletConfig::S3 { .. } => {
                 not_built("serving S3 loglets from the server");
                 return None;
             }
         };
-        let factory = &self.factory;
-        let store = self.loglets.entry(config.clone()).or_insert_with(|| {
-            let dynamo = DynamoStore::new(
-                factory.client.clone(),
-                table.clone(),
-                factory.virtual_table.clone(),
-            );
-            Arc::new(AnyStore::Dynamo(dynamo))
-        });
-        Some(Arc::clone(store))
+        if let Some(store) = self.loglets.get(config) {
+            return Some(Arc::clone(store));
+        }
+        let store = Arc::new(self.factory.build(config, table)?);
+        self.loglets.insert(config.clone(), Arc::clone(&store));
+        Some(store)
     }
 }
 
-/// Creates the chain record, holding one loglet in `first_loglet_table`, if it does not exist.
+/// Creates the chain record, holding `first_loglet` as its one loglet, if it does not exist.
 /// Run once before serving; when another process created it first, that record stands.
-pub async fn bootstrap(meta: &AnyStore, first_loglet_table: &TableName) -> Result<(), Status> {
-    let genesis = Chain::genesis(LogletConfig::Dynamo {
-        table: first_loglet_table.clone(),
-    });
+pub async fn bootstrap(meta: &AnyStore, first_loglet: LogletConfig) -> Result<(), Status> {
+    let genesis = Chain::genesis(first_loglet);
     let create = chain_create_request(&genesis)
         .map_err(|e| Status::internal(format!("cannot encode the first chain: {e}")))?;
     match meta.execute(create).await {

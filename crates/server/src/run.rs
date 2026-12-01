@@ -1,10 +1,12 @@
 //! Starts a server from a [`Config`]: connects, builds the stores, bootstraps the chain record,
 //! starts the driver and serves both gRPC services. `main` and the tests use the same code.
-use crate::config::Config;
-use crate::driver::{AnyStore, Driver, StoreFactory, Stores, bootstrap, random_replica_id};
+use crate::config::{BackendConfig, Config};
+use crate::driver::{
+    AnyStore, BackendClient, Driver, StoreFactory, Stores, bootstrap, random_replica_id,
+};
 use crate::pb::{admin_server::AdminServer, kv_server::KvServer};
 use crate::service::{AdminService, KvService};
-use pulicat_adapters::{DynamoStore, connect};
+use pulicat_adapters::{DynamoStore, PostgresStore, connect, connect_postgres};
 use pulicat_core::{CasStore, LogletConfig};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -30,13 +32,34 @@ pub struct Running {
 
 /// Brings a server up. Returns once both services accept connections.
 pub async fn start(config: Config) -> Result<Running, BoxError> {
-    let client = connect(&config.dynamo).await;
-    let meta = Arc::new(AnyStore::Dynamo(DynamoStore::new(
-        client.clone(),
-        config.meta_table.clone(),
-        config.virtual_table.clone(),
-    )));
-    bootstrap(&meta, &config.first_loglet_table).await?;
+    let (client, meta, first_loglet) = match &config.backend {
+        BackendConfig::Dynamo(endpoint) => {
+            let client = connect(endpoint).await;
+            let meta = AnyStore::Dynamo(DynamoStore::new(
+                client.clone(),
+                config.meta_table.clone(),
+                config.virtual_table.clone(),
+            ));
+            let first = LogletConfig::Dynamo {
+                table: config.first_loglet_table.clone(),
+            };
+            (BackendClient::Dynamo(client), meta, first)
+        }
+        BackendConfig::Postgres(endpoint) => {
+            let client = connect_postgres(endpoint)?;
+            let meta = AnyStore::Postgres(PostgresStore::new(
+                client.clone(),
+                config.meta_table.clone(),
+                config.virtual_table.clone(),
+            )?);
+            let first = LogletConfig::Postgres {
+                table: config.first_loglet_table.clone(),
+            };
+            (BackendClient::Postgres(client), meta, first)
+        }
+    };
+    let meta = Arc::new(meta);
+    bootstrap(&meta, first_loglet).await?;
     let stores = Stores {
         meta,
         loglets: BTreeMap::new(),

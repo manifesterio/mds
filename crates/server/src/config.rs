@@ -2,20 +2,26 @@
 //!
 //! | variable                    | meaning                                          | default          |
 //! |-----------------------------|--------------------------------------------------|------------------|
+//! | `PULICAT_BACKEND`           | the one backend this process serves, for its meta store and its loglets: `dynamo` or `postgres` | `dynamo` |
 //! | `PULICAT_LISTEN`            | address of the client service                    | `0.0.0.0:50051`  |
 //! | `PULICAT_ADMIN_LISTEN`      | address of the admin service                     | `127.0.0.1:50052`|
 //! | `PULICAT_VIRTUAL_TABLE`     | the virtual table this process serves            | required         |
-//! | `PULICAT_META_TABLE`        | DynamoDB table holding the chain record          | required         |
-//! | `PULICAT_LOGLET_TABLE`      | DynamoDB table of the first loglet, used only when the chain does not exist yet | required |
-//! | `PULICAT_DYNAMO_ENDPOINT`   | endpoint override, for DynamoDB Local            | unset (AWS)      |
-//! | `PULICAT_AWS_REGION`        | AWS region                                       | `us-east-1`      |
+//! | `PULICAT_META_TABLE`        | table (`dynamo`) or table name (`postgres`) holding the chain record | required |
+//! | `PULICAT_LOGLET_TABLE`      | the same for the first loglet, used only when the chain does not exist yet | required |
+//! | `PULICAT_POSTGRES_URL`      | connection URL of the PostgreSQL primary; read only for `postgres` | required for `postgres` |
+//! | `PULICAT_POSTGRES_MAX_CONNECTIONS` | most connections in the PostgreSQL pool; read only for `postgres` | `8` |
+//! | `PULICAT_DYNAMO_ENDPOINT`   | endpoint override, for DynamoDB Local; read only for `dynamo` | unset (AWS)      |
+//! | `PULICAT_AWS_REGION`        | AWS region; read only for `dynamo`               | `us-east-1`      |
 //! | `PULICAT_TICK_MILLIS`       | milliseconds between ticks                       | `50`             |
-//! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one DynamoDB request may take       | `5000`           |
-//! | `PULICAT_STATIC_ACCESS_KEY` | fixed AWS access key, for local use; needs the secret too | unset (standard chain) |
-//! | `PULICAT_STATIC_SECRET_KEY` | fixed AWS secret key, for local use; needs the access key too | unset |
+//! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for either backend | `5000` |
+//! | `PULICAT_STATIC_ACCESS_KEY` | fixed AWS access key, for local use; needs the secret too; read only for `dynamo` | unset (standard chain) |
+//! | `PULICAT_STATIC_SECRET_KEY` | fixed AWS secret key, for local use; needs the access key too; read only for `dynamo` | unset |
 //!
-//! Further loglet tables come from the chain record, written by the admin `Extend` call.
-use pulicat_adapters::{DynamoEndpoint, StaticCredentials};
+//! Further loglet tables come from the chain record, written by the admin `Extend` call; they
+//! must be on the backend the process serves. The server never creates tables: an operator
+//! creates the meta table and every loglet table first (for `postgres`, a table name `<n>` is
+//! the pair `<n>_log` and `<n>_meta`).
+use pulicat_adapters::{DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials};
 use pulicat_core::{TableName, VirtualTableId};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -27,8 +33,15 @@ pub struct Config {
     pub virtual_table: VirtualTableId,
     pub meta_table: TableName,
     pub first_loglet_table: TableName,
-    pub dynamo: DynamoEndpoint,
+    pub backend: BackendConfig,
     pub tick: Duration,
+}
+
+/// The backend a process serves, with how to reach it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendConfig {
+    Dynamo(DynamoEndpoint),
+    Postgres(PostgresEndpoint),
 }
 
 /// A variable that is missing or does not parse. Names the variable.
@@ -75,17 +88,55 @@ impl Config {
         let named = |name: &'static str| -> Result<TableName, ConfigError> {
             TableName::try_from(required(name)?).map_err(|e| error(name, e))
         };
-        let static_credentials = match (
-            get("PULICAT_STATIC_ACCESS_KEY"),
-            get("PULICAT_STATIC_SECRET_KEY"),
-        ) {
-            (Some(access_key), Some(secret_key)) => Some(StaticCredentials {
-                access_key,
-                secret_key,
-            }),
-            (None, None) => None,
-            (Some(_), None) => return Err(error("PULICAT_STATIC_SECRET_KEY", "is not set")),
-            (None, Some(_)) => return Err(error("PULICAT_STATIC_ACCESS_KEY", "is not set")),
+        let request_timeout = millis("PULICAT_REQUEST_TIMEOUT_MILLIS", "5000")?;
+        let backend = match parsed("PULICAT_BACKEND", "dynamo")?.as_str() {
+            "dynamo" => {
+                let static_credentials = match (
+                    get("PULICAT_STATIC_ACCESS_KEY"),
+                    get("PULICAT_STATIC_SECRET_KEY"),
+                ) {
+                    (Some(access_key), Some(secret_key)) => Some(StaticCredentials {
+                        access_key,
+                        secret_key,
+                    }),
+                    (None, None) => None,
+                    (Some(_), None) => {
+                        return Err(error("PULICAT_STATIC_SECRET_KEY", "is not set"));
+                    }
+                    (None, Some(_)) => {
+                        return Err(error("PULICAT_STATIC_ACCESS_KEY", "is not set"));
+                    }
+                };
+                BackendConfig::Dynamo(DynamoEndpoint {
+                    endpoint_url: get("PULICAT_DYNAMO_ENDPOINT"),
+                    region: get("PULICAT_AWS_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+                    request_timeout,
+                    static_credentials,
+                })
+            }
+            "postgres" => {
+                let max_connections: usize = parsed("PULICAT_POSTGRES_MAX_CONNECTIONS", "8")?
+                    .parse()
+                    .map_err(|e| error("PULICAT_POSTGRES_MAX_CONNECTIONS", e))?;
+                if max_connections == 0 {
+                    return Err(error(
+                        "PULICAT_POSTGRES_MAX_CONNECTIONS",
+                        "must be at least 1",
+                    ));
+                }
+                BackendConfig::Postgres(PostgresEndpoint {
+                    url: required("PULICAT_POSTGRES_URL")?,
+                    request_timeout,
+                    max_connections,
+                    tls: PostgresTls::Off,
+                })
+            }
+            other => {
+                return Err(error(
+                    "PULICAT_BACKEND",
+                    format!("unknown backend {other:?}; expected dynamo or postgres"),
+                ));
+            }
         };
         let tick = millis("PULICAT_TICK_MILLIS", "50")?;
         if tick.is_zero() {
@@ -98,12 +149,7 @@ impl Config {
                 .map_err(|e| error("PULICAT_VIRTUAL_TABLE", e))?,
             meta_table: named("PULICAT_META_TABLE")?,
             first_loglet_table: named("PULICAT_LOGLET_TABLE")?,
-            dynamo: DynamoEndpoint {
-                endpoint_url: get("PULICAT_DYNAMO_ENDPOINT"),
-                region: get("PULICAT_AWS_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
-                request_timeout: millis("PULICAT_REQUEST_TIMEOUT_MILLIS", "5000")?,
-                static_credentials,
-            },
+            backend,
             tick,
         })
     }
@@ -131,8 +177,38 @@ mod tests {
     fn defaults() {
         let config = Config::from_lookup(lookup(&[])).unwrap();
         assert_eq!(config.tick, Duration::from_millis(50));
-        assert_eq!(config.dynamo.region, "us-east-1");
-        assert_eq!(config.dynamo.static_credentials, None);
+        let BackendConfig::Dynamo(dynamo) = config.backend else {
+            panic!("the default backend is dynamo");
+        };
+        assert_eq!(dynamo.region, "us-east-1");
+        assert_eq!(dynamo.static_credentials, None);
+    }
+
+    #[test]
+    fn postgres_needs_a_url() {
+        let err = Config::from_lookup(lookup(&[("PULICAT_BACKEND", "postgres")])).unwrap_err();
+        assert_eq!(err.variable, "PULICAT_POSTGRES_URL");
+    }
+
+    #[test]
+    fn postgres_with_a_url() {
+        let config = Config::from_lookup(lookup(&[
+            ("PULICAT_BACKEND", "postgres"),
+            ("PULICAT_POSTGRES_URL", "postgres://localhost/db"),
+        ]))
+        .unwrap();
+        let BackendConfig::Postgres(postgres) = config.backend else {
+            panic!("the backend is postgres");
+        };
+        assert_eq!(postgres.url, "postgres://localhost/db");
+        assert_eq!(postgres.max_connections, 8);
+        assert_eq!(postgres.request_timeout, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn unknown_backend_is_an_error() {
+        let err = Config::from_lookup(lookup(&[("PULICAT_BACKEND", "s3")])).unwrap_err();
+        assert_eq!(err.variable, "PULICAT_BACKEND");
     }
 
     #[test]

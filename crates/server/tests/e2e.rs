@@ -1,12 +1,16 @@
-//! End-to-end tests: real servers over real gRPC, against `DynamoDB` Local. They run only when
-//! `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`); otherwise the test says so
-//! and passes.
+//! End-to-end tests: real servers over real gRPC, against `DynamoDB` Local and `PostgreSQL`. The
+//! `DynamoDB` test runs only when `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`),
+//! the `PostgreSQL` test only when `POSTGRES_URL` is set; otherwise the test says so and passes.
 //!
-//! Two servers share the same tables, which makes two replicas of one virtual table.
+//! Both run the same scenario. Two servers share the same tables, which makes two replicas of
+//! one virtual table.
 #![allow(clippy::too_many_lines)]
-use pulicat_adapters::{DynamoEndpoint, StaticCredentials, connect, create_table};
+use pulicat_adapters::{
+    DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials, connect, connect_postgres,
+    create_postgres_tables, create_table,
+};
 use pulicat_core::{TableName, VirtualTableId};
-use pulicat_server::config::Config;
+use pulicat_server::config::{BackendConfig, Config};
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
@@ -16,7 +20,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 struct Tables {
-    endpoint: DynamoEndpoint,
+    backend: BackendConfig,
     meta: TableName,
     a: TableName,
     b: TableName,
@@ -32,7 +36,24 @@ fn table(name: &str, stamp: u128) -> TableName {
     TableName::try_from(format!("e2e-{name}-{stamp}")).unwrap()
 }
 
-async fn tables(url: &str) -> Tables {
+fn stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+fn names(backend: BackendConfig) -> Tables {
+    let stamp = stamp();
+    Tables {
+        meta: table("meta", stamp),
+        a: table("loglet-a", stamp),
+        b: table("loglet-b", stamp),
+        backend,
+    }
+}
+
+async fn dynamo_tables(url: &str) -> Tables {
     let endpoint = DynamoEndpoint {
         endpoint_url: Some(url.to_owned()),
         region: "us-east-1".to_owned(),
@@ -42,19 +63,25 @@ async fn tables(url: &str) -> Tables {
             secret_key: "test".to_owned(),
         }),
     };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let tables = Tables {
-        meta: table("meta", stamp),
-        a: table("loglet-a", stamp),
-        b: table("loglet-b", stamp),
-        endpoint,
-    };
-    let client = connect(&tables.endpoint).await;
+    let client = connect(&endpoint).await;
+    let tables = names(BackendConfig::Dynamo(endpoint));
     for name in [&tables.meta, &tables.a, &tables.b] {
         create_table(&client, name).await.unwrap();
+    }
+    tables
+}
+
+async fn postgres_tables(url: &str) -> Tables {
+    let endpoint = PostgresEndpoint {
+        url: url.to_owned(),
+        request_timeout: Duration::from_secs(10),
+        max_connections: 4,
+        tls: PostgresTls::Off,
+    };
+    let client = connect_postgres(&endpoint).unwrap();
+    let tables = names(BackendConfig::Postgres(endpoint));
+    for name in [&tables.meta, &tables.a, &tables.b] {
+        create_postgres_tables(&client, name).await.unwrap();
     }
     tables
 }
@@ -66,7 +93,7 @@ async fn node(tables: &Tables) -> Node {
         virtual_table: VirtualTableId::try_from("e2e".to_owned()).unwrap(),
         meta_table: tables.meta.clone(),
         first_loglet_table: tables.a.clone(),
-        dynamo: tables.endpoint.clone(),
+        backend: tables.backend.clone(),
         tick: Duration::from_millis(20),
     };
     let running = start(config).await.unwrap();
@@ -180,11 +207,23 @@ impl Node {
         self.get(key, linearizable()).await.state.unwrap().found
     }
 
-    async fn extend(&mut self, after: u64, table: &TableName) -> pb::extend_response::Result {
+    async fn extend(
+        &mut self,
+        after: u64,
+        backend: &BackendConfig,
+        table: &TableName,
+    ) -> pb::extend_response::Result {
+        let table = table.as_str().to_owned();
+        let backend = match backend {
+            BackendConfig::Dynamo(_) => {
+                pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table })
+            }
+            BackendConfig::Postgres(_) => {
+                pb::loglet_config::Backend::Postgres(pb::PostgresLoglet { table })
+            }
+        };
         let new = pb::LogletConfig {
-            backend: Some(pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet {
-                table: table.as_str().to_owned(),
-            })),
+            backend: Some(backend),
         };
         let request = pb::ExtendRequest {
             after,
@@ -214,7 +253,19 @@ async fn two_replicas_over_dynamodb() {
         println!("skipped two_replicas_over_dynamodb: DYNAMO_ENDPOINT is not set");
         return;
     };
-    let tables = tables(&url).await;
+    two_replicas(dynamo_tables(&url).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_over_postgres() {
+    let Ok(url) = std::env::var("POSTGRES_URL") else {
+        println!("skipped two_replicas_over_postgres: POSTGRES_URL is not set");
+        return;
+    };
+    two_replicas(postgres_tables(&url).await).await;
+}
+
+async fn two_replicas(tables: Tables) {
     let mut one = node(&tables).await;
     let mut two = node(&tables).await;
 
@@ -344,16 +395,16 @@ async fn two_replicas_over_dynamodb() {
 
     // 6. Extend the chain; writes after it commit and both replicas read them.
     assert_eq!(
-        one.extend(1, &tables.b).await,
+        one.extend(1, &tables.backend, &tables.b).await,
         pb::extend_response::Result::Extended(pb::ChainVersion { chain_version: 2 })
     );
     assert_eq!(
-        one.extend(1, &tables.b).await,
+        one.extend(1, &tables.backend, &tables.b).await,
         pb::extend_response::Result::AlreadyExtended(pb::ChainVersion { chain_version: 2 })
     );
     let elsewhere = table("elsewhere", 0);
     assert_eq!(
-        one.extend(1, &elsewhere).await,
+        one.extend(1, &tables.backend, &elsewhere).await,
         pb::extend_response::Result::Diverged(pb::ChainVersion { chain_version: 2 })
     );
     let v6 = one
