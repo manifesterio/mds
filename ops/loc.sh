@@ -53,14 +53,18 @@ count_crate() {
 core_loc="$(count_crate core)"
 adapters_loc="$(count_crate adapters)"
 server_loc="$(count_crate server)"
+proto_loc="$(count_crate proto)"
+cli_loc="$(count_crate cli)"
 sim_loc="$(count_crate sim)"
 contract_loc="$(count_crate contract)"
-total_loc=$((core_loc + adapters_loc + server_loc))
+total_loc=$((core_loc + adapters_loc + server_loc + proto_loc + cli_loc))
 
 printf '%-10s %8s %8s\n' "crate" "loc" "budget"
 printf '%-10s %8s %8s\n' "core" "$core_loc" "$core_budget"
 printf '%-10s %8s %8s\n' "adapters" "$adapters_loc" "-"
 printf '%-10s %8s %8s\n' "server" "$server_loc" "-"
+printf '%-10s %8s %8s\n' "proto" "$proto_loc" "-"
+printf '%-10s %8s %8s\n' "cli" "$cli_loc" "-"
 printf '%-10s %8s %8s\n' "sim" "$sim_loc" "(excluded)"
 printf '%-10s %8s %8s\n' "contract" "$contract_loc" "(excluded)"
 printf '%-10s %8s %8s\n' "total" "$total_loc" "$total_budget"

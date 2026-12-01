@@ -1,20 +1,22 @@
 //! End-to-end tests: real servers over real gRPC, against `DynamoDB` Local and `PostgreSQL`. The
-//! `DynamoDB` test runs only when `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`),
-//! the `PostgreSQL` test only when `POSTGRES_URL` is set; otherwise the test says so and passes.
+//! `DynamoDB` tests run only when `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`),
+//! the `PostgreSQL` tests only when `POSTGRES_URL` is set; otherwise the test says so and passes.
 //!
-//! Both run the same scenario. Two servers share the same tables, which makes two replicas of
-//! one virtual table.
+//! Both backends run the same two-replica scenario over TCP. Two servers share the same tables,
+//! which makes two replicas of one virtual table. A second scenario serves one replica on
+//! in-process connections and calls it through in-process channels.
 #![allow(clippy::too_many_lines)]
 use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials, connect, connect_postgres,
     create_postgres_tables, create_table,
 };
 use pulicat_core::{TableName, VirtualTableId};
-use pulicat_server::config::{BackendConfig, Config};
+use pulicat_proto::in_process;
+use pulicat_server::config::{BackendConfig, Config, Listen};
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
-use pulicat_server::run::{Running, start};
+use pulicat_server::run::{Connections, Running, serve};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
@@ -86,17 +88,24 @@ async fn postgres_tables(url: &str) -> Tables {
     tables
 }
 
+fn config(tables: &Tables) -> Config {
+    let mut config = Config::new(
+        VirtualTableId::try_from("e2e".to_owned()).unwrap(),
+        tables.meta.clone(),
+        tables.a.clone(),
+        tables.backend.clone(),
+    );
+    config.tick = Duration::from_millis(20);
+    config
+}
+
 async fn node(tables: &Tables) -> Node {
-    let config = Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        admin_listen: "127.0.0.1:0".parse().unwrap(),
-        virtual_table: VirtualTableId::try_from("e2e".to_owned()).unwrap(),
-        meta_table: tables.meta.clone(),
-        first_loglet_table: tables.a.clone(),
-        backend: tables.backend.clone(),
-        tick: Duration::from_millis(20),
+    let listen = Listen {
+        client: "127.0.0.1:0".parse().unwrap(),
+        admin: "127.0.0.1:0".parse().unwrap(),
     };
-    let running = start(config).await.unwrap();
+    let (connections, bound) = Connections::bind(&listen).unwrap();
+    let running = serve(connections, config(tables)).await.unwrap();
     let channel = |addr| async move {
         Channel::from_shared(format!("http://{addr}"))
             .unwrap()
@@ -104,9 +113,23 @@ async fn node(tables: &Tables) -> Node {
             .await
             .unwrap()
     };
-    let kv = KvClient::new(channel(running.client_addr).await);
-    let admin = AdminClient::new(channel(running.admin_addr).await);
+    let kv = KvClient::new(channel(bound.client_addr).await);
+    let admin = AdminClient::new(channel(bound.admin_addr).await);
     Node { running, kv, admin }
+}
+
+/// A node served on in-process connections and called through in-process channels.
+async fn in_process_node(tables: &Tables) -> Node {
+    let (client, kv_channel) = in_process::pair();
+    let (admin, admin_channel) = in_process::pair();
+    let running = serve(Connections { client, admin }, config(tables))
+        .await
+        .unwrap();
+    Node {
+        running,
+        kv: KvClient::new(kv_channel),
+        admin: AdminClient::new(admin_channel),
+    }
 }
 
 // ----- request builders -----
@@ -456,4 +479,42 @@ async fn two_replicas(tables: Tables) {
 
     one.running.stop().await;
     three.running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_process_over_dynamodb() {
+    let Ok(url) = std::env::var("DYNAMO_ENDPOINT") else {
+        println!("skipped in_process_over_dynamodb: DYNAMO_ENDPOINT is not set");
+        return;
+    };
+    in_process(dynamo_tables(&url).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_process_over_postgres() {
+    let Ok(url) = std::env::var("POSTGRES_URL") else {
+        println!("skipped in_process_over_postgres: POSTGRES_URL is not set");
+        return;
+    };
+    in_process(postgres_tables(&url).await).await;
+}
+
+async fn in_process(tables: Tables) {
+    let mut node = in_process_node(&tables).await;
+
+    let version = node
+        .commit(&submit_request(1, vec![put("k1", b"v1", None)]))
+        .await;
+    let found = node.found("k1").await.unwrap();
+    assert_eq!(found.value, b"v1");
+    assert_eq!(found.version, Some(version));
+    say(1, "in-process put and linearizable get");
+
+    assert_eq!(
+        node.extend(1, &tables.backend, &tables.b).await,
+        pb::extend_response::Result::Extended(pb::ChainVersion { chain_version: 2 })
+    );
+    say(2, "in-process admin extend");
+
+    node.running.stop().await;
 }

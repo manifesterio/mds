@@ -1,0 +1,18 @@
+[package]
+name = "pulicat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pulicat"
+path = "src/main.rs"
+
+[dependencies]
+pulicat-core = { path = "../core" }
+pulicat-server = { path = "../server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[lints]
+workspace = true

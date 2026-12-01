@@ -1,6 +1,8 @@
-//! Starts a server from a [`Config`]: connects, builds the stores, bootstraps the chain record,
-//! starts the driver and serves both gRPC services. `main` and the tests use the same code.
-use crate::config::{BackendConfig, Config};
+//! Serves a pulicat server on connections the caller supplies: [`serve`] connects to the backend
+//! from a [`Config`], builds the stores, bootstraps the chain record, starts the driver and
+//! serves both gRPC services. The connections can be TCP listeners ([`Connections::bind`]) or any
+//! other stream tonic accepts, such as `pulicat_proto::in_process`.
+use crate::config::{BackendConfig, Config, Listen};
 use crate::driver::{
     AnyStore, BackendClient, Driver, StoreFactory, Stores, bootstrap, random_replica_id,
 };
@@ -12,26 +14,70 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_stream::Stream;
 use tonic::transport::Server;
-use tonic::transport::server::TcpIncoming;
+use tonic::transport::server::{Connected, TcpIncoming};
 
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+/// The error type of the start-up calls.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// A running server. Dropping it does not stop it; call [`Running::stop`].
 #[derive(Debug)]
 pub struct Running {
-    /// Where the `Kv` service listens (the real port when the config asked for port 0).
-    pub client_addr: SocketAddr,
-    /// Where the `Admin` service listens.
-    pub admin_addr: SocketAddr,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
-/// Brings a server up. Returns once both services accept connections.
-pub async fn start(config: Config) -> Result<Running, BoxError> {
+/// Incoming connections for the two services. Any stream tonic's `serve_with_incoming` accepts.
+#[derive(Debug)]
+pub struct Connections<C, A> {
+    /// Connections to the `Kv` service.
+    pub client: C,
+    /// Connections to the `Admin` service.
+    pub admin: A,
+}
+
+/// The addresses [`Connections::bind`] bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bound {
+    /// Where the `Kv` service listens (the real port when the address asked for port 0).
+    pub client_addr: SocketAddr,
+    /// Where the `Admin` service listens.
+    pub admin_addr: SocketAddr,
+}
+
+impl Connections<TcpIncoming, TcpIncoming> {
+    /// Binds both TCP listeners; also returns the bound addresses (port 0 resolves here).
+    pub fn bind(listen: &Listen) -> Result<(Self, Bound), BoxError> {
+        let client = TcpIncoming::bind(listen.client)?;
+        let admin = TcpIncoming::bind(listen.admin)?;
+        let bound = Bound {
+            client_addr: client.local_addr()?,
+            admin_addr: admin.local_addr()?,
+        };
+        Ok((Self { client, admin }, bound))
+    }
+}
+
+/// Brings a server up on `connections`. Returns once the driver runs and both services are
+/// started.
+pub async fn serve<C, A, CIo, CErr, AIo, AErr>(
+    connections: Connections<C, A>,
+    config: Config,
+) -> Result<Running, BoxError>
+where
+    C: Stream<Item = Result<CIo, CErr>> + Send + 'static,
+    CIo: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    CIo::ConnectInfo: Clone + Send + Sync + 'static,
+    CErr: Into<BoxError> + Send + 'static,
+    A: Stream<Item = Result<AIo, AErr>> + Send + 'static,
+    AIo: AsyncRead + AsyncWrite + Connected + Unpin + Send + 'static,
+    AIo::ConnectInfo: Clone + Send + Sync + 'static,
+    AErr: Into<BoxError> + Send + 'static,
+{
     let (client, meta, first_loglet) = match &config.backend {
         BackendConfig::Dynamo(endpoint) => {
             let client = connect(endpoint).await;
@@ -70,18 +116,13 @@ pub async fn start(config: Config) -> Result<Running, BoxError> {
     };
     let (driver, handle) = Driver::new(random_replica_id(), stores, config.tick);
 
-    let kv_incoming = TcpIncoming::bind(config.listen)?;
-    let admin_incoming = TcpIncoming::bind(config.admin_listen)?;
-    let client_addr = kv_incoming.local_addr()?;
-    let admin_addr = admin_incoming.local_addr()?;
-
     let (stop, stopped) = watch::channel(false);
     let kv = Server::builder()
         .add_service(KvServer::new(KvService::new(handle.clone())))
-        .serve_with_incoming_shutdown(kv_incoming, wait_for(stopped.clone()));
+        .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
     let admin = Server::builder()
         .add_service(AdminServer::new(AdminService::new(handle)))
-        .serve_with_incoming_shutdown(admin_incoming, wait_for(stopped));
+        .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
     let tasks = vec![
         tokio::spawn(driver.run()),
         tokio::spawn(async move {
@@ -95,12 +136,7 @@ pub async fn start(config: Config) -> Result<Running, BoxError> {
             }
         }),
     ];
-    Ok(Running {
-        client_addr,
-        admin_addr,
-        stop,
-        tasks,
-    })
+    Ok(Running { stop, tasks })
 }
 
 /// Hands out the stores a server runs on, so a test can supply in-memory ones.
@@ -112,18 +148,14 @@ pub trait StoreProvider {
     fn loglet_store(&self, config: &LogletConfig) -> Arc<Self::Store>;
 }
 
-/// Like [`start`], but serves on the given incoming connections (client service first, admin
-/// service second) and takes its stores from `stores`, so a whole server can run in simulation.
+/// Like [`serve`], but takes its stores from `stores`, so a whole server can run in simulation.
 #[allow(clippy::unused_async)]
-pub async fn start_with<S: StoreProvider, I>(
+pub async fn serve_with_stores<S: StoreProvider, C, A>(
     _stores: S,
-    _client_incoming: I,
-    _admin_incoming: I,
+    _connections: Connections<C, A>,
     _tick: Duration,
 ) -> Result<Running, BoxError> {
-    unimplemented!(
-        "starting a server on injected connections and stores, for whole-server simulation"
-    )
+    unimplemented!("serving a server from injected stores, for whole-server simulation")
 }
 
 async fn wait_for(mut stopped: watch::Receiver<bool>) {

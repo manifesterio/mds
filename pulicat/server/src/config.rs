@@ -1,10 +1,12 @@
-//! Process configuration, read once at start from environment variables.
+//! Process configuration, read once at start from environment variables. [`Config`] is what the
+//! server runs on and can also be built in code with [`Config::new`]; [`Listen`] is where the
+//! two services listen when they serve on TCP.
 //!
 //! | variable                    | meaning                                          | default          |
 //! |-----------------------------|--------------------------------------------------|------------------|
 //! | `PULICAT_BACKEND`           | the one backend this process serves, for its meta store and its loglets: `dynamo` or `postgres` | `dynamo` |
-//! | `PULICAT_LISTEN`            | address of the client service                    | `0.0.0.0:50051`  |
-//! | `PULICAT_ADMIN_LISTEN`      | address of the admin service                     | `127.0.0.1:50052`|
+//! | `PULICAT_LISTEN`            | address of the client service; read by [`Listen`] | `0.0.0.0:50051`  |
+//! | `PULICAT_ADMIN_LISTEN`      | address of the admin service; read by [`Listen`]  | `127.0.0.1:50052`|
 //! | `PULICAT_VIRTUAL_TABLE`     | the virtual table this process serves            | required         |
 //! | `PULICAT_META_TABLE`        | table (`dynamo`) or table name (`postgres`) holding the chain record | required |
 //! | `PULICAT_LOGLET_TABLE`      | the same for the first loglet, used only when the chain does not exist yet | required |
@@ -26,15 +28,49 @@ use pulicat_core::{TableName, VirtualTableId};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+/// Milliseconds between ticks when nothing says otherwise.
+const DEFAULT_TICK_MILLIS: u64 = 50;
+
+/// The time between ticks when nothing says otherwise.
+pub const DEFAULT_TICK: Duration = Duration::from_millis(DEFAULT_TICK_MILLIS);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub listen: SocketAddr,
-    pub admin_listen: SocketAddr,
     pub virtual_table: VirtualTableId,
     pub meta_table: TableName,
     pub first_loglet_table: TableName,
     pub backend: BackendConfig,
     pub tick: Duration,
+}
+
+/// Where the two services listen when they serve on TCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listen {
+    /// The `Kv` service.
+    pub client: SocketAddr,
+    /// The `Admin` service.
+    pub admin: SocketAddr,
+}
+
+impl Listen {
+    /// Reads `PULICAT_LISTEN` and `PULICAT_ADMIN_LISTEN` from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// The same, from any lookup.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let address = |name: &'static str, default: &str| -> Result<SocketAddr, ConfigError> {
+            get(name)
+                .unwrap_or_else(|| default.to_owned())
+                .parse()
+                .map_err(|e| error(name, e))
+        };
+        Ok(Self {
+            client: address("PULICAT_LISTEN", "0.0.0.0:50051")?,
+            admin: address("PULICAT_ADMIN_LISTEN", "127.0.0.1:50052")?,
+        })
+    }
 }
 
 /// The backend a process serves, with how to reach it.
@@ -67,6 +103,22 @@ fn error(variable: &'static str, problem: impl std::fmt::Display) -> ConfigError
 }
 
 impl Config {
+    /// A configuration with the default tick.
+    pub fn new(
+        virtual_table: VirtualTableId,
+        meta_table: TableName,
+        first_loglet_table: TableName,
+        backend: BackendConfig,
+    ) -> Self {
+        Self {
+            virtual_table,
+            meta_table,
+            first_loglet_table,
+            backend,
+            tick: DEFAULT_TICK,
+        }
+    }
+
     /// Reads the variables above from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -81,9 +133,6 @@ impl Config {
         let millis = |name: &'static str, default: &str| -> Result<Duration, ConfigError> {
             let millis: u64 = parsed(name, default)?.parse().map_err(|e| error(name, e))?;
             Ok(Duration::from_millis(millis))
-        };
-        let address = |name: &'static str, default: &str| -> Result<SocketAddr, ConfigError> {
-            parsed(name, default)?.parse().map_err(|e| error(name, e))
         };
         let named = |name: &'static str| -> Result<TableName, ConfigError> {
             TableName::try_from(required(name)?).map_err(|e| error(name, e))
@@ -138,13 +187,11 @@ impl Config {
                 ));
             }
         };
-        let tick = millis("PULICAT_TICK_MILLIS", "50")?;
+        let tick = millis("PULICAT_TICK_MILLIS", &DEFAULT_TICK_MILLIS.to_string())?;
         if tick.is_zero() {
             return Err(error("PULICAT_TICK_MILLIS", "must be at least 1"));
         }
         Ok(Self {
-            listen: address("PULICAT_LISTEN", "0.0.0.0:50051")?,
-            admin_listen: address("PULICAT_ADMIN_LISTEN", "127.0.0.1:50052")?,
             virtual_table: VirtualTableId::try_from(required("PULICAT_VIRTUAL_TABLE")?)
                 .map_err(|e| error("PULICAT_VIRTUAL_TABLE", e))?,
             meta_table: named("PULICAT_META_TABLE")?,
@@ -177,6 +224,7 @@ mod tests {
     fn defaults() {
         let config = Config::from_lookup(lookup(&[])).unwrap();
         assert_eq!(config.tick, Duration::from_millis(50));
+        assert_eq!(config.tick, DEFAULT_TICK);
         let BackendConfig::Dynamo(dynamo) = config.backend else {
             panic!("the default backend is dynamo");
         };
@@ -219,5 +267,43 @@ mod tests {
         assert_eq!(bad.variable, "PULICAT_TICK_MILLIS");
         let half = Config::from_lookup(lookup(&[("PULICAT_STATIC_ACCESS_KEY", "a")])).unwrap_err();
         assert_eq!(half.variable, "PULICAT_STATIC_SECRET_KEY");
+    }
+
+    #[test]
+    fn new_uses_the_default_tick() {
+        let config = Config::from_lookup(lookup(&[])).unwrap();
+        let built = Config::new(
+            config.virtual_table.clone(),
+            config.meta_table.clone(),
+            config.first_loglet_table.clone(),
+            config.backend.clone(),
+        );
+        assert_eq!(built, config);
+    }
+
+    #[test]
+    fn listen_defaults() {
+        let listen = Listen::from_lookup(|_| None).unwrap();
+        assert_eq!(listen.client, "0.0.0.0:50051".parse().unwrap());
+        assert_eq!(listen.admin, "127.0.0.1:50052".parse().unwrap());
+    }
+
+    #[test]
+    fn listen_reads_both_addresses() {
+        let listen = Listen::from_lookup(lookup(&[
+            ("PULICAT_LISTEN", "127.0.0.1:1"),
+            ("PULICAT_ADMIN_LISTEN", "127.0.0.1:2"),
+        ]))
+        .unwrap();
+        assert_eq!(listen.client.port(), 1);
+        assert_eq!(listen.admin.port(), 2);
+    }
+
+    #[test]
+    fn listen_errors_name_the_variable() {
+        let bad = Listen::from_lookup(lookup(&[("PULICAT_LISTEN", "nope")])).unwrap_err();
+        assert_eq!(bad.variable, "PULICAT_LISTEN");
+        let bad = Listen::from_lookup(lookup(&[("PULICAT_ADMIN_LISTEN", "nope")])).unwrap_err();
+        assert_eq!(bad.variable, "PULICAT_ADMIN_LISTEN");
     }
 }

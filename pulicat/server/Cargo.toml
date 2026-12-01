@@ -7,16 +7,14 @@ license.workspace = true
 [dependencies]
 pulicat-core = { path = "../core" }
 pulicat-adapters = { path = "../adapters" }
+pulicat-proto = { path = "../proto" }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
-tonic-prost = "0.14"
-prost = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+tokio-stream = "0.1"
 getrandom = "0.3"
-serde_json = { version = "1", features = ["preserve_order"] }
 
-[build-dependencies]
-protox = "0.10"
-tonic-prost-build = { version = "0.14", default-features = false }
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

@@ -68,47 +68,38 @@ pub fn txn_id(bytes: Vec<u8>) -> Result<TxnId, ConvertError> {
         .map_err(|_| ConvertError::TxnIdLength)
 }
 
-impl TryFrom<pb::Version> for Version {
-    type Error = ConvertError;
-    fn try_from(v: pb::Version) -> Result<Self, ConvertError> {
-        let idx = u16::try_from(v.idx).map_err(|_| ConvertError::OutOfRange("version.idx"))?;
-        Ok(Version::new(LogPos::new(v.pos), idx))
-    }
+pub fn version(v: pb::Version) -> Result<Version, ConvertError> {
+    let idx = u16::try_from(v.idx).map_err(|_| ConvertError::OutOfRange("version.idx"))?;
+    Ok(Version::new(LogPos::new(v.pos), idx))
 }
 
-impl TryFrom<pb::ReadConsistency> for ReadConsistency {
-    type Error = ConvertError;
-    fn try_from(c: pb::ReadConsistency) -> Result<Self, ConvertError> {
-        use pb::read_consistency::Level;
-        Ok(
-            match c.level.ok_or(ConvertError::Missing("consistency.level"))? {
-                Level::Stale(_) => Self::Stale,
-                Level::Linearizable(_) => Self::Linearizable,
-                Level::AtLeast(pos) => Self::AtLeast(LogPos::new(pos)),
-            },
-        )
-    }
+pub fn read_consistency(c: pb::ReadConsistency) -> Result<ReadConsistency, ConvertError> {
+    use pb::read_consistency::Level;
+    Ok(
+        match c.level.ok_or(ConvertError::Missing("consistency.level"))? {
+            Level::Stale(_) => ReadConsistency::Stale,
+            Level::Linearizable(_) => ReadConsistency::Linearizable,
+            Level::AtLeast(pos) => ReadConsistency::AtLeast(LogPos::new(pos)),
+        },
+    )
 }
 
-impl TryFrom<pb::LogletConfig> for LogletConfig {
-    type Error = ConvertError;
-    fn try_from(c: pb::LogletConfig) -> Result<Self, ConvertError> {
-        use pb::loglet_config::Backend;
-        Ok(
-            match c.backend.ok_or(ConvertError::Missing("new.backend"))? {
-                Backend::S3(s3) => Self::S3 {
-                    bucket: BucketName::try_from(s3.bucket)?,
-                    prefix: KeyPrefix::try_from(s3.prefix)?,
-                },
-                Backend::Dynamo(d) => Self::Dynamo {
-                    table: TableName::try_from(d.table)?,
-                },
-                Backend::Postgres(p) => Self::Postgres {
-                    table: TableName::try_from(p.table)?,
-                },
+pub fn loglet_config(c: pb::LogletConfig) -> Result<LogletConfig, ConvertError> {
+    use pb::loglet_config::Backend;
+    Ok(
+        match c.backend.ok_or(ConvertError::Missing("new.backend"))? {
+            Backend::S3(s3) => LogletConfig::S3 {
+                bucket: BucketName::try_from(s3.bucket)?,
+                prefix: KeyPrefix::try_from(s3.prefix)?,
             },
-        )
-    }
+            Backend::Dynamo(d) => LogletConfig::Dynamo {
+                table: TableName::try_from(d.table)?,
+            },
+            Backend::Postgres(p) => LogletConfig::Postgres {
+                table: TableName::try_from(p.table)?,
+            },
+        },
+    )
 }
 
 fn condition(c: pb::Condition) -> Result<Condition, ConvertError> {
@@ -116,7 +107,7 @@ fn condition(c: pb::Condition) -> Result<Condition, ConvertError> {
     Ok(match c.kind.ok_or(ConvertError::Missing("cond.kind"))? {
         Kind::Exists(_) => Condition::Exists,
         Kind::NotExists(_) => Condition::NotExists,
-        Kind::VersionEq(v) => Condition::VersionEq(Version::try_from(v)?),
+        Kind::VersionEq(v) => Condition::VersionEq(version(v)?),
     })
 }
 
@@ -140,116 +131,96 @@ fn op(o: pb::Op) -> Result<Op, ConvertError> {
 }
 
 fn consistency(c: Option<pb::ReadConsistency>) -> Result<ReadConsistency, ConvertError> {
-    c.ok_or(ConvertError::Missing("consistency"))?.try_into()
+    read_consistency(c.ok_or(ConvertError::Missing("consistency"))?)
 }
 
 /// Checks the id, every op and every condition, then the transaction's own rules (1..=100 ops,
 /// distinct keys).
-impl TryFrom<pb::SubmitRequest> for Txn {
-    type Error = ConvertError;
-    fn try_from(r: pb::SubmitRequest) -> Result<Self, ConvertError> {
-        let id = txn_id(r.txn_id)?;
-        let ops = r.ops.into_iter().map(op).collect::<Result<Vec<_>, _>>()?;
-        Ok(Txn::new(id, ops)?)
-    }
+pub fn txn(r: pb::SubmitRequest) -> Result<Txn, ConvertError> {
+    let id = txn_id(r.txn_id)?;
+    let ops = r.ops.into_iter().map(op).collect::<Result<Vec<_>, _>>()?;
+    Ok(Txn::new(id, ops)?)
 }
 
 /// The request's 1..=100 keys, each a valid `Key`.
-impl TryFrom<pb::TransactGetRequest> for ReadKeys {
-    type Error = ConvertError;
-    fn try_from(r: pb::TransactGetRequest) -> Result<Self, ConvertError> {
-        let keys = r
-            .keys
-            .into_iter()
-            .map(Key::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ReadKeys::try_from(keys)?)
-    }
+pub fn read_keys(keys: Vec<Vec<u8>>) -> Result<ReadKeys, ConvertError> {
+    let keys = keys
+        .into_iter()
+        .map(Key::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ReadKeys::try_from(keys)?)
 }
 
 /// The four calls, as the request the replica takes.
-impl TryFrom<pb::SubmitRequest> for ReplicaRequest {
-    type Error = ConvertError;
-    fn try_from(r: pb::SubmitRequest) -> Result<Self, ConvertError> {
-        Txn::try_from(r).map(Self::Submit)
-    }
+pub fn submit_request(r: pb::SubmitRequest) -> Result<ReplicaRequest, ConvertError> {
+    txn(r).map(ReplicaRequest::Submit)
 }
-impl TryFrom<pb::GetRequest> for ReplicaRequest {
-    type Error = ConvertError;
-    fn try_from(r: pb::GetRequest) -> Result<Self, ConvertError> {
-        Ok(Self::Get {
-            key: Key::try_from(r.key)?,
-            consistency: consistency(r.consistency)?,
-        })
-    }
+
+pub fn get_request(r: pb::GetRequest) -> Result<ReplicaRequest, ConvertError> {
+    Ok(ReplicaRequest::Get {
+        key: Key::try_from(r.key)?,
+        consistency: consistency(r.consistency)?,
+    })
 }
-impl TryFrom<pb::TransactGetRequest> for ReplicaRequest {
-    type Error = ConvertError;
-    fn try_from(r: pb::TransactGetRequest) -> Result<Self, ConvertError> {
-        let consistency = consistency(r.consistency)?;
-        Ok(Self::TransactGet {
-            keys: ReadKeys::try_from(r)?,
-            consistency,
-        })
-    }
+
+pub fn transact_get_request(r: pb::TransactGetRequest) -> Result<ReplicaRequest, ConvertError> {
+    let consistency = consistency(r.consistency)?;
+    Ok(ReplicaRequest::TransactGet {
+        keys: read_keys(r.keys)?,
+        consistency,
+    })
 }
-impl TryFrom<pb::ExtendRequest> for ReplicaRequest {
-    type Error = ConvertError;
-    fn try_from(r: pb::ExtendRequest) -> Result<Self, ConvertError> {
-        Ok(Self::Extend {
-            after: LogletId::new(r.after),
-            new: r.new.ok_or(ConvertError::Missing("new"))?.try_into()?,
-        })
-    }
+
+pub fn extend_request(r: pb::ExtendRequest) -> Result<ReplicaRequest, ConvertError> {
+    Ok(ReplicaRequest::Extend {
+        after: LogletId::new(r.after),
+        new: loglet_config(r.new.ok_or(ConvertError::Missing("new"))?)?,
+    })
 }
 
 // ----- core into protobuf -----
 
-impl From<Version> for pb::Version {
-    fn from(v: Version) -> Self {
-        Self {
-            pos: v.pos().get(),
-            idx: u32::from(v.idx()),
-        }
+pub fn pb_version(v: Version) -> pb::Version {
+    pb::Version {
+        pos: v.pos().get(),
+        idx: u32::from(v.idx()),
     }
 }
 
-impl From<TxnOutcome> for pb::SubmitResponse {
-    fn from(o: TxnOutcome) -> Self {
-        use pb::abort_reason::Reason;
-        use pb::submit_response::Outcome;
-        let outcome = match o {
-            TxnOutcome::Committed(version) => Outcome::Committed(pb::Committed {
-                version: Some(version.into()),
-            }),
-            TxnOutcome::Aborted { failed_op, reason } => {
-                let reason = match reason {
-                    pulicat_core::AbortReason::KeyExists => Reason::KeyExists(pb::KeyExists {}),
-                    pulicat_core::AbortReason::KeyMissing => Reason::KeyMissing(pb::KeyMissing {}),
-                    pulicat_core::AbortReason::VersionMismatch { actual } => {
-                        Reason::VersionMismatch(pb::VersionMismatch {
-                            actual: actual.map(Into::into),
-                        })
-                    }
-                };
-                Outcome::Aborted(pb::Aborted {
-                    failed_op: u32::from(failed_op.get()),
-                    reason: Some(pb::AbortReason {
-                        reason: Some(reason),
-                    }),
-                })
-            }
-        };
-        Self {
-            outcome: Some(outcome),
+pub fn submit_response(o: TxnOutcome) -> pb::SubmitResponse {
+    use pb::abort_reason::Reason;
+    use pb::submit_response::Outcome;
+    let outcome = match o {
+        TxnOutcome::Committed(version) => Outcome::Committed(pb::Committed {
+            version: Some(pb_version(version)),
+        }),
+        TxnOutcome::Aborted { failed_op, reason } => {
+            let reason = match reason {
+                pulicat_core::AbortReason::KeyExists => Reason::KeyExists(pb::KeyExists {}),
+                pulicat_core::AbortReason::KeyMissing => Reason::KeyMissing(pb::KeyMissing {}),
+                pulicat_core::AbortReason::VersionMismatch { actual } => {
+                    Reason::VersionMismatch(pb::VersionMismatch {
+                        actual: actual.map(pb_version),
+                    })
+                }
+            };
+            Outcome::Aborted(pb::Aborted {
+                failed_op: u32::from(failed_op.get()),
+                reason: Some(pb::AbortReason {
+                    reason: Some(reason),
+                }),
+            })
         }
+    };
+    pb::SubmitResponse {
+        outcome: Some(outcome),
     }
 }
 
 fn key_state(found: Found) -> pb::KeyState {
     pb::KeyState {
         found: found.map(|(version, value)| pb::Found {
-            version: Some(version.into()),
+            version: Some(pb_version(version)),
             value: value.as_bytes().to_vec(),
         }),
     }
@@ -271,62 +242,53 @@ fn mismatch(result: &ReplicaResult) -> Status {
     Status::internal(format!("unexpected replica result: {result:?}"))
 }
 
-impl TryFrom<ReplicaResult> for pb::SubmitResponse {
-    type Error = Status;
-    fn try_from(r: ReplicaResult) -> Result<Self, Status> {
-        match r {
-            ReplicaResult::Txn(outcome) => Ok(outcome.into()),
-            ReplicaResult::Refused(why) => Err(refusal(why)),
-            other => Err(mismatch(&other)),
-        }
+pub fn submit_result(r: ReplicaResult) -> Result<pb::SubmitResponse, Status> {
+    match r {
+        ReplicaResult::Txn(outcome) => Ok(submit_response(outcome)),
+        ReplicaResult::Refused(why) => Err(refusal(why)),
+        other => Err(mismatch(&other)),
     }
 }
-impl TryFrom<ReplicaResult> for pb::GetResponse {
-    type Error = Status;
-    fn try_from(r: ReplicaResult) -> Result<Self, Status> {
-        match r {
-            ReplicaResult::Got { at, found } => Ok(Self {
-                at: at.get(),
-                state: Some(key_state(found)),
-            }),
-            ReplicaResult::Refused(why) => Err(refusal(why)),
-            other => Err(mismatch(&other)),
-        }
+
+pub fn get_result(r: ReplicaResult) -> Result<pb::GetResponse, Status> {
+    match r {
+        ReplicaResult::Got { at, found } => Ok(pb::GetResponse {
+            at: at.get(),
+            state: Some(key_state(found)),
+        }),
+        ReplicaResult::Refused(why) => Err(refusal(why)),
+        other => Err(mismatch(&other)),
     }
 }
-impl TryFrom<ReplicaResult> for pb::TransactGetResponse {
-    type Error = Status;
-    fn try_from(r: ReplicaResult) -> Result<Self, Status> {
-        match r {
-            ReplicaResult::GotMany { at, found } => Ok(Self {
-                at: at.get(),
-                states: found.into_iter().map(key_state).collect(),
-            }),
-            ReplicaResult::Refused(why) => Err(refusal(why)),
-            other => Err(mismatch(&other)),
-        }
+
+pub fn transact_get_result(r: ReplicaResult) -> Result<pb::TransactGetResponse, Status> {
+    match r {
+        ReplicaResult::GotMany { at, found } => Ok(pb::TransactGetResponse {
+            at: at.get(),
+            states: found.into_iter().map(key_state).collect(),
+        }),
+        ReplicaResult::Refused(why) => Err(refusal(why)),
+        other => Err(mismatch(&other)),
     }
 }
-impl TryFrom<ReplicaResult> for pb::ExtendResponse {
-    type Error = Status;
-    fn try_from(r: ReplicaResult) -> Result<Self, Status> {
-        use pb::extend_response::Result as Outcome;
-        let version = |v: pulicat_core::ChainVersion| pb::ChainVersion {
-            chain_version: v.get(),
-        };
-        match r {
-            ReplicaResult::Extend(result) => Ok(Self {
-                result: Some(match result {
-                    ExtendResult::Extended { version: v } => Outcome::Extended(version(v)),
-                    ExtendResult::AlreadyExtended { version: v } => {
-                        Outcome::AlreadyExtended(version(v))
-                    }
-                    ExtendResult::Diverged { version: v } => Outcome::Diverged(version(v)),
-                    ExtendResult::Exhausted => Outcome::Exhausted(pb::Exhausted {}),
-                }),
+
+pub fn extend_result(r: ReplicaResult) -> Result<pb::ExtendResponse, Status> {
+    use pb::extend_response::Result as Outcome;
+    let chain_version = |v: pulicat_core::ChainVersion| pb::ChainVersion {
+        chain_version: v.get(),
+    };
+    match r {
+        ReplicaResult::Extend(result) => Ok(pb::ExtendResponse {
+            result: Some(match result {
+                ExtendResult::Extended { version: v } => Outcome::Extended(chain_version(v)),
+                ExtendResult::AlreadyExtended { version: v } => {
+                    Outcome::AlreadyExtended(chain_version(v))
+                }
+                ExtendResult::Diverged { version: v } => Outcome::Diverged(chain_version(v)),
+                ExtendResult::Exhausted => Outcome::Exhausted(pb::Exhausted {}),
             }),
-            ReplicaResult::Refused(why) => Err(refusal(why)),
-            other => Err(mismatch(&other)),
-        }
+        }),
+        ReplicaResult::Refused(why) => Err(refusal(why)),
+        other => Err(mismatch(&other)),
     }
 }

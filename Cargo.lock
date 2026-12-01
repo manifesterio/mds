@@ -1741,6 +1741,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulicat-cli"
+version = "0.1.0"
+dependencies = [
+ "pulicat-core",
+ "pulicat-server",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pulicat-contract"
 version = "0.1.0"
 dependencies = [
@@ -1756,19 +1766,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulicat-proto"
+version = "0.1.0"
+dependencies = [
+ "hyper-util",
+ "prost",
+ "protox",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
+]
+
+[[package]]
 name = "pulicat-server"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
- "prost",
- "protox",
  "pulicat-adapters",
  "pulicat-core",
- "serde_json",
+ "pulicat-proto",
  "tokio",
+ "tokio-stream",
  "tonic",
- "tonic-prost",
- "tonic-prost-build",
 ]
 
 [[package]]

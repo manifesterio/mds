@@ -8,6 +8,8 @@
 #   pulicat-sim, pulicat-adapters : the only internal crates they may depend on are pulicat-core
 #                                   (any kind) and pulicat-contract (dev-dependency only)
 #   pulicat-server                : must not depend on pulicat-sim
+#   pulicat-proto                 : depends on no other pulicat crate
+#   pulicat-cli                   : no crate depends on it
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -72,7 +74,15 @@ while read -r pkg dep kind; do
                 fail "pulicat-server must not depend on pulicat-sim ($kind)"
             fi
             ;;
+        pulicat-proto)
+            if is_internal "$dep"; then
+                fail "pulicat-proto must not depend on a workspace crate, found '$dep' ($kind)"
+            fi
+            ;;
     esac
+    if [[ "$dep" == "pulicat-cli" ]]; then
+        fail "$pkg must not depend on pulicat-cli ($kind)"
+    fi
 done <<<"$edges"
 
 deny_list="tokio rand rand_core getrandom time chrono uuid async-std smol"
