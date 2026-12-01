@@ -3,12 +3,12 @@
 # Counted: non-blank lines in pulicat/<name>/src/**/*.rs that are not pure comment lines
 # (//, ///, //!). Each file stops counting at its first line that is exactly #[cfg(test)].
 # Excluded: pulicat/*/tests/, and the sim and contract crates (from the total).
-# Budgets: ops/loc-budget.txt (lines "core N" and "total N"); LOC_BUDGET_FILE overrides the path.
+# Budgets: tools/loc-budget.txt (lines "core N" and "total N"); LOC_BUDGET_FILE overrides the path.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-budget_file="${LOC_BUDGET_FILE:-ops/loc-budget.txt}"
+budget_file="${LOC_BUDGET_FILE:-tools/loc-budget.txt}"
 if [[ ! -f "$budget_file" ]]; then
     echo "loc: budget file not found: $budget_file" >&2
     exit 1

@@ -5,10 +5,10 @@ check:
 	cargo fmt -p pulicat-core -p pulicat-sim -p pulicat-contract -- --check
 	cargo clippy -p pulicat-core -p pulicat-sim -p pulicat-contract --all-targets -- -D warnings
 	cargo test -p pulicat-core -p pulicat-sim -p pulicat-contract
-	ops/check-deps.sh
-	ops/check-module-cycles.sh
-	ops/loc.sh
-	ops/not-built.sh
+	tools/check-deps.sh
+	tools/check-module-cycles.sh
+	tools/loc.sh
+	tools/not-built.sh
 
 # Everything, including adapters and server. Tests that need DynamoDB Local run only when
 # DYNAMO_ENDPOINT is set (for example DYNAMO_ENDPOINT=http://localhost:8000); otherwise they
@@ -19,10 +19,10 @@ check-all:
 	CARGO_TARGET_DIR=target/all cargo fmt --all -- --check
 	CARGO_TARGET_DIR=target/all cargo clippy --workspace --all-targets -- -D warnings
 	CARGO_TARGET_DIR=target/all cargo test --workspace
-	ops/check-deps.sh
-	ops/check-module-cycles.sh
-	ops/loc.sh
-	ops/not-built.sh
+	tools/check-deps.sh
+	tools/check-module-cycles.sh
+	tools/loc.sh
+	tools/not-built.sh
 
 sim:
 	SIM_SEEDS=10000 cargo test --release -p pulicat-sim -- --nocapture
