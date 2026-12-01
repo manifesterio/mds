@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Counts lines of code per crate.
-# Counted: non-blank lines in crates/<name>/src/**/*.rs that are not pure comment lines
+# Counted: non-blank lines in pulicat/<name>/src/**/*.rs that are not pure comment lines
 # (//, ///, //!). Each file stops counting at its first line that is exactly #[cfg(test)].
-# Excluded: crates/*/tests/, and the sim and contract crates (from the total).
+# Excluded: pulicat/*/tests/, and the sim and contract crates (from the total).
 # Budgets: ops/loc-budget.txt (lines "core N" and "total N"); LOC_BUDGET_FILE overrides the path.
 set -euo pipefail
 
@@ -46,7 +46,7 @@ count_crate() {
             END { print count + 0 }
         ' "$file")"
         total=$((total + n))
-    done < <(find "crates/$crate/src" -name '*.rs' -print0 2>/dev/null)
+    done < <(find "pulicat/$crate/src" -name '*.rs' -print0 2>/dev/null)
     echo "$total"
 }
 

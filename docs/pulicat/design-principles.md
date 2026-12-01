@@ -576,7 +576,7 @@ These are worked through in the design review that follows. Answers will be reco
   - `make check` prints the list of these placeholders on every run, so the list can't go stale.
 
 **D51. The store contract lives in its own crate.**
-- `crates/contract` (`pulicat-contract`) holds `check_store_contract`, and depends on `pulicat-core` only.
+- `pulicat/contract` (`pulicat-contract`) holds `check_store_contract`, and depends on `pulicat-core` only.
 - `pulicat-sim` and `pulicat-adapters` take it as a dev-dependency only, and `check-deps` allows exactly that edge. Sim and adapters still never see each other.
 - It ships in no binary, so it stays out of the product LOC total and is shown on its own line, like sim.
 - The sim `MemStore` runs the contract in `make check`. Real backends run it in `make check-all`.

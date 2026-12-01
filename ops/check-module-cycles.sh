@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Fails if the modules of crates/core/src depend on each other in a cycle. A module is a
+# Fails if the modules of pulicat/core/src depend on each other in a cycle. A module is a
 # foo.rs file or a foo/ directory. A depends on B when A's non-test code names an item declared
 # in B through a `use crate::...;` statement or a `crate::item` path. `graph` prints the edges.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-src="${CORE_SRC:-crates/core/src}"
+src="${CORE_SRC:-pulicat/core/src}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mod_of() { local m="${1#"$src"/}"; m="${m%%/*}"; echo "${m%.rs}"; }
