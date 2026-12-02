@@ -22,14 +22,18 @@
 //!   without a round trip. On a slot key it is logged and answers `Unavailable`, since slots
 //!   are write-once.
 //! - `get`: a select of one row by primary key.
-//! - `list_from` on a slot key: one statement that returns rows of the start key's loglet in
-//!   key order, at most `limit` of them and at most one page of 1 MiB of values. It asks for
-//!   `limit + 1` rows; the extra row only tells that more exist. Rows are cut after the first
-//!   one that carries the running total of value bytes past 1 MiB, so a page always holds at
-//!   least one row when any exists. The page is exhausted when no more than `limit` rows came
-//!   back and their values total under 1 MiB. A page that reached the cap says "not exhausted"
-//!   even when nothing follows, and the next page is then empty. On the chain key it returns the
-//!   chain or nothing, exhausted.
+//! - `list_from` on a slot key: the page holds at most `n` rows, where `n` is the caller's
+//!   `limit` or 64, whichever is smaller. One select returns the rows of the start key's loglet
+//!   from the start key on, in key order, at most `n + 1` of them; the extra row only tells that
+//!   more exist. So a page never fetches more than 65 rows, about 25 MiB at the largest value
+//!   size. The store then keeps rows in order while the value bytes before each total under
+//!   1 MiB, so the row that crosses 1 MiB is kept and ends the page, and a page always holds at
+//!   least one row when any exists. Only the run of consecutive positions from the start key
+//!   counts, and a gap ends the group. Of that run at most `n` rows are returned. The page is
+//!   exhausted when it was cut at a gap, or when no more than `n` rows were kept and their
+//!   values total under 1 MiB. A page that reached either cap says "not exhausted" even when
+//!   nothing follows, and the next page is then empty. On the chain key it returns the chain or
+//!   nothing, exhausted.
 //!
 //! Each statement runs alone in autocommit at the server's default isolation level (READ
 //! COMMITTED). A single-row `INSERT ... ON CONFLICT DO NOTHING` and an `UPDATE ... WHERE ver =
@@ -66,7 +70,10 @@ pub use config::{
 pub use sql::TableNameTooLong;
 
 /// The most value bytes one listing returns, past which a page ends after the row that crossed it.
-const PAGE_BYTES: i64 = 1_048_576;
+const PAGE_BYTES: u64 = 1_048_576;
+/// The most rows one listing returns, whatever the caller's limit, so a page never fetches more
+/// than `PAGE_ROWS + 1` rows.
+const PAGE_ROWS: u32 = 64;
 /// The key of the chain record.
 const CHAIN: &[u8] = b"chain";
 
@@ -103,7 +110,51 @@ enum Target {
 /// of its group. It has not when the extra row came back (more than `limit` rows) or when the
 /// page filled its byte cap.
 fn exhausted(rows: usize, limit: u32, bytes: u64) -> bool {
-    rows <= limit as usize && bytes < PAGE_BYTES.unsigned_abs()
+    rows <= limit as usize && bytes < PAGE_BYTES
+}
+
+/// The most rows a slot listing returns under caller limit `limit`.
+fn page_rows(limit: u32) -> u32 {
+    limit.min(PAGE_ROWS)
+}
+
+/// How many rows a slot listing asks for under caller limit `limit`: one more than it can
+/// return, to tell whether more exist.
+fn rows_to_fetch(limit: u32) -> i64 {
+    i64::from(page_rows(limit)) + 1
+}
+
+/// The part of a slot listing's fetched rows that makes the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    /// How many rows from the first are returned.
+    items: usize,
+    /// Whether the page reaches the end of the group.
+    exhausted: bool,
+}
+
+/// Picks the page out of `rows`, the sort key and value length of each row a listing from
+/// `address` fetched under caller limit `limit`, in key order, at most `rows_to_fetch(limit)`
+/// of them. A row is kept while the value bytes before it total under `PAGE_BYTES`; of the
+/// kept rows, only the run of consecutive positions from `address` counts.
+fn select(address: &ItemAddress, rows: &[(&str, usize)], limit: u32) -> Selection {
+    let limit = page_rows(limit);
+    let mut before = 0u64;
+    let kept = rows
+        .iter()
+        .take_while(|(_, len)| {
+            let under = before < PAGE_BYTES;
+            before += *len as u64;
+            under
+        })
+        .count();
+    let rows = &rows[..kept];
+    let run = address.run_len(rows.iter().map(|(sk, _)| *sk));
+    let bytes: u64 = rows.iter().take(run).map(|(_, len)| *len as u64).sum();
+    Selection {
+        items: run.min(limit as usize),
+        exhausted: run < rows.len() || exhausted(rows.len(), limit, bytes),
+    }
 }
 
 fn decode_value(bytes: Vec<u8>) -> Result<StoreValue, ()> {
@@ -211,36 +262,31 @@ impl PostgresStore {
         limit: ListLimit,
     ) -> Result<Page, ReadError> {
         let limit = limit.get().get();
-        let fetch = i64::from(limit) + 1;
+        let fetch = rows_to_fetch(limit);
         let rows = self
             .query(
                 &self.statements.list_slots,
-                &[&address.pk(), &address.sk(), &fetch, &PAGE_BYTES],
+                &[&address.pk(), &address.sk(), &fetch],
             )
             .await
             .map_err(read_error)?;
-        // Only the run of consecutive positions starting at `from` counts; a row after a gap, or
-        // rows that do not start at `from`, are left out and end the listing.
-        let run = address.run_len(rows.iter().map(|row| row.get::<_, &str>("sk")));
-        let mut bytes = 0u64;
-        let mut items = Vec::with_capacity(run.min(limit as usize));
-        for row in rows.iter().take(run) {
-            let raw: Vec<u8> = row.get("val");
-            bytes += raw.len() as u64;
-            if items.len() == limit as usize {
-                continue;
-            }
-            let key = ItemAddress::from_parts(address.pk(), row.get("sk"))
-                .key()
-                .ok_or_else(|| malformed(&format!("slot key in listing from {from:?}")))?;
-            let value = decode_value(raw).map_err(|()| malformed("slot value"))?;
-            items.push(Stored::new(key, value, version_of(1)));
-        }
-        let cut_at_gap = run < rows.len();
-        Ok(Page::new(
-            items,
-            cut_at_gap || exhausted(rows.len(), limit, bytes),
-        ))
+        let fetched: Vec<(&str, usize)> = rows
+            .iter()
+            .map(|row| (row.get("sk"), row.get::<_, &[u8]>("val").len()))
+            .collect();
+        let selection = select(address, &fetched, limit);
+        let items = rows
+            .iter()
+            .take(selection.items)
+            .map(|row| {
+                let key = ItemAddress::from_parts(address.pk(), row.get("sk"))
+                    .key()
+                    .ok_or_else(|| malformed(&format!("slot key in listing from {from:?}")))?;
+                let value = decode_value(row.get("val")).map_err(|()| malformed("slot value"))?;
+                Ok(Stored::new(key, value, version_of(1)))
+            })
+            .collect::<Result<Vec<_>, ReadError>>()?;
+        Ok(Page::new(items, selection.exhausted))
     }
 }
 
@@ -379,11 +425,91 @@ mod tests {
 
     #[test]
     fn exhausted_rule() {
-        let cap = PAGE_BYTES.unsigned_abs();
+        let cap = PAGE_BYTES;
         assert!(exhausted(0, 10, 0));
         assert!(exhausted(10, 10, cap - 1));
         assert!(!exhausted(11, 10, 0), "the extra row means more exist");
         assert!(!exhausted(4, 10, cap), "a page at the cap is not exhausted");
         assert!(!exhausted(1, 10, cap + 5));
+    }
+
+    const KIB: usize = 1024;
+    const P3: &str = "00000000000000000003";
+    const P4: &str = "00000000000000000004";
+    const P5: &str = "00000000000000000005";
+    const P6: &str = "00000000000000000006";
+    const P7: &str = "00000000000000000007";
+
+    fn from_p3() -> ItemAddress {
+        ItemAddress::from_parts("vt#t#ll#00000000000000000001", P3)
+    }
+    fn selection(items: usize, exhausted: bool) -> Selection {
+        Selection { items, exhausted }
+    }
+
+    #[test]
+    fn rows_under_the_cap_are_all_kept() {
+        let rows = [(P3, 100), (P4, 100), (P5, 100)];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(3, true));
+        assert_eq!(select(&from_p3(), &[], 10), selection(0, true));
+    }
+
+    #[test]
+    fn rows_that_exactly_reach_the_cap_end_the_page() {
+        let rows = [(P3, 512 * KIB), (P4, 512 * KIB)];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(2, false));
+        let rows = [(P3, 512 * KIB), (P4, 512 * KIB), (P5, 1)];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(2, false));
+    }
+
+    #[test]
+    fn the_row_that_crosses_the_cap_is_kept_and_ends_the_page() {
+        let rows = [
+            (P3, 350 * KIB),
+            (P4, 350 * KIB),
+            (P5, 350 * KIB),
+            (P6, 350 * KIB),
+        ];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(3, false));
+        let rows = [(P3, 2 * 1024 * KIB), (P4, 1)];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(1, false));
+    }
+
+    #[test]
+    fn a_gap_ends_the_page_and_the_group() {
+        let rows = [(P3, 10), (P4, 10), (P7, 10)];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(2, true));
+        assert_eq!(select(&from_p3(), &[(P4, 10)], 10), selection(0, true));
+        let rows = [
+            (P3, 350 * KIB),
+            (P4, 350 * KIB),
+            (P5, 350 * KIB),
+            (P7, 350 * KIB),
+        ];
+        assert_eq!(select(&from_p3(), &rows, 10), selection(3, false));
+    }
+
+    #[test]
+    fn a_listing_fetches_at_most_one_row_past_the_row_cap() {
+        assert_eq!(rows_to_fetch(10), 11);
+        assert_eq!(rows_to_fetch(64), 65);
+        assert_eq!(rows_to_fetch(1000), 65);
+        assert_eq!(rows_to_fetch(u32::MAX), 65);
+    }
+
+    #[test]
+    fn a_limit_above_the_row_cap_gets_a_short_page_that_is_not_exhausted() {
+        let sks: Vec<String> = (3..68).map(|p| format!("{p:020}")).collect();
+        let rows: Vec<(&str, usize)> = sks.iter().map(|sk| (sk.as_str(), 10)).collect();
+        assert_eq!(rows.len(), 65);
+        assert_eq!(select(&from_p3(), &rows, 1000), selection(64, false));
+        assert_eq!(select(&from_p3(), &rows[..64], 1000), selection(64, true));
+    }
+
+    #[test]
+    fn the_extra_row_only_tells_that_more_exist() {
+        let rows = [(P3, 10), (P4, 10), (P5, 10)];
+        assert_eq!(select(&from_p3(), &rows, 2), selection(2, false));
+        assert_eq!(select(&from_p3(), &rows, 3), selection(3, true));
     }
 }

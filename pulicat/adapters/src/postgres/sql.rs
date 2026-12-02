@@ -7,7 +7,7 @@
 //! | `create_meta`  | `CREATE TABLE IF NOT EXISTS <meta> (vt text COLLATE "C" NOT NULL PRIMARY KEY, val bytea NOT NULL, ver bigint NOT NULL)` |
 //! | `insert_slot`  | `INSERT INTO <log> (pk, sk, val) VALUES ($1, $2, $3) ON CONFLICT (pk, sk) DO NOTHING` |
 //! | `select_slot`  | `SELECT val FROM <log> WHERE pk = $1 AND sk = $2` |
-//! | `list_slots`   | `SELECT sk, val FROM (SELECT sk, val, sum(octet_length(val)) OVER (ORDER BY sk) - octet_length(val) AS before FROM <log> WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3) page WHERE before < $4 ORDER BY sk` |
+//! | `list_slots`   | `SELECT sk, val FROM <log> WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3` |
 //! | `insert_chain` | `INSERT INTO <meta> (vt, val, ver) VALUES ($1, $2, 1) ON CONFLICT (vt) DO NOTHING` |
 //! | `update_chain` | `UPDATE <meta> SET val = $2, ver = ver + 1 WHERE vt = $1 AND ver = $3` |
 //! | `select_chain` | `SELECT val, ver FROM <meta> WHERE vt = $1` |
@@ -15,10 +15,7 @@
 //! The `"C"` collation makes text order byte order, so the zero-padded positions sort the same
 //! as they do in DynamoDB whatever the database's own collation is.
 //!
-//! `list_slots` takes `$3 = limit + 1` and `$4 =` the page byte cap. The window sum gives each
-//! row the number of value bytes before it, and the outer `WHERE` keeps rows that start below
-//! the cap: the first row always does, the row that crosses the cap is kept, and the rows after
-//! it are not.
+//! `list_slots` takes `$3 = limit + 1`; the store applies the page byte cap to the rows it gets.
 use pulicat_core::TableName;
 
 /// PostgreSQL keeps at most this many bytes of an identifier and silently cuts the rest.
@@ -82,10 +79,7 @@ impl Statements {
             ),
             select_slot: format!("SELECT val FROM {log} WHERE pk = $1 AND sk = $2"),
             list_slots: format!(
-                "SELECT sk, val FROM (SELECT sk, val, \
-                 sum(octet_length(val)) OVER (ORDER BY sk) - octet_length(val) AS before \
-                 FROM {log} WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3) page \
-                 WHERE before < $4 ORDER BY sk"
+                "SELECT sk, val FROM {log} WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3"
             ),
             insert_chain: format!(
                 "INSERT INTO {meta} (vt, val, ver) VALUES ($1, $2, 1) ON CONFLICT (vt) DO NOTHING"
@@ -130,7 +124,7 @@ mod tests {
         );
         assert_eq!(
             got.list_slots,
-            "SELECT sk, val FROM (SELECT sk, val, sum(octet_length(val)) OVER (ORDER BY sk) - octet_length(val) AS before FROM \"log_log\" WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3) page WHERE before < $4 ORDER BY sk"
+            "SELECT sk, val FROM \"log_log\" WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3"
         );
         assert_eq!(
             got.insert_chain,
