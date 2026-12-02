@@ -28,4 +28,6 @@ pub use postgres::{
     PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresSetupError, PostgresStore,
     PostgresTls, TableNameTooLong, connect_postgres, create_postgres_tables, pg_config,
 };
-pub use s3::S3Store;
+pub use s3::{
+    PrefixUnusable, S3Client, S3ConfigError, S3Endpoint, S3Store, connect_s3, connect_s3_through,
+};

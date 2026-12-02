@@ -1,0 +1,20 @@
+# The S3 log is read and written only by GET and conditional PUT of exact object keys: never
+# listed, deleted, copied, renamed, written in parts or overwritten unconditionally.
+disallowed-methods = [
+    { path = "object_store::ObjectStore::list", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStore::list_with_offset", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStore::list_with_delimiter", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStore::delete_stream", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStore::copy_opts", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStore::rename_opts", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStore::put_multipart_opts", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::put", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::put_multipart", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::copy", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::copy_if_not_exists", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::rename", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::rename_if_not_exists", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::delete", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::ObjectStoreExt::head", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+    { path = "object_store::list::PaginatedListStore::list_paginated", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
+]
