@@ -5,12 +5,14 @@
 //! | `ConditionalCheckFailedException`                                  | ConditionFailed| AlreadyExists / VersionMismatch | n/a (Unavailable) |
 //! | `ProvisionedThroughputExceededException`, `ThrottlingException`, `RequestLimitExceeded` | Throttled | `Throttled` | `Throttled` |
 //! | `ConstructionFailure` (request never built)                        | NotSent        | `Unavailable`            | `Unavailable` |
-//! | `DispatchFailure` (connect or I/O error), `TimeoutError`, `ResponseError` (unparseable reply) | MaybeSent | `Indeterminate` | `Unavailable` |
+//! | `DispatchFailure` whose cause is a refused connection (nothing was sent)             | NotSent        | `Unavailable`            | `Unavailable` |
+//! | any other `DispatchFailure` (reset, unreachable, other I/O error, unclassified), `TimeoutError`, `ResponseError` (unparseable reply) | MaybeSent | `Indeterminate` | `Unavailable` |
 //! | `ServiceError` with HTTP 5xx (`InternalServerError`, `ServiceUnavailable`, unknown 5xx) | MaybeSent | `Indeterminate` | `Unavailable` |
 //! | `ValidationException`, `ResourceNotFoundException`, access denied, any other 4xx | Rejected | `Unavailable` | `Unavailable` |
 //!
-//! A connect error is not told apart from a failure mid-request, so every transport failure
-//! after a request was built counts as possibly sent. The cost of being wrong is one read-back.
+//! Only a refused connection is known not to have sent anything;
+//! every other transport failure after a request was built counts as possibly sent. The cost of
+//! being wrong is one read-back.
 use aws_sdk_dynamodb::config::http::HttpResponse;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
 use pulicat_core::{ReadError, WriteError};
@@ -33,6 +35,14 @@ where
 {
     let failure = match error {
         SdkError::ConstructionFailure(_) => Failure::NotSent,
+        SdkError::DispatchFailure(e)
+            if never_connected(
+                e.as_connector_error()
+                    .map(|c| c as &(dyn std::error::Error + 'static)),
+            ) =>
+        {
+            Failure::NotSent
+        }
         SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_) => {
             Failure::MaybeSent
         }
@@ -57,6 +67,23 @@ where
         );
     }
     failure
+}
+
+/// True when the failure's cause chain holds a refused TCP connection, which happens only while
+/// connecting, so nothing was sent. Any other cause, including an unreachable host or network
+/// (which can arrive on an established connection), a timeout or a reset, says nothing about
+/// whether the request got through.
+fn never_connected(error: Option<&(dyn std::error::Error + 'static)>) -> bool {
+    let mut cause = error;
+    while let Some(e) = cause {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
 }
 
 /// The write error for a failure that is not a condition failure.
@@ -158,6 +185,32 @@ mod tests {
         let e: Err = SdkError::timeout_error(other());
         assert_eq!(classify(&e), Failure::MaybeSent);
         let e: Err = SdkError::response_error(other(), response(200));
+        assert_eq!(classify(&e), Failure::MaybeSent);
+    }
+
+    #[test]
+    fn dispatch_failures() {
+        use aws_sdk_dynamodb::error::ConnectorError;
+        use std::io::{Error, ErrorKind};
+        let io = |kind| -> Err {
+            SdkError::dispatch_failure(ConnectorError::io(Box::new(Error::from(kind))))
+        };
+        assert_eq!(
+            classify(&io(ErrorKind::ConnectionRefused)),
+            Failure::NotSent
+        );
+        for kind in [
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+            ErrorKind::TimedOut,
+        ] {
+            assert_eq!(classify(&io(kind)), Failure::MaybeSent, "{kind:?}");
+        }
+        let e: Err = SdkError::dispatch_failure(ConnectorError::other(other(), None));
+        assert_eq!(classify(&e), Failure::MaybeSent);
+        let e: Err = SdkError::dispatch_failure(ConnectorError::timeout(other()));
         assert_eq!(classify(&e), Failure::MaybeSent);
     }
 
