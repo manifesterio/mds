@@ -144,6 +144,31 @@ mod tests {
     }
 
     #[test]
+    fn successive_chains_never_encode_to_the_same_bytes() {
+        // A store may use a content hash of the chain bytes as its version token.
+        let mut chain = Chain::genesis(dynamo());
+        let mut versions = vec![chain.version()];
+        let mut encodings = vec![encode_chain(&chain).unwrap()];
+        for i in 0..40 {
+            let start = chain.tail().start();
+            let end = if i % 2 == 0 {
+                start
+            } else {
+                start.next().unwrap()
+            };
+            chain = chain.extended(dynamo(), end).unwrap();
+            assert!(chain.version() > *versions.last().unwrap());
+            versions.push(chain.version());
+            encodings.push(encode_chain(&chain).unwrap());
+        }
+        for (i, a) in encodings.iter().enumerate() {
+            for b in encodings.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
     fn oversized_key_fails_to_decode() {
         // Same byte layout as a `Check` op (variant 2) carrying a 1025-byte key.
         let op = (2u8, vec![0u8; 1025], Condition::Exists);
