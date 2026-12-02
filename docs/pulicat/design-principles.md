@@ -657,7 +657,6 @@ These are worked through in the design review that follows. Answers will be reco
 - This replaces "every item of the group from `from` on". The core's log is dense (slot `p` is written only after `p - 1` holds data, and nothing is deleted), and its walk already stopped at a gap, so the core did not change.
 - The in-memory store, DynamoDB and Postgres cut each page at the first gap. The contract's 17th check, `listing_stops_at_a_gap`, pins it.
 - The S3 store GETs up to 8 positions together and keeps the run up to the first miss. Because the written slots form a prefix that grows one slot at a time, that page is the store's state at one instant. Trim (E8) must never read below the trim point.
-- Finding the tail after a restart is still a linear scan on every backend; a galloping search over `get` is a later, separate experiment.
 
 **D63. S3 failures are classified from the `object_store` error text and transport kind.**
 - `object_store` 0.14.2 keeps the HTTP status and S3 error code private, so the store reads them from the error text (`<Code>…</Code>`, `status code: NNN`).

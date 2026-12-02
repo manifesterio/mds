@@ -406,6 +406,18 @@ impl CasLoglet {
         self.resume(c, first, out);
     }
 
+    /// The first empty position at or after `floor`, found with `Get`s alone: positions
+    /// `floor + 1`, `+ 2`, `+ 4`, ... until one is empty, then a binary search between the last
+    /// full one and that empty one. A loglet's written positions always form a prefix, so this
+    /// needs about 2·log2(n) reads where the forward scan reads every position.
+    #[allow(dead_code, clippy::unused_self)]
+    fn gallop_to_tail(&mut self, call: CallId, floor: LogPos, out: &mut Outbox<LogletMsg, Dest>) {
+        let _ = (call, floor, out);
+        unimplemented!(
+            "finding a loglet's tail by a galloping search over get instead of a linear scan"
+        )
+    }
+
     /// Keeps the claim in the slot of its role: data in the writer's, a seal in the sealer's.
     fn park(&mut self, c: Claim) {
         match c.what {
