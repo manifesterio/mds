@@ -1,8 +1,6 @@
 //! Listings: the rules a page must follow, and a loop that reads a whole group page by page.
 use crate::kit::{Ctx, show};
-use pulicat_core::{
-    CasStore, ListLimit, LogPos, LogletId, LogletLayout, Page, StoreKey, StoreValue,
-};
+use pulicat_core::{CasStore, ListLimit, Page, StoreKey, StoreValue};
 use std::num::NonZeroU32;
 
 /// An item a listing is expected to return.
@@ -133,17 +131,14 @@ pub(crate) async fn expect_page<S: CasStore>(
 
 /// The slot key of the position after the one `key` holds, in the same loglet.
 fn after(key: &StoreKey) -> Result<StoreKey, String> {
-    let not_slot = || format!("paging is defined only for slot keys, not {}", show(key));
-    let text = std::str::from_utf8(key.as_bytes()).map_err(|_| not_slot())?;
-    let (loglet, _) = text.split_once('/').ok_or_else(not_slot)?;
-    let loglet = loglet.parse::<u64>().map_err(|_| not_slot())?;
-    let layout = LogletLayout::new(LogletId::new(loglet), LogPos::new(0));
-    let pos = layout.pos_of(key).ok_or_else(not_slot)?;
-    let next = pos
-        .get()
-        .checked_add(1)
-        .ok_or_else(|| format!("no position after {}", show(key)))?;
-    Ok(layout.slot_key(LogPos::new(next)))
+    if key.slot().is_none() {
+        return Err(format!(
+            "paging is defined only for slot keys, not {}",
+            show(key)
+        ));
+    }
+    key.next_slot()
+        .ok_or_else(|| format!("no position after {}", show(key)))
 }
 
 /// Reads from `from` with `limit` until a page is exhausted, continuing after the last item of

@@ -324,11 +324,10 @@ impl CasStore for S3Store {
             Target::Slot { loglet, position } => (loglet, position),
         };
         let width = window(start, limit.get().get());
-        let reads = (0..width).filter_map(|offset| {
-            let position = start + offset;
-            let key = StoreKey::try_from(format!("{loglet}/{position:020}").into_bytes()).ok()?;
-            let path = self.keys.slot(&loglet, position);
-            Some(async move { self.fetch(key, &path).await })
+        let keys = std::iter::successors(Some(from), StoreKey::next_slot);
+        let reads = (0..width).zip(keys).map(|(offset, key)| {
+            let path = self.keys.slot(&loglet, start + offset);
+            async move { self.fetch(key, &path).await }
         });
         assemble(join_all(reads).await)
     }

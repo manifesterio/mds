@@ -30,39 +30,21 @@ const CHAIN: &str = "chain";
 const META_SUFFIX: &str = "#meta";
 const LOGLET_MARK: &str = "#ll#";
 
-/// Exactly 20 ASCII digits.
-fn fixed(s: &str) -> bool {
-    s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// The sort key of the position after the one `sk` holds. `None` for the chain item, a malformed
-/// sort key, or the last position.
-fn next_sk(sk: &str) -> Option<String> {
-    if !fixed(sk) {
-        return None;
-    }
-    let next = sk.parse::<u64>().ok()?.checked_add(1)?;
-    Some(format!("{next:020}"))
-}
-
 impl ItemAddress {
     /// Maps `key` of virtual table `table` to its item address.
     pub fn of(table: &VirtualTableId, key: &StoreKey) -> Result<Self, KeyShapeError> {
-        let text = std::str::from_utf8(key.as_bytes()).map_err(|_| KeyShapeError)?;
         let table = table.as_str();
-        if text == CHAIN {
+        if key.as_bytes() == CHAIN.as_bytes() {
             return Ok(Self {
                 pk: format!("vt#{table}{META_SUFFIX}"),
                 sk: CHAIN.to_owned(),
             });
         }
-        match text.split_once('/') {
-            Some((id, pos)) if fixed(id) && fixed(pos) => Ok(Self {
-                pk: format!("vt#{table}{LOGLET_MARK}{id}"),
-                sk: pos.to_owned(),
-            }),
-            _ => Err(KeyShapeError),
-        }
+        let (loglet, pos) = key.slot().ok_or(KeyShapeError)?;
+        Ok(Self {
+            pk: format!("vt#{table}{LOGLET_MARK}{:020}", loglet.get()),
+            sk: format!("{:020}", pos.get()),
+        })
     }
 
     /// The address given by the two attribute values of a stored item.
@@ -88,14 +70,15 @@ impl ItemAddress {
     /// exactly at this address's sort key and goes on by one position each: the first must equal
     /// it, and each next one is the previous plus one. Stops at the first that is not.
     pub fn run_len<'a>(&self, sks: impl IntoIterator<Item = &'a str>) -> usize {
-        let mut want = Some(self.sk.clone());
+        let mut want = self.key();
         let mut len = 0;
         for sk in sks {
-            if want.as_deref() != Some(sk) {
+            let got = Self::from_parts(&self.pk, sk).key();
+            if want.is_none() || got != want {
                 break;
             }
             len += 1;
-            want = next_sk(sk);
+            want = got.and_then(|key| key.next_slot());
         }
         len
     }
@@ -195,11 +178,17 @@ mod tests {
         assert_eq!(chain.run_len(["chain", "chain"]), 1);
     }
 
+    /// The sort key of the position after the one `sk` holds, in loglet 7.
+    fn sk_after(sk: &str) -> Option<String> {
+        let next = key(&format!("00000000000000000007/{sk}")).next_slot()?;
+        Some(ItemAddress::of(&table("t"), &next).ok()?.sk().to_owned())
+    }
+
     #[test]
     fn the_position_after_the_largest_does_not_exist() {
         let last = format!("{:020}", u64::MAX);
-        assert_eq!(next_sk(&last), None);
-        assert_eq!(next_sk(P3).as_deref(), Some(P4));
+        assert_eq!(sk_after(&last), None);
+        assert_eq!(sk_after(P3).as_deref(), Some(P4));
     }
 
     #[test]

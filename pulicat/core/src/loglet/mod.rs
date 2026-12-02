@@ -45,28 +45,17 @@ impl LogletLayout {
         self.start
     }
 
-    /// `<loglet id, 20 digits>/<position, 20 digits>`. Both parts are zero-padded decimal, so
-    /// byte order equals numeric order, and different loglets never share a key.
+    /// The key of position `pos` of this loglet; see [`StoreKey::for_slot`].
     pub fn slot_key(self, pos: LogPos) -> StoreKey {
-        let (id, pos) = (crate::decimal20(self.id.get()), pos.as_key());
-        let mut key = [b'/'; 41];
-        for (dst, src) in key.iter_mut().zip(id.iter().chain(b"/").chain(pos.iter())) {
-            *dst = *src;
-        }
-        StoreKey::from_array(key)
+        StoreKey::for_slot(self.id, pos)
     }
 
     /// The position a key of this loglet encodes, or `None` for a key of another loglet or one
     /// that is not a slot key. A listing can run past this loglet's keys, so readers stop at the
     /// first `None`.
     pub fn pos_of(self, key: &StoreKey) -> Option<LogPos> {
-        let text = std::str::from_utf8(key.as_bytes()).ok()?;
-        let (id, pos) = text.split_once('/')?;
-        let fixed = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
-        if !fixed(id) || !fixed(pos) || id.parse::<u64>().ok()? != self.id.get() {
-            return None;
-        }
-        pos.parse().ok().map(LogPos::new)
+        let (id, pos) = key.slot()?;
+        (id == self.id).then_some(pos)
     }
 }
 

@@ -41,11 +41,6 @@ pub(crate) struct ObjectKeys {
 
 const CHAIN: &str = "chain";
 
-/// Exactly 20 ASCII digits.
-fn fixed(s: &str) -> bool {
-    s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit())
-}
-
 impl ObjectKeys {
     pub(crate) fn new(
         prefix: &KeyPrefix,
@@ -69,17 +64,14 @@ impl ObjectKeys {
 
     /// What `key` addresses. A key of another shape is a bug of the caller.
     pub(crate) fn target(key: &StoreKey) -> Result<Target, KeyShapeError> {
-        let text = std::str::from_utf8(key.as_bytes()).map_err(|_| KeyShapeError)?;
-        if text == CHAIN {
+        if key.as_bytes() == CHAIN.as_bytes() {
             return Ok(Target::Chain);
         }
-        match text.split_once('/') {
-            Some((loglet, position)) if fixed(loglet) && fixed(position) => Ok(Target::Slot {
-                loglet: loglet.to_owned(),
-                position: position.parse().map_err(|_| KeyShapeError)?,
-            }),
-            _ => Err(KeyShapeError),
-        }
+        let (loglet, position) = key.slot().ok_or(KeyShapeError)?;
+        Ok(Target::Slot {
+            loglet: format!("{:020}", loglet.get()),
+            position: position.get(),
+        })
     }
 
     pub(crate) fn chain(&self) -> Path {

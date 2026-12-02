@@ -1,5 +1,6 @@
 //! The storage contract: the only IO boundary. Requests and responses are plain data,
 //! so the simulator can inject faults on any call without knowing the backend.
+use crate::{LogPos, LogletId};
 use std::num::NonZeroU32;
 
 bounded_bytes!(
@@ -37,12 +38,53 @@ impl StoreKey {
             .unwrap_or(bytes)
     }
 
+    /// The slot key of position `pos` in loglet `loglet`:
+    /// `<loglet, 20 digits>/<position, 20 digits>`. Both parts are zero-padded decimal, so byte
+    /// order equals numeric order, and different loglets never share a key.
+    pub fn for_slot(loglet: LogletId, pos: LogPos) -> Self {
+        let (loglet, pos) = (crate::decimal20(loglet.get()), pos.as_key());
+        let mut key = [b'/'; 41];
+        for (dst, src) in key
+            .iter_mut()
+            .zip(loglet.iter().chain(b"/").chain(pos.iter()))
+        {
+            *dst = *src;
+        }
+        Self::from_array(key)
+    }
+
+    /// The loglet and position of a slot key, or `None` for the chain key or any other shape.
+    /// A slot key is exactly 20 ASCII digits, `/`, and 20 ASCII digits, each part within `u64`.
+    pub fn slot(&self) -> Option<(LogletId, LogPos)> {
+        let (loglet, rest) = self.as_bytes().split_at_checked(20)?;
+        let pos = rest.strip_prefix(b"/")?;
+        Some((LogletId::new(decimal(loglet)?), LogPos::new(decimal(pos)?)))
+    }
+
+    /// The slot key of the next position in the same loglet, or `None` for a key that is not a
+    /// slot key or holds the last position.
+    pub fn next_slot(&self) -> Option<Self> {
+        let (loglet, pos) = self.slot()?;
+        Some(Self::for_slot(loglet, pos.next()?))
+    }
+
     /// A key from a fixed-size array. The length is checked when the code is compiled, so this
     /// cannot produce an out-of-bounds key.
     pub(crate) fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
         const { assert!(N >= 1 && N <= 1024) };
         Self(bytes.to_vec())
     }
+}
+
+/// The value of exactly 20 ASCII digits, or `None` for any other bytes or a value past `u64`.
+fn decimal(digits: &[u8]) -> Option<u64> {
+    if digits.len() != 20 {
+        return None;
+    }
+    digits.iter().try_fold(0_u64, |n, b| {
+        let digit = b.checked_sub(b'0').filter(|d| *d <= 9)?;
+        n.checked_mul(10)?.checked_add(u64::from(digit))
+    })
 }
 
 newtype!(
@@ -240,5 +282,107 @@ mod tests {
     #[test]
     fn a_key_without_a_slash_is_its_own_group() {
         assert_eq!(key(b"chain").group(), b"chain");
+    }
+
+    fn parts(loglet: u64, pos: u64) -> (LogletId, LogPos) {
+        (LogletId::new(loglet), LogPos::new(pos))
+    }
+
+    #[test]
+    fn a_slot_key_is_built_from_its_loglet_and_position() {
+        assert_eq!(
+            StoreKey::for_slot(LogletId::new(7), LogPos::new(42)),
+            key(b"00000000000000000007/00000000000000000042")
+        );
+        assert_eq!(
+            StoreKey::for_slot(LogletId::new(u64::MAX), LogPos::new(u64::MAX)),
+            key(b"18446744073709551615/18446744073709551615")
+        );
+    }
+
+    #[test]
+    fn slot_keys_parse_back() {
+        assert_eq!(
+            key(b"00000000000000000007/00000000000000000042").slot(),
+            Some(parts(7, 42))
+        );
+        assert_eq!(
+            key(b"00000000000000000000/00000000000000000000").slot(),
+            Some(parts(0, 0))
+        );
+        for (loglet, pos) in [(0, 0), (7, 42), (9, 10), (u64::MAX, u64::MAX)] {
+            let k = StoreKey::for_slot(LogletId::new(loglet), LogPos::new(pos));
+            assert_eq!(k.slot(), Some(parts(loglet, pos)));
+        }
+    }
+
+    #[test]
+    fn other_shapes_are_not_slot_keys() {
+        for bad in [
+            "chain",
+            "/",
+            "7/42",
+            "00000000000000000007",
+            "00000000000000000007/",
+            "/00000000000000000042",
+            "00000000000000000007/0000000000000000004",
+            "0000000000000000007/00000000000000000042",
+            "00000000000000000007/000000000000000000420",
+            "000000000000000000070/00000000000000000042",
+            "00000000000000000007/0000000000000000004x",
+            "0000000000000000000a/00000000000000000042",
+            "+0000000000000000007/00000000000000000042",
+            "00000000000000000007/+0000000000000000042",
+            "00000000000000000007/ 0000000000000000042",
+            "00000000000000000007-00000000000000000042",
+            "00000000000000000007/00000000000000000042/",
+            "00000000000000000007/00000000000000000042/0",
+            "00000000000000000007//00000000000000000042",
+            "18446744073709551616/00000000000000000000",
+            "00000000000000000000/18446744073709551616",
+            "99999999999999999999/99999999999999999999",
+        ] {
+            assert_eq!(key(bad.as_bytes()).slot(), None, "{bad}");
+            assert_eq!(key(bad.as_bytes()).next_slot(), None, "{bad}");
+        }
+        let non_utf8: Vec<u8> = b"00000000000000000007/00000000000000000042"
+            .iter()
+            .map(|b| if *b == b'7' { 0xff } else { *b })
+            .collect();
+        assert_eq!(key(&non_utf8).slot(), None);
+        assert_eq!(key(&[0xff, 0xfe]).slot(), None);
+        assert_eq!(key(&[0xff, 0xfe]).next_slot(), None);
+    }
+
+    #[test]
+    fn the_next_slot_is_the_next_position_of_the_same_loglet() {
+        assert_eq!(
+            key(b"00000000000000000007/00000000000000000042").next_slot(),
+            Some(key(b"00000000000000000007/00000000000000000043"))
+        );
+        assert_eq!(
+            key(b"00000000000000000007/00000000000000000009").next_slot(),
+            Some(key(b"00000000000000000007/00000000000000000010"))
+        );
+        let k = StoreKey::for_slot(LogletId::new(3), LogPos::new(99));
+        let next = k.next_slot().unwrap();
+        assert_eq!(next.slot(), Some(parts(3, 100)));
+        assert_eq!(next.group(), k.group());
+    }
+
+    #[test]
+    fn the_last_position_has_no_next_and_the_loglet_is_never_left() {
+        let last = StoreKey::for_slot(LogletId::new(7), LogPos::new(u64::MAX));
+        assert_eq!(last.next_slot(), None);
+        let very_last = StoreKey::for_slot(LogletId::new(u64::MAX), LogPos::new(u64::MAX));
+        assert_eq!(very_last.next_slot(), None);
+        let below = StoreKey::for_slot(LogletId::new(7), LogPos::new(u64::MAX - 1));
+        assert_eq!(below.next_slot(), Some(last));
+    }
+
+    #[test]
+    fn the_chain_key_has_no_next() {
+        assert_eq!(crate::chain_key().slot(), None);
+        assert_eq!(crate::chain_key().next_slot(), None);
     }
 }
