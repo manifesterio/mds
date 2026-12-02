@@ -647,5 +647,34 @@ These are worked through in the design review that follows. Answers will be reco
 - `check-deps` keeps pulicat extractable: pulicat crates depend only on `pulicat/`; controller crates see only `pulicat-proto`; outside `pulicat/`, only `manifester` depends on `pulicat-server`. Line budgets are per system.
 - New Kafka crates follow `docs/kafka/conventions.md`; existing pulicat code keeps its layout.
 
+**D61. S3 is used as a write-ahead log: conditional PUT and GET of exact object keys, nothing else.**
+- `put_if_absent` is a PUT with `If-None-Match: *`; `put_if_version` (the chain only) is a PUT with `If-Match` on the entity tag. The version token is the entity tag as the server returns it, quotes included.
+- Entity tags are content hashes, so identical bytes repeat a version. That is safe because only the chain is ever replaced and its bytes carry a chain version that only increases.
+- Object keys are `<prefix>/vt:<virtual table>/ll:<loglet>/<position>` and `<prefix>/vt:<virtual table>/chain`. Neither a `KeyPrefix` nor a `VirtualTableId` can contain `:`.
+- The store never lists, deletes, copies, renames, writes in parts or overwrites without a precondition. `clippy.toml` forbids those `object_store` methods, and the S3 contract test routes every request through a guard that fails on anything but a GET of an object or a conditional PUT.
+
+**D62. `list_from` reads the run: the items at consecutive positions starting exactly at `from`, ending at the first missing position.**
+- This replaces "every item of the group from `from` on". The core's log is dense (slot `p` is written only after `p - 1` holds data, and nothing is deleted), and its walk already stopped at a gap, so the core did not change.
+- The in-memory store, DynamoDB and Postgres cut each page at the first gap. The contract's 17th check, `listing_stops_at_a_gap`, pins it.
+- The S3 store GETs up to 8 positions together and keeps the run up to the first miss. Because the written slots form a prefix that grows one slot at a time, that page is the store's state at one instant. Trim (E8) must never read below the trim point.
+- Finding the tail after a restart is still a linear scan on every backend; a galloping search over `get` is a later, separate experiment.
+
+**D63. S3 failures are classified from the `object_store` error text and transport kind.**
+- `object_store` 0.14.2 keeps the HTTP status and S3 error code private, so the store reads them from the error text (`<Code>…</Code>`, `status code: NNN`).
+- `NoSuchBucket`, 403 and other 4xx are `Unavailable`; 409, 429 and `SlowDown` are `Throttled`; other 5xx and transport failures are `Indeterminate` for writes; a connect failure is `Unavailable`; a failure with no HTTP information is `Indeterminate`. `object_store`'s own retries are off.
+
+**D64. Local S3 is SeaweedFS; MinIO is no longer used.**
+- `podman run -d --rm --name pulicat-seaweedfs -p 8333:8333 docker.io/chrislusf/seaweedfs:4.56 mini -dir=/data -bucket=pulicat -master.telemetry=false`, with dummy keys. S3 tests run when `S3_ENDPOINT` is set (`http://localhost:8333`).
+- A raw-HTTP probe showed SeaweedFS 4.56 enforces both conditions atomically: in 1,260 rounds of 16 concurrent writers on one key, every round had exactly one 200 and fifteen 412s.
+
+**D65. The server serves S3 with `PULICAT_BACKEND=s3`.**
+- `PULICAT_S3_BUCKET` is required and `PULICAT_S3_ENDPOINT` is optional. `PULICAT_META_TABLE` and `PULICAT_LOGLET_TABLE` are the key prefixes of the chain and the first loglet. The region, the static keys and the request timeout apply to S3 too.
+- Operators create the bucket; the server never does.
+
+**D66. `Extend` checks the new loglet before anything is written.**
+- A loglet on a backend the process does not run, or with a table name or prefix it cannot use, answers `INVALID_ARGUMENT`.
+- A loglet whose storage cannot be read answers `FAILED_PRECONDITION`. The check reads one slot no loglet uses (loglet 0, position 0); a read error does not tell a missing table or bucket from an outage, so one code covers both.
+- Before this, either case sealed the tail and left an unreachable one, and no later `Extend` could seal it, so the log was stuck for good.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
