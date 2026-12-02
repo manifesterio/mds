@@ -142,7 +142,8 @@ fn same_seed_same_run_and_seeds_differ() {
         hashes.len(),
         common::seed_count()
     );
-    assert!(hashes.len() >= 950);
+    let seeds = common::seed_count();
+    assert!(hashes.len() as u64 * 100 >= seeds * 95);
 }
 
 #[test]
