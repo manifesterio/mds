@@ -13,7 +13,8 @@ pub(crate) struct Want {
 }
 
 /// Checks `page` against the rules for a listing from `from` with `limit`, where `expected` is
-/// the group's items from `from` on, in ascending order. Returns how many items the page holds.
+/// the run of the group's items at consecutive positions starting exactly at `from`, in ascending
+/// order. Returns how many items the page holds.
 fn validate(page: &Page, from: &StoreKey, limit: u32, expected: &[Want]) -> Result<usize, String> {
     let items = page.items();
     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -40,6 +41,23 @@ fn validate(page: &Page, from: &StoreKey, limit: u32, expected: &[Want]) -> Resu
             show(from)
         ));
     }
+    if let Some(first) = items.first().filter(|i| i.key() != from) {
+        return Err(format!(
+            "the page starts at {}, not at the start key",
+            show(first.key())
+        ));
+    }
+    for pair in items.windows(2) {
+        let next = after(pair[0].key())?;
+        if pair[1].key() != &next {
+            return Err(format!(
+                "item {} follows {}, but the next position is {}",
+                show(pair[1].key()),
+                show(pair[0].key()),
+                show(&next)
+            ));
+        }
+    }
     let mine = items.len();
     if let Some(extra) = items.get(expected.len()) {
         return Err(format!("unexpected item {}", show(extra.key())));
@@ -65,14 +83,14 @@ fn validate(page: &Page, from: &StoreKey, limit: u32, expected: &[Want]) -> Resu
         && let Some(next) = expected.first()
     {
         return Err(format!(
-            "no item of the group although {} remain, starting at {}",
+            "no item of the run although {} remain, starting at {}",
             expected.len(),
             show(&next.key)
         ));
     }
     if page.exhausted() && mine != expected.len() {
         return Err(format!(
-            "exhausted after {mine} items of the group, but {} exist",
+            "exhausted after {mine} items of the run, but {} exist",
             expected.len()
         ));
     }
@@ -198,7 +216,7 @@ mod tests {
         limit: u32,
         expected: &[Want],
     ) -> Result<usize, String> {
-        validate(&Page::new(items, exhausted), &slot(7, 0), limit, expected)
+        validate(&Page::new(items, exhausted), &slot(7, 1), limit, expected)
     }
 
     #[test]
@@ -235,6 +253,27 @@ mod tests {
     #[test]
     fn a_skipped_item_is_refused() {
         assert!(check(got(&[1, 3]), false, 5, &wanted(3)).is_err());
+    }
+
+    #[test]
+    fn a_page_starting_after_the_start_key_is_refused() {
+        assert!(check(got(&[2, 3]), false, 5, &wanted(3)[1..]).is_err());
+    }
+
+    #[test]
+    fn a_page_that_skips_a_position_is_refused() {
+        assert!(check(got(&[1, 2, 4]), false, 5, &wanted(4)).is_err());
+    }
+
+    #[test]
+    fn a_run_of_consecutive_positions_is_valid() {
+        assert_eq!(check(got(&[1, 2, 3, 4]), true, 5, &wanted(4)), Ok(4));
+    }
+
+    #[test]
+    fn an_empty_exhausted_page_for_a_missing_start_is_valid() {
+        let page = Page::new(Vec::new(), true);
+        assert_eq!(validate(&page, &slot(7, 3), 5, &[]), Ok(0));
     }
 
     #[test]

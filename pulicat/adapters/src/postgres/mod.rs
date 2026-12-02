@@ -219,9 +219,12 @@ impl PostgresStore {
             )
             .await
             .map_err(read_error)?;
+        // Only the run of consecutive positions starting at `from` counts; a row after a gap, or
+        // rows that do not start at `from`, are left out and end the listing.
+        let run = address.run_len(rows.iter().map(|row| row.get::<_, &str>("sk")));
         let mut bytes = 0u64;
-        let mut items = Vec::with_capacity(rows.len().min(limit as usize));
-        for row in &rows {
+        let mut items = Vec::with_capacity(run.min(limit as usize));
+        for row in rows.iter().take(run) {
             let raw: Vec<u8> = row.get("val");
             bytes += raw.len() as u64;
             if items.len() == limit as usize {
@@ -233,7 +236,11 @@ impl PostgresStore {
             let value = decode_value(raw).map_err(|()| malformed("slot value"))?;
             items.push(Stored::new(key, value, version_of(1)));
         }
-        Ok(Page::new(items, exhausted(rows.len(), limit, bytes)))
+        let cut_at_gap = run < rows.len();
+        Ok(Page::new(
+            items,
+            cut_at_gap || exhausted(rows.len(), limit, bytes),
+        ))
     }
 }
 

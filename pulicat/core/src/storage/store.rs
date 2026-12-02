@@ -58,7 +58,8 @@ pub struct Page {
 }
 
 impl Page {
-    /// `exhausted` says that no item of the listing's group exists after the last one in `items`.
+    /// `exhausted` says that the position after the last one in `items` (or the start position,
+    /// when there are none) holds nothing, so the run has ended.
     /// A page with no items is always exhausted, so a caller that reads on while pages are not
     /// exhausted always ends.
     pub fn new(items: Vec<Stored>, exhausted: bool) -> Self {
@@ -118,9 +119,9 @@ pub enum StoreRequest {
     Get {
         key: StoreKey,
     },
-    /// One page of the items of `from`'s group with key >= `from`, and no other items; see
-    /// [`CasStore::list_from`]. `exhausted` means no item of that group exists after the last
-    /// one in the page.
+    /// One page of the run of items at consecutive positions of `from`'s group, starting exactly
+    /// at `from`; see [`CasStore::list_from`]. `exhausted` means the position after the last item
+    /// in the page (or `from`, for an empty page) holds nothing.
     ListFrom {
         from: StoreKey,
         limit: ListLimit,
@@ -196,12 +197,15 @@ pub trait CasStore: Send + Sync {
         expected: StoreVersion,
     ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send;
     fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send;
-    /// Makes exactly one backend request and returns one [`Page`]: the first items of the group
-    /// of `from` (see [`StoreKey::group`]) from `from` on, ascending, none skipped, at most
-    /// `limit`. A listing never returns an item of another group. A page may hold fewer than
-    /// `limit` items even though more of the group exist; it is exhausted only when no item of
-    /// the group exists after the last one returned. A caller that wants more reads on from the
-    /// key after the last item while the page is not exhausted.
+    /// One bounded round of backend work (one query, or one fixed batch of reads made together)
+    /// that returns one [`Page`]: the run of items at consecutive positions of the group of
+    /// `from` (see [`StoreKey::group`]), starting exactly at `from`, ascending, at most `limit`.
+    /// The run ends at the first missing position: no item after a missing position and no item
+    /// of another group is ever returned, so a listing from a missing position is empty. A page
+    /// may hold fewer than `limit` items while the run goes on; it is exhausted only when the
+    /// position after its last item (or `from`, for an empty page) holds nothing. A caller that
+    /// wants more reads on from the position after the last item while the page is not
+    /// exhausted. For the chain key the page is the chain item or nothing, and exhausted.
     fn list_from(
         &self,
         from: StoreKey,

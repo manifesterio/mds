@@ -1,7 +1,7 @@
 //! Reads that follow writes, and ordered, bounded, group-scoped listings.
 use super::{payload_value, wants};
 use crate::kit::{Ctx, Outcome, blob, created, expect_item, show, slot, value};
-use crate::page::{Want, expect_page, page_through};
+use crate::page::{Want, expect_page, list, page_through};
 use pulicat_core::{CasStore, MAX_ENTRY_BYTES, StoreValue, chain_key};
 
 pub(crate) async fn reads_see_acknowledged_writes<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
@@ -25,11 +25,32 @@ pub(crate) async fn listing_ordered_and_bounded<S: CasStore>(cx: &Ctx<'_, S>) ->
     for pos in [5, 1, 3, 2, 4] {
         created(store, &slot(901, pos), &payload_value(901, pos)?).await?;
     }
-    expect_page(cx, store, &slot(901, 0), 10, &wants(901, 1..=5)?).await?;
+    // Position 0 is missing, so the run from it is empty.
+    expect_page(cx, store, &slot(901, 0), 10, &[]).await?;
+    expect_page(cx, store, &slot(901, 1), 10, &wants(901, 1..=5)?).await?;
     expect_page(cx, store, &slot(901, 3), 10, &wants(901, 3..=5)?).await?;
-    expect_page(cx, store, &slot(901, 0), 2, &wants(901, 1..=5)?).await?;
+    expect_page(cx, store, &slot(901, 1), 2, &wants(901, 1..=5)?).await?;
     expect_page(cx, store, &slot(901, 6), 3, &[]).await?;
-    page_through(cx, store, &slot(901, 0), 2, &wants(901, 1..=5)?).await
+    page_through(cx, store, &slot(901, 1), 2, &wants(901, 1..=5)?).await
+}
+
+pub(crate) async fn listing_stops_at_a_gap<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
+    let store = &cx.main;
+    for pos in [1, 2, 4] {
+        created(store, &slot(1600, pos), &payload_value(1600, pos)?).await?;
+    }
+    // The run from 1 ends at the gap at 3: position 4 is never returned. The page may be exhausted
+    // or a short page that is not; either way, the listing from the gap itself is empty.
+    list(cx, store, &slot(1600, 1), 10, &wants(1600, 1..=2)?).await?;
+    let (gap, _) = list(cx, store, &slot(1600, 3), 10, &[]).await?;
+    if !gap.exhausted() {
+        return Err("list_from(3) over a gap was not exhausted".into());
+    }
+    let (page, _) = list(cx, store, &slot(1600, 4), 10, &wants(1600, 4..=4)?).await?;
+    if !page.exhausted() {
+        return Err("list_from(4) over the last item was not exhausted".into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn listing_pages_cover_everything_once<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
@@ -63,7 +84,7 @@ pub(crate) async fn listing_keeps_to_its_loglet<S: CasStore>(cx: &Ctx<'_, S>) ->
         }
     }
     for loglet in loglets {
-        expect_page(cx, store, &slot(loglet, 0), 10, &wants(loglet, 1..=3)?).await?;
+        expect_page(cx, store, &slot(loglet, 1), 10, &wants(loglet, 1..=3)?).await?;
         expect_page(cx, store, &slot(loglet, 2), 10, &wants(loglet, 2..=3)?).await?;
         let key = slot(loglet, 1);
         expect_item(store, &key, &payload_value(loglet, 1)?, None)

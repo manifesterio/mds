@@ -35,6 +35,16 @@ fn fixed(s: &str) -> bool {
     s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The sort key of the position after the one `sk` holds. `None` for the chain item, a malformed
+/// sort key, or the last position.
+fn next_sk(sk: &str) -> Option<String> {
+    if !fixed(sk) {
+        return None;
+    }
+    let next = sk.parse::<u64>().ok()?.checked_add(1)?;
+    Some(format!("{next:020}"))
+}
+
 impl ItemAddress {
     /// Maps `key` of virtual table `table` to its item address.
     pub fn of(table: &VirtualTableId, key: &StoreKey) -> Result<Self, KeyShapeError> {
@@ -72,6 +82,22 @@ impl ItemAddress {
             format!("{id}/{}", self.sk)
         };
         StoreKey::try_from(text.into_bytes()).ok()
+    }
+
+    /// How many of `sks`, the sort keys of a listing in ascending order, form the run that starts
+    /// exactly at this address's sort key and goes on by one position each: the first must equal
+    /// it, and each next one is the previous plus one. Stops at the first that is not.
+    pub fn run_len<'a>(&self, sks: impl IntoIterator<Item = &'a str>) -> usize {
+        let mut want = Some(self.sk.clone());
+        let mut len = 0;
+        for sk in sks {
+            if want.as_deref() != Some(sk) {
+                break;
+            }
+            len += 1;
+            want = next_sk(sk);
+        }
+        len
     }
 
     pub fn pk(&self) -> &str {
@@ -132,6 +158,48 @@ mod tests {
             a.pk(),
             ItemAddress::of(&table("a"), &key("chain")).unwrap().pk()
         );
+    }
+
+    fn slot_address() -> ItemAddress {
+        ItemAddress::of(
+            &table("t"),
+            &key("00000000000000000007/00000000000000000003"),
+        )
+        .unwrap()
+    }
+
+    const P3: &str = "00000000000000000003";
+    const P4: &str = "00000000000000000004";
+    const P5: &str = "00000000000000000005";
+    const P7: &str = "00000000000000000007";
+
+    #[test]
+    fn a_run_follows_consecutive_positions_from_the_start() {
+        assert_eq!(slot_address().run_len([P3, P4, P5]), 3);
+    }
+
+    #[test]
+    fn a_run_stops_at_the_first_gap() {
+        assert_eq!(slot_address().run_len([P3, P4, P7, P5]), 2);
+    }
+
+    #[test]
+    fn a_run_must_start_exactly_at_the_start() {
+        assert_eq!(slot_address().run_len([P4, P5]), 0);
+        assert_eq!(slot_address().run_len([]), 0);
+    }
+
+    #[test]
+    fn the_chain_item_is_a_run_of_one() {
+        let chain = ItemAddress::of(&table("t"), &key("chain")).unwrap();
+        assert_eq!(chain.run_len(["chain", "chain"]), 1);
+    }
+
+    #[test]
+    fn the_position_after_the_largest_does_not_exist() {
+        let last = format!("{:020}", u64::MAX);
+        assert_eq!(next_sk(&last), None);
+        assert_eq!(next_sk(P3).as_deref(), Some(P4));
     }
 
     #[test]

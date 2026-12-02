@@ -1,7 +1,8 @@
 //! The store contract: one set of checks that every `CasStore` backend must pass.
 //!
 //! The checks cover conditional creates (including races between concurrent callers), reads that
-//! see acknowledged writes, ordered and group-scoped listings with short pages, large and empty
+//! see acknowledged writes, listings that return the run of consecutive positions from the start
+//! key (ordered, bounded, cut at the first gap, never leaving the loglet, with short pages), large and empty
 //! values, the chain key, isolation between virtual tables, and the errors a missing table or a
 //! lost answer must produce. They use only the keys the core really writes: slot keys and the
 //! chain key.
@@ -116,6 +117,7 @@ pub async fn check_store_contract<S: CasStore>(
         listing_ordered_and_bounded,
         listing_pages_cover_everything_once,
         listing_keeps_to_its_loglet,
+        listing_stops_at_a_gap,
         virtual_tables_isolated,
         missing_storage_unavailable,
         lost_answer_indeterminate,

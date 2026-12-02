@@ -23,7 +23,8 @@
 //!   partition is exactly one key group (one loglet's slots, or the chain), so a listing never
 //!   leaves its group. It returns the one page the service gives (at most `limit` items, at most
 //!   1 MB) and does not follow `LastEvaluatedKey`, so a page may be shorter than `limit` while
-//!   more items exist. An empty page means nothing of the group at or after `from`.
+//!   the run goes on. Only the run of consecutive positions starting exactly at `from` is kept:
+//!   a page cut at a gap is exhausted, and an empty page means `from` itself is missing.
 use crate::errors::{Failure, classify, read_error, write_error};
 use crate::version::{counter_of, version_of};
 use crate::{ItemAddress, KeyShapeError};
@@ -292,16 +293,28 @@ impl CasStore for DynamoStore {
             .send()
             .await
             .map_err(|e| read_error(classify(&e)))?;
+        // Only the run of consecutive positions starting at `from` counts; an item after a gap, or
+        // items that do not start at `from`, are left out and end the listing.
+        let sks = output.items().iter().map(|item| match item.get("sk") {
+            Some(AttributeValue::S(sk)) => sk.as_str(),
+            _ => "",
+        });
+        let run = address.run_len(sks);
         let items = output
             .items()
             .iter()
+            .take(run)
             .map(Self::stored)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| {
                 tracing::warn!(from = ?from, "dynamodb listing holds a malformed item");
                 ReadError::Unavailable
             })?;
-        Ok(Page::new(items, output.last_evaluated_key().is_none()))
+        let cut_at_gap = run < output.items().len();
+        Ok(Page::new(
+            items,
+            cut_at_gap || output.last_evaluated_key().is_none(),
+        ))
     }
 }
 

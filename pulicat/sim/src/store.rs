@@ -118,17 +118,20 @@ impl MemStore {
         }
     }
 
-    /// One page: up to `limit` items of `from`'s group, starting at `from`. Sometimes a non-empty
-    /// prefix of what would fit. A page that reaches the end of the group is exhausted.
+    /// One page: up to `limit` items at consecutive positions, starting exactly at `from`.
+    /// Sometimes a non-empty prefix of what would fit. A page whose run ends at a missing
+    /// position is exhausted.
     fn list(&mut self, from: &StoreKey, limit: u32) -> Page {
         let take = usize::try_from(limit).unwrap_or(usize::MAX);
-        let mut items: Vec<Stored> = self
-            .data
-            .range(from..)
-            .take_while(|(k, _)| k.group() == from.group())
-            .take(take.saturating_add(1))
-            .map(|(_, v)| v.clone())
-            .collect();
+        let mut items: Vec<Stored> = Vec::new();
+        let mut want = Some(from.clone());
+        while items.len() <= take {
+            let Some(item) = want.as_ref().and_then(|key| self.data.get(key)) else {
+                break;
+            };
+            want = next_slot(item.key());
+            items.push(item.clone());
+        }
         let mut more = items.len() > take;
         if more {
             items.pop();
@@ -219,4 +222,16 @@ impl MemStore {
             _ => Ok(PutIfVersionOutcome::VersionMismatch),
         }
     }
+}
+
+/// The slot key of the position after the one `key` holds, or `None` for any other key.
+fn next_slot(key: &StoreKey) -> Option<StoreKey> {
+    let text = std::str::from_utf8(key.as_bytes()).ok()?;
+    let (loglet, pos) = text.split_once('/')?;
+    let fixed = |s: &str| s.len() == 20 && s.bytes().all(|b| b.is_ascii_digit());
+    if !fixed(loglet) || !fixed(pos) {
+        return None;
+    }
+    let next = pos.parse::<u64>().ok()?.checked_add(1)?;
+    StoreKey::try_from(format!("{loglet}/{next:020}").into_bytes()).ok()
 }

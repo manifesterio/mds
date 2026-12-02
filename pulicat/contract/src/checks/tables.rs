@@ -15,7 +15,7 @@ pub(crate) async fn virtual_tables_isolated<S: CasStore>(cx: &Ctx<'_, S>) -> Out
         .map_err(|e| format!("neighbour table: {e}"))?;
     expect_item(main, &key, &mine, Some(&main_version)).await?;
     expect_item(neighbour, &key, &theirs, Some(&neighbour_version)).await?;
-    let from = slot(1200, 0);
+    let from = slot(1200, 1);
     for (store, item) in [(main, &mine), (neighbour, &theirs)] {
         let only = [Want {
             key: key.clone(),
