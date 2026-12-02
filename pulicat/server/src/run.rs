@@ -153,13 +153,14 @@ where
     };
     let meta = Arc::new(meta);
     bootstrap(&meta, first_loglet).await?;
+    let factory = StoreFactory {
+        client,
+        virtual_table: config.virtual_table.clone(),
+    };
     let stores = Stores {
         meta,
         loglets: BTreeMap::new(),
-        factory: StoreFactory {
-            client,
-            virtual_table: config.virtual_table.clone(),
-        },
+        factory: factory.clone(),
     };
     let (driver, handle) = Driver::new(random_replica_id(), stores, config.tick);
 
@@ -168,7 +169,7 @@ where
         .add_service(KvServer::new(KvService::new(handle.clone())))
         .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
     let admin = Server::builder()
-        .add_service(AdminServer::new(AdminService::new(handle)))
+        .add_service(AdminServer::new(AdminService::new(handle, factory)))
         .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
     let tasks = vec![
         tokio::spawn(driver.run().instrument(span.clone())),

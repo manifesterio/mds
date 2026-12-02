@@ -22,7 +22,9 @@
 //! | `PULICAT_STATIC_SECRET_KEY` | fixed AWS secret key, for local use; needs the access key too; read only for `dynamo` and `s3` | unset |
 //!
 //! Further loglet tables come from the chain record, written by the admin `Extend` call; they
-//! must be on the backend the process serves. The server never creates tables: an operator
+//! must be on the backend the process serves: an `Extend` to another backend is refused with
+//! `INVALID_ARGUMENT`, and one whose storage cannot be read with `FAILED_PRECONDITION`; in both
+//! cases nothing is written. The server never creates tables: an operator
 //! creates the meta table and every loglet table first (for `postgres`, a table name `<n>` is
 //! the pair `<n>_log` and `<n>_meta`). For `s3` nothing is created beforehand but the bucket;
 //! `PULICAT_META_TABLE` and `PULICAT_LOGLET_TABLE` are key prefixes within it.

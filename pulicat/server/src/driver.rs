@@ -45,8 +45,9 @@ use pulicat_adapters::{
 };
 use pulicat_core::{
     CallId, Chain, Instant, LogletConfig, Outbox, PutIfAbsentOutcome, ReadError, Replica,
-    ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest,
-    StoreResponse, VirtualDest, VirtualLog, VirtualMsg, WriteError, chain_create_request,
+    ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreKey,
+    StoreRequest, StoreResponse, VirtualDest, VirtualLog, VirtualMsg, WriteError,
+    chain_create_request,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -199,62 +200,79 @@ pub struct StoreFactory {
     pub virtual_table: pulicat_core::VirtualTableId,
 }
 
-impl StoreFactory {
-    /// The store for the loglet `config` names, on the backend this process runs; `None` when
-    /// `config` names another backend, or a table name or prefix the backend cannot hold, or an
-    /// S3 bucket the endpoint cannot make a client for.
-    fn build(&self, config: &LogletConfig) -> Option<AnyStore> {
-        let virtual_table = self.virtual_table.clone();
-        match (&self.client, config) {
-            (BackendClient::Dynamo(client), LogletConfig::Dynamo { table }) => {
-                match DynamoStore::new(client.clone(), table.clone(), virtual_table) {
-                    Ok(store) => Some(AnyStore::Dynamo(store)),
-                    Err(e) => {
-                        tracing::warn!(table = ?table, error = %e, "dynamo loglet table cannot be used");
-                        None
-                    }
-                }
-            }
-            (BackendClient::Postgres(client), LogletConfig::Postgres { table }) => {
-                match PostgresStore::new(client.clone(), table.clone(), virtual_table) {
-                    Ok(store) => Some(AnyStore::Postgres(store)),
-                    Err(e) => {
-                        tracing::warn!(table = ?table, error = %e, "postgres loglet table cannot be used");
-                        None
-                    }
-                }
-            }
-            (BackendClient::S3 { endpoint }, LogletConfig::S3 { bucket, prefix }) => {
-                let client = match connect_s3(endpoint, bucket) {
-                    Ok(client) => client,
-                    Err(e) => {
-                        tracing::warn!(bucket = ?bucket, error = %e, "s3 client cannot be built");
-                        return None;
-                    }
-                };
-                match S3Store::new(client, prefix.clone(), virtual_table) {
-                    Ok(store) => Some(AnyStore::S3(store)),
-                    Err(e) => {
-                        tracing::warn!(prefix = ?prefix, error = %e, "s3 loglet prefix cannot be used");
-                        None
-                    }
-                }
-            }
-            (BackendClient::Dynamo(_), _) => {
-                tracing::warn!("loglet backend is not the one this process runs (dynamo)");
-                None
-            }
-            (BackendClient::Postgres(_), _) => {
-                tracing::warn!("loglet backend is not the one this process runs (postgres)");
-                None
-            }
-            (BackendClient::S3 { .. }, _) => {
-                tracing::warn!("loglet backend is not the one this process runs (s3)");
-                None
-            }
+impl BackendClient {
+    /// The backend's name, as the configuration spells it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Dynamo(_) => "dynamo",
+            Self::Postgres(_) => "postgres",
+            Self::S3 { .. } => "s3",
         }
     }
 }
+
+/// The backend a loglet config names, as the configuration spells it.
+fn loglet_backend_name(config: &LogletConfig) -> &'static str {
+    match config {
+        LogletConfig::Dynamo { .. } => "dynamo",
+        LogletConfig::Postgres { .. } => "postgres",
+        LogletConfig::S3 { .. } => "s3",
+    }
+}
+
+impl StoreFactory {
+    /// The store for the loglet `config` names, on the backend this process runs. The error says
+    /// why there is none: `config` names another backend, or a table name or prefix the backend
+    /// cannot hold, or an S3 bucket the endpoint cannot make a client for.
+    pub fn build(&self, config: &LogletConfig) -> Result<AnyStore, String> {
+        let virtual_table = self.virtual_table.clone();
+        match (&self.client, config) {
+            (BackendClient::Dynamo(client), LogletConfig::Dynamo { table }) => {
+                DynamoStore::new(client.clone(), table.clone(), virtual_table)
+                    .map(AnyStore::Dynamo)
+                    .map_err(|e| format!("dynamo loglet table {table:?} cannot be used: {e}"))
+            }
+            (BackendClient::Postgres(client), LogletConfig::Postgres { table }) => {
+                PostgresStore::new(client.clone(), table.clone(), virtual_table)
+                    .map(AnyStore::Postgres)
+                    .map_err(|e| format!("postgres loglet table {table:?} cannot be used: {e}"))
+            }
+            (BackendClient::S3 { endpoint }, LogletConfig::S3 { bucket, prefix }) => {
+                let client = connect_s3(endpoint, bucket)
+                    .map_err(|e| format!("s3 client for bucket {bucket:?} cannot be built: {e}"))?;
+                S3Store::new(client, prefix.clone(), virtual_table)
+                    .map(AnyStore::S3)
+                    .map_err(|e| format!("s3 loglet prefix {prefix:?} cannot be used: {e}"))
+            }
+            (client, config) => Err(format!(
+                "loglet backend {} is not served by this process, which runs {}",
+                loglet_backend_name(config),
+                client.name()
+            )),
+        }
+    }
+
+    /// Whether the loglet `config` names can be used: this process can build its store, and the
+    /// store can be read. The read is a `get` of the slot of loglet 0, position 0, which no
+    /// loglet uses; it finds nothing there, and fails when the table or bucket is missing or
+    /// the backend cannot be reached. Nothing is written.
+    pub async fn check(&self, config: &LogletConfig) -> Result<(), Status> {
+        let store = self.build(config).map_err(Status::invalid_argument)?;
+        let key = StoreKey::try_from(PROBE_KEY.to_vec())
+            .map_err(|e| Status::internal(format!("the probe key is not a store key: {e:?}")))?;
+        match store.execute(StoreRequest::Get { key }).await {
+            StoreResponse::Get(Ok(_)) => Ok(()),
+            _ => Err(Status::failed_precondition(format!(
+                "the storage of the new {} loglet cannot be read (a missing bucket or table, or an \
+                 unreachable backend); nothing was written",
+                loglet_backend_name(config)
+            ))),
+        }
+    }
+}
+
+/// `<loglet 0>/<position 0>`, a slot key no loglet uses: loglet ids start at 1.
+const PROBE_KEY: &[u8] = b"00000000000000000000/00000000000000000000";
 
 impl Stores {
     /// The store for `config`; `None` when this process cannot serve it: a loglet on the
@@ -265,7 +283,13 @@ impl Stores {
         if let Some(store) = self.loglets.get(config) {
             return Some(Arc::clone(store));
         }
-        let store = Arc::new(self.factory.build(config)?);
+        let store = match self.factory.build(config) {
+            Ok(store) => Arc::new(store),
+            Err(reason) => {
+                tracing::warn!(%reason, "loglet store cannot be built");
+                return None;
+            }
+        };
         self.loglets.insert(config.clone(), Arc::clone(&store));
         Some(store)
     }

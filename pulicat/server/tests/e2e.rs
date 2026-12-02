@@ -30,6 +30,7 @@ struct Tables {
     meta: TableName,
     a: TableName,
     b: TableName,
+    c: TableName,
 }
 
 struct Node {
@@ -43,6 +44,7 @@ fn names(backend: BackendConfig, tag: &str) -> Tables {
         meta: common::unique_table(tag, "meta"),
         a: common::unique_table(tag, "a"),
         b: common::unique_table(tag, "b"),
+        c: common::unique_table(tag, "c"),
         backend,
     }
 }
@@ -60,7 +62,7 @@ async fn dynamo_tables(url: &str, tag: &str) -> Tables {
     };
     let client = connect(&endpoint).await;
     let tables = names(BackendConfig::Dynamo(endpoint), tag);
-    for name in [&tables.meta, &tables.a, &tables.b] {
+    for name in [&tables.meta, &tables.a, &tables.b, &tables.c] {
         common::must_not_exist(common::existing_dynamo_table(&client, name).await, name);
         create_table(&client, name).await.unwrap();
     }
@@ -77,7 +79,7 @@ async fn postgres_tables(url: &str, tag: &str) -> Tables {
     };
     let client = connect_postgres(&endpoint).unwrap();
     let tables = names(BackendConfig::Postgres(endpoint), tag);
-    for name in [&tables.meta, &tables.a, &tables.b] {
+    for name in [&tables.meta, &tables.a, &tables.b, &tables.c] {
         common::must_not_exist(common::existing_postgres_table(url, name).await, name);
         create_postgres_tables(&client, name).await.unwrap();
     }
@@ -105,7 +107,7 @@ async fn s3_tables(url: &str, tag: &str) -> Tables {
         },
         tag,
     );
-    for prefix in [&tables.meta, &tables.a, &tables.b] {
+    for prefix in [&tables.meta, &tables.a, &tables.b, &tables.c] {
         common::must_not_exist(
             common::existing_s3_prefix(&endpoint, &bucket, prefix, VIRTUAL_TABLE).await,
             prefix,
@@ -264,19 +266,17 @@ impl Node {
         backend: &BackendConfig,
         table: &TableName,
     ) -> pb::extend_response::Result {
-        let name = table.as_str().to_owned();
-        let backend = match backend {
-            BackendConfig::Dynamo(_) => {
-                pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table: name })
-            }
-            BackendConfig::Postgres(_) => {
-                pb::loglet_config::Backend::Postgres(pb::PostgresLoglet { table: name })
-            }
-            BackendConfig::S3 { bucket, .. } => pb::loglet_config::Backend::S3(pb::S3Loglet {
-                bucket: bucket.as_str().to_owned(),
-                prefix: name,
-            }),
-        };
+        self.try_extend(after, loglet_backend(backend, table))
+            .await
+            .unwrap()
+    }
+
+    /// Sends an extend to `backend`; a call that does not answer within 20 s fails the test.
+    async fn try_extend(
+        &mut self,
+        after: u64,
+        backend: pb::loglet_config::Backend,
+    ) -> Result<pb::extend_response::Result, Status> {
         let new = pb::LogletConfig {
             backend: Some(backend),
         };
@@ -284,13 +284,54 @@ impl Node {
             after,
             new: Some(new),
         };
-        self.admin
-            .extend(request)
+        let call = self.admin.extend(request);
+        let response = tokio::time::timeout(Duration::from_secs(20), call)
             .await
-            .unwrap()
-            .into_inner()
-            .result
-            .unwrap()
+            .expect("the extend call did not answer in 20 s");
+        Ok(response?.into_inner().result.unwrap())
+    }
+}
+
+/// The loglet on the backend `backend` runs, named `table` (for S3, a prefix in its bucket).
+fn loglet_backend(backend: &BackendConfig, table: &TableName) -> pb::loglet_config::Backend {
+    let name = table.as_str().to_owned();
+    match backend {
+        BackendConfig::Dynamo(_) => {
+            pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table: name })
+        }
+        BackendConfig::Postgres(_) => {
+            pb::loglet_config::Backend::Postgres(pb::PostgresLoglet { table: name })
+        }
+        BackendConfig::S3 { bucket, .. } => pb::loglet_config::Backend::S3(pb::S3Loglet {
+            bucket: bucket.as_str().to_owned(),
+            prefix: name,
+        }),
+    }
+}
+
+/// A loglet on a backend other than the one `backend` runs.
+fn other_backend(backend: &BackendConfig) -> pb::loglet_config::Backend {
+    match backend {
+        BackendConfig::Dynamo(_) => pb::loglet_config::Backend::Postgres(pb::PostgresLoglet {
+            table: "elsewhere".to_owned(),
+        }),
+        BackendConfig::Postgres(_) | BackendConfig::S3 { .. } => {
+            pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet {
+                table: "elsewhere".to_owned(),
+            })
+        }
+    }
+}
+
+/// A loglet on the backend `backend` runs whose table (for S3, bucket) was never created.
+fn missing_storage(backend: &BackendConfig, tag: &str) -> pb::loglet_config::Backend {
+    let table = common::unique_table(tag, "missing");
+    match backend {
+        BackendConfig::S3 { .. } => pb::loglet_config::Backend::S3(pb::S3Loglet {
+            bucket: format!("pulicat-missing-{}", table.as_str()),
+            prefix: "logs".to_owned(),
+        }),
+        _ => loglet_backend(backend, &table),
     }
 }
 
@@ -466,9 +507,8 @@ async fn two_replicas(tables: Tables) {
         one.extend(1, &tables.backend, &tables.b).await,
         pb::extend_response::Result::AlreadyExtended(pb::ChainVersion { chain_version: 2 })
     );
-    let elsewhere = TableName::try_from("e2e-elsewhere".to_owned()).unwrap();
     assert_eq!(
-        one.extend(1, &tables.backend, &elsewhere).await,
+        one.extend(1, &tables.backend, &tables.a).await,
         pb::extend_response::Result::Diverged(pb::ChainVersion { chain_version: 2 })
     );
     let v6 = one
@@ -487,7 +527,38 @@ async fn two_replicas(tables: Tables) {
         "extend: Extended, AlreadyExtended, Diverged; writes after it commit",
     );
 
-    // 7. A fresh replica on the same tables replays the whole log.
+    // 7. An extend whose loglet this process cannot serve or read is refused before anything
+    // is written: the chain does not move, and the next valid extend is the next version.
+    let status = one
+        .try_extend(2, other_backend(&tables.backend))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    let status = one
+        .try_extend(2, missing_storage(&tables.backend, "two"))
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    let v8 = one
+        .commit(&submit_request(13, vec![put("k9", b"still-open", None)]))
+        .await;
+    let v9 = two
+        .commit(&submit_request(14, vec![put("k10", b"still-open-2", None)]))
+        .await;
+    for node in [&mut one, &mut two] {
+        assert_eq!(node.found("k9").await.unwrap().version, Some(v8));
+        assert_eq!(node.found("k10").await.unwrap().version, Some(v9));
+    }
+    assert_eq!(
+        one.extend(2, &tables.backend, &tables.c).await,
+        pb::extend_response::Result::Extended(pb::ChainVersion { chain_version: 3 })
+    );
+    say(
+        7,
+        "extend to another backend: INVALID_ARGUMENT; to missing storage: FAILED_PRECONDITION; nothing written",
+    );
+
+    // 8. A fresh replica on the same tables replays the whole log.
     two.running.stop().await;
     let mut three = node(&tables).await;
     for (key, value) in [
@@ -500,9 +571,9 @@ async fn two_replicas(tables: Tables) {
         assert_eq!(three.found(key).await.unwrap().value, value, "{key}");
     }
     assert_eq!(three.found("k3").await, None);
-    say(7, "restart: a new replica replays the log");
+    say(8, "restart: a new replica replays the log");
 
-    // 8. Bad input is INVALID_ARGUMENT.
+    // 9. Bad input is INVALID_ARGUMENT.
     let short_id = pb::SubmitRequest {
         txn_id: vec![1; 15],
         ops: vec![put("k8", b"x", None)],
@@ -516,7 +587,7 @@ async fn two_replicas(tables: Tables) {
         .await
         .unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
-    say(8, "15-byte txn_id and 64 KiB + 1 value: INVALID_ARGUMENT");
+    say(9, "15-byte txn_id and 64 KiB + 1 value: INVALID_ARGUMENT");
 
     one.running.stop().await;
     three.running.stop().await;

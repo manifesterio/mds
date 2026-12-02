@@ -1,7 +1,13 @@
 //! The tonic services. Each method converts the request, hands it to the driver, waits for the
 //! answer and converts it back.
+//!
+//! `Extend` checks the new loglet before the request reaches the replica. A loglet on a backend
+//! the process does not run, or with a table name or prefix it cannot use, is refused with
+//! `INVALID_ARGUMENT`; one whose storage cannot be read (a missing table or bucket, or an
+//! unreachable backend) is refused with `FAILED_PRECONDITION`. In both cases nothing is written,
+//! so the log stays as it was and a later `Extend` can name other storage.
 use crate::convert::{self, ConvertError};
-use crate::driver::Handle;
+use crate::driver::{Handle, StoreFactory};
 use crate::pb;
 use pulicat_core::{ReplicaRequest, ReplicaResult};
 use tonic::{Request, Response, Status};
@@ -16,6 +22,7 @@ pub struct KvService {
 #[derive(Clone, Debug)]
 pub struct AdminService {
     driver: Handle,
+    factory: StoreFactory,
 }
 
 impl KvService {
@@ -25,8 +32,9 @@ impl KvService {
 }
 
 impl AdminService {
-    pub fn new(driver: Handle) -> Self {
-        Self { driver }
+    /// `factory` builds the stores `Extend` checks a new loglet against.
+    pub fn new(driver: Handle, factory: StoreFactory) -> Self {
+        Self { driver, factory }
     }
 }
 
@@ -90,13 +98,12 @@ impl pb::admin_server::Admin for AdminService {
         &self,
         request: Request<pb::ExtendRequest>,
     ) -> Result<Response<pb::ExtendResponse>, Status> {
-        serve(
-            &self.driver,
-            request,
-            convert::extend_request,
-            convert::extend_result,
-        )
-        .await
+        let req = convert::extend_request(request.get_ref().clone())?;
+        if let ReplicaRequest::Extend { new, .. } = &req {
+            self.factory.check(new).await?;
+        }
+        let result = self.driver.call(req).await?;
+        Ok(Response::new(convert::extend_result(result)?))
     }
 
     async fn snapshot(
