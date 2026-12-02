@@ -3,10 +3,10 @@
 //! panics on a failure; they are for tests.
 #![allow(clippy::missing_panics_doc)]
 use pulicat_adapters::{
-    DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials, connect, connect_postgres,
-    create_postgres_tables, create_table,
+    DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, S3Store, StaticCredentials, connect,
+    connect_postgres, connect_s3, create_postgres_tables, create_table,
 };
-use pulicat_core::TableName;
+use pulicat_core::{BucketName, CasStore, KeyPrefix, TableName, VirtualTableId, chain_key};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub enum Backend {
     Postgres,
     Dynamo,
+    S3,
 }
 
 impl Backend {
@@ -25,6 +26,7 @@ impl Backend {
         match self {
             Self::Postgres => "pg",
             Self::Dynamo => "dy",
+            Self::S3 => "s3",
         }
     }
 
@@ -32,6 +34,7 @@ impl Backend {
         match self {
             Self::Postgres => "POSTGRES_URL",
             Self::Dynamo => "DYNAMO_ENDPOINT",
+            Self::S3 => "S3_ENDPOINT",
         }
     }
 }
@@ -104,6 +107,27 @@ async fn existing_postgres_table(url: &str, table: &TableName) -> Option<String>
     found
 }
 
+/// The prefix, if the S3 store already holds a chain record under it for `virtual_table`: one GET
+/// of the chain object. Pass the answer to [`must_not_exist`].
+async fn existing_s3_prefix(
+    endpoint: &S3Endpoint,
+    bucket: &BucketName,
+    prefix: &TableName,
+    virtual_table: &str,
+) -> Option<String> {
+    let store = S3Store::new(
+        connect_s3(endpoint, bucket).unwrap(),
+        KeyPrefix::try_from(prefix.as_str().to_owned()).unwrap(),
+        VirtualTableId::try_from(virtual_table.to_owned()).unwrap(),
+    )
+    .unwrap();
+    match store.get(chain_key()).await {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(prefix.as_str().to_owned()),
+        Err(e) => panic!("could not check whether S3 prefix {prefix:?} is in use: {e:?}"),
+    }
+}
+
 /// Panics, naming the table, when `existing` says a table is already there.
 #[track_caller]
 fn must_not_exist(existing: Option<String>, table: &TableName) {
@@ -168,6 +192,30 @@ pub async fn controller_variables(
             vars.push(("PULICAT_DYNAMO_ENDPOINT", url));
             vars.push(("PULICAT_STATIC_ACCESS_KEY", "test".to_owned()));
             vars.push(("PULICAT_STATIC_SECRET_KEY", "test".to_owned()));
+        }
+        Backend::S3 => {
+            let bucket = std::env::var("S3_BUCKET").unwrap_or_else(|_| "pulicat".to_owned());
+            let endpoint = S3Endpoint {
+                endpoint_url: Some(url.clone()),
+                region: "us-east-1".to_owned(),
+                request_timeout: Duration::from_secs(10),
+                static_credentials: Some(StaticCredentials {
+                    access_key: "dummy".to_owned(),
+                    secret_key: "dummysecret".to_owned(),
+                }),
+            };
+            let bucket_name = BucketName::try_from(bucket.clone()).unwrap();
+            for prefix in [&meta, &loglet] {
+                must_not_exist(
+                    existing_s3_prefix(&endpoint, &bucket_name, prefix, "e2e").await,
+                    prefix,
+                );
+            }
+            vars.push(("PULICAT_BACKEND", "s3".to_owned()));
+            vars.push(("PULICAT_S3_ENDPOINT", url));
+            vars.push(("PULICAT_S3_BUCKET", bucket));
+            vars.push(("PULICAT_STATIC_ACCESS_KEY", "dummy".to_owned()));
+            vars.push(("PULICAT_STATIC_SECRET_KEY", "dummysecret".to_owned()));
         }
     }
     Some(

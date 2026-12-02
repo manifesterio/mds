@@ -2104,6 +2104,8 @@ dependencies = [
 name = "pulicat-cli"
 version = "0.1.0"
 dependencies = [
+ "object_store",
+ "pulicat-adapters",
  "pulicat-core",
  "pulicat-server",
  "serde_json",

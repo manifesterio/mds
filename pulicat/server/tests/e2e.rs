@@ -1,18 +1,20 @@
-//! End-to-end tests: real servers over real gRPC, against `DynamoDB` Local and `PostgreSQL`. The
-//! `DynamoDB` tests run only when `DYNAMO_ENDPOINT` is set (for example `http://localhost:8000`),
-//! the `PostgreSQL` tests only when `POSTGRES_URL` is set; otherwise the test says so and passes.
+//! End-to-end tests: real servers over real gRPC, against `DynamoDB` Local, `PostgreSQL` and an
+//! S3-compatible server. The `DynamoDB` tests run only when `DYNAMO_ENDPOINT` is set (for example
+//! `http://localhost:8000`), the `PostgreSQL` tests only when `POSTGRES_URL` is set, the S3 tests
+//! only when `S3_ENDPOINT` is set (for example `http://localhost:8333`, with the bucket `S3_BUCKET`,
+//! default `pulicat`, already created); otherwise the test says so and passes.
 //!
-//! Both backends run the same two-replica scenario over TCP. Two servers share the same tables,
+//! Every backend runs the same two-replica scenario over TCP. Two servers share the same tables,
 //! which makes two replicas of one virtual table. A second scenario serves one replica on
 //! in-process connections and calls it through in-process channels.
 #![allow(clippy::too_many_lines)]
 mod common;
 
 use pulicat_adapters::{
-    DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials, connect, connect_postgres,
-    create_postgres_tables, create_table,
+    DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, StaticCredentials, connect,
+    connect_postgres, create_postgres_tables, create_table,
 };
-use pulicat_core::{TableName, VirtualTableId};
+use pulicat_core::{BucketName, TableName, VirtualTableId};
 use pulicat_proto::in_process;
 use pulicat_server::config::{BackendConfig, Config, Listen};
 use pulicat_server::pb;
@@ -82,9 +84,41 @@ async fn postgres_tables(url: &str, tag: &str) -> Tables {
     tables
 }
 
+async fn s3_tables(url: &str, tag: &str) -> Tables {
+    common::init_logging();
+    let endpoint = S3Endpoint {
+        endpoint_url: Some(url.to_owned()),
+        region: "us-east-1".to_owned(),
+        request_timeout: Duration::from_secs(10),
+        static_credentials: Some(StaticCredentials {
+            access_key: "dummy".to_owned(),
+            secret_key: "dummysecret".to_owned(),
+        }),
+    };
+    let bucket =
+        BucketName::try_from(std::env::var("S3_BUCKET").unwrap_or_else(|_| "pulicat".to_owned()))
+            .unwrap();
+    let tables = names(
+        BackendConfig::S3 {
+            endpoint: endpoint.clone(),
+            bucket: bucket.clone(),
+        },
+        tag,
+    );
+    for prefix in [&tables.meta, &tables.a, &tables.b] {
+        common::must_not_exist(
+            common::existing_s3_prefix(&endpoint, &bucket, prefix, VIRTUAL_TABLE).await,
+            prefix,
+        );
+    }
+    tables
+}
+
+const VIRTUAL_TABLE: &str = "e2e";
+
 fn config(tables: &Tables) -> Config {
     let mut config = Config::new(
-        VirtualTableId::try_from("e2e".to_owned()).unwrap(),
+        VirtualTableId::try_from(VIRTUAL_TABLE.to_owned()).unwrap(),
         tables.meta.clone(),
         tables.a.clone(),
         tables.backend.clone(),
@@ -230,14 +264,18 @@ impl Node {
         backend: &BackendConfig,
         table: &TableName,
     ) -> pb::extend_response::Result {
-        let table = table.as_str().to_owned();
+        let name = table.as_str().to_owned();
         let backend = match backend {
             BackendConfig::Dynamo(_) => {
-                pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table })
+                pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table: name })
             }
             BackendConfig::Postgres(_) => {
-                pb::loglet_config::Backend::Postgres(pb::PostgresLoglet { table })
+                pb::loglet_config::Backend::Postgres(pb::PostgresLoglet { table: name })
             }
+            BackendConfig::S3 { bucket, .. } => pb::loglet_config::Backend::S3(pb::S3Loglet {
+                bucket: bucket.as_str().to_owned(),
+                prefix: name,
+            }),
         };
         let new = pb::LogletConfig {
             backend: Some(backend),
@@ -280,6 +318,15 @@ async fn two_replicas_over_postgres() {
         return;
     };
     two_replicas(postgres_tables(&url, "two-pg").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_over_s3() {
+    let Ok(url) = std::env::var("S3_ENDPOINT") else {
+        println!("skipped two_replicas_over_s3: S3_ENDPOINT is not set");
+        return;
+    };
+    two_replicas(s3_tables(&url, "two-s3").await).await;
 }
 
 async fn two_replicas(tables: Tables) {
@@ -491,6 +538,15 @@ async fn in_process_over_postgres() {
         return;
     };
     in_process(postgres_tables(&url, "inp-pg").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_process_over_s3() {
+    let Ok(url) = std::env::var("S3_ENDPOINT") else {
+        println!("skipped in_process_over_s3: S3_ENDPOINT is not set");
+        return;
+    };
+    in_process(s3_tables(&url, "inp-s3").await).await;
 }
 
 async fn in_process(tables: Tables) {

@@ -8,8 +8,10 @@ use crate::driver::{
 };
 use crate::pb::{admin_server::AdminServer, kv_server::KvServer};
 use crate::service::{AdminService, KvService};
-use pulicat_adapters::{DynamoStore, PostgresStore, connect, connect_postgres};
-use pulicat_core::{CasStore, LogletConfig};
+use pulicat_adapters::{
+    DynamoStore, PostgresStore, S3Store, connect, connect_postgres, connect_s3,
+};
+use pulicat_core::{CasStore, KeyPrefix, LogletConfig, TableName};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -129,6 +131,25 @@ where
             };
             (BackendClient::Postgres(client), meta, first)
         }
+        BackendConfig::S3 { endpoint, bucket } => {
+            let client = connect_s3(endpoint, bucket)?;
+            let meta = AnyStore::S3(S3Store::new(
+                client,
+                key_prefix(&config.meta_table)?,
+                config.virtual_table.clone(),
+            )?);
+            let first = LogletConfig::S3 {
+                bucket: bucket.clone(),
+                prefix: key_prefix(&config.first_loglet_table)?,
+            };
+            (
+                BackendClient::S3 {
+                    endpoint: endpoint.clone(),
+                },
+                meta,
+                first,
+            )
+        }
     };
     let meta = Arc::new(meta);
     bootstrap(&meta, first_loglet).await?;
@@ -170,6 +191,11 @@ where
     ];
     tracing::info!("serving");
     Ok(Running { stop, tasks, span })
+}
+
+/// The S3 key prefix a table name stands for.
+fn key_prefix(table: &TableName) -> Result<KeyPrefix, BoxError> {
+    KeyPrefix::try_from(table.as_str().to_owned()).map_err(|e| e.to_string().into())
 }
 
 /// Hands out the stores a server runs on, so a test can supply in-memory ones.

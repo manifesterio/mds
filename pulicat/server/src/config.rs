@@ -4,27 +4,32 @@
 //!
 //! | variable                    | meaning                                          | default          |
 //! |-----------------------------|--------------------------------------------------|------------------|
-//! | `PULICAT_BACKEND`           | the one backend this process serves, for its meta store and its loglets: `dynamo` or `postgres` | `dynamo` |
+//! | `PULICAT_BACKEND`           | the one backend this process serves, for its meta store and its loglets: `dynamo`, `postgres` or `s3` | `dynamo` |
 //! | `PULICAT_LISTEN`            | address of the client service; read by [`Listen`] | `0.0.0.0:50051`  |
 //! | `PULICAT_ADMIN_LISTEN`      | address of the admin service; read by [`Listen`]  | `127.0.0.1:50052`|
 //! | `PULICAT_VIRTUAL_TABLE`     | the virtual table this process serves            | required         |
-//! | `PULICAT_META_TABLE`        | table (`dynamo`) or table name (`postgres`) holding the chain record | required |
+//! | `PULICAT_META_TABLE`        | table (`dynamo`), table name (`postgres`) or key prefix (`s3`) holding the chain record | required |
 //! | `PULICAT_LOGLET_TABLE`      | the same for the first loglet, used only when the chain does not exist yet | required |
+//! | `PULICAT_S3_BUCKET`         | the bucket of the meta store and the first loglet; read only for `s3` | required for `s3` |
+//! | `PULICAT_S3_ENDPOINT`       | endpoint override, for an S3-compatible server such as SeaweedFS; read only for `s3` | unset (AWS)      |
 //! | `PULICAT_POSTGRES_URL`      | connection URL of the PostgreSQL primary; read only for `postgres` | required for `postgres` |
 //! | `PULICAT_POSTGRES_MAX_CONNECTIONS` | most connections in the PostgreSQL pool; read only for `postgres` | `8` |
 //! | `PULICAT_DYNAMO_ENDPOINT`   | endpoint override, for DynamoDB Local; read only for `dynamo` | unset (AWS)      |
-//! | `PULICAT_AWS_REGION`        | AWS region; read only for `dynamo`               | `us-east-1`      |
+//! | `PULICAT_AWS_REGION`        | AWS region; read only for `dynamo` and `s3`            | `us-east-1`      |
 //! | `PULICAT_TICK_MILLIS`       | milliseconds between ticks                       | `50`             |
-//! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for either backend | `5000` |
-//! | `PULICAT_STATIC_ACCESS_KEY` | fixed AWS access key, for local use; needs the secret too; read only for `dynamo` | unset (standard chain) |
-//! | `PULICAT_STATIC_SECRET_KEY` | fixed AWS secret key, for local use; needs the access key too; read only for `dynamo` | unset |
+//! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for any backend | `5000` |
+//! | `PULICAT_STATIC_ACCESS_KEY` | fixed AWS access key, for local use; needs the secret too; read only for `dynamo` and `s3` | unset (standard chain) |
+//! | `PULICAT_STATIC_SECRET_KEY` | fixed AWS secret key, for local use; needs the access key too; read only for `dynamo` and `s3` | unset |
 //!
 //! Further loglet tables come from the chain record, written by the admin `Extend` call; they
 //! must be on the backend the process serves. The server never creates tables: an operator
 //! creates the meta table and every loglet table first (for `postgres`, a table name `<n>` is
-//! the pair `<n>_log` and `<n>_meta`).
-use pulicat_adapters::{DynamoEndpoint, PostgresEndpoint, PostgresTls, StaticCredentials};
-use pulicat_core::{TableName, VirtualTableId};
+//! the pair `<n>_log` and `<n>_meta`). For `s3` nothing is created beforehand but the bucket;
+//! `PULICAT_META_TABLE` and `PULICAT_LOGLET_TABLE` are key prefixes within it.
+use pulicat_adapters::{
+    DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, StaticCredentials,
+};
+use pulicat_core::{BucketName, TableName, VirtualTableId};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -78,6 +83,11 @@ impl Listen {
 pub enum BackendConfig {
     Dynamo(DynamoEndpoint),
     Postgres(PostgresEndpoint),
+    /// One bucket on S3 or a compatible server.
+    S3 {
+        endpoint: S3Endpoint,
+        bucket: BucketName,
+    },
 }
 
 /// A variable that is missing or does not parse. Names the variable.
@@ -138,31 +148,36 @@ impl Config {
             TableName::try_from(required(name)?).map_err(|e| error(name, e))
         };
         let request_timeout = millis("PULICAT_REQUEST_TIMEOUT_MILLIS", "5000")?;
+        let static_credentials = || match (
+            get("PULICAT_STATIC_ACCESS_KEY"),
+            get("PULICAT_STATIC_SECRET_KEY"),
+        ) {
+            (Some(access_key), Some(secret_key)) => Ok(Some(StaticCredentials {
+                access_key,
+                secret_key,
+            })),
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(error("PULICAT_STATIC_SECRET_KEY", "is not set")),
+            (None, Some(_)) => Err(error("PULICAT_STATIC_ACCESS_KEY", "is not set")),
+        };
+        let region = || get("PULICAT_AWS_REGION").unwrap_or_else(|| "us-east-1".to_owned());
         let backend = match parsed("PULICAT_BACKEND", "dynamo")?.as_str() {
-            "dynamo" => {
-                let static_credentials = match (
-                    get("PULICAT_STATIC_ACCESS_KEY"),
-                    get("PULICAT_STATIC_SECRET_KEY"),
-                ) {
-                    (Some(access_key), Some(secret_key)) => Some(StaticCredentials {
-                        access_key,
-                        secret_key,
-                    }),
-                    (None, None) => None,
-                    (Some(_), None) => {
-                        return Err(error("PULICAT_STATIC_SECRET_KEY", "is not set"));
-                    }
-                    (None, Some(_)) => {
-                        return Err(error("PULICAT_STATIC_ACCESS_KEY", "is not set"));
-                    }
-                };
-                BackendConfig::Dynamo(DynamoEndpoint {
-                    endpoint_url: get("PULICAT_DYNAMO_ENDPOINT"),
-                    region: get("PULICAT_AWS_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+            "dynamo" => BackendConfig::Dynamo(DynamoEndpoint {
+                endpoint_url: get("PULICAT_DYNAMO_ENDPOINT"),
+                region: region(),
+                request_timeout,
+                static_credentials: static_credentials()?,
+            }),
+            "s3" => BackendConfig::S3 {
+                bucket: BucketName::try_from(required("PULICAT_S3_BUCKET")?)
+                    .map_err(|e| error("PULICAT_S3_BUCKET", e))?,
+                endpoint: S3Endpoint {
+                    endpoint_url: get("PULICAT_S3_ENDPOINT"),
+                    region: region(),
                     request_timeout,
-                    static_credentials,
-                })
-            }
+                    static_credentials: static_credentials()?,
+                },
+            },
             "postgres" => {
                 let max_connections: usize = parsed("PULICAT_POSTGRES_MAX_CONNECTIONS", "8")?
                     .parse()
@@ -183,7 +198,7 @@ impl Config {
             other => {
                 return Err(error(
                     "PULICAT_BACKEND",
-                    format!("unknown backend {other:?}; expected dynamo or postgres"),
+                    format!("unknown backend {other:?}; expected dynamo, postgres or s3"),
                 ));
             }
         };
@@ -255,8 +270,81 @@ mod tests {
 
     #[test]
     fn unknown_backend_is_an_error() {
-        let err = Config::from_lookup(lookup(&[("PULICAT_BACKEND", "s3")])).unwrap_err();
+        let err = Config::from_lookup(lookup(&[("PULICAT_BACKEND", "gcs")])).unwrap_err();
         assert_eq!(err.variable, "PULICAT_BACKEND");
+        assert!(err.problem.contains("s3"), "{}", err.problem);
+    }
+
+    #[test]
+    fn s3_needs_a_bucket() {
+        let err = Config::from_lookup(lookup(&[("PULICAT_BACKEND", "s3")])).unwrap_err();
+        assert_eq!(err.variable, "PULICAT_S3_BUCKET");
+        let err = Config::from_lookup(lookup(&[
+            ("PULICAT_BACKEND", "s3"),
+            ("PULICAT_S3_BUCKET", "Not A Bucket"),
+        ]))
+        .unwrap_err();
+        assert_eq!(err.variable, "PULICAT_S3_BUCKET");
+    }
+
+    #[test]
+    fn s3_defaults() {
+        let config = Config::from_lookup(lookup(&[
+            ("PULICAT_BACKEND", "s3"),
+            ("PULICAT_S3_BUCKET", "pulicat"),
+        ]))
+        .unwrap();
+        let BackendConfig::S3 { endpoint, bucket } = config.backend else {
+            panic!("the backend is s3");
+        };
+        assert_eq!(bucket.as_str(), "pulicat");
+        assert_eq!(endpoint.endpoint_url, None);
+        assert_eq!(endpoint.region, "us-east-1");
+        assert_eq!(endpoint.request_timeout, Duration::from_secs(5));
+        assert_eq!(endpoint.static_credentials, None);
+        assert_eq!(config.meta_table.as_str(), "meta");
+        assert_eq!(config.first_loglet_table.as_str(), "log-a");
+    }
+
+    #[test]
+    fn s3_with_endpoint_and_static_keys() {
+        let config = Config::from_lookup(lookup(&[
+            ("PULICAT_BACKEND", "s3"),
+            ("PULICAT_S3_BUCKET", "pulicat"),
+            ("PULICAT_S3_ENDPOINT", "http://localhost:8333"),
+            ("PULICAT_AWS_REGION", "eu-west-1"),
+            ("PULICAT_STATIC_ACCESS_KEY", "dummy"),
+            ("PULICAT_STATIC_SECRET_KEY", "dummysecret"),
+            ("PULICAT_REQUEST_TIMEOUT_MILLIS", "250"),
+        ]))
+        .unwrap();
+        let BackendConfig::S3 { endpoint, .. } = config.backend else {
+            panic!("the backend is s3");
+        };
+        assert_eq!(
+            endpoint.endpoint_url.as_deref(),
+            Some("http://localhost:8333")
+        );
+        assert_eq!(endpoint.region, "eu-west-1");
+        assert_eq!(endpoint.request_timeout, Duration::from_millis(250));
+        assert_eq!(
+            endpoint.static_credentials,
+            Some(StaticCredentials {
+                access_key: "dummy".to_owned(),
+                secret_key: "dummysecret".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn s3_static_keys_come_as_a_pair() {
+        let err = Config::from_lookup(lookup(&[
+            ("PULICAT_BACKEND", "s3"),
+            ("PULICAT_S3_BUCKET", "pulicat"),
+            ("PULICAT_STATIC_SECRET_KEY", "x"),
+        ]))
+        .unwrap_err();
+        assert_eq!(err.variable, "PULICAT_STATIC_ACCESS_KEY");
     }
 
     #[test]

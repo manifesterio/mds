@@ -292,3 +292,40 @@ pub fn extend_result(r: ReplicaResult) -> Result<pb::ExtendResponse, Status> {
         other => Err(mismatch(&other)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s3(bucket: &str, prefix: &str) -> pb::LogletConfig {
+        pb::LogletConfig {
+            backend: Some(pb::loglet_config::Backend::S3(pb::S3Loglet {
+                bucket: bucket.to_owned(),
+                prefix: prefix.to_owned(),
+            })),
+        }
+    }
+
+    #[test]
+    fn an_s3_loglet_converts_to_core() {
+        assert_eq!(
+            loglet_config(s3("pulicat", "logs/a")),
+            Ok(LogletConfig::S3 {
+                bucket: BucketName::try_from("pulicat".to_owned()).unwrap(),
+                prefix: KeyPrefix::try_from("logs/a".to_owned()).unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn an_s3_loglet_with_a_bad_bucket_or_prefix_is_refused() {
+        assert!(matches!(
+            loglet_config(s3("Not A Bucket", "logs")),
+            Err(ConvertError::Name(_))
+        ));
+        assert!(matches!(
+            loglet_config(s3("pulicat", "logs with spaces")),
+            Err(ConvertError::Name(_))
+        ));
+    }
+}

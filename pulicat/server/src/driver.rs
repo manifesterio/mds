@@ -16,7 +16,7 @@
 //!   meta store in a spawned task, whose result comes back as `Event::Store(Log(FromMeta ..))`.
 //! - `ReplicaDest::Log(VirtualDest::Loglet(config))` with `ToLoglet { loglet, id, req }`: the
 //!   same, on the store for `config`, answered as `FromLoglet { loglet, id, resp }`. A config
-//!   with no adapter (S3, or a backend other than the one the process runs) is answered at once with the backend-unavailable error, so
+//!   with no adapter (a backend other than the one the process runs) is answered at once with the backend-unavailable error, so
 //!   the core retries and the problem shows up as `UNAVAILABLE` to clients.
 //!
 //! The replica never waits on a store, and the driver never inspects a message beyond routing it.
@@ -40,12 +40,13 @@
 //!
 //! A dropped responder makes the waiting handler get [`CallError::Abandoned`], which is
 //! `UNAVAILABLE`. For a submit that is safe, because the client retries with the same `txn_id`.
-use pulicat_adapters::{DynamoClient, DynamoStore, PostgresClient, PostgresStore, not_built};
+use pulicat_adapters::{
+    DynamoClient, DynamoStore, PostgresClient, PostgresStore, S3Endpoint, S3Store, connect_s3,
+};
 use pulicat_core::{
     CallId, Chain, Instant, LogletConfig, Outbox, PutIfAbsentOutcome, ReadError, Replica,
     ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest,
-    StoreResponse, TableName, VirtualDest, VirtualLog, VirtualMsg, WriteError,
-    chain_create_request,
+    StoreResponse, VirtualDest, VirtualLog, VirtualMsg, WriteError, chain_create_request,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -156,6 +157,7 @@ pub fn random_replica_id() -> ReplicaId {
 pub enum AnyStore {
     Dynamo(DynamoStore),
     Postgres(PostgresStore),
+    S3(S3Store),
 }
 
 impl AnyStore {
@@ -164,6 +166,7 @@ impl AnyStore {
         match self {
             Self::Dynamo(store) => pulicat_adapters::execute(store, req).await,
             Self::Postgres(store) => pulicat_adapters::execute(store, req).await,
+            Self::S3(store) => pulicat_adapters::execute(store, req).await,
         }
     }
 }
@@ -183,6 +186,10 @@ pub struct Stores {
 pub enum BackendClient {
     Dynamo(DynamoClient),
     Postgres(PostgresClient),
+    /// S3 has one client per bucket; each is built when a loglet config first names its bucket.
+    S3 {
+        endpoint: S3Endpoint,
+    },
 }
 
 /// Builds loglet stores that share one backend client and one virtual table.
@@ -193,12 +200,13 @@ pub struct StoreFactory {
 }
 
 impl StoreFactory {
-    /// The store for a loglet on `table` of the backend this process runs; `None` when `config`
-    /// names the other backend, or a table name the backend cannot hold.
-    fn build(&self, config: &LogletConfig, table: &TableName) -> Option<AnyStore> {
+    /// The store for the loglet `config` names, on the backend this process runs; `None` when
+    /// `config` names another backend, or a table name or prefix the backend cannot hold, or an
+    /// S3 bucket the endpoint cannot make a client for.
+    fn build(&self, config: &LogletConfig) -> Option<AnyStore> {
         let virtual_table = self.virtual_table.clone();
         match (&self.client, config) {
-            (BackendClient::Dynamo(client), LogletConfig::Dynamo { .. }) => {
+            (BackendClient::Dynamo(client), LogletConfig::Dynamo { table }) => {
                 match DynamoStore::new(client.clone(), table.clone(), virtual_table) {
                     Ok(store) => Some(AnyStore::Dynamo(store)),
                     Err(e) => {
@@ -207,7 +215,7 @@ impl StoreFactory {
                     }
                 }
             }
-            (BackendClient::Postgres(client), LogletConfig::Postgres { .. }) => {
+            (BackendClient::Postgres(client), LogletConfig::Postgres { table }) => {
                 match PostgresStore::new(client.clone(), table.clone(), virtual_table) {
                     Ok(store) => Some(AnyStore::Postgres(store)),
                     Err(e) => {
@@ -216,16 +224,32 @@ impl StoreFactory {
                     }
                 }
             }
+            (BackendClient::S3 { endpoint }, LogletConfig::S3 { bucket, prefix }) => {
+                let client = match connect_s3(endpoint, bucket) {
+                    Ok(client) => client,
+                    Err(e) => {
+                        tracing::warn!(bucket = ?bucket, error = %e, "s3 client cannot be built");
+                        return None;
+                    }
+                };
+                match S3Store::new(client, prefix.clone(), virtual_table) {
+                    Ok(store) => Some(AnyStore::S3(store)),
+                    Err(e) => {
+                        tracing::warn!(prefix = ?prefix, error = %e, "s3 loglet prefix cannot be used");
+                        None
+                    }
+                }
+            }
             (BackendClient::Dynamo(_), _) => {
-                tracing::warn!(
-                    "loglet backend postgres is not configured in this process; it runs dynamo"
-                );
+                tracing::warn!("loglet backend is not the one this process runs (dynamo)");
                 None
             }
             (BackendClient::Postgres(_), _) => {
-                tracing::warn!(
-                    "loglet backend dynamo is not configured in this process; it runs postgres"
-                );
+                tracing::warn!("loglet backend is not the one this process runs (postgres)");
+                None
+            }
+            (BackendClient::S3 { .. }, _) => {
+                tracing::warn!("loglet backend is not the one this process runs (s3)");
                 None
             }
         }
@@ -233,21 +257,15 @@ impl StoreFactory {
 }
 
 impl Stores {
-    /// The store for `config`; `None` when this process cannot serve it: S3 is not built, and a
-    /// loglet on the backend the process does not run, or with a name the backend cannot hold (under 3 characters for DynamoDB, too long for PostgreSQL),
+    /// The store for `config`; `None` when this process cannot serve it: a loglet on the
+    /// backend the process does not run, or with a name the backend cannot hold (under 3
+    /// characters for DynamoDB, too long for PostgreSQL, a `.` or `..` segment in an S3 prefix),
     /// has no store.
     pub fn for_loglet(&mut self, config: &LogletConfig) -> Option<Arc<AnyStore>> {
-        let table = match config {
-            LogletConfig::Dynamo { table } | LogletConfig::Postgres { table } => table,
-            LogletConfig::S3 { .. } => {
-                not_built("serving S3 loglets from the server");
-                return None;
-            }
-        };
         if let Some(store) = self.loglets.get(config) {
             return Some(Arc::clone(store));
         }
-        let store = Arc::new(self.factory.build(config, table)?);
+        let store = Arc::new(self.factory.build(config)?);
         self.loglets.insert(config.clone(), Arc::clone(&store));
         Some(store)
     }

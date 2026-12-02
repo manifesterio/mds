@@ -1,7 +1,9 @@
 //! End-to-end tests of the `manifester` process against real pulicat backends. One test binary
 //! for the crate: every file in this folder is declared below, and a test fails on a file that is
-//! not. Tests that need a backend run only when `POSTGRES_URL` (`PostgreSQL`) or
-//! `DYNAMO_ENDPOINT` (`DynamoDB` Local) is set; otherwise the test says so and passes.
+//! not. Tests that need a backend run only when `POSTGRES_URL` (`PostgreSQL`),
+//! `DYNAMO_ENDPOINT` (`DynamoDB` Local) or `S3_ENDPOINT` (an S3-compatible server, such as
+//! `http://localhost:8333`, with the bucket `S3_BUCKET`, default `pulicat`, already created) is
+//! set; otherwise the test says so and passes.
 pub mod both_roles;
 pub mod common;
 pub mod separate_roles;

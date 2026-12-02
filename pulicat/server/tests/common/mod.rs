@@ -1,7 +1,7 @@
 //! Helpers shared by the test binaries.
 #![allow(dead_code)]
-use pulicat_adapters::DynamoClient;
-use pulicat_core::TableName;
+use pulicat_adapters::{DynamoClient, S3Endpoint, S3Store, connect_s3};
+use pulicat_core::{BucketName, CasStore, KeyPrefix, TableName, VirtualTableId, chain_key};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -83,6 +83,28 @@ pub async fn existing_postgres_table(url: &str, table: &TableName) -> Option<Str
     drop(client);
     let _ = driver.await;
     found
+}
+
+/// The prefix, if the S3 store already holds a chain record under it for `virtual_table`: one GET
+/// of the chain object. Pass the answer to [`must_not_exist`].
+pub async fn existing_s3_prefix(
+    endpoint: &S3Endpoint,
+    bucket: &BucketName,
+    prefix: &TableName,
+    virtual_table: &str,
+) -> Option<String> {
+    let client = connect_s3(endpoint, bucket).unwrap();
+    let store = S3Store::new(
+        client,
+        KeyPrefix::try_from(prefix.as_str().to_owned()).unwrap(),
+        VirtualTableId::try_from(virtual_table.to_owned()).unwrap(),
+    )
+    .unwrap();
+    match store.get(chain_key()).await {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(prefix.as_str().to_owned()),
+        Err(e) => panic!("could not check whether S3 prefix {prefix:?} is in use: {e:?}"),
+    }
 }
 
 /// Panics, naming the table, when `existing` says a table is already there.

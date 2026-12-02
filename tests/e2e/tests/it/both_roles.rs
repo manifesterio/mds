@@ -29,3 +29,8 @@ async fn both_roles_on_postgres() {
 async fn both_roles_on_dynamo() {
     both_roles(Backend::Dynamo, "both_roles_on_dynamo").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_roles_on_s3() {
+    both_roles(Backend::S3, "both_roles_on_s3").await;
+}

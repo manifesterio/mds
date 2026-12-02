@@ -49,3 +49,8 @@ async fn separate_roles_on_postgres() {
 async fn separate_roles_on_dynamo() {
     separate_roles(Backend::Dynamo, "separate_roles_on_dynamo").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_roles_on_s3() {
+    separate_roles(Backend::S3, "separate_roles_on_s3").await;
+}

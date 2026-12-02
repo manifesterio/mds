@@ -16,5 +16,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
+[dev-dependencies]
+pulicat-adapters = { path = "../adapters" }
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+
 [lints]
 workspace = true
