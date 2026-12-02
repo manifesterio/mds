@@ -4,13 +4,14 @@
 mod common;
 
 use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::types::AttributeValue;
 use pulicat_adapters::{
     DynamoEndpoint, DynamoStore, StaticCredentials, connect, create_table, execute,
 };
 use pulicat_contract::{Stores, check_store_contract};
 use pulicat_core::{
-    ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreRequest, StoreResponse, StoreValue,
-    TableName, VirtualTableId, chain_key,
+    CasStore, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey, StoreRequest,
+    StoreResponse, StoreValue, TableName, VirtualTableId, chain_key,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -142,4 +143,52 @@ async fn execute_runs_each_request_kind() {
         panic!("list")
     };
     assert_eq!(page.items().len(), 1);
+}
+
+/// The attribute names of the raw item that `key` is stored at, sorted.
+async fn attribute_names(store: &DynamoStore, key: &StoreKey) -> Vec<String> {
+    let address = store.address(key).unwrap();
+    let output = store
+        .client()
+        .get_item()
+        .table_name(store.table().as_str())
+        .key("pk", AttributeValue::S(address.pk().to_owned()))
+        .key("sk", AttributeValue::S(address.sk().to_owned()))
+        .consistent_read(true)
+        .send()
+        .await
+        .unwrap();
+    let mut names: Vec<String> = output.item().unwrap().keys().cloned().collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn slots_carry_no_version_attribute_and_the_chain_does() {
+    let Some(store) = setup("slots_carry_no_version_attribute_and_the_chain_does").await else {
+        return;
+    };
+    let slot = StoreKey::try_from(b"00000000000000000001/00000000000000000000".to_vec()).unwrap();
+    assert!(matches!(
+        store.put_if_absent(slot.clone(), value(b"s")).await,
+        Ok(PutIfAbsentOutcome::Written(_))
+    ));
+    assert_eq!(attribute_names(&store, &slot).await, ["pk", "sk", "val"]);
+
+    let Ok(PutIfAbsentOutcome::Written(v)) = store.put_if_absent(chain_key(), value(b"c")).await
+    else {
+        panic!("chain create");
+    };
+    assert_eq!(
+        attribute_names(&store, &chain_key()).await,
+        ["pk", "sk", "val", "ver"]
+    );
+    assert!(matches!(
+        store.put_if_version(chain_key(), value(b"d"), v).await,
+        Ok(PutIfVersionOutcome::Written(_))
+    ));
+    assert_eq!(
+        attribute_names(&store, &chain_key()).await,
+        ["pk", "sk", "val", "ver"]
+    );
 }

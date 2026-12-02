@@ -1,18 +1,21 @@
 //! The DynamoDB `CasStore`.
 //!
 //! One table holds the items of every virtual table and every loglet (see [`ItemAddress`]).
-//! Item attributes:
+//! Only the `chain` key is ever replaced; log slots are created once and never change, so only
+//! the chain item carries a write counter. Item attributes:
 //!
-//! | attribute | type | meaning                                              |
-//! |-----------|------|------------------------------------------------------|
-//! | `pk`      | S    | partition key                                        |
-//! | `sk`      | S    | sort key                                             |
-//! | `val`     | B    | the stored value                                     |
-//! | `ver`     | N    | write counter: 1 on creation, +1 on every replace    |
+//! | attribute | type | items | meaning                                           |
+//! |-----------|------|-------|---------------------------------------------------|
+//! | `pk`      | S    | all   | partition key                                     |
+//! | `sk`      | S    | all   | sort key                                          |
+//! | `val`     | B    | all   | the stored value                                  |
+//! | `ver`     | N    | chain | write counter: 1 on creation, +1 on every replace |
 //!
-//! The core's `StoreVersion` is the counter as 8 big-endian bytes.
+//! The core's `StoreVersion` of the chain is its counter as 8 big-endian bytes. A slot always
+//! reports version 1 (see `version.rs`), and a `ver` attribute on a slot item is ignored.
 //!
-//! - `put_if_absent`: `PutItem` with `attribute_not_exists(pk)` and `ver = 1`.
+//! - `put_if_absent`: `PutItem` with `attribute_not_exists(pk)`; a slot item is written with
+//!   `pk`, `sk` and `val` only, the chain item also with `ver = 1`.
 //! - `put_if_version` on the chain key: `PutItem` with condition `ver = :expected` and `ver =
 //!   :expected + 1`. A token that is not 8 bytes cannot match any item and answers
 //!   `VersionMismatch`. On a slot key it is logged and answers `Unavailable` without a request,
@@ -114,7 +117,8 @@ impl DynamoStore {
         ItemAddress::of(&self.virtual_table, key)
     }
 
-    /// Decodes a stored item.
+    /// Decodes a stored item. The chain item must carry its counter `ver`; a slot item is at
+    /// version 1 whether or not it has one.
     pub fn stored(item: &Item) -> Result<Stored, ItemError> {
         let text = |name: &str| match item.get(name) {
             Some(AttributeValue::S(v)) => Ok(v.as_str()),
@@ -127,9 +131,13 @@ impl DynamoStore {
             Some(AttributeValue::B(b)) => StoreValue::try_from(b.as_ref().to_vec()),
             _ => return Err(ItemError),
         };
-        let counter = match item.get("ver") {
-            Some(AttributeValue::N(v)) => v.parse().map_err(|_| ItemError)?,
-            _ => return Err(ItemError),
+        let counter = if key == chain_key() {
+            match item.get("ver") {
+                Some(AttributeValue::N(v)) => v.parse().map_err(|_| ItemError)?,
+                _ => return Err(ItemError),
+            }
+        } else {
+            1
         };
         Ok(Stored::new(
             key,
@@ -138,8 +146,9 @@ impl DynamoStore {
         ))
     }
 
-    /// One `PutItem` that writes counter `expected + 1` (or 1 when `expected` is `None`, which
-    /// also requires the item to be absent). `Ok(None)` means the condition did not hold.
+    /// One `PutItem` at version `expected + 1`, or 1 when `expected` is `None`, which also
+    /// requires the item to be absent. Only the chain item stores that counter in `ver`; a slot
+    /// item holds `pk`, `sk` and `val` alone. `Ok(None)` means the condition did not hold.
     async fn put(
         &self,
         key: &StoreKey,
@@ -159,8 +168,12 @@ impl DynamoStore {
             .table_name(self.table.as_str())
             .item("pk", s(address.pk()))
             .item("sk", s(address.sk()))
-            .item("val", AttributeValue::B(Blob::new(value.as_bytes())))
-            .item("ver", n(next));
+            .item("val", AttributeValue::B(Blob::new(value.as_bytes())));
+        let request = if *key == chain_key() {
+            request.item("ver", n(next))
+        } else {
+            request
+        };
         let request = match expected {
             None => request.condition_expression("attribute_not_exists(pk)"),
             Some(e) => request
@@ -349,15 +362,37 @@ mod tests {
         assert!(TableNameTooShort.to_string().contains("shorter than 3"));
     }
 
+    const SLOT_PK: &str = "vt#t#ll#00000000000000000003";
+    const SLOT_SK: &str = "00000000000000000009";
+
+    fn slot_item(val: &[u8]) -> Item {
+        let mut slot = item(SLOT_PK, SLOT_SK, val, "1");
+        slot.remove("ver");
+        slot
+    }
+
     #[test]
-    fn decodes_a_stored_item() {
-        let pk = "vt#t#ll#00000000000000000003";
-        let got = DynamoStore::stored(&item(pk, "00000000000000000009", b"hi", "5")).unwrap();
+    fn decodes_a_slot_item_at_version_one() {
+        let got = DynamoStore::stored(&slot_item(b"hi")).unwrap();
         assert_eq!(
             got.key().as_bytes(),
             b"00000000000000000003/00000000000000000009"
         );
         assert_eq!(got.value().as_bytes(), b"hi");
+        assert_eq!(got.version(), &version_of(1));
+    }
+
+    #[test]
+    fn a_slot_item_with_a_version_attribute_still_reads_at_version_one() {
+        let got = DynamoStore::stored(&item(SLOT_PK, SLOT_SK, b"hi", "5")).unwrap();
+        assert_eq!(got.value().as_bytes(), b"hi");
+        assert_eq!(got.version(), &version_of(1));
+    }
+
+    #[test]
+    fn decodes_the_chain_item_with_its_counter() {
+        let got = DynamoStore::stored(&item("vt#t#meta", "chain", b"c", "5")).unwrap();
+        assert_eq!(got.key(), &chain_key());
         assert_eq!(got.version(), &version_of(5));
     }
 
@@ -375,5 +410,10 @@ mod tests {
         assert_eq!(DynamoStore::stored(&bad), Err(ItemError));
         let bad = item("vt#t#meta", "chain", b"x", "many");
         assert_eq!(DynamoStore::stored(&bad), Err(ItemError));
+        for name in ["pk", "sk", "val"] {
+            let mut bad = slot_item(b"x");
+            bad.remove(name);
+            assert_eq!(DynamoStore::stored(&bad), Err(ItemError), "slot {name}");
+        }
     }
 }
