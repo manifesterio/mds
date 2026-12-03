@@ -7,10 +7,11 @@
 //! to the chain store or a loglet store leaves as [`ReplicaMsg::Log`] to
 //! [`ReplicaDest::Log`], and the stores' replies come back the same way.
 use crate::{
-    BatchId, BoundsError, CallId, DataEntry, EncodedEntry, ExtendResult, Instant, Key, KvState,
-    ListLimit, LogPos, LogletConfig, LogletId, MAX_OPS_PER_TXN, MAX_TXNS_PER_ENTRY, Outbox,
-    ReadConsistency, ReplicaId, StateMachine, Txn, TxnId, TxnOutcome, Value, Version, VirtualDest,
-    VirtualLog, VirtualMsg, VirtualRead, VirtualRequest, VirtualResult, check_len,
+    BatchId, BoundsError, CallId, DataEntry, EncodedEntry, EntrySize, ExtendResult, Instant, Key,
+    KvState, ListLimit, LogPos, LogletConfig, LogletId, MAX_ENTRY_BYTES, MAX_OPS_PER_TXN,
+    MAX_TXNS_PER_ENTRY, Outbox, ReadConsistency, ReplicaId, StateMachine, Txn, TxnId, TxnOutcome,
+    Value, Version, VirtualDest, VirtualLog, VirtualMsg, VirtualRead, VirtualRequest,
+    VirtualResult, check_len,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
@@ -387,7 +388,7 @@ impl Replica {
         if self.batcher.in_flight.is_none() {
             let batch = BatchId::new(self.log.replica(), self.batcher.next_seq);
             let mut txns = Vec::new();
-            let mut built = None;
+            let mut size = EntrySize::new(batch);
             while txns.len() < MAX_TXNS_PER_ENTRY {
                 let Some(next) = self.batcher.queue.front() else {
                     break;
@@ -396,30 +397,38 @@ impl Replica {
                     self.batcher.queue.pop_front();
                     continue;
                 }
-                txns.push(next.clone());
-                let encoded = DataEntry::new(batch, txns.clone())
-                    .ok()
-                    .and_then(|entry| EncodedEntry::new(entry).ok());
-                let Some(encoded) = encoded else {
-                    let rejected = txns.pop();
-                    if let (true, Some(txn)) = (txns.is_empty(), rejected) {
-                        self.batcher.queue.pop_front();
-                        if let Some(call) = self.batcher.waiters.remove(&txn.id()) {
+                let mut grown = size;
+                grown.push(next);
+                if grown.len() > MAX_ENTRY_BYTES {
+                    if txns.is_empty() {
+                        if let Some(txn) = self.batcher.queue.pop_front()
+                            && let Some(call) = self.batcher.waiters.remove(&txn.id())
+                        {
                             done(call, ReplicaResult::Refused(Refusal::TooLarge), out);
                         }
                         continue;
                     }
                     break;
-                };
-                built = Some(encoded);
-                self.batcher.queue.pop_front();
+                }
+                size = grown;
+                txns.extend(self.batcher.queue.pop_front());
             }
+            let ids: Vec<TxnId> = txns.iter().map(Txn::id).collect();
+            let built = DataEntry::new(batch, txns)
+                .ok()
+                .and_then(|entry| EncodedEntry::new(entry).ok());
             let Some(entry) = built else {
+                // Not reachable while the size is exact; the transactions are answered, not lost.
+                for id in ids {
+                    if let Some(call) = self.batcher.waiters.remove(&id) {
+                        done(call, ReplicaResult::Refused(Refusal::TooLarge), out);
+                    }
+                }
                 return;
             };
             self.batcher.next_seq = self.batcher.next_seq.saturating_add(1);
             self.batcher.in_flight = Some(InFlight {
-                ids: txns.iter().map(Txn::id).collect(),
+                ids,
                 entry: entry.clone(),
                 call: CallId::new(self.next_call),
                 refused: false,
@@ -756,6 +765,175 @@ mod tests {
         let got = call(&mut r, 1, ReplicaRequest::Submit(txn(1, 6, 64 * 1024)), 0);
         assert_eq!(got, vec![ReplicaResult::Refused(Refusal::TooLarge)]);
         assert_eq!(r.pending_txns(), 0);
+    }
+
+    /// What the one-transaction-at-a-time loop built for a queue: the ids it batched, the
+    /// ids it refused as too large, and the encoded entry.
+    fn reference_batch(
+        batch: BatchId,
+        queue: &[Txn],
+    ) -> (Vec<TxnId>, Vec<TxnId>, Option<EncodedEntry>) {
+        let (mut txns, mut refused, mut built) = (Vec::new(), Vec::new(), None);
+        let mut rest = queue.iter();
+        while txns.len() < MAX_TXNS_PER_ENTRY {
+            let Some(next) = rest.clone().next() else {
+                break;
+            };
+            txns.push(next.clone());
+            let encoded = DataEntry::new(batch, txns.clone())
+                .ok()
+                .and_then(|entry| EncodedEntry::new(entry).ok());
+            let Some(encoded) = encoded else {
+                let rejected = txns.pop();
+                if let (true, Some(txn)) = (txns.is_empty(), rejected) {
+                    rest.next();
+                    refused.push(txn.id());
+                    continue;
+                }
+                break;
+            };
+            built = Some(encoded);
+            rest.next();
+        }
+        (txns.iter().map(Txn::id).collect(), refused, built)
+    }
+
+    /// Queues the transactions as if submitted while an append is in flight, then flushes.
+    fn flush_queue(queue: &[Txn]) -> (Replica, Vec<ReplicaResult>) {
+        let mut r = replica();
+        for (n, t) in queue.iter().enumerate() {
+            r.batcher.waiters.insert(t.id(), CallId::new(n as u64));
+            r.batcher.queue.push_back(t.clone());
+        }
+        let mut out = Vec::new();
+        r.flush(Instant::new(0), &mut out);
+        let results = out
+            .into_iter()
+            .filter_map(|(m, _)| match m {
+                ReplicaMsg::Done { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect();
+        (r, results)
+    }
+
+    /// Flushes the queue and requires exactly what the reference loop built.
+    fn assert_matches_reference(queue: &[Txn], what: &str) {
+        let batch = BatchId::new(ReplicaId::new(1), 0);
+        let (ids, refused, entry) = reference_batch(batch, queue);
+        let (r, results) = flush_queue(queue);
+        let flight = r.batcher.in_flight.as_ref();
+        assert_eq!(
+            flight.map(|f| f.ids.clone()),
+            entry.as_ref().map(|_| ids.clone()),
+            "{what}"
+        );
+        assert_eq!(flight.map(|f| f.entry.clone()), entry, "{what}");
+        assert_eq!(results.len(), refused.len(), "{what}");
+        assert!(
+            results
+                .iter()
+                .all(|x| *x == ReplicaResult::Refused(Refusal::TooLarge)),
+            "{what}"
+        );
+        let taken = ids.len().saturating_add(refused.len());
+        assert_eq!(r.queued(), queue.len().saturating_sub(taken), "{what}");
+    }
+
+    #[test]
+    fn batch_stops_at_the_byte_cap_like_the_reference() {
+        let queue: Vec<Txn> = (0..8).map(|n| txn(n, 1, 64 * 1024)).collect();
+        assert_matches_reference(&queue, "eight 64 KiB puts");
+        let (mut r, _) = flush_queue(&queue);
+        assert_eq!(r.batcher.in_flight.take().map(|f| f.ids.len()), Some(5));
+        for size in (0..60_000).step_by(997) {
+            let queue: Vec<Txn> = (0..40)
+                .map(|n| txn(n, usize::try_from(n % 3).unwrap().saturating_add(1), size))
+                .collect();
+            assert_matches_reference(&queue, &format!("value size {size}"));
+        }
+    }
+
+    #[test]
+    fn batch_stops_at_the_count_cap_like_the_reference() {
+        let queue: Vec<Txn> = (0..300).map(|n| txn(n, 1, 1)).collect();
+        assert_matches_reference(&queue, "300 tiny txns");
+        let (mut r, _) = flush_queue(&queue);
+        assert_eq!(
+            r.batcher.in_flight.take().map(|f| f.ids.len()),
+            Some(MAX_TXNS_PER_ENTRY)
+        );
+        assert_eq!(r.batcher.queue.len(), 300 - MAX_TXNS_PER_ENTRY);
+    }
+
+    #[test]
+    fn batch_matches_the_reference_where_the_count_prefix_widens() {
+        // Around 128 transactions the count takes a second byte, which can tip the cap.
+        for size in (2_600..2_800).step_by(3) {
+            let queue: Vec<Txn> = (0..200).map(|n| txn(n, 1, size)).collect();
+            assert_matches_reference(&queue, &format!("value size {size}"));
+        }
+    }
+
+    #[test]
+    fn too_large_txn_is_refused_and_the_next_is_batched() {
+        let big = txn(1, 6, 64 * 1024);
+        let queue = vec![big.clone(), txn(2, 1, 1), txn(3, 1, 1)];
+        assert_matches_reference(&queue, "big first");
+        let (mut r, results) = flush_queue(&queue);
+        assert_eq!(results, vec![ReplicaResult::Refused(Refusal::TooLarge)]);
+        assert_eq!(
+            r.batcher.in_flight.take().map(|f| f.ids),
+            Some(vec![txn(2, 1, 1).id(), txn(3, 1, 1).id()])
+        );
+        let queue = vec![txn(2, 1, 1), big, txn(3, 1, 1)];
+        assert_matches_reference(&queue, "big in the middle");
+        let (mut r, results) = flush_queue(&queue);
+        assert!(results.is_empty());
+        assert_eq!(
+            r.batcher.in_flight.take().map(|f| f.ids),
+            Some(vec![txn(2, 1, 1).id()])
+        );
+        assert_eq!(r.queued(), 2);
+    }
+
+    #[test]
+    fn answered_txns_in_the_queue_are_skipped() {
+        let queue: Vec<Txn> = (0..5).map(|n| txn(n, 1, 1)).collect();
+        let mut r = replica();
+        for t in &queue {
+            r.batcher.queue.push_back(t.clone());
+        }
+        let kept: Vec<&Txn> = queue
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| [1, 2, 4].contains(n))
+            .map(|(_, t)| t)
+            .collect();
+        for t in &kept {
+            r.batcher.waiters.insert(t.id(), CallId::new(0));
+        }
+        let mut out = Vec::new();
+        r.flush(Instant::new(0), &mut out);
+        let ids = r.batcher.in_flight.take().map(|f| f.ids);
+        assert_eq!(ids, Some(kept.iter().map(|t| t.id()).collect::<Vec<_>>()));
+        assert_eq!(r.queued(), 0);
+    }
+
+    #[test]
+    fn empty_queue_appends_nothing() {
+        let (r, results) = flush_queue(&[]);
+        assert!(r.batcher.in_flight.is_none() && results.is_empty());
+    }
+
+    #[test]
+    fn batch_work_grows_linearly_with_the_queue() {
+        let queue: Vec<Txn> = (0..200).map(|n| txn(n, 1, 1)).collect();
+        crate::entry::reset_sized_txns();
+        let (mut r, _) = flush_queue(&queue);
+        assert_eq!(r.batcher.in_flight.take().map(|f| f.ids.len()), Some(200));
+        // Each transaction is measured once, however many are already in the entry.
+        assert_eq!(crate::entry::sized_txns(), 200);
     }
 
     fn occupy_append_role(r: &mut Replica) {
