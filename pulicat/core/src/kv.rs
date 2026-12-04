@@ -7,7 +7,12 @@ use crate::{
     AbortReason, Condition, DataEntry, Key, LogPos, Op, OpIndex, Txn, TxnId, TxnOutcome, Value,
     Version,
 };
-use std::collections::{BTreeMap, VecDeque};
+use rpds::{QueueSync, RedBlackTreeMapSync};
+use std::sync::Arc;
+
+/// The keys with their versions and values. Nodes are shared between copies, so cloning the
+/// map copies no entry.
+type KeyMap = RedBlackTreeMapSync<Arc<Key>, Arc<(Version, Value)>>;
 
 /// The default number of log positions a transaction's outcome is remembered for. A
 /// transaction applied at position `q` is remembered for entries at positions `p` with
@@ -57,10 +62,10 @@ pub enum KvBug {
 pub struct KvState {
     window: u64,
     next: LogPos,
-    map: BTreeMap<Key, (Version, Value)>,
-    dedup: BTreeMap<TxnId, TxnOutcome>,
+    map: KeyMap,
+    dedup: RedBlackTreeMapSync<TxnId, TxnOutcome>,
     /// Ids recorded per position, oldest first, so trimming does not scan the table.
-    recorded: VecDeque<(LogPos, Vec<TxnId>)>,
+    recorded: QueueSync<(LogPos, Arc<[TxnId]>)>,
     #[cfg(feature = "planted-bugs")]
     bug: Option<KvBug>,
 }
@@ -72,16 +77,13 @@ impl Default for KvState {
 }
 
 /// The first failing condition of `ops` against `map`, if any.
-fn first_failure(
-    map: &BTreeMap<Key, (Version, Value)>,
-    ops: &[Op],
-) -> Option<(usize, AbortReason)> {
+fn first_failure(map: &KeyMap, ops: &[Op]) -> Option<(usize, AbortReason)> {
     ops.iter().enumerate().find_map(|(i, op)| {
         let (key, cond) = match op {
             Op::Put { key, cond, .. } | Op::Delete { key, cond } => (key, (*cond)?),
             Op::Check { key, cond } => (key, *cond),
         };
-        let actual = map.get(key).map(|(v, _)| *v);
+        let actual = map.get(key).map(|entry| entry.0);
         let reason = match cond {
             Condition::Exists => actual.is_none().then_some(AbortReason::KeyMissing),
             Condition::NotExists => actual.is_some().then_some(AbortReason::KeyExists),
@@ -99,9 +101,9 @@ impl KvState {
         Self {
             window: window.max(1),
             next: LogPos::new(0),
-            map: BTreeMap::new(),
-            dedup: BTreeMap::new(),
-            recorded: VecDeque::new(),
+            map: RedBlackTreeMapSync::new_sync(),
+            dedup: RedBlackTreeMapSync::new_sync(),
+            recorded: QueueSync::new_sync(),
             #[cfg(feature = "planted-bugs")]
             bug: None,
         }
@@ -118,11 +120,11 @@ impl KvState {
     }
     /// The version and value of `key`, or `None` if it is absent.
     pub fn get(&self, key: &Key) -> Option<&(Version, Value)> {
-        self.map.get(key)
+        self.map.get(key).map(|entry| &**entry)
     }
     /// Every key in order.
     pub fn iter(&self) -> impl Iterator<Item = (&Key, &(Version, Value))> {
-        self.map.iter()
+        self.map.iter().map(|(key, entry)| (&**key, &**entry))
     }
     /// The recorded outcome of `id`, if it is inside the dedup window.
     pub fn outcome(&self, id: &TxnId) -> Option<TxnOutcome> {
@@ -130,7 +132,7 @@ impl KvState {
     }
     /// How many outcomes are remembered.
     pub fn dedup_len(&self) -> usize {
-        self.dedup.len()
+        self.dedup.size()
     }
     /// Applies the entry at `pos`, which must equal [`applied`](Self::applied); afterwards
     /// `applied` is `pos + 1`. Returns one outcome per transaction, in entry order. At any
@@ -145,14 +147,14 @@ impl KvState {
                 expected: self.next,
             });
         }
-        while let Some((q, ids)) = self.recorded.front() {
+        while let Some((q, ids)) = self.recorded.peek() {
             if q.get().saturating_add(self.window) > pos.get() {
                 break;
             }
-            for id in ids {
-                self.dedup.remove(id);
+            for id in ids.iter() {
+                self.dedup.remove_mut(id);
             }
-            self.recorded.pop_front();
+            self.recorded.dequeue_mut();
         }
         let start = self.stale_conditions().then(|| self.map.clone());
         let mut fresh = Vec::new();
@@ -166,26 +168,21 @@ impl KvState {
             let outcome = known.unwrap_or_else(|| {
                 let version = Version::new(pos, u16::try_from(i).unwrap_or(u16::MAX));
                 let outcome = self.apply_txn(txn, version, start.as_ref());
-                self.dedup.insert(txn.id(), outcome);
+                self.dedup.insert_mut(txn.id(), outcome);
                 fresh.push(txn.id());
                 outcome
             });
             outcomes.push(outcome);
         }
         if !fresh.is_empty() {
-            self.recorded.push_back((pos, fresh));
+            self.recorded.enqueue_mut((pos, fresh.into()));
         }
         self.next = LogPos::new(pos.get().saturating_add(1));
         Ok(outcomes)
     }
 
     /// Checks `txn` against `start` (or the current map) and writes it if every condition holds.
-    fn apply_txn(
-        &mut self,
-        txn: &Txn,
-        version: Version,
-        start: Option<&BTreeMap<Key, (Version, Value)>>,
-    ) -> TxnOutcome {
+    fn apply_txn(&mut self, txn: &Txn, version: Version, start: Option<&KeyMap>) -> TxnOutcome {
         let failure = first_failure(start.unwrap_or(&self.map), txn.ops());
         let keep = failure.map_or(txn.ops().len(), |(i, _)| {
             if self.keep_partial_writes() { i } else { 0 }
@@ -193,10 +190,11 @@ impl KvState {
         for op in txn.ops().iter().take(keep) {
             match op {
                 Op::Put { key, value, .. } => {
-                    self.map.insert(key.clone(), (version, value.clone()));
+                    self.map
+                        .insert_mut(Arc::new(key.clone()), Arc::new((version, value.clone())));
                 }
                 Op::Delete { key, .. } => {
-                    self.map.remove(key);
+                    self.map.remove_mut(key);
                 }
                 Op::Check { .. } => {}
             }
