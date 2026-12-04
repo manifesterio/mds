@@ -1,5 +1,6 @@
 //! Byte encoding of stored records (postcard). Decoding runs every validation check.
 use crate::{BatchId, Chain, DataEntry, Entry, EntryV, StoreValue};
+use std::sync::Arc;
 
 /// Encoding failed (not expected for these types).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,29 +59,42 @@ pub enum EncodedEntryError {
 display_as_debug!(EncodedEntryError);
 
 /// A data entry encoded once, ready to be stored. It keeps the batch id so a slot read back
-/// can be compared with it.
+/// can be compared with it, and the entry the bytes were made from so the writer can apply
+/// exactly what it wrote without decoding it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedEntry {
     batch: BatchId,
     bytes: StoreValue,
+    entry: Arc<DataEntry>,
 }
 
 impl EncodedEntry {
     pub fn new(entry: DataEntry) -> Result<Self, EncodedEntryError> {
         let batch = entry.batch();
-        let bytes =
-            encode_entry(&EntryV::V1(Entry::Data(entry))).map_err(|_| EncodedEntryError::Encode)?;
+        let wrapped = EntryV::V1(Entry::Data(entry));
+        let bytes = encode_entry(&wrapped).map_err(|_| EncodedEntryError::Encode)?;
+        let EntryV::V1(Entry::Data(entry)) = wrapped else {
+            return Err(EncodedEntryError::Encode);
+        };
         if bytes.len() > MAX_ENTRY_BYTES {
             return Err(EncodedEntryError::TooLarge);
         }
         let bytes = StoreValue::try_from(bytes).map_err(|_| EncodedEntryError::TooLarge)?;
-        Ok(Self { batch, bytes })
+        Ok(Self {
+            batch,
+            bytes,
+            entry: Arc::new(entry),
+        })
     }
     pub fn batch(&self) -> BatchId {
         self.batch
     }
     pub fn bytes(&self) -> &StoreValue {
         &self.bytes
+    }
+    /// The entry that [`bytes`](Self::bytes) encodes.
+    pub fn entry(&self) -> &DataEntry {
+        &self.entry
     }
 }
 

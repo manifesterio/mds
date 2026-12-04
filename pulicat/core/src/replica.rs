@@ -443,13 +443,9 @@ impl Replica {
         now: Instant,
         out: &mut Outbox<ReplicaMsg, ReplicaDest>,
     ) {
-        let ids = self
-            .batcher
-            .in_flight
-            .take()
-            .map(|flight| flight.ids)
-            .unwrap_or_default();
+        let flight = self.batcher.in_flight.take();
         if self.planted_early_commit() {
+            let ids = flight.map(|f| f.ids).unwrap_or_default();
             for (idx, id) in ids.iter().enumerate() {
                 let version = Version::new(pos, u16::try_from(idx).unwrap_or(u16::MAX));
                 if let Some(call) = self.batcher.waiters.remove(id) {
@@ -457,9 +453,39 @@ impl Replica {
                     done(call, ReplicaResult::Txn(outcome), out);
                 }
             }
+        } else if let Some(flight) = flight
+            && self.apply_own(pos, flight.entry.entry(), out)
+        {
+            // Every entry below this one is applied, so the state is right without a read.
+            // Other replicas' entries are found by the tick's read, or by the read that the
+            // next append makes when it lands above an entry that is not applied here.
+            self.serve(out);
+            self.flush(now, out);
+            self.drive(false, now, out);
+            return;
         }
         self.flush(now, out);
         self.drive(true, now, out);
+    }
+
+    /// Applies the entry this replica just appended at `pos`, and answers its transactions, if
+    /// every earlier position is applied. The entry is the one that was encoded and written, so
+    /// the state and the answers are what reading the slot back would give.
+    fn apply_own(
+        &mut self,
+        pos: LogPos,
+        entry: &DataEntry,
+        out: &mut Outbox<ReplicaMsg, ReplicaDest>,
+    ) -> bool {
+        let Ok(outcomes) = self.kv.apply_entry(pos, entry) else {
+            return false;
+        };
+        for (txn, outcome) in entry.txns().iter().zip(outcomes) {
+            if let Some(call) = self.batcher.waiters.remove(&txn.id()) {
+                done(call, ReplicaResult::Txn(outcome), out);
+            }
+        }
+        true
     }
 
     /// Starts the log's reading role on something useful if it is idle. `poll` asks for a
@@ -496,8 +522,13 @@ impl Replica {
         };
         let more = !entries.is_empty();
         for (pos, entry) in entries {
-            // An entry that is not the next one means the read and the state disagree; stop
-            // and read again from the applied position.
+            // An entry already applied, such as this replica's own that was applied when it
+            // was appended, is skipped.
+            if pos < self.kv.applied() {
+                continue;
+            }
+            // An entry past the next one means the read and the state disagree; stop and
+            // read again from the applied position.
             let Ok(outcomes) = self.kv.apply_entry(pos, &entry) else {
                 break;
             };
@@ -1033,5 +1064,439 @@ mod tests {
         };
         assert!(out.iter().any(|(m, _)| *m == refused));
         assert_eq!(r.waiting_reads(), 0);
+    }
+
+    /// A replica with an in-memory store behind it. Requests the replica sends are served in
+    /// order unless the caller holds them back, so a test decides which reply arrives when.
+    struct Rig {
+        r: Replica,
+        slots: BTreeMap<crate::StoreKey, crate::StoreValue>,
+        chain: crate::Stored,
+        wire: VecDeque<VirtualMsg>,
+        held: Vec<VirtualMsg>,
+        sent: Vec<crate::StoreRequest>,
+        answers: Vec<(CallId, ReplicaResult)>,
+        indeterminate_put: bool,
+    }
+
+    fn token() -> crate::StoreVersion {
+        crate::StoreVersion::try_from(vec![1]).unwrap()
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let config = LogletConfig::Dynamo {
+                table: crate::TableName::try_from("t".to_string()).unwrap(),
+            };
+            let value = crate::StoreValue::try_from(
+                crate::encode_chain(&crate::Chain::genesis(config)).unwrap(),
+            )
+            .unwrap();
+            Self {
+                r: replica(),
+                slots: BTreeMap::new(),
+                chain: crate::Stored::new(crate::chain_key(), value, token()),
+                wire: VecDeque::new(),
+                held: Vec::new(),
+                sent: Vec::new(),
+                answers: Vec::new(),
+                indeterminate_put: false,
+            }
+        }
+
+        fn absorb(&mut self, out: Outbox<ReplicaMsg, ReplicaDest>) {
+            for (msg, _) in out {
+                match msg {
+                    ReplicaMsg::Done { call, result } => self.answers.push((call, result)),
+                    ReplicaMsg::Log(m) => self.wire.push_back(m),
+                    ReplicaMsg::Call { .. } => {}
+                }
+            }
+        }
+
+        fn call(&mut self, n: u64, req: ReplicaRequest) {
+            let msg = ReplicaMsg::Call {
+                call: CallId::new(n),
+                req,
+            };
+            let out = self.r.receive(msg, Instant::new(0));
+            self.absorb(out);
+        }
+
+        fn tick(&mut self) {
+            let out = self.r.tick(Instant::new(1));
+            self.absorb(out);
+        }
+
+        fn slot_pos(key: &crate::StoreKey) -> LogPos {
+            key.slot().map(|(_, pos)| pos).unwrap()
+        }
+
+        /// The store's answer to one request, as the backend would give it.
+        fn serve(&mut self, req: &crate::StoreRequest) -> crate::StoreResponse {
+            use crate::{Page, PutIfAbsentOutcome, StoreResponse, Stored};
+            self.sent.push(req.clone());
+            match req {
+                crate::StoreRequest::PutIfAbsent { key, value } => {
+                    let fail = std::mem::take(&mut self.indeterminate_put);
+                    let outcome = if self.slots.contains_key(key) {
+                        PutIfAbsentOutcome::AlreadyExists
+                    } else {
+                        self.slots.insert(key.clone(), value.clone());
+                        PutIfAbsentOutcome::Written(token())
+                    };
+                    if fail {
+                        return StoreResponse::PutIfAbsent(Err(crate::WriteError::Indeterminate));
+                    }
+                    StoreResponse::PutIfAbsent(Ok(outcome))
+                }
+                crate::StoreRequest::Get { key } => {
+                    let found = self
+                        .slots
+                        .get(key)
+                        .map(|v| Stored::new(key.clone(), v.clone(), token()));
+                    StoreResponse::Get(Ok(found))
+                }
+                crate::StoreRequest::ListFrom { from, limit } => {
+                    let mut items = Vec::new();
+                    let mut at = Some(from.clone());
+                    while let Some(key) = at.take() {
+                        let Some(value) = self.slots.get(&key) else {
+                            break;
+                        };
+                        if items.len() >= limit.get().get() as usize {
+                            break;
+                        }
+                        items.push(Stored::new(key.clone(), value.clone(), token()));
+                        at = key.next_slot();
+                    }
+                    let exhausted = items.len() < limit.get().get() as usize;
+                    StoreResponse::ListFrom(Ok(Page::new(items, exhausted)))
+                }
+                crate::StoreRequest::PutIfVersion { .. } => {
+                    StoreResponse::PutIfVersion(Err(crate::WriteError::Unavailable))
+                }
+            }
+        }
+
+        fn deliver(&mut self, msg: VirtualMsg) {
+            let reply = match msg {
+                VirtualMsg::ToMeta { id, .. } => {
+                    self.sent.push(crate::chain_get_request());
+                    let resp = crate::StoreResponse::Get(Ok(Some(self.chain.clone())));
+                    VirtualMsg::FromMeta { id, resp }
+                }
+                VirtualMsg::ToLoglet { loglet, id, req } => {
+                    let resp = self.serve(&req);
+                    VirtualMsg::FromLoglet { loglet, id, resp }
+                }
+                _ => return,
+            };
+            let out = self.r.receive(ReplicaMsg::Log(reply), Instant::new(0));
+            self.absorb(out);
+        }
+
+        /// Serves everything on the wire except what `hold` picks, which is kept back.
+        fn settle(&mut self, mut hold: impl FnMut(&crate::StoreRequest) -> bool) {
+            while let Some(msg) = self.wire.pop_front() {
+                let keep_back = match &msg {
+                    VirtualMsg::ToLoglet { req, .. } => hold(req),
+                    _ => false,
+                };
+                if keep_back {
+                    self.held.push(msg);
+                } else {
+                    self.deliver(msg);
+                }
+            }
+        }
+
+        fn run(&mut self) {
+            self.settle(|_| false);
+        }
+
+        /// Serves the held requests, in the order they were held, then whatever follows.
+        fn release(&mut self) {
+            for msg in std::mem::take(&mut self.held) {
+                self.deliver(msg);
+            }
+            self.run();
+        }
+
+        /// A data entry another replica wrote at `pos`, put straight into the store.
+        fn foreign(&mut self, pos: u64, id: u64) {
+            let batch = BatchId::new(ReplicaId::new(7), pos);
+            let entry =
+                EncodedEntry::new(DataEntry::new(batch, vec![txn(id, 1, 1)]).unwrap()).unwrap();
+            let key = crate::StoreKey::for_slot(LogletId::new(1), LogPos::new(pos));
+            self.slots.insert(key, entry.bytes().clone());
+        }
+
+        fn requests(&self) -> Vec<&'static str> {
+            self.sent
+                .iter()
+                .map(|r| match r {
+                    crate::StoreRequest::PutIfAbsent { .. } => "put",
+                    crate::StoreRequest::PutIfVersion { .. } => "replace",
+                    crate::StoreRequest::Get { key } if *key == crate::chain_key() => "chain",
+                    crate::StoreRequest::Get { .. } => "get",
+                    crate::StoreRequest::ListFrom { .. } => "list",
+                })
+                .collect()
+        }
+
+        fn answered(&self, n: u64) -> Option<&ReplicaResult> {
+            self.answers
+                .iter()
+                .find(|(c, _)| *c == CallId::new(n))
+                .map(|(_, r)| r)
+        }
+
+        /// The outcomes a reader gets by replaying the log from the store.
+        fn replayed(&self) -> KvState {
+            let mut kv = KvState::default();
+            for (key, value) in &self.slots {
+                if let Ok(crate::EntryV::V1(crate::Entry::Data(entry))) =
+                    crate::decode_entry(value.as_bytes())
+                {
+                    assert_eq!(
+                        kv.apply_entry(Self::slot_pos(key), &entry).map(|_| ()),
+                        Ok(())
+                    );
+                }
+            }
+            kv
+        }
+    }
+
+    fn key(b: u8) -> Key {
+        Key::try_from(vec![b]).unwrap()
+    }
+
+    fn put_txn(id: u64, k: u8, cond: Option<crate::Condition>) -> Txn {
+        let mut raw = [0; 16];
+        raw[..8].copy_from_slice(&id.to_le_bytes());
+        let op = Op::Put {
+            key: key(k),
+            value: Value::try_from(vec![k]).unwrap(),
+            cond,
+        };
+        Txn::new(TxnId::new(raw), vec![op]).unwrap()
+    }
+
+    fn committed(pos: u64) -> ReplicaResult {
+        ReplicaResult::Txn(TxnOutcome::Committed(Version::new(LogPos::new(pos), 0)))
+    }
+
+    #[test]
+    fn append_is_answered_without_reading_the_log_back() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.run();
+        // The loglet's own scan finds where to write; nothing is listed afterwards.
+        assert_eq!(rig.requests(), ["chain", "list", "put"]);
+        assert_eq!(rig.answered(1), Some(&committed(0)));
+        assert_eq!(rig.r.state().applied(), LogPos::new(1));
+        // The loglet now knows its tail, so the next append is a single write.
+        rig.sent.clear();
+        rig.call(2, ReplicaRequest::Submit(put_txn(2, 2, None)));
+        rig.run();
+        assert_eq!(rig.requests(), ["put"]);
+        assert_eq!(rig.answered(2), Some(&committed(1)));
+        assert_eq!(rig.r.state(), &rig.replayed());
+    }
+
+    #[test]
+    fn early_answers_equal_what_reading_back_gives() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.run();
+        let first = Version::new(LogPos::new(0), 0);
+        let wrong = Version::new(LogPos::new(5), 0);
+        let check = Txn::new(
+            TxnId::new([9; 16]),
+            vec![Op::Check {
+                key: key(3),
+                cond: crate::Condition::Exists,
+            }],
+        )
+        .unwrap();
+        rig.call(2, ReplicaRequest::Submit(check));
+        rig.run();
+        rig.call(
+            3,
+            ReplicaRequest::Submit(put_txn(3, 1, Some(crate::Condition::VersionEq(wrong)))),
+        );
+        rig.run();
+        rig.call(
+            4,
+            ReplicaRequest::Submit(put_txn(4, 1, Some(crate::Condition::VersionEq(first)))),
+        );
+        rig.run();
+        assert_eq!(
+            rig.answered(2),
+            Some(&ReplicaResult::Txn(TxnOutcome::Aborted {
+                failed_op: crate::OpIndex::new(0),
+                reason: crate::AbortReason::KeyMissing,
+            }))
+        );
+        assert_eq!(
+            rig.answered(3),
+            Some(&ReplicaResult::Txn(TxnOutcome::Aborted {
+                failed_op: crate::OpIndex::new(0),
+                reason: crate::AbortReason::VersionMismatch {
+                    actual: Some(first)
+                },
+            }))
+        );
+        assert_eq!(rig.answered(4), Some(&committed(3)));
+        assert_eq!(rig.r.state(), &rig.replayed());
+        assert_eq!(rig.r.state().applied(), LogPos::new(4));
+    }
+
+    #[test]
+    fn held_read_is_served_with_the_answer() {
+        let mut rig = Rig::new();
+        let get = ReplicaRequest::Get {
+            key: key(1),
+            consistency: ReadConsistency::AtLeast(LogPos::new(0)),
+        };
+        rig.call(1, get);
+        rig.call(2, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        // Everything but the write's reply is served; the read waits for that reply.
+        rig.settle(|req| matches!(req, crate::StoreRequest::PutIfAbsent { .. }));
+        assert!(rig.answers.is_empty());
+        rig.release();
+        assert_eq!(rig.answered(2), Some(&committed(0)));
+        let found = Some((
+            Version::new(LogPos::new(0), 0),
+            Value::try_from(vec![1]).unwrap(),
+        ));
+        assert_eq!(
+            rig.answered(1),
+            Some(&ReplicaResult::Got {
+                at: LogPos::new(1),
+                found
+            })
+        );
+        assert_eq!(rig.requests().iter().filter(|r| **r == "list").count(), 1);
+    }
+
+    #[test]
+    fn answer_waits_for_the_read_when_an_earlier_entry_is_unapplied() {
+        let mut rig = Rig::new();
+        rig.foreign(0, 50);
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        // The scan is served; the read of the log that must follow the append is held.
+        let mut lists = 0;
+        rig.settle(|req| {
+            lists += usize::from(matches!(req, crate::StoreRequest::ListFrom { .. }));
+            lists > 1
+        });
+        assert_eq!(rig.r.state().applied(), LogPos::new(0));
+        assert!(rig.answers.is_empty());
+        rig.release();
+        assert_eq!(rig.answered(1), Some(&committed(1)));
+        assert_eq!(rig.r.state().applied(), LogPos::new(2));
+        assert_eq!(rig.r.state(), &rig.replayed());
+    }
+
+    #[test]
+    fn a_read_that_returns_the_applied_slot_goes_on_to_later_entries() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        // The chain is loaded and the scan served; the write is held.
+        rig.settle(|req| matches!(req, crate::StoreRequest::PutIfAbsent { .. }));
+        // A read of the log starts from position 0 while the write is out.
+        rig.tick();
+        let (put, read): (Vec<_>, Vec<_>) = std::mem::take(&mut rig.wire)
+            .into_iter()
+            .chain(std::mem::take(&mut rig.held))
+            .partition(|m| {
+                matches!(
+                    m,
+                    VirtualMsg::ToLoglet {
+                        req: crate::StoreRequest::PutIfAbsent { .. },
+                        ..
+                    }
+                )
+            });
+        assert_eq!((put.len(), read.len()), (1, 1));
+        for m in put {
+            rig.deliver(m);
+        }
+        assert_eq!(rig.answered(1), Some(&committed(0)));
+        // Another writer lands the next slot before the read is served.
+        rig.foreign(1, 60);
+        for m in read {
+            rig.deliver(m);
+        }
+        assert_eq!(rig.r.state().applied(), LogPos::new(2));
+        assert_eq!(
+            rig.r.state().get(&key(1)).map(|(v, _)| *v),
+            Some(Version::new(LogPos::new(0), 0))
+        );
+        assert_eq!(rig.r.state(), &rig.replayed());
+    }
+
+    #[test]
+    fn one_entry_with_a_commit_and_an_abort_is_answered_together() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        // The first write is out, so the next two transactions queue and go as one entry.
+        rig.settle(|req| matches!(req, crate::StoreRequest::PutIfAbsent { .. }));
+        let missing = put_txn(2, 2, Some(crate::Condition::Exists));
+        rig.call(2, ReplicaRequest::Submit(missing));
+        rig.call(3, ReplicaRequest::Submit(put_txn(3, 3, None)));
+        rig.release();
+        assert_eq!(rig.answered(1), Some(&committed(0)));
+        assert_eq!(
+            rig.answered(2),
+            Some(&ReplicaResult::Txn(TxnOutcome::Aborted {
+                failed_op: crate::OpIndex::new(0),
+                reason: crate::AbortReason::KeyMissing,
+            }))
+        );
+        let third = Version::new(LogPos::new(1), 1);
+        assert_eq!(
+            rig.answered(3),
+            Some(&ReplicaResult::Txn(TxnOutcome::Committed(third)))
+        );
+        assert_eq!(rig.r.state().applied(), LogPos::new(2));
+        assert_eq!(rig.requests().iter().filter(|r| **r == "list").count(), 1);
+        assert_eq!(rig.r.state(), &rig.replayed());
+    }
+
+    #[test]
+    fn a_read_at_least_the_commit_is_answered_at_once() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.run();
+        rig.sent.clear();
+        let get = |at| ReplicaRequest::Get {
+            key: key(1),
+            consistency: ReadConsistency::AtLeast(LogPos::new(at)),
+        };
+        rig.call(2, get(0));
+        assert!(matches!(rig.answered(2), Some(ReplicaResult::Got { .. })));
+        // One position further has not been written, so that read waits.
+        rig.call(3, get(1));
+        assert_eq!(rig.answered(3), None);
+        assert_eq!(rig.r.waiting_reads(), 1);
+        assert!(rig.wire.is_empty() && rig.sent.is_empty());
+    }
+
+    #[test]
+    fn an_append_without_a_definite_answer_is_not_answered() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.indeterminate_put = true;
+        // The write's reply is lost; the loglet must read the slot back before it can say.
+        rig.settle(|req| matches!(req, crate::StoreRequest::Get { .. }));
+        assert!(rig.answers.is_empty());
+        assert_eq!(rig.r.state().applied(), LogPos::new(0));
+        rig.release();
+        assert_eq!(rig.answered(1), Some(&committed(0)));
+        assert_eq!(rig.r.state(), &rig.replayed());
     }
 }
