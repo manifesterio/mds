@@ -28,6 +28,10 @@ pub enum ChainError {
     Gap,
     /// The next chain version or loglet id does not fit in 64 bits.
     Exhausted,
+    /// There is no snapshot and the first segment does not start at position 0.
+    FirstNotAtZero,
+    /// There is a snapshot and the first segment starts after the position it covers.
+    FirstAfterSnapshot,
 }
 
 /// Where a snapshot object lives: an S3 bucket and a key prefix. The adapter derives the object
@@ -285,6 +289,12 @@ impl Chain {
         snapshot: Option<SnapshotManifest>,
         garbage: Vec<Garbage>,
     ) -> Result<Self, ChainError> {
+        let first = sealed.first().map_or(tail.start, |s| s.start);
+        match &snapshot {
+            None if first.get() != 0 => return Err(ChainError::FirstNotAtZero),
+            Some(m) if first > m.covers => return Err(ChainError::FirstAfterSnapshot),
+            _ => {}
+        }
         let mut expected: Option<LogPos> = None;
         for s in &sealed {
             if expected.is_some_and(|e| e != s.start) {
@@ -378,44 +388,98 @@ impl Chain {
         )
     }
 
+    /// The chain one version later with `garbage`; `None` if the version does not fit.
+    fn with_garbage(&self, garbage: Vec<Garbage>) -> Option<Chain> {
+        let version = self.version.next()?;
+        Some(Self {
+            version,
+            garbage,
+            ..self.clone()
+        })
+    }
+
     /// The chain one version later that records an attempt to write a snapshot under `at`,
     /// with the id the attempt will use. The attempt is listed as garbage from `now`, so an
     /// object left behind by a crashed attempt is found and deleted.
     pub fn with_attempt(
         &self,
-        _now: WallTime,
-        _at: SnapshotLocation,
+        now: WallTime,
+        at: SnapshotLocation,
     ) -> Result<(Chain, SnapshotId), ChainError> {
-        unimplemented!("recording a snapshot attempt in the chain")
+        let version = self.version.next().ok_or(ChainError::Exhausted)?;
+        let id = SnapshotId::new(version.get());
+        let item = GarbageItem::Snapshot { id, at };
+        let mut garbage = self.garbage.clone();
+        garbage.push(Garbage::new(item, now, false));
+        let chain = self.with_garbage(garbage).ok_or(ChainError::Exhausted)?;
+        Ok((chain, id))
     }
 
-    /// What publishing the written snapshot `m` does to the chain.
-    pub fn published(&self, _m: &SnapshotManifest, _now: WallTime) -> Publish {
-        unimplemented!("publishing a written snapshot in the chain")
+    /// What publishing the written snapshot `m` does to the chain. The loglets that end at or
+    /// below what `m` covers, and the snapshot it replaces, become garbage from `now`.
+    pub fn published(&self, m: &SnapshotManifest, now: WallTime) -> Publish {
+        let current = self.snapshot.as_deref();
+        if current.is_some_and(|s| s.id == m.id) {
+            return Publish::Done;
+        }
+        let is_attempt =
+            |g: &Garbage| matches!(&g.item, GarbageItem::Snapshot { id, .. } if *id == m.id);
+        if !self.garbage.iter().any(|g| is_attempt(g) && !g.deleting) {
+            return Publish::Abandoned;
+        }
+        if current.is_some_and(|s| s.covers >= m.covers) {
+            return Publish::Superseded;
+        }
+        let (dropped, sealed): (Vec<_>, Vec<_>) =
+            self.sealed.iter().cloned().partition(|s| s.end <= m.covers);
+        let old = current.map(|s| GarbageItem::Snapshot {
+            id: s.id,
+            at: s.at.clone(),
+        });
+        let lost = old
+            .into_iter()
+            .chain(dropped.into_iter().map(GarbageItem::Loglet));
+        let kept = self.garbage.iter().filter(|g| !is_attempt(g)).cloned();
+        let garbage = kept
+            .chain(lost.map(|i| Garbage::new(i, now, false)))
+            .collect();
+        let next = self.version.next().and_then(|v| {
+            Self::with_parts(v, sealed, self.tail.clone(), Some(m.clone()), garbage).ok()
+        });
+        next.map_or(Publish::Abandoned, Publish::Next)
     }
 
     /// The garbage whose deletion may start: older than `grace_ms` at `now`, or already marked
     /// as being deleted.
-    pub fn due(&self, _now: WallTime, _grace_ms: u64) -> Vec<&Garbage> {
-        unimplemented!("selecting the garbage that is past its grace period")
+    pub fn due(&self, now: WallTime, grace_ms: u64) -> Vec<&Garbage> {
+        let ripe = |g: &&Garbage| g.deleting || g.since.get().saturating_add(grace_ms) <= now.get();
+        self.garbage.iter().filter(ripe).collect()
     }
 
     /// The chain one version later with `items` marked as being deleted; `None` if there is
     /// nothing to change.
-    pub fn marked(&self, _items: &[GarbageItem]) -> Option<Chain> {
-        unimplemented!("marking garbage items as being deleted")
+    pub fn marked(&self, items: &[GarbageItem]) -> Option<Chain> {
+        let hit = |g: &Garbage| !g.deleting && items.contains(&g.item);
+        let mark = |g: &Garbage| Garbage::new(g.item.clone(), g.since, g.deleting || hit(g));
+        let garbage = self.garbage.iter().map(mark).collect();
+        self.garbage
+            .iter()
+            .any(hit)
+            .then(|| self.with_garbage(garbage))?
     }
 
     /// The chain one version later without `items`, which are deleted from storage; `None` if
     /// there is nothing to change.
-    pub fn forgotten(&self, _items: &[GarbageItem]) -> Option<Chain> {
-        unimplemented!("removing deleted items from the garbage list")
+    pub fn forgotten(&self, items: &[GarbageItem]) -> Option<Chain> {
+        let keep = |g: &&Garbage| !items.contains(&g.item);
+        let garbage: Vec<Garbage> = self.garbage.iter().filter(keep).cloned().collect();
+        (garbage.len() < self.garbage.len()).then(|| self.with_garbage(garbage))?
     }
 
     /// The lowest position a reader can still read from this chain: the start of its first
     /// segment.
     pub fn first_readable(&self) -> LogPos {
-        unimplemented!("finding the first position the chain still holds")
+        self.sealed.first().map_or(self.tail.start, |s| s.start)
     }
 
     /// True if the segment that follows `after` (the one with the next loglet id) uses
@@ -465,6 +529,7 @@ impl<'a> SegmentRef<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
 
@@ -544,6 +609,311 @@ mod tests {
         assert_eq!(at(5), Some(LogletId::new(2)));
         assert!(c.holds_extension(LogletId::new(1), &cfg()));
         assert!(!c.holds_extension(LogletId::new(2), &cfg()));
+    }
+
+    fn dcfg() -> LogletConfig {
+        LogletConfig::Dynamo {
+            table: TableName::try_from("pulicat-log".to_string()).unwrap(),
+        }
+    }
+    fn loc() -> SnapshotLocation {
+        SnapshotLocation {
+            bucket: BucketName::try_from("pulicat-snapshots".to_string()).unwrap(),
+            prefix: KeyPrefix::try_from("pulicat".to_string()).unwrap(),
+        }
+    }
+    const T10: WallTime = WallTime::new(1_796_378_400_000);
+    const T1001: WallTime = WallTime::new(1_796_378_460_000);
+    const GRACE: u64 = 86_400_000;
+
+    fn seg(id: u64, start: u64, end: u64) -> SealedSegment {
+        SealedSegment::new(
+            LogletId::new(id),
+            dcfg(),
+            LogPos::new(start),
+            LogPos::new(end),
+        )
+        .unwrap()
+    }
+    fn open_at(id: u64, start: u64) -> OpenSegment {
+        OpenSegment::new(LogletId::new(id), dcfg(), LogPos::new(start))
+    }
+    fn manifest(id: u64, covers: u64) -> SnapshotManifest {
+        SnapshotManifest::new(
+            SnapshotId::new(id),
+            LogPos::new(covers),
+            loc(),
+            734_003_200,
+            88,
+            SnapshotChecksum::new(0x9a3f_61c2_7d0e_5b14),
+        )
+    }
+    fn m9() -> SnapshotManifest {
+        manifest(9, 123)
+    }
+    fn loglet_garbage(s: SealedSegment, since: WallTime, deleting: bool) -> Garbage {
+        Garbage::new(GarbageItem::Loglet(s), since, deleting)
+    }
+    fn attempt(id: u64, since: WallTime) -> Garbage {
+        Garbage::new(
+            GarbageItem::Snapshot {
+                id: SnapshotId::new(id),
+                at: loc(),
+            },
+            since,
+            false,
+        )
+    }
+    fn v7() -> Chain {
+        Chain::with_parts(
+            ChainVersion::new(7),
+            vec![seg(1, 0, 40), seg(2, 40, 90)],
+            open_at(3, 90),
+            None,
+            vec![],
+        )
+        .unwrap()
+    }
+    fn v8() -> Chain {
+        v7().extended(dcfg(), LogPos::new(120)).unwrap()
+    }
+    fn v9() -> Chain {
+        v8().with_attempt(T10, loc()).unwrap().0
+    }
+    fn next(p: Publish) -> Chain {
+        match p {
+            Publish::Next(c) => c,
+            _ => unreachable!("expected a chain to write"),
+        }
+    }
+    fn v10() -> Chain {
+        next(v9().published(&m9(), T1001))
+    }
+    fn l123() -> Vec<GarbageItem> {
+        vec![
+            GarbageItem::Loglet(seg(1, 0, 40)),
+            GarbageItem::Loglet(seg(2, 40, 90)),
+            GarbageItem::Loglet(seg(3, 90, 120)),
+        ]
+    }
+    fn v11() -> Chain {
+        v10().marked(&l123()).unwrap()
+    }
+    fn v12() -> Chain {
+        v11().forgotten(&l123()).unwrap()
+    }
+
+    #[test]
+    fn extending_a_chain_with_a_snapshot_keeps_it_and_its_garbage() {
+        let c = v10().extended(dcfg(), LogPos::new(130)).unwrap();
+        assert_eq!(c.version(), ChainVersion::new(11));
+        assert_eq!(c.snapshot(), Some(&m9()));
+        assert_eq!(c.garbage(), v10().garbage());
+    }
+
+    #[test]
+    fn a_snapshot_attempt_is_recorded_as_garbage_under_the_next_version() {
+        let (c, id) = v8().with_attempt(T10, loc()).unwrap();
+        assert_eq!(id, SnapshotId::new(9));
+        assert_eq!(c.version(), ChainVersion::new(9));
+        assert_eq!(c.sealed(), v8().sealed());
+        assert_eq!(c.tail(), v8().tail());
+        assert_eq!(c.snapshot(), None);
+        assert_eq!(c.garbage(), &[attempt(9, T10)]);
+    }
+
+    #[test]
+    fn an_attempt_at_the_last_version_is_exhausted() {
+        let c = Chain::with_parts(
+            ChainVersion::new(u64::MAX),
+            vec![],
+            open_at(1, 0),
+            None,
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            c.with_attempt(T10, loc()).unwrap_err(),
+            ChainError::Exhausted
+        );
+    }
+
+    #[test]
+    fn publishing_drops_covered_loglets_into_garbage_and_clears_the_attempt() {
+        let c = v10();
+        assert_eq!(c.version(), ChainVersion::new(10));
+        assert!(c.sealed().is_empty());
+        assert_eq!(c.tail(), &open_at(4, 120));
+        assert_eq!(c.snapshot(), Some(&m9()));
+        assert_eq!(
+            c.garbage(),
+            &[
+                loglet_garbage(seg(1, 0, 40), T1001, false),
+                loglet_garbage(seg(2, 40, 90), T1001, false),
+                loglet_garbage(seg(3, 90, 120), T1001, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn publishing_again_is_done() {
+        let later = WallTime::new(T1001.get() + 5_000);
+        assert_eq!(v10().published(&m9(), later), Publish::Done);
+    }
+
+    #[test]
+    fn publishing_without_an_attempt_is_abandoned() {
+        assert_eq!(v8().published(&m9(), T1001), Publish::Abandoned);
+    }
+
+    #[test]
+    fn publishing_an_attempt_already_being_deleted_is_abandoned() {
+        let mut gone = attempt(9, T10);
+        gone = Garbage::new(gone.item().clone(), gone.since(), true);
+        let c = Chain::with_parts(
+            ChainVersion::new(9),
+            v8().sealed().to_vec(),
+            v8().tail().clone(),
+            None,
+            vec![gone],
+        )
+        .unwrap();
+        assert_eq!(c.published(&m9(), T1001), Publish::Abandoned);
+    }
+
+    #[test]
+    fn a_snapshot_covering_as_much_supersedes_the_new_one() {
+        let (c, id) = v10().with_attempt(T1001, loc()).unwrap();
+        assert_eq!(id, SnapshotId::new(11));
+        let same = manifest(11, 123);
+        assert_eq!(c.published(&same, T1001), Publish::Superseded);
+        let less = manifest(11, 100);
+        assert_eq!(c.published(&less, T1001), Publish::Superseded);
+    }
+
+    #[test]
+    fn a_segment_is_dropped_when_it_ends_at_or_below_the_covered_position() {
+        let chain = || {
+            let c = v8().extended(dcfg(), LogPos::new(130)).unwrap();
+            c.with_attempt(T10, loc()).unwrap()
+        };
+        let sealed_after = |covers: u64| {
+            let (c, id) = chain();
+            next(c.published(&manifest(id.get(), covers), T1001))
+                .sealed()
+                .iter()
+                .map(|s| s.loglet().get())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sealed_after(119), vec![3, 4]);
+        assert_eq!(sealed_after(120), vec![4]);
+        assert_eq!(sealed_after(123), vec![4]);
+        let (c, id) = chain();
+        let published = next(c.published(&manifest(id.get(), 123), T1001));
+        assert_eq!(published.sealed(), &[seg(4, 120, 130)]);
+    }
+
+    #[test]
+    fn nothing_is_due_before_the_grace_period_ends() {
+        let soon = WallTime::new(T10.get() + 30 * 60 * 1000);
+        assert!(v10().due(soon, GRACE).is_empty());
+        let almost = WallTime::new(T1001.get() + GRACE - 1);
+        assert!(v10().due(almost, GRACE).is_empty());
+    }
+
+    #[test]
+    fn garbage_is_due_when_since_plus_grace_is_reached() {
+        let at = WallTime::new(T1001.get() + GRACE);
+        let c = v10();
+        let due: Vec<&GarbageItem> = c.due(at, GRACE).into_iter().map(Garbage::item).collect();
+        let want = l123();
+        assert_eq!(due, want.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn garbage_already_being_deleted_is_due_at_any_time() {
+        let c = v11();
+        assert_eq!(c.due(T10, GRACE).len(), 3);
+    }
+
+    #[test]
+    fn marking_sets_deleting_and_marking_again_changes_nothing() {
+        let c = v11();
+        assert_eq!(c.version(), ChainVersion::new(11));
+        assert_eq!(c.garbage().len(), 3);
+        assert!(c.garbage().iter().all(Garbage::deleting));
+        assert!(c.garbage().iter().all(|g| g.since() == T1001));
+        assert_eq!(c.marked(&l123()), None);
+        assert_eq!(v10().marked(&[]), None);
+    }
+
+    #[test]
+    fn forgetting_removes_the_items_and_forgetting_again_changes_nothing() {
+        let c = v12();
+        assert_eq!(c.version(), ChainVersion::new(12));
+        assert!(c.garbage().is_empty());
+        assert_eq!(c.snapshot(), Some(&m9()));
+        assert_eq!(c.forgotten(&l123()), None);
+    }
+
+    #[test]
+    fn a_second_snapshot_makes_the_first_one_garbage_ahead_of_dropped_loglets() {
+        let c = v12().extended(dcfg(), LogPos::new(290)).unwrap();
+        assert_eq!(c.tail(), &open_at(5, 290));
+        assert_eq!(c.sealed(), &[seg(4, 120, 290)]);
+        let later = WallTime::new(T1001.get() + 7_200_000);
+        let (c, id) = c.with_attempt(later, loc()).unwrap();
+        assert_eq!(id, SnapshotId::new(c.version().get()));
+        let published = next(c.published(&manifest(id.get(), 300), later));
+        assert_eq!(published.snapshot(), Some(&manifest(id.get(), 300)));
+        assert!(published.sealed().is_empty());
+        assert_eq!(
+            published.garbage(),
+            &[
+                attempt(9, later),
+                loglet_garbage(seg(4, 120, 290), later, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn first_readable_is_the_start_of_the_first_segment() {
+        assert_eq!(v7().first_readable(), LogPos::new(0));
+        assert_eq!(v10().first_readable(), LogPos::new(120));
+    }
+
+    #[test]
+    fn without_a_snapshot_the_first_segment_must_start_at_zero() {
+        let r = Chain::with_parts(ChainVersion::new(1), vec![], open_at(1, 5), None, vec![]);
+        assert_eq!(r, Err(ChainError::FirstNotAtZero));
+        let r = Chain::with_parts(
+            ChainVersion::new(1),
+            vec![seg(1, 5, 8)],
+            open_at(2, 8),
+            None,
+            vec![],
+        );
+        assert_eq!(r, Err(ChainError::FirstNotAtZero));
+        assert_eq!(
+            Chain::new(ChainVersion::new(1), vec![seg(1, 5, 8)], open_at(2, 8)),
+            Err(ChainError::FirstNotAtZero)
+        );
+    }
+
+    #[test]
+    fn with_a_snapshot_the_first_segment_must_start_at_or_below_what_it_covers() {
+        let with = |covers: u64, start: u64| {
+            Chain::with_parts(
+                ChainVersion::new(1),
+                vec![],
+                open_at(2, start),
+                Some(manifest(1, covers)),
+                vec![],
+            )
+        };
+        assert_eq!(with(3, 5), Err(ChainError::FirstAfterSnapshot));
+        assert!(with(5, 5).is_ok());
+        assert!(with(9, 5).is_ok());
     }
 
     #[test]

@@ -107,7 +107,7 @@ impl Txn {
 }
 
 /// Why a transaction aborted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AbortReason {
     KeyExists,
     KeyMissing,
@@ -118,7 +118,7 @@ pub enum AbortReason {
 }
 
 /// Result of applying a transaction. `Committed` carries the version given to every key it wrote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TxnOutcome {
     Committed(Version),
     Aborted {

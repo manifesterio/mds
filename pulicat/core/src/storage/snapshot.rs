@@ -1,12 +1,17 @@
 //! Snapshots of the state machine: the framed byte format, the traits that store snapshot
 //! objects, and the trait that deletes the keys of a trimmed loglet.
 use crate::{
-    KvState, ReadError, SnapshotChecksum, SnapshotId, SnapshotLocation, SnapshotManifest, StoreKey,
-    WriteError,
+    Groups, Key, KvState, LogPos, ReadError, SnapshotChecksum, SnapshotId, SnapshotLocation,
+    SnapshotManifest, StoreKey, TxnId, TxnOutcome, WriteError,
 };
+use crc_fast::{CrcAlgorithm, Digest};
 
 /// The largest part of a snapshot's multipart upload, in bytes.
 pub const SNAPSHOT_PART_BYTES: usize = 64 * 1024 * 1024;
+
+/// An upper bound on one encoded record of a snapshot: the largest key, the largest value and
+/// the framing around them. A writer or reader holds at most one part plus one record.
+pub const MAX_RECORD_BYTES: usize = 1024 + 64 * 1024 + 256;
 
 /// The most rows or keys deleted in one batch.
 pub const TRIM_BATCH: usize = 50;
@@ -28,73 +33,234 @@ pub enum SnapshotError {
 
 display_as_debug!(SnapshotError);
 
-/// Turns a state into the framed parts of a snapshot object, one part at a time, so the whole
-/// object is never held in memory. Each part holds at most `part_bytes` bytes.
+/// Bytes a frame adds around its payload, at most.
+const FRAME_OVERHEAD: usize = 32;
+
+/// One part of a snapshot object on the wire.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Frame {
+    id: SnapshotId,
+    index: u32,
+    payload: Vec<u8>,
+    crc: u64,
+}
+
+fn crc(bytes: &[u8]) -> u64 {
+    crc_fast::checksum(CrcAlgorithm::Crc64Nvme, bytes)
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
+    postcard::to_allocvec(value).unwrap_or_default()
+}
+
+/// The stream of payloads starts with a record of format, applied position, dedup window, key
+/// count and group count. Then come the keys with their versions and values in key order, then
+/// the dedup groups oldest first: a position and the outcome of each transaction applied there.
+type Group = (LogPos, Vec<(TxnId, TxnOutcome)>);
+
+/// Turns a state into the framed parts of a snapshot object, one part at a time. It encodes
+/// records only until a part is full, resumes after the last key it wrote and takes the groups
+/// off its own copy of the queue, so it holds at most one part and one record.
 #[derive(Debug)]
 pub struct SnapshotWriter {
     state: KvState,
     id: SnapshotId,
-    part_bytes: usize,
+    room: usize,
+    last: Option<Key>,
+    keys_done: bool,
+    groups: Groups,
+    pending: Vec<u8>,
+    index: u32,
+    bytes: u64,
+    digest: Digest,
 }
 
 impl SnapshotWriter {
     pub fn new(state: KvState, id: SnapshotId, part_bytes: usize) -> Self {
+        let (window, keys, groups) = state.shape();
+        let head = (1_u8, state.applied(), window, keys, groups.len() as u64);
         Self {
             state,
             id,
-            part_bytes,
+            room: part_bytes.saturating_sub(FRAME_OVERHEAD).max(1),
+            last: None,
+            keys_done: false,
+            groups,
+            pending: encode(&head),
+            index: 0,
+            bytes: 0,
+            digest: Digest::new(CrcAlgorithm::Crc64Nvme),
         }
     }
 
     /// The object's size in bytes, its number of parts and the checksum of the whole object.
     /// Call it after the last part was yielded.
     pub fn finish(self) -> (u64, u32, SnapshotChecksum) {
-        let _ = (&self.state, self.id, self.part_bytes);
-        unimplemented!("totalling the bytes, parts and checksum of a written snapshot")
+        let sum = self.digest.finalize();
+        (self.bytes, self.index, SnapshotChecksum::new(sum))
     }
 
-    /// Bytes held in memory for the part being built.
+    /// Bytes held for records encoded but not yet in a part.
     pub fn buffered(&self) -> usize {
-        unimplemented!("measuring the part being built")
+        self.pending.capacity()
+    }
+
+    fn record(&mut self) -> Option<Vec<u8>> {
+        if !self.keys_done {
+            let next = self.state.entries_after(self.last.as_ref()).next();
+            if let Some((key, (version, value))) = next {
+                let record = encode(&(key, version, value));
+                self.last = Some(key.clone());
+                return Some(record);
+            }
+            self.keys_done = true;
+        }
+        let (pos, ids) = self.groups.peek()?;
+        let outcome = |id: &TxnId| Some((*id, self.state.outcome(id)?));
+        let group: Group = (*pos, ids.iter().filter_map(outcome).collect());
+        self.groups = self.groups.dequeue()?;
+        Some(encode(&group))
     }
 }
 
 impl Iterator for SnapshotWriter {
     type Item = Vec<u8>;
     fn next(&mut self) -> Option<Vec<u8>> {
-        unimplemented!("framing the next part of a snapshot")
+        while self.pending.len() < self.room {
+            let Some(record) = self.record() else { break };
+            self.pending.extend_from_slice(&record);
+        }
+        if self.pending.is_empty() {
+            return None;
+        }
+        let rest = self.pending.split_off(self.room.min(self.pending.len()));
+        let payload = std::mem::replace(&mut self.pending, rest);
+        self.digest.update(&payload);
+        let crc = crc(&payload);
+        let frame = Frame {
+            id: self.id,
+            index: self.index,
+            payload,
+            crc,
+        };
+        let part = encode(&frame);
+        self.index = self.index.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(part.len() as u64);
+        Some(part)
     }
 }
 
-/// Rebuilds a state from the parts of a snapshot object, pushed in order.
+/// Rebuilds a state from the parts of a snapshot object, pushed in order. It decodes each
+/// record as soon as it is complete and keeps only the unfinished end of the stream.
 #[derive(Debug)]
 pub struct SnapshotReader {
     manifest: SnapshotManifest,
-    buffered: usize,
+    kv: KvState,
+    started: bool,
+    keys: u64,
+    groups: u64,
+    buf: Vec<u8>,
+    index: u32,
+    digest: Digest,
+}
+
+/// The next record in `rest` and its length, or `None` if `rest` ends inside it.
+fn take<'a, T: serde::Deserialize<'a>>(
+    rest: &'a [u8],
+) -> Result<Option<(T, usize)>, SnapshotError> {
+    match postcard::take_from_bytes(rest) {
+        Ok((value, after)) => Ok(Some((value, rest.len().saturating_sub(after.len())))),
+        Err(postcard::Error::DeserializeUnexpectedEnd) => Ok(None),
+        Err(_) => Err(SnapshotError::Malformed),
+    }
 }
 
 impl SnapshotReader {
     pub fn new(manifest: &SnapshotManifest) -> Self {
         Self {
             manifest: manifest.clone(),
-            buffered: 0,
+            kv: KvState::default(),
+            started: false,
+            keys: 0,
+            groups: 0,
+            buf: Vec::new(),
+            index: 0,
+            digest: Digest::new(CrcAlgorithm::Crc64Nvme),
         }
     }
 
     /// Takes the next part of the object.
     pub fn push(&mut self, part: &[u8]) -> Result<(), SnapshotError> {
-        let _ = (part, &self.manifest);
-        unimplemented!("decoding one part of a snapshot")
+        let frame: Frame = postcard::from_bytes(part).map_err(|_| SnapshotError::Malformed)?;
+        if self.index >= self.manifest.parts() {
+            return Err(SnapshotError::Count);
+        }
+        if frame.id != self.manifest.id() || frame.index != self.index {
+            return Err(SnapshotError::WrongPart);
+        }
+        if frame.crc != crc(&frame.payload) {
+            return Err(SnapshotError::PartChecksum);
+        }
+        self.digest.update(&frame.payload);
+        self.index = self.index.saturating_add(1);
+        self.buf.extend_from_slice(&frame.payload);
+        let mut at = 0;
+        while let Some(rest) = self.buf.get(at..).filter(|r| !r.is_empty()) {
+            let used = if !self.started {
+                let Some(((format, covers, window, keys, groups), used)) =
+                    take::<(u8, LogPos, u64, u64, u64)>(rest)?
+                else {
+                    break;
+                };
+                if format != 1 || covers != self.manifest.covers() {
+                    return Err(SnapshotError::Malformed);
+                }
+                self.kv = KvState::restoring(window, covers);
+                (self.started, self.keys, self.groups) = (true, keys, groups);
+                used
+            } else if self.keys > 0 {
+                let Some(((key, version, value), used)) = take(rest)? else {
+                    break;
+                };
+                self.kv.restore_key(key, version, value);
+                self.keys = self.keys.saturating_sub(1);
+                used
+            } else if self.groups > 0 {
+                let Some(((pos, group), used)) = take::<Group>(rest)? else {
+                    break;
+                };
+                self.kv.restore_group(pos, group);
+                self.groups = self.groups.saturating_sub(1);
+                used
+            } else {
+                return Err(SnapshotError::Malformed);
+            };
+            at = at.saturating_add(used);
+        }
+        self.buf.drain(..at);
+        self.buf.shrink_to_fit();
+        Ok(())
     }
 
     /// Checks the whole object against the manifest and returns the state it holds.
     pub fn finish(self) -> Result<KvState, SnapshotError> {
-        unimplemented!("checking a snapshot and building its state")
+        let whole = self.digest.finalize() == self.manifest.checksum().get();
+        if self.index != self.manifest.parts() {
+            Err(SnapshotError::Count)
+        } else if !whole {
+            Err(SnapshotError::Checksum)
+        } else if !self.started || self.keys > 0 || self.groups > 0 {
+            Err(SnapshotError::Count)
+        } else if !self.buf.is_empty() {
+            Err(SnapshotError::Malformed)
+        } else {
+            Ok(self.kv)
+        }
     }
 
-    /// Bytes held in memory for a part that is not yet complete.
+    /// Bytes held for a record that is not yet complete.
     pub fn buffered(&self) -> usize {
-        self.buffered
+        self.buf.capacity()
     }
 }
 
@@ -175,4 +341,338 @@ pub trait TrimStore: Send + Sync {
         from: StoreKey,
         to: StoreKey,
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+    use crate::{
+        BatchId, BucketName, Condition, DataEntry, Key, KeyPrefix, LogPos, Op, ReplicaId, Txn,
+        TxnId, TxnOutcome, Value,
+    };
+
+    fn key(n: u32) -> Key {
+        Key::try_from(n.to_be_bytes().to_vec()).unwrap()
+    }
+    fn put(n: u32, len: usize) -> Op {
+        let fill = u8::try_from(n % 251).unwrap();
+        Op::Put {
+            key: key(n),
+            value: Value::try_from(vec![fill; len]).unwrap(),
+            cond: None,
+        }
+    }
+    fn txn(id: u64, ops: Vec<Op>) -> Txn {
+        let mut raw = [0; 16];
+        raw[..8].copy_from_slice(&id.to_le_bytes());
+        Txn::new(TxnId::new(raw), ops).unwrap()
+    }
+    fn apply(kv: &mut KvState, pos: u64, txns: Vec<Txn>) -> Vec<TxnOutcome> {
+        let entry = DataEntry::new(BatchId::new(ReplicaId::new(1), pos), txns).unwrap();
+        kv.apply_entry(LogPos::new(pos), &entry).unwrap()
+    }
+
+    fn empty() -> KvState {
+        KvState::default()
+    }
+    fn one_key() -> KvState {
+        let mut kv = KvState::default();
+        apply(&mut kv, 0, vec![txn(1, vec![put(1, 10)])]);
+        kv
+    }
+    fn many_keys() -> KvState {
+        let sizes = [0, 1, 100, 4096, 65536];
+        let mut kv = KvState::default();
+        for i in 0..2000_u32 {
+            let len = sizes[usize::try_from(i).unwrap() % sizes.len()];
+            apply(
+                &mut kv,
+                u64::from(i),
+                vec![txn(u64::from(i), vec![put(i, len)])],
+            );
+        }
+        kv
+    }
+    /// Window 10, 30 entries of two transactions each: writes, deletes and aborts.
+    fn with_dedup() -> KvState {
+        let mut kv = KvState::new(10);
+        for pos in 0..30_u64 {
+            let n = u32::try_from(pos).unwrap();
+            let delete = Op::Delete {
+                key: key(if n >= 3 { n - 3 } else { 500 + n }),
+                cond: None,
+            };
+            let missing = Op::Check {
+                key: key(1000 + n),
+                cond: Condition::Exists,
+            };
+            apply(
+                &mut kv,
+                pos,
+                vec![
+                    txn(pos * 2, vec![put(n, 20), delete]),
+                    txn(pos * 2 + 1, vec![missing]),
+                ],
+            );
+        }
+        kv
+    }
+
+    fn location() -> SnapshotLocation {
+        SnapshotLocation {
+            bucket: BucketName::try_from("pulicat-snapshots".to_string()).unwrap(),
+            prefix: KeyPrefix::try_from("pulicat".to_string()).unwrap(),
+        }
+    }
+
+    /// Writes `state` as snapshot `id`, checking the size limits on the way.
+    fn write(state: &KvState, id: u64, part_bytes: usize) -> (Vec<Vec<u8>>, SnapshotManifest) {
+        let mut writer = SnapshotWriter::new(state.clone(), SnapshotId::new(id), part_bytes);
+        let mut parts = Vec::new();
+        while let Some(part) = writer.next() {
+            assert!(part.len() <= part_bytes, "part of {} bytes", part.len());
+            assert!(writer.buffered() <= part_bytes + MAX_RECORD_BYTES);
+            parts.push(part);
+        }
+        let (bytes, count, checksum) = writer.finish();
+        let total: usize = parts.iter().map(Vec::len).sum();
+        assert_eq!(bytes, u64::try_from(total).unwrap());
+        assert_eq!(count, u32::try_from(parts.len()).unwrap());
+        let manifest = SnapshotManifest::new(
+            SnapshotId::new(id),
+            state.applied(),
+            location(),
+            bytes,
+            count,
+            checksum,
+        );
+        (parts, manifest)
+    }
+
+    /// Feeds every part to a reader, checking its memory limit, and finishes it.
+    fn read(
+        parts: &[Vec<u8>],
+        manifest: &SnapshotManifest,
+        part_bytes: usize,
+    ) -> Result<KvState, SnapshotError> {
+        let mut reader = SnapshotReader::new(manifest);
+        for part in parts {
+            reader.push(part)?;
+            assert!(reader.buffered() <= part_bytes + MAX_RECORD_BYTES);
+        }
+        reader.finish()
+    }
+
+    fn round_trip(state: &KvState, part_bytes: usize) {
+        let (parts, manifest) = write(state, 9, part_bytes);
+        assert_eq!(read(&parts, &manifest, part_bytes).as_ref(), Ok(state));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        id: u64,
+        index: u32,
+        payload: Vec<u8>,
+        crc: u64,
+    }
+    fn crc(bytes: &[u8]) -> u64 {
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc64Nvme, bytes)
+    }
+
+    #[test]
+    fn parts_are_frames_with_payload_checksums() {
+        let (parts, manifest) = write(&many_keys(), 9, 4096);
+        assert!(parts.len() > 1);
+        let mut all = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            let frame: Frame = postcard::from_bytes(part).unwrap();
+            assert_eq!(frame.id, 9);
+            assert_eq!(usize::try_from(frame.index).unwrap(), i);
+            assert_eq!(frame.crc, crc(&frame.payload));
+            all.extend_from_slice(&frame.payload);
+        }
+        assert_eq!(manifest.checksum().get(), crc(&all));
+    }
+
+    #[test]
+    fn an_empty_state_round_trips() {
+        round_trip(&empty(), 4096);
+        round_trip(&empty(), SNAPSHOT_PART_BYTES);
+    }
+
+    #[test]
+    fn one_key_round_trips() {
+        round_trip(&one_key(), 4096);
+        round_trip(&one_key(), SNAPSHOT_PART_BYTES);
+    }
+
+    #[test]
+    fn many_large_values_round_trip_in_small_parts() {
+        round_trip(&many_keys(), 4096);
+    }
+
+    #[test]
+    fn many_large_values_round_trip_in_one_part() {
+        let state = many_keys();
+        round_trip(&state, SNAPSHOT_PART_BYTES);
+        let (parts, _) = write(&state, 9, SNAPSHOT_PART_BYTES);
+        assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn dedup_state_round_trips() {
+        round_trip(&with_dedup(), 4096);
+        round_trip(&with_dedup(), 128);
+    }
+
+    #[test]
+    fn equal_states_give_identical_parts() {
+        let a = write(&with_dedup(), 9, 512);
+        let b = write(&with_dedup(), 9, 512);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+    }
+
+    #[test]
+    fn the_writer_is_not_affected_by_entries_applied_after_it_took_its_copy() {
+        let mut state = with_dedup();
+        let (before, _) = write(&state, 9, 512);
+        let mut writer = SnapshotWriter::new(state.clone(), SnapshotId::new(9), 512);
+        apply(&mut state, 30, vec![txn(500, vec![put(77, 5)])]);
+        let parts: Vec<Vec<u8>> = writer.by_ref().collect();
+        assert_eq!(parts, before);
+    }
+
+    #[test]
+    fn a_restored_state_answers_and_expires_dedup_like_the_original() {
+        let mut original = with_dedup();
+        let (parts, manifest) = write(&original, 9, 512);
+        let mut restored = read(&parts, &manifest, 512).unwrap();
+        assert_eq!(restored.dedup_len(), original.dedup_len());
+        for pos in 30..60_u64 {
+            let n = u32::try_from(pos).unwrap();
+            // A repeat of the transaction applied at the previous position is inside the
+            // window; a repeat of one from position 0 is long expired.
+            let again = txn((pos - 1) * 2, vec![put(n, 5)]);
+            let old = txn(0, vec![put(n + 5000, 5)]);
+            let fresh = txn(pos * 2, vec![put(n, 7)]);
+            let txns = vec![again, old, fresh];
+            let a = apply(&mut original, pos, txns.clone());
+            let b = apply(&mut restored, pos, txns);
+            assert_eq!(a, b, "position {pos}");
+            assert_eq!(original, restored, "position {pos}");
+        }
+        assert_eq!(original.dedup_len(), restored.dedup_len());
+    }
+
+    #[test]
+    fn a_repeat_inside_the_window_answers_the_recorded_outcome_after_a_round_trip() {
+        let original = with_dedup();
+        let (parts, manifest) = write(&original, 9, 4096);
+        let mut restored = read(&parts, &manifest, 4096).unwrap();
+        let recorded = restored.outcome(&txn(58, vec![put(1, 1)]).id());
+        assert!(recorded.is_some());
+        let out = apply(&mut restored, 30, vec![txn(58, vec![put(1, 1)])]);
+        assert_eq!(Some(out[0]), recorded);
+    }
+
+    #[test]
+    fn a_part_of_another_snapshot_is_the_wrong_part() {
+        let (parts, manifest) = write(&many_keys(), 10, 4096);
+        let other = SnapshotManifest::new(
+            SnapshotId::new(11),
+            manifest.covers(),
+            location(),
+            manifest.bytes(),
+            manifest.parts(),
+            manifest.checksum(),
+        );
+        assert_eq!(read(&parts, &other, 4096), Err(SnapshotError::WrongPart));
+    }
+
+    #[test]
+    fn parts_out_of_order_are_the_wrong_part() {
+        let (mut parts, manifest) = write(&many_keys(), 9, 4096);
+        parts.swap(0, 1);
+        assert_eq!(read(&parts, &manifest, 4096), Err(SnapshotError::WrongPart));
+        let (parts, manifest) = write(&many_keys(), 9, 4096);
+        let skipped: Vec<Vec<u8>> = parts.into_iter().skip(1).collect();
+        assert_eq!(
+            read(&skipped, &manifest, 4096),
+            Err(SnapshotError::WrongPart)
+        );
+    }
+
+    #[test]
+    fn a_flipped_payload_byte_fails_the_part_checksum() {
+        let mut state = KvState::default();
+        apply(&mut state, 0, vec![txn(1, vec![put(1, 1000)])]);
+        let (mut parts, manifest) = write(&state, 9, 4096);
+        let part = &mut parts[0];
+        let middle = part.len() / 2;
+        part[middle] ^= 0x01;
+        assert_eq!(
+            read(&parts, &manifest, 4096),
+            Err(SnapshotError::PartChecksum)
+        );
+    }
+
+    #[test]
+    fn a_wrong_manifest_checksum_fails_the_whole_object_check() {
+        let (parts, manifest) = write(&many_keys(), 9, 4096);
+        let wrong = SnapshotManifest::new(
+            manifest.id(),
+            manifest.covers(),
+            location(),
+            manifest.bytes(),
+            manifest.parts(),
+            SnapshotChecksum::new(manifest.checksum().get() ^ 1),
+        );
+        assert_eq!(read(&parts, &wrong, 4096), Err(SnapshotError::Checksum));
+    }
+
+    #[test]
+    fn finishing_before_the_last_part_is_a_count_error() {
+        let (parts, manifest) = write(&many_keys(), 9, 4096);
+        let short = &parts[..parts.len() - 1];
+        assert_eq!(read(short, &manifest, 4096), Err(SnapshotError::Count));
+    }
+
+    #[test]
+    fn a_part_beyond_the_manifest_is_a_count_error() {
+        let (parts, manifest) = write(&many_keys(), 9, 4096);
+        let fewer = SnapshotManifest::new(
+            manifest.id(),
+            manifest.covers(),
+            location(),
+            manifest.bytes(),
+            manifest.parts() - 1,
+            manifest.checksum(),
+        );
+        assert_eq!(read(&parts, &fewer, 4096), Err(SnapshotError::Count));
+    }
+
+    #[test]
+    fn a_manifest_covering_another_position_is_malformed() {
+        let (parts, manifest) = write(&many_keys(), 9, 4096);
+        let other = SnapshotManifest::new(
+            manifest.id(),
+            LogPos::new(manifest.covers().get() + 1),
+            location(),
+            manifest.bytes(),
+            manifest.parts(),
+            manifest.checksum(),
+        );
+        assert_eq!(read(&parts, &other, 4096), Err(SnapshotError::Malformed));
+    }
+
+    #[test]
+    fn writer_and_reader_hold_at_most_a_part_and_a_record() {
+        // The checks run inside `write` and `read` after every part.
+        let state = many_keys();
+        for part_bytes in [1024, 4096, 64 * 1024] {
+            round_trip(&state, part_bytes);
+        }
+    }
 }

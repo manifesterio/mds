@@ -1,5 +1,7 @@
 //! Byte encoding of stored records (postcard). Decoding runs every validation check.
-use crate::{BatchId, Chain, DataEntry, Entry, EntryV, StoreValue};
+use crate::{
+    BatchId, Chain, ChainVersion, DataEntry, Entry, EntryV, OpenSegment, SealedSegment, StoreValue,
+};
 use std::sync::Arc;
 
 /// Encoding failed (not expected for these types).
@@ -38,8 +40,18 @@ pub fn encode_chain(chain: &Chain) -> Result<Vec<u8>, EncodeError> {
     postcard::to_allocvec(chain).map_err(|_| EncodeError)
 }
 
+/// Decodes a chain record. A record written before chains carried a snapshot and garbage ends
+/// after the tail; it decodes as a chain with neither.
 pub fn decode_chain(bytes: &[u8]) -> Result<Chain, DecodeError> {
-    decode(bytes)
+    decode(bytes).or_else(|e| {
+        let old = decode::<(ChainVersion, Vec<SealedSegment>, OpenSegment)>(bytes);
+        match (e, old) {
+            (DecodeError::Malformed, Ok((v, sealed, tail))) => {
+                Chain::new(v, sealed, tail).map_err(|_| DecodeError::Invalid)
+            }
+            (e, _) => Err(e),
+        }
+    })
 }
 
 /// The encoding of `EntryV::V1(Entry::Seal)`: the envelope's variant index, then the entry's.
@@ -204,6 +216,68 @@ mod tests {
             ChainVersion::new(1),
             vec![segment(0, 4)],
             open(5),
+            None::<SnapshotManifest>,
+            Vec::<Garbage>::new(),
+        ))
+        .unwrap();
+        assert_eq!(decode_chain(&bytes), Err(DecodeError::Invalid));
+    }
+
+    #[test]
+    fn old_format_chain_bytes_decode_without_snapshot_or_garbage() {
+        let old =
+            postcard::to_allocvec(&(ChainVersion::new(3), vec![segment(0, 4)], open(4))).unwrap();
+        let chain = decode_chain(&old).unwrap();
+        assert_eq!(chain.version(), ChainVersion::new(3));
+        assert_eq!(chain.sealed().len(), 1);
+        assert_eq!(chain.snapshot(), None);
+        assert!(chain.garbage().is_empty());
+    }
+
+    #[test]
+    fn chain_with_snapshot_and_garbage_round_trips() {
+        let at = SnapshotLocation {
+            bucket: BucketName::try_from("pulicat-snapshots".to_string()).unwrap(),
+            prefix: KeyPrefix::try_from("pulicat".to_string()).unwrap(),
+        };
+        let m = SnapshotManifest::new(
+            SnapshotId::new(9),
+            LogPos::new(123),
+            at.clone(),
+            734_003_200,
+            88,
+            SnapshotChecksum::new(0x9a3f_61c2_7d0e_5b14),
+        );
+        let lost = SealedSegment::new(LogletId::new(1), dynamo(), LogPos::new(0), LogPos::new(40))
+            .unwrap();
+        let garbage = vec![
+            Garbage::new(
+                GarbageItem::Loglet(lost),
+                WallTime::new(1_796_378_460_000),
+                true,
+            ),
+            Garbage::new(
+                GarbageItem::Snapshot {
+                    id: SnapshotId::new(8),
+                    at,
+                },
+                WallTime::new(1_796_378_400_000),
+                false,
+            ),
+        ];
+        let open = OpenSegment::new(LogletId::new(2), dynamo(), LogPos::new(40));
+        let chain =
+            Chain::with_parts(ChainVersion::new(10), vec![], open, Some(m), garbage).unwrap();
+        let bytes = encode_chain(&chain).unwrap();
+        assert_eq!(decode_chain(&bytes), Ok(chain));
+    }
+
+    #[test]
+    fn chain_whose_first_segment_does_not_start_at_zero_fails_to_decode() {
+        let bytes = postcard::to_allocvec(&(
+            ChainVersion::new(1),
+            vec![segment(5, 8)],
+            open(8),
             None::<SnapshotManifest>,
             Vec::<Garbage>::new(),
         ))

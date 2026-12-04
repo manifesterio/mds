@@ -8,7 +8,11 @@ use crate::{
     Version,
 };
 use rpds::{QueueSync, RedBlackTreeMapSync};
+use std::ops::Bound;
 use std::sync::Arc;
+
+/// The positions that recorded outcomes, oldest first, with the transaction ids of each.
+pub(crate) type Groups = QueueSync<(LogPos, Arc<[TxnId]>)>;
 
 /// The keys with their versions and values. Nodes are shared between copies, so cloning the
 /// map copies no entry.
@@ -65,7 +69,7 @@ pub struct KvState {
     map: KeyMap,
     dedup: RedBlackTreeMapSync<TxnId, TxnOutcome>,
     /// Ids recorded per position, oldest first, so trimming does not scan the table.
-    recorded: QueueSync<(LogPos, Arc<[TxnId]>)>,
+    recorded: Groups,
     #[cfg(feature = "planted-bugs")]
     bug: Option<KvBug>,
 }
@@ -133,6 +137,39 @@ impl KvState {
     /// How many outcomes are remembered.
     pub fn dedup_len(&self) -> usize {
         self.dedup.size()
+    }
+    /// The dedup window, the number of keys, and a copy of the position groups, oldest first.
+    pub(crate) fn shape(&self) -> (u64, u64, Groups) {
+        (self.window, self.map.size() as u64, self.recorded.clone())
+    }
+    /// The keys after `after` (all keys if `None`), in order.
+    pub(crate) fn entries_after(
+        &self,
+        after: Option<&Key>,
+    ) -> impl Iterator<Item = (&Key, &(Version, Value))> {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let range = self.map.range::<Key, _>((from, Bound::Unbounded));
+        range.map(|(key, entry)| (&**key, &**entry))
+    }
+    /// An empty state that has applied every position below `applied`, to be filled with
+    /// `restore_key` and `restore_group`.
+    pub(crate) fn restoring(window: u64, applied: LogPos) -> Self {
+        Self {
+            next: applied,
+            ..Self::new(window)
+        }
+    }
+    pub(crate) fn restore_key(&mut self, key: Key, version: Version, value: Value) {
+        self.map
+            .insert_mut(Arc::new(key), Arc::new((version, value)));
+    }
+    /// Remembers the outcomes of the transactions applied at `pos`; call oldest group first.
+    pub(crate) fn restore_group(&mut self, pos: LogPos, group: Vec<(TxnId, TxnOutcome)>) {
+        self.recorded
+            .enqueue_mut((pos, group.iter().map(|(id, _)| *id).collect()));
+        for (id, outcome) in group {
+            self.dedup.insert_mut(id, outcome);
+        }
     }
     /// Applies the entry at `pos`, which must equal [`applied`](Self::applied); afterwards
     /// `applied` is `pos + 1`. Returns one outcome per transaction, in entry order. At any
