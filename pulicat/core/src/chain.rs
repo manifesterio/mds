@@ -1,5 +1,8 @@
 //! The chain: the meta-store record listing a virtual table's loglets.
-use crate::{BucketName, ChainVersion, KeyPrefix, LogPos, LogletId, TableName};
+use crate::{
+    BucketName, ChainVersion, KeyPrefix, LogPos, LogletId, SnapshotChecksum, SnapshotId, TableName,
+    WallTime,
+};
 
 /// Where one loglet lives. Exhaustive: a new backend is a compile error until handled.
 /// Ordered so a driver can keep one backend client per configuration in a map.
@@ -25,6 +28,120 @@ pub enum ChainError {
     Gap,
     /// The next chain version or loglet id does not fit in 64 bits.
     Exhausted,
+}
+
+/// Where a snapshot object lives: an S3 bucket and a key prefix. The adapter derives the object
+/// key from the prefix, the virtual table and the snapshot id.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotLocation {
+    pub bucket: BucketName,
+    pub prefix: KeyPrefix,
+}
+
+/// A published snapshot: the state after applying every position below `covers`, stored as one
+/// object of `bytes` bytes written in `parts` parts.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotManifest {
+    id: SnapshotId,
+    covers: LogPos,
+    at: SnapshotLocation,
+    bytes: u64,
+    parts: u32,
+    checksum: SnapshotChecksum,
+}
+
+impl SnapshotManifest {
+    pub fn new(
+        id: SnapshotId,
+        covers: LogPos,
+        at: SnapshotLocation,
+        bytes: u64,
+        parts: u32,
+        checksum: SnapshotChecksum,
+    ) -> Self {
+        Self {
+            id,
+            covers,
+            at,
+            bytes,
+            parts,
+            checksum,
+        }
+    }
+    pub fn id(&self) -> SnapshotId {
+        self.id
+    }
+    /// The snapshot holds the effect of every position below this one.
+    pub fn covers(&self) -> LogPos {
+        self.covers
+    }
+    pub fn at(&self) -> &SnapshotLocation {
+        &self.at
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn parts(&self) -> u32 {
+        self.parts
+    }
+    /// The CRC-64/NVME of the whole object.
+    pub fn checksum(&self) -> SnapshotChecksum {
+        self.checksum
+    }
+}
+
+/// Something the chain no longer needs and that waits to be deleted from storage.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GarbageItem {
+    /// A loglet that left the chain's segment list.
+    Loglet(SealedSegment),
+    /// A snapshot object that is no longer the published one, or never got published.
+    Snapshot {
+        id: SnapshotId,
+        at: SnapshotLocation,
+    },
+}
+
+/// A [`GarbageItem`] with the time it became garbage and whether its deletion has started.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Garbage {
+    item: GarbageItem,
+    since: WallTime,
+    deleting: bool,
+}
+
+impl Garbage {
+    pub fn new(item: GarbageItem, since: WallTime, deleting: bool) -> Self {
+        Self {
+            item,
+            since,
+            deleting,
+        }
+    }
+    pub fn item(&self) -> &GarbageItem {
+        &self.item
+    }
+    /// When the item became garbage.
+    pub fn since(&self) -> WallTime {
+        self.since
+    }
+    /// True once a deletion of the item has been recorded as started.
+    pub fn deleting(&self) -> bool {
+        self.deleting
+    }
+}
+
+/// What publishing a snapshot did to the chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Publish {
+    /// The chain to write: the snapshot is now the published one.
+    Next(Chain),
+    /// The chain already publishes this snapshot; nothing to write.
+    Done,
+    /// The chain no longer lists the attempt; the object is garbage and nothing is published.
+    Abandoned,
+    /// The chain publishes a snapshot that covers at least as much; nothing is published.
+    Superseded,
 }
 
 /// A closed loglet covering the data positions `start..end` (end exclusive). A loglet sealed
@@ -129,20 +246,24 @@ pub struct Chain {
     version: ChainVersion,
     sealed: Vec<SealedSegment>,
     tail: OpenSegment,
+    snapshot: Option<Box<SnapshotManifest>>,
+    garbage: Vec<Garbage>,
 }
 
-/// Unvalidated wire form of [`Chain`]; decoding goes through [`Chain::new`].
+/// Unvalidated wire form of [`Chain`]; decoding goes through [`Chain::with_parts`].
 #[derive(serde::Deserialize)]
 struct ChainRaw {
     version: ChainVersion,
     sealed: Vec<SealedSegment>,
     tail: OpenSegment,
+    snapshot: Option<SnapshotManifest>,
+    garbage: Vec<Garbage>,
 }
 
 impl TryFrom<ChainRaw> for Chain {
     type Error = ChainError;
     fn try_from(raw: ChainRaw) -> Result<Self, ChainError> {
-        Self::new(raw.version, raw.sealed, raw.tail)
+        Self::with_parts(raw.version, raw.sealed, raw.tail, raw.snapshot, raw.garbage)
     }
 }
 
@@ -152,6 +273,17 @@ impl Chain {
         version: ChainVersion,
         sealed: Vec<SealedSegment>,
         tail: OpenSegment,
+    ) -> Result<Self, ChainError> {
+        Self::with_parts(version, sealed, tail, None, Vec::new())
+    }
+
+    /// Like [`Chain::new`], with the published snapshot and the garbage list.
+    pub fn with_parts(
+        version: ChainVersion,
+        sealed: Vec<SealedSegment>,
+        tail: OpenSegment,
+        snapshot: Option<SnapshotManifest>,
+        garbage: Vec<Garbage>,
     ) -> Result<Self, ChainError> {
         let mut expected: Option<LogPos> = None;
         for s in &sealed {
@@ -167,6 +299,8 @@ impl Chain {
             version,
             sealed,
             tail,
+            snapshot: snapshot.map(Box::new),
+            garbage,
         })
     }
     pub fn version(&self) -> ChainVersion {
@@ -178,6 +312,14 @@ impl Chain {
     pub fn tail(&self) -> &OpenSegment {
         &self.tail
     }
+    /// The published snapshot, if any.
+    pub fn snapshot(&self) -> Option<&SnapshotManifest> {
+        self.snapshot.as_deref()
+    }
+    /// Items waiting to be deleted from storage, oldest first.
+    pub fn garbage(&self) -> &[Garbage] {
+        &self.garbage
+    }
 
     /// The first chain of a new virtual table: version 1, one open loglet with id 1 from
     /// position 0.
@@ -186,6 +328,8 @@ impl Chain {
             version: ChainVersion::new(1),
             sealed: Vec::new(),
             tail: OpenSegment::new(LogletId::new(1), config, LogPos::new(0)),
+            snapshot: None,
+            garbage: Vec::new(),
         }
     }
 
@@ -225,7 +369,53 @@ impl Chain {
             old.start,
             end,
         )?);
-        Self::new(version, sealed, OpenSegment::new(id, config, end))
+        Self::with_parts(
+            version,
+            sealed,
+            OpenSegment::new(id, config, end),
+            self.snapshot.as_deref().cloned(),
+            self.garbage.clone(),
+        )
+    }
+
+    /// The chain one version later that records an attempt to write a snapshot under `at`,
+    /// with the id the attempt will use. The attempt is listed as garbage from `now`, so an
+    /// object left behind by a crashed attempt is found and deleted.
+    pub fn with_attempt(
+        &self,
+        _now: WallTime,
+        _at: SnapshotLocation,
+    ) -> Result<(Chain, SnapshotId), ChainError> {
+        unimplemented!("recording a snapshot attempt in the chain")
+    }
+
+    /// What publishing the written snapshot `m` does to the chain.
+    pub fn published(&self, _m: &SnapshotManifest, _now: WallTime) -> Publish {
+        unimplemented!("publishing a written snapshot in the chain")
+    }
+
+    /// The garbage whose deletion may start: older than `grace_ms` at `now`, or already marked
+    /// as being deleted.
+    pub fn due(&self, _now: WallTime, _grace_ms: u64) -> Vec<&Garbage> {
+        unimplemented!("selecting the garbage that is past its grace period")
+    }
+
+    /// The chain one version later with `items` marked as being deleted; `None` if there is
+    /// nothing to change.
+    pub fn marked(&self, _items: &[GarbageItem]) -> Option<Chain> {
+        unimplemented!("marking garbage items as being deleted")
+    }
+
+    /// The chain one version later without `items`, which are deleted from storage; `None` if
+    /// there is nothing to change.
+    pub fn forgotten(&self, _items: &[GarbageItem]) -> Option<Chain> {
+        unimplemented!("removing deleted items from the garbage list")
+    }
+
+    /// The lowest position a reader can still read from this chain: the start of its first
+    /// segment.
+    pub fn first_readable(&self) -> LogPos {
+        unimplemented!("finding the first position the chain still holds")
     }
 
     /// True if the segment that follows `after` (the one with the next loglet id) uses

@@ -16,6 +16,10 @@
 //! | `PULICAT_POSTGRES_MAX_CONNECTIONS` | most connections in the PostgreSQL pool; read only for `postgres` | `8` |
 //! | `PULICAT_DYNAMO_ENDPOINT`   | endpoint override, for DynamoDB Local; read only for `dynamo` | unset (AWS)      |
 //! | `PULICAT_AWS_REGION`        | AWS region; read only for `dynamo` and `s3`            | `us-east-1`      |
+//! | `PULICAT_SNAPSHOT_BUCKET`  | the S3 bucket snapshots are written to; absent means snapshots are unavailable | unset |
+//! | `PULICAT_SNAPSHOT_PREFIX`  | key prefix of snapshot objects within that bucket | `pulicat`        |
+//! | `PULICAT_TRIM_GRACE_SECS`  | seconds garbage waits before it is deleted; at least 3600 | `86400`  |
+//! | `PULICAT_SNAPSHOT_BYTES_PER_SEC` | most bytes per second a snapshot writes to S3 | `16777216` |
 //! | `PULICAT_TICK_MILLIS`       | milliseconds between ticks                       | `50`             |
 //! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for any backend | `5000` |
 //! | `PULICAT_STATIC_ACCESS_KEY` | fixed AWS access key, for local use; needs the secret too; read only for `dynamo` and `s3` | unset (standard chain) |
@@ -31,7 +35,7 @@
 use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, StaticCredentials,
 };
-use pulicat_core::{BucketName, TableName, VirtualTableId};
+use pulicat_core::{BucketName, KeyPrefix, TableName, VirtualTableId};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -48,7 +52,21 @@ pub struct Config {
     pub first_loglet_table: TableName,
     pub backend: BackendConfig,
     pub tick: Duration,
+    /// The bucket snapshots are written to. `None` until snapshots are set up: snapshots are
+    /// unavailable.
+    pub snapshot_bucket: Option<BucketName>,
+    /// Key prefix of snapshot objects within the snapshot bucket.
+    pub snapshot_prefix: KeyPrefix,
+    /// How long garbage waits before it may be deleted.
+    pub trim_grace: Duration,
+    /// The most bytes per second a snapshot writes to S3.
+    pub snapshot_bytes_per_sec: u64,
 }
+
+/// The shortest grace period for garbage, in seconds.
+const MIN_TRIM_GRACE_SECS: u64 = 3600;
+const DEFAULT_TRIM_GRACE_SECS: u64 = 86_400;
+const DEFAULT_SNAPSHOT_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 
 /// Where the two services listen when they serve on TCP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +132,52 @@ fn error(variable: &'static str, problem: impl std::fmt::Display) -> ConfigError
     }
 }
 
+fn default_snapshot_prefix() -> KeyPrefix {
+    KeyPrefix::try_from("pulicat".to_owned()).unwrap_or_else(|_| unreachable!("a valid prefix"))
+}
+
+/// The snapshot bucket, key prefix, trim grace period and write rate limit.
+fn snapshot_settings(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<(Option<BucketName>, KeyPrefix, Duration, u64), ConfigError> {
+    let text = |name: &'static str, default: &str| get(name).unwrap_or_else(|| default.to_owned());
+    let snapshot_bucket = get("PULICAT_SNAPSHOT_BUCKET")
+        .map(|b| BucketName::try_from(b).map_err(|e| error("PULICAT_SNAPSHOT_BUCKET", e)))
+        .transpose()?;
+    let snapshot_prefix = KeyPrefix::try_from(text("PULICAT_SNAPSHOT_PREFIX", "pulicat"))
+        .map_err(|e| error("PULICAT_SNAPSHOT_PREFIX", e))?;
+    let grace_secs: u64 = text(
+        "PULICAT_TRIM_GRACE_SECS",
+        &DEFAULT_TRIM_GRACE_SECS.to_string(),
+    )
+    .parse()
+    .map_err(|e| error("PULICAT_TRIM_GRACE_SECS", e))?;
+    if grace_secs < MIN_TRIM_GRACE_SECS {
+        return Err(error(
+            "PULICAT_TRIM_GRACE_SECS",
+            format!("must be at least {MIN_TRIM_GRACE_SECS}"),
+        ));
+    }
+    let bytes_per_sec: u64 = text(
+        "PULICAT_SNAPSHOT_BYTES_PER_SEC",
+        &DEFAULT_SNAPSHOT_BYTES_PER_SEC.to_string(),
+    )
+    .parse()
+    .map_err(|e| error("PULICAT_SNAPSHOT_BYTES_PER_SEC", e))?;
+    if bytes_per_sec == 0 {
+        return Err(error(
+            "PULICAT_SNAPSHOT_BYTES_PER_SEC",
+            "must be at least 1",
+        ));
+    }
+    Ok((
+        snapshot_bucket,
+        snapshot_prefix,
+        Duration::from_secs(grace_secs),
+        bytes_per_sec,
+    ))
+}
+
 impl Config {
     /// A configuration with the default tick.
     pub fn new(
@@ -128,6 +192,10 @@ impl Config {
             first_loglet_table,
             backend,
             tick: DEFAULT_TICK,
+            snapshot_bucket: None,
+            snapshot_prefix: default_snapshot_prefix(),
+            trim_grace: Duration::from_secs(DEFAULT_TRIM_GRACE_SECS),
+            snapshot_bytes_per_sec: DEFAULT_SNAPSHOT_BYTES_PER_SEC,
         }
     }
 
@@ -208,6 +276,8 @@ impl Config {
         if tick.is_zero() {
             return Err(error("PULICAT_TICK_MILLIS", "must be at least 1"));
         }
+        let (snapshot_bucket, snapshot_prefix, trim_grace, snapshot_bytes_per_sec) =
+            snapshot_settings(&get)?;
         Ok(Self {
             virtual_table: VirtualTableId::try_from(required("PULICAT_VIRTUAL_TABLE")?)
                 .map_err(|e| error("PULICAT_VIRTUAL_TABLE", e))?,
@@ -215,6 +285,10 @@ impl Config {
             first_loglet_table: named("PULICAT_LOGLET_TABLE")?,
             backend,
             tick,
+            snapshot_bucket,
+            snapshot_prefix,
+            trim_grace,
+            snapshot_bytes_per_sec,
         })
     }
 }
@@ -247,6 +321,41 @@ mod tests {
         };
         assert_eq!(dynamo.region, "us-east-1");
         assert_eq!(dynamo.static_credentials, None);
+    }
+
+    #[test]
+    fn snapshot_settings_default() {
+        let config = Config::from_lookup(lookup(&[])).unwrap();
+        assert_eq!(config.snapshot_bucket, None);
+        assert_eq!(config.snapshot_prefix.as_str(), "pulicat");
+        assert_eq!(config.trim_grace, Duration::from_secs(86_400));
+        assert_eq!(config.snapshot_bytes_per_sec, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn snapshot_settings_are_read() {
+        let config = Config::from_lookup(lookup(&[
+            ("PULICAT_SNAPSHOT_BUCKET", "snaps"),
+            ("PULICAT_SNAPSHOT_PREFIX", "a/b"),
+            ("PULICAT_TRIM_GRACE_SECS", "3600"),
+            ("PULICAT_SNAPSHOT_BYTES_PER_SEC", "1000"),
+        ]))
+        .unwrap();
+        assert_eq!(config.snapshot_bucket.unwrap().as_str(), "snaps");
+        assert_eq!(config.snapshot_prefix.as_str(), "a/b");
+        assert_eq!(config.trim_grace, Duration::from_secs(3600));
+        assert_eq!(config.snapshot_bytes_per_sec, 1000);
+    }
+
+    #[test]
+    fn a_short_trim_grace_is_refused() {
+        let err = Config::from_lookup(lookup(&[("PULICAT_TRIM_GRACE_SECS", "3599")])).unwrap_err();
+        assert_eq!(err.variable, "PULICAT_TRIM_GRACE_SECS");
+        let err = Config::from_lookup(lookup(&[("PULICAT_SNAPSHOT_BUCKET", "No")])).unwrap_err();
+        assert_eq!(err.variable, "PULICAT_SNAPSHOT_BUCKET");
+        let err =
+            Config::from_lookup(lookup(&[("PULICAT_SNAPSHOT_BYTES_PER_SEC", "0")])).unwrap_err();
+        assert_eq!(err.variable, "PULICAT_SNAPSHOT_BYTES_PER_SEC");
     }
 
     #[test]

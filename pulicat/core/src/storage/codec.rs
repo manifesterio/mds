@@ -200,8 +200,14 @@ mod tests {
 
     #[test]
     fn chain_with_gap_fails_to_decode() {
-        let bytes =
-            postcard::to_allocvec(&(ChainVersion::new(1), vec![segment(0, 4)], open(5))).unwrap();
+        let bytes = postcard::to_allocvec(&(
+            ChainVersion::new(1),
+            vec![segment(0, 4)],
+            open(5),
+            None::<SnapshotManifest>,
+            Vec::<Garbage>::new(),
+        ))
+        .unwrap();
         assert_eq!(decode_chain(&bytes), Err(DecodeError::Invalid));
     }
 

@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+crc-fast = { version = "1.10.0", default-features = false, features = ["std"] }
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+rpds = { version = "1.2.1", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"] }
 
 [lints]

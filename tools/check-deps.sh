@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verifies the crate dependency direction using cargo metadata.
-#   pulicat-core                  : normal dependencies are exactly serde and postcard (no dev or
-#                                   build dependencies), and its whole normal dependency tree
+#   pulicat-core                  : normal dependencies are exactly serde, postcard, rpds and crc-fast
+#                                   (no dev or build dependencies), and its whole normal dependency tree
 #                                   contains none of the denied crates (async runtimes, rand, clocks, uuid)
 #   pulicat-contract              : normal dependencies are exactly pulicat-core (no dev or build
 #                                   dependencies)
@@ -69,8 +69,8 @@ while read -r pkg dep kind pkg_folder dep_folder; do
         pulicat-core)
             if [[ "$kind" != "normal" ]]; then
                 fail "pulicat-core must have no $kind dependencies, found '$dep'"
-            elif [[ "$dep" != "serde" && "$dep" != "postcard" ]]; then
-                fail "pulicat-core may only depend on serde and postcard, found '$dep'"
+            elif [[ "$dep" != "serde" && "$dep" != "postcard" && "$dep" != "rpds" && "$dep" != "crc-fast" ]]; then
+                fail "pulicat-core may only depend on serde, postcard, rpds and crc-fast, found '$dep'"
             fi
             ;;
         pulicat-contract)

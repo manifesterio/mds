@@ -36,6 +36,19 @@ newtype!(
     /// Simulated or driver-supplied time in nanoseconds. The only time type core uses.
     Instant(u64)
 );
+newtype!(
+    /// Identifies one snapshot of a virtual table; unique within the table.
+    SnapshotId(u64)
+);
+newtype!(
+    /// A checksum of a snapshot's stored bytes: the CRC-64/NVME of the whole object.
+    SnapshotChecksum(u64)
+);
+newtype!(
+    /// Wall-clock time in milliseconds since the Unix epoch. The caller supplies it; core never
+    /// reads a clock.
+    WallTime(u64)
+);
 
 impl LogPos {
     /// The following position; `None` on overflow.

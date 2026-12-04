@@ -46,6 +46,9 @@ pub enum VirtualRead {
     /// cached chain does not show that segment yet and is being refreshed: ask again from
     /// `next`.
     SegmentEnd { next: LogPos },
+    /// The position is below the chain's first segment, or its loglet is no longer in the
+    /// chain. The caller must reload from the snapshot.
+    Trimmed,
 }
 
 /// Answer to [`VirtualRequest::Extend`].
@@ -76,7 +79,16 @@ pub enum VirtualResult {
     Extend(ExtendResult),
     /// The call's role was already busy; this one was not started.
     Busy,
+    /// The position is below the chain's first segment, or its loglet is no longer in the
+    /// chain. The caller must reload from the snapshot.
+    Trimmed,
 }
+
+/// A loglet store request is sent only while the cached chain was read less than this long ago.
+pub const CHAIN_MAX_AGE_NANOS: u64 = 60_000_000_000;
+
+/// The chain is read again on a tick once the cached copy is older than this.
+pub const CHAIN_REFRESH_NANOS: u64 = 30_000_000_000;
 
 /// Logical destination of an outgoing message. The world maps each to a real address.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -152,7 +164,7 @@ impl Seg {
 }
 
 #[derive(Debug)]
-enum Op {
+enum LogOp {
     Append(EncodedEntry),
     Tail,
     Next { from: LogPos, limit: ListLimit },
@@ -171,7 +183,7 @@ enum Step {
 #[derive(Debug)]
 struct Routed {
     call: CallId,
-    op: Op,
+    op: LogOp,
     step: Step,
 }
 
@@ -313,12 +325,12 @@ impl VirtualLog {
         }
     }
 
-    fn seg_for(&self, op: &Op) -> Option<Seg> {
+    fn seg_for(&self, op: &LogOp) -> Option<Seg> {
         let chain = self.cached.as_ref()?.chain();
         let tail = SegmentRef::Open(chain.tail());
         Some(Seg::of(match op {
-            Op::Next { from, .. } => chain.locate(*from).unwrap_or(tail),
-            Op::Append(_) | Op::Tail => tail,
+            LogOp::Next { from, .. } => chain.locate(*from).unwrap_or(tail),
+            LogOp::Append(_) | LogOp::Tail => tail,
         }))
     }
 
@@ -490,9 +502,9 @@ impl VirtualLog {
                 continue;
             };
             let req = match &r.op {
-                Op::Append(entry) => LogletRequest::Append(entry.clone()),
-                Op::Tail => LogletRequest::CheckTail,
-                Op::Next { from, limit } => LogletRequest::ReadNext {
+                LogOp::Append(entry) => LogletRequest::Append(entry.clone()),
+                LogOp::Tail => LogletRequest::CheckTail,
+                LogOp::Next { from, limit } => LogletRequest::ReadNext {
                     from: *from,
                     limit: *limit,
                 },
@@ -515,9 +527,9 @@ impl VirtualLog {
         out: &mut Outbox<VirtualMsg, VirtualDest>,
     ) {
         let (op, append) = match req {
-            VirtualRequest::Append(entry) => (Op::Append(entry), true),
-            VirtualRequest::CheckTail => (Op::Tail, false),
-            VirtualRequest::ReadNext { from, limit } => (Op::Next { from, limit }, false),
+            VirtualRequest::Append(entry) => (LogOp::Append(entry), true),
+            VirtualRequest::CheckTail => (LogOp::Tail, false),
+            VirtualRequest::ReadNext { from, limit } => (LogOp::Next { from, limit }, false),
             VirtualRequest::Extend { after, new } => {
                 if self.extend.is_some() {
                     Self::done(call, VirtualResult::Busy, out);

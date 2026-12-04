@@ -44,11 +44,12 @@ service Kv {
 service Admin {
   // Adds a loglet to the end of the table's chain, after the loglet `after`.
   rpc Extend(ExtendRequest) returns (ExtendResponse);
-  // Writes a snapshot of the table's state and returns the position it covers. The snapshot
-  // covers every log position below `covers`.
+  // Seals the tail, captures the state at a position Q at or after the seal point, writes it as
+  // one S3 object by multipart upload and publishes it in the chain. At most one runs per
+  // process. Errors: UNAVAILABLE, ABORTED.
   rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
-  // Removes log entries below `covers`, which must be the position of a stored snapshot.
-  // Trimming at a position no snapshot covers is refused. Trimming again is harmless.
+  // Deletes the garbage whose grace period has passed: whole loglets and old snapshot objects.
+  // Errors: PERMISSION_DENIED, UNAVAILABLE.
   rpc Trim(TrimRequest) returns (TrimResponse);
 }
 
@@ -219,12 +220,39 @@ message SnapshotRequest {}
 message SnapshotResponse {
   // The snapshot covers every log position below this one.
   uint64 covers = 1;
+  uint64 snapshot_id = 2;
+  // Size of the stored object in bytes.
+  uint64 bytes = 3;
+  // Where the object is, such as s3://bucket/prefix/vt:orders/snap:9.
+  string location = 4;
+  // The version of the chain that publishes the snapshot.
+  uint64 chain_version = 5;
 }
+// Trim takes no position; it deletes garbage past the grace period.
 message TrimRequest {
-  // The position returned by a Snapshot call.
-  uint64 covers = 1;
+  reserved 1;
 }
-message TrimResponse {}
+message TrimResponse {
+  // Items deleted by this call.
+  repeated GarbageItem deleted = 1;
+  // Items whose grace period has not passed yet.
+  repeated Waiting waiting = 2;
+  // The version of the chain after the call.
+  uint64 chain_version = 3;
+}
+message GarbageItem {
+  oneof item {
+    // A loglet, by id.
+    uint64 loglet = 1;
+    // A snapshot object, by id.
+    uint64 snapshot = 2;
+  }
+}
+message Waiting {
+  GarbageItem item = 1;
+  // When the grace period ends, in milliseconds since the Unix epoch.
+  uint64 ready_at_unix_ms = 2;
+}
 
 message ExtendRequest {
   // The loglet that must currently be the last one of the chain.

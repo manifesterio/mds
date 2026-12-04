@@ -379,6 +379,7 @@ impl Cluster {
                         *cursor = *next;
                         self.segment_ends += 1;
                     }
+                    VirtualRead::Trimmed => {}
                 }
                 self.ledger.read_told(&r);
             }

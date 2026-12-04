@@ -61,6 +61,8 @@ pub enum ReplicaRequest {
     },
     /// Admin: extend the log's chain; passed to the nested log unchanged.
     Extend { after: LogletId, new: LogletConfig },
+    /// Admin: a copy of the state once the applied position reaches `at_least`.
+    Capture { at_least: LogPos },
 }
 
 /// A key's version and value, or `None` if the key is absent.
@@ -94,6 +96,9 @@ pub enum ReplicaResult {
         found: Vec<Found>,
     },
     Extend(ExtendResult),
+    /// Answers [`ReplicaRequest::Capture`] once the applied position is at least `at_least`:
+    /// an O(1) copy of the state.
+    Captured(KvState),
     Refused(Refusal),
 }
 
@@ -219,6 +224,19 @@ pub struct Replica {
 }
 
 impl Replica {
+    /// A replica over `log` that starts from `kv`, a state captured earlier, instead of from
+    /// an empty state.
+    pub fn from_state(log: VirtualLog, kv: KvState) -> Self {
+        let _ = (log, kv);
+        unimplemented!("starting a replica from a captured state")
+    }
+
+    /// True once the log reports the replica's position trimmed, so it must reload its state
+    /// from the snapshot.
+    pub fn needs_reload(&self) -> bool {
+        unimplemented!("reporting that the replica must reload from the snapshot")
+    }
+
     /// A replica over `log`; its id is the log's.
     pub fn new(log: VirtualLog) -> Self {
         Self {
@@ -346,6 +364,8 @@ impl Replica {
             // Each role gets one call at a time, so a busy answer means the log still holds an
             // earlier call of ours. The call had no effect: an extend is refused to its
             // client, and an append or a read is sent again on a later tick.
+            // Nothing produces this yet; a read that finds its position trimmed is retried.
+            VirtualResult::Trimmed => self.read_refused(),
             VirtualResult::Busy => match self.extend.take() {
                 Some((ours, client)) if ours == call => {
                     done(client, ReplicaResult::Refused(Refusal::Unavailable), out);
@@ -689,6 +709,10 @@ impl StateMachine for Replica {
                 }
                 ReplicaRequest::TransactGet { keys, consistency } => {
                     self.read(call, keys.0, false, consistency, now, &mut out);
+                }
+                ReplicaRequest::Capture { .. } => {
+                    let refused = ReplicaResult::Refused(Refusal::Unavailable);
+                    done(call, refused, &mut out);
                 }
                 ReplicaRequest::Extend { after, new } => {
                     if self.extend.is_some() {
