@@ -520,7 +520,7 @@ impl Replica {
             // which is where the next segment begins.
             return self.drive(true, now, out);
         };
-        let more = !entries.is_empty();
+        let mut more = false;
         for (pos, entry) in entries {
             // An entry already applied, such as this replica's own that was applied when it
             // was appended, is skipped.
@@ -532,6 +532,7 @@ impl Replica {
             let Ok(outcomes) = self.kv.apply_entry(pos, &entry) else {
                 break;
             };
+            more = true;
             for (txn, outcome) in entry.txns().iter().zip(outcomes) {
                 if let Some(call) = self.batcher.waiters.remove(&txn.id()) {
                     done(call, ReplicaResult::Txn(outcome), out);
@@ -539,8 +540,10 @@ impl Replica {
             }
         }
         self.serve(out);
-        self.drive(more, now, out);
+        // A waiting tail check goes first, so a run of polls that keep finding entries cannot
+        // keep it from starting. `on_tail` polls again if the check shows the replica behind.
         self.drive(false, now, out);
+        self.drive(more, now, out);
     }
 
     fn on_tail(&mut self, tail: LogPos, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
@@ -1498,5 +1501,71 @@ mod tests {
         rig.release();
         assert_eq!(rig.answered(1), Some(&committed(0)));
         assert_eq!(rig.r.state(), &rig.replayed());
+    }
+
+    fn other_writers_entry(pos: u64, id: u64) -> (LogPos, DataEntry) {
+        let batch = BatchId::new(ReplicaId::new(7), pos);
+        let entry = DataEntry::new(batch, vec![put_txn(id, 1, None)]).unwrap();
+        (LogPos::new(pos), entry)
+    }
+
+    fn linearizable_get() -> ReplicaRequest {
+        ReplicaRequest::Get {
+            key: key(1),
+            consistency: ReadConsistency::Linearizable,
+        }
+    }
+
+    /// A replica whose read role is busy with a poll, and which holds a linearizable read.
+    fn polling_with_a_waiting_read() -> Replica {
+        let mut r = replica();
+        r.role = ReadRole::Applying;
+        assert!(call(&mut r, 1, linearizable_get(), 0).is_empty());
+        assert_eq!(r.held.front().map(|h| h.gate), Some(Gate::Tail));
+        r
+    }
+
+    #[test]
+    fn a_waiting_tail_check_starts_when_the_poll_returns() {
+        let mut r = polling_with_a_waiting_read();
+        let mut out = Vec::new();
+        let entries = VirtualRead::Entries(vec![other_writers_entry(0, 5)]);
+        r.on_read(entries, Instant::new(0), &mut out);
+        assert_eq!(r.role, ReadRole::CheckingTail);
+        assert_eq!(r.held.front().map(|h| h.gate), Some(Gate::Checking));
+        assert_eq!(r.state().applied(), LogPos::new(1));
+    }
+
+    #[test]
+    fn a_poll_of_applied_slots_does_not_poll_again() {
+        let mut r = replica();
+        let mut out = Vec::new();
+        let (pos, entry) = other_writers_entry(0, 5);
+        assert!(r.kv.apply_entry(pos, &entry).is_ok());
+        let calls = r.next_call;
+        let again = VirtualRead::Entries(vec![(pos, entry)]);
+        r.on_read(again, Instant::new(0), &mut out);
+        assert_eq!(r.role, ReadRole::Idle);
+        assert_eq!(r.next_call, calls);
+        assert_eq!(r.state().applied(), LogPos::new(1));
+    }
+
+    #[test]
+    fn polling_resumes_after_the_tail_check_when_behind() {
+        let mut r = polling_with_a_waiting_read();
+        let mut out = Vec::new();
+        let entries = VirtualRead::Entries(vec![other_writers_entry(0, 5)]);
+        r.on_read(entries, Instant::new(0), &mut out);
+        assert_eq!(r.role, ReadRole::CheckingTail);
+        let calls = r.next_call;
+        r.on_tail(LogPos::new(3), Instant::new(0), &mut out);
+        // The replica is behind the tail, so it asks the log for the next entries.
+        assert_eq!(r.next_call, calls + 1);
+        assert_eq!(r.waiting_reads(), 1);
+        let rest = VirtualRead::Entries(vec![other_writers_entry(1, 6), other_writers_entry(2, 7)]);
+        r.on_read(rest, Instant::new(0), &mut out);
+        assert_eq!(r.state().applied(), LogPos::new(3));
+        r.on_tail(LogPos::new(3), Instant::new(0), &mut out);
+        assert_eq!(r.waiting_reads(), 0);
     }
 }
