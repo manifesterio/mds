@@ -2,7 +2,9 @@
 //! that bucket names its own key prefix and virtual table.
 use crate::StaticCredentials;
 use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
-use object_store::client::{HttpConnector, ReqwestConnector};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
+};
 use object_store::{ClientOptions, RetryConfig};
 use pulicat_core::BucketName;
 use std::sync::Arc;
@@ -82,6 +84,7 @@ pub fn connect_s3_through(
     bucket: &BucketName,
     connector: impl HttpConnector,
 ) -> Result<S3Client, S3ConfigError> {
+    let connector = NoOverwrite { inner: connector };
     let mut builder = match &endpoint.static_credentials {
         Some(fixed) => AmazonS3Builder::new()
             .with_access_key_id(&fixed.access_key)
@@ -157,5 +160,44 @@ mod tests {
         let client = connect_s3(&endpoint(Some("http://localhost:1")), &bucket()).unwrap();
         let text = format!("{client:?} {:?}", endpoint(None));
         assert!(!text.contains("topsecret"), "{text}");
+    }
+}
+
+/// Adds `If-None-Match: *` to every request that completes a multipart upload, so completing
+/// never replaces an object that exists. The log never writes in parts, so only snapshot
+/// objects are affected.
+#[derive(Debug)]
+struct NoOverwrite<C> {
+    inner: C,
+}
+
+impl<C: HttpConnector> HttpConnector for NoOverwrite<C> {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(CompleteOnlyIfNew {
+            inner: self.inner.connect(options)?,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct CompleteOnlyIfNew {
+    inner: HttpClient,
+}
+
+#[async_trait::async_trait]
+impl HttpService for CompleteOnlyIfNew {
+    async fn call(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let completes = request.method() == http::Method::POST
+            && request
+                .uri()
+                .query()
+                .is_some_and(|q| q.starts_with("uploadId="));
+        if completes {
+            request.headers_mut().insert(
+                http::header::IF_NONE_MATCH,
+                http::HeaderValue::from_static("*"),
+            );
+        }
+        self.inner.execute(request).await
     }
 }

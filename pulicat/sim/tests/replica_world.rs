@@ -14,8 +14,8 @@ use pulicat_core::{
     ReadConsistency, ReadKeys, Refusal, Replica, ReplicaBug, ReplicaDest, ReplicaId, ReplicaMsg,
     ReplicaRequest, ReplicaResult, SnapshotId, SnapshotLocation, SnapshotManifest, SnapshotReader,
     SnapshotUpload, SnapshotWriter, StateMachine, StoreKey, StoreRequest, StoreResponse,
-    StoredChain, TRIM_BATCH, TableName, Txn, TxnId, TxnOutcome, Value, Version, VirtualBug,
-    VirtualDest, VirtualLog, VirtualMsg, WallTime, WriteError, chain_create_request,
+    StoredChain, TRIM_BATCH, TableName, TrimError, Txn, TxnId, TxnOutcome, Value, Version,
+    VirtualBug, VirtualDest, VirtualLog, VirtualMsg, WallTime, WriteError, chain_create_request,
     chain_get_request, chain_key, decode_entry,
 };
 use pulicat_sim::{
@@ -1866,7 +1866,13 @@ impl Cluster {
             AdminReq::Trim { config, from, to } => {
                 self.check_trim(&config, &from, &to, now);
                 let result = match self.stores.store_for(&VirtualDest::Loglet(config)) {
-                    Some(store) => store.delete_run(&from, &to).map(|_| ()),
+                    Some(store) => store
+                        .delete_run(&from, &to)
+                        .map(|_| ())
+                        .map_err(|e| match e {
+                            TrimError::Throttled => WriteError::Throttled,
+                            _ => WriteError::Unavailable,
+                        }),
                     None => Err(WriteError::Unavailable),
                 };
                 AdminRes::Trim(result)

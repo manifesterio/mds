@@ -7,10 +7,10 @@ use pulicat_adapters::{
     PostgresClient, PostgresEndpoint, PostgresStore, PostgresTls, connect_postgres,
     create_postgres_tables, execute, pg_config,
 };
-use pulicat_contract::{Stores, check_store_contract};
+use pulicat_contract::{Stores, check_store_contract, check_trim_contract};
 use pulicat_core::{
     CasStore, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey, StoreRequest,
-    StoreResponse, StoreValue, TableName, VirtualTableId, WriteError,
+    StoreResponse, StoreValue, TableName, TrimError, TrimStore, VirtualTableId, WriteError,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -110,6 +110,91 @@ async fn postgres_store_meets_the_store_contract() {
             panic!("{} contract violation(s)", violations.len());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_store_meets_the_trim_contract() {
+    let test = "postgres_store_meets_the_trim_contract";
+    let Some(url) = endpoint(test) else {
+        return;
+    };
+    let patient = client(&url, Duration::from_secs(30));
+    let table = table_name();
+    create_postgres_tables(&patient, &table).await.unwrap();
+    let (open_client, open_table, slow_client, slow_table) = (
+        patient.clone(),
+        table.clone(),
+        patient.clone(),
+        table.clone(),
+    );
+    let stores = Stores {
+        open: Box::new(move |vt| {
+            PostgresStore::new(open_client.clone(), open_table.clone(), vt.clone()).unwrap()
+        }),
+        impatient: Box::new(move |vt| {
+            PostgresStore::new(slow_client.clone(), slow_table.clone(), vt.clone()).unwrap()
+        }),
+        missing: PostgresStore::new(patient, table_name(), vt("main")).unwrap(),
+    };
+    if let Err(violations) = check_trim_contract(&stores).await {
+        for v in &violations {
+            println!("violation: {v}");
+        }
+        panic!("{} trim contract violation(s)", violations.len());
+    }
+}
+
+/// A role that may only read and insert in the log table is denied the delete, and nothing goes.
+#[tokio::test]
+async fn a_role_without_the_delete_privilege_is_denied() {
+    let Some((url, table, store)) = setup("a_role_without_the_delete_privilege_is_denied").await
+    else {
+        return;
+    };
+    for pos in 0..5 {
+        store
+            .put_if_absent(slot(1, pos), value(b"kept"))
+            .await
+            .unwrap();
+    }
+    let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let task = tokio::spawn(connection);
+    let role = format!("reader{}", table.as_str().replace('-', "_"));
+    let log = format!("\"{}_log\"", table.as_str());
+    for statement in [
+        format!("CREATE ROLE \"{role}\" LOGIN PASSWORD 'secret'"),
+        format!("GRANT SELECT, INSERT ON {log} TO \"{role}\""),
+    ] {
+        db.batch_execute(&statement).await.unwrap();
+    }
+    let narrow_url = url.replacen("//postgres:pulicat@", &format!("//{role}:secret@"), 1);
+    assert_ne!(narrow_url, url, "POSTGRES_URL has an unexpected shape");
+    let narrow = PostgresStore::new(
+        client(&narrow_url, Duration::from_secs(30)),
+        table.clone(),
+        vt("main"),
+    )
+    .unwrap();
+    let denied = narrow.delete_run(slot(1, 0), slot(1, 4)).await;
+    assert_eq!(denied, Err(TrimError::Denied));
+    // Serving still works with those two privileges.
+    assert!(matches!(
+        narrow.put_if_absent(slot(1, 5), value(b"new")).await,
+        Ok(PutIfAbsentOutcome::Written(_))
+    ));
+    for pos in 0..=5 {
+        assert!(store.get(slot(1, pos)).await.unwrap().is_some(), "{pos}");
+    }
+    for statement in [
+        format!("DROP OWNED BY \"{role}\""),
+        format!("DROP ROLE \"{role}\""),
+    ] {
+        db.batch_execute(&statement).await.unwrap();
+    }
+    drop(db);
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

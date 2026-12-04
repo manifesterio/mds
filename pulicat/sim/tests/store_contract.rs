@@ -1,10 +1,12 @@
 //! The in-memory store held to the shared store contract, and a check that the contract notices
 //! a store that overwrites existing keys.
-use pulicat_contract::{ContractViolation, Observed, Stores, check_store_contract};
+use pulicat_contract::{
+    ContractViolation, Observed, Stores, check_store_contract, check_trim_contract,
+};
 use pulicat_core::{
     CasStore, ListLimit, LogPos, LogletId, LogletLayout, Page, PutIfAbsentOutcome,
     PutIfVersionOutcome, ReadError, StoreKey, StoreRequest, StoreResponse, StoreValue,
-    StoreVersion, Stored, VirtualTableId, WriteError, chain_key,
+    StoreVersion, Stored, TrimError, TrimStore, VirtualTableId, WriteError, chain_key,
 };
 use pulicat_sim::{MemStore, StoreFaults};
 use std::collections::BTreeMap;
@@ -108,6 +110,18 @@ impl CasStore for Shared {
     }
 }
 
+impl TrimStore for Shared {
+    fn delete_run(
+        &self,
+        from: StoreKey,
+        to: StoreKey,
+    ) -> impl Future<Output = Result<(), TrimError>> + Send {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.set_faults(self.faults);
+        ready(store.delete_run(&from, &to).map(|_| ()))
+    }
+}
+
 /// Runs a future that never waits: the in-memory store answers on the first poll.
 fn run_now<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
@@ -203,6 +217,21 @@ fn mem_store_meets_the_store_contract() {
             }
             panic!("{} contract violation(s)", violations.len());
         }
+    }
+}
+
+#[test]
+fn mem_store_meets_the_trim_contract() {
+    let result = run_now(check_trim_contract(&stores(
+        StoreFaults::default(),
+        false,
+        false,
+    )));
+    if let Err(violations) = result {
+        for v in &violations {
+            eprintln!("violation: {v}");
+        }
+        panic!("{} trim contract violation(s)", violations.len());
     }
 }
 

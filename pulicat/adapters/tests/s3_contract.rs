@@ -14,13 +14,17 @@ use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
 use object_store::path::Path;
+use pulicat_adapters::{LocalSnapshotStore, S3SnapshotStore};
 use pulicat_adapters::{
     S3Client, S3Endpoint, S3Store, StaticCredentials, connect_s3_through, execute,
 };
-use pulicat_contract::{Stores, check_store_contract};
+use pulicat_contract::{
+    Stores, check_snapshot_store_contract, check_store_contract, check_trim_contract,
+};
 use pulicat_core::{
-    BucketName, CasStore, KeyPrefix, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey,
-    StoreRequest, StoreResponse, StoreValue, VirtualTableId, WriteError,
+    BucketName, CasStore, KeyPrefix, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome,
+    SnapshotLocation, StoreKey, StoreRequest, StoreResponse, StoreValue, VirtualTableId,
+    WriteError,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +38,7 @@ type Violations = Arc<Mutex<Vec<String>>>;
 struct Guard {
     inner: HttpClient,
     violations: Violations,
+    allowed: fn(&HttpRequest) -> bool,
 }
 
 /// Whether the store is allowed to make `request`: a GET of one object, or a PUT that carries
@@ -56,7 +61,7 @@ fn allowed(request: &HttpRequest) -> bool {
 #[async_trait]
 impl HttpService for Guard {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        if !allowed(&request) {
+        if !(self.allowed)(&request) {
             self.violations
                 .lock()
                 .unwrap()
@@ -69,6 +74,7 @@ impl HttpService for Guard {
 #[derive(Debug)]
 struct Guarded {
     violations: Violations,
+    allowed: fn(&HttpRequest) -> bool,
 }
 
 impl HttpConnector for Guarded {
@@ -76,6 +82,7 @@ impl HttpConnector for Guarded {
         Ok(HttpClient::new(Guard {
             inner: ReqwestConnector::default().connect(options)?,
             violations: self.violations.clone(),
+            allowed: self.allowed,
         }))
     }
 }
@@ -115,14 +122,56 @@ fn bucket_name() -> BucketName {
 }
 
 fn client(url: &str, timeout: Duration, bucket: &BucketName, violations: &Violations) -> S3Client {
+    client_allowing(url, timeout, bucket, violations, allowed)
+}
+
+fn client_allowing(
+    url: &str,
+    timeout: Duration,
+    bucket: &BucketName,
+    violations: &Violations,
+    allowed: fn(&HttpRequest) -> bool,
+) -> S3Client {
     connect_s3_through(
         &endpoint_at(url, timeout),
         bucket,
         Guarded {
             violations: violations.clone(),
+            allowed,
         },
     )
     .unwrap()
+}
+
+/// What the log may do, and also delete exact objects by key: a DELETE of one object, or a POST
+/// of the multi-object delete. Listing stays forbidden.
+fn allowed_with_deletes(request: &HttpRequest) -> bool {
+    let uri = request.uri();
+    let bucket_level = !uri.path().trim_matches('/').contains('/');
+    match *request.method() {
+        http::Method::DELETE => !bucket_level && uri.query().is_none(),
+        http::Method::POST => uri.query() == Some("delete"),
+        _ => allowed(request),
+    }
+}
+
+/// What snapshot objects may do on top of the deletes: multipart uploads and ranged GETs of one
+/// object. A request on the bucket itself is never allowed, so nothing lists.
+fn allowed_for_snapshots(request: &HttpRequest) -> bool {
+    let uri = request.uri();
+    let bucket_level = !uri.path().trim_matches('/').contains('/');
+    let query = uri.query().unwrap_or_default();
+    match *request.method() {
+        http::Method::GET => !bucket_level && !query.contains("list"),
+        http::Method::POST => {
+            query == "delete"
+                || (!bucket_level
+                    && (query.trim_end_matches('=') == "uploads" || query.starts_with("uploadId=")))
+        }
+        http::Method::PUT => !bucket_level && query.contains("partNumber="),
+        http::Method::DELETE => !bucket_level,
+        _ => false,
+    }
 }
 
 fn prefix() -> KeyPrefix {
@@ -380,4 +429,126 @@ fn the_guard_refuses_what_the_store_must_never_do() {
         let r = request(method.clone(), &format!("{host}{path}"), &headers);
         assert!(allowed(&r), "{method} {path} must be accepted");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_store_meets_the_trim_contract() {
+    let test = "s3_store_meets_the_trim_contract";
+    let Some(url) = endpoint(test) else {
+        return;
+    };
+    let violations = Violations::default();
+    let bucket = bucket_name();
+    let patient = client_allowing(
+        &url,
+        Duration::from_secs(30),
+        &bucket,
+        &violations,
+        allowed_with_deletes,
+    );
+    let prefix = prefix();
+    let (open_client, open_prefix, slow_client, slow_prefix) = (
+        patient.clone(),
+        prefix.clone(),
+        patient.clone(),
+        prefix.clone(),
+    );
+    let stores = Stores {
+        open: Box::new(move |vt| {
+            S3Store::new(open_client.clone(), open_prefix.clone(), vt.clone()).unwrap()
+        }),
+        impatient: Box::new(move |vt| {
+            S3Store::new(slow_client.clone(), slow_prefix.clone(), vt.clone()).unwrap()
+        }),
+        missing: S3Store::new(patient, prefix, vt("main")).unwrap(),
+    };
+    if let Err(found) = check_trim_contract(&stores).await {
+        for v in &found {
+            println!("violation: {v}");
+        }
+        panic!("{} trim contract violation(s)", found.len());
+    }
+    assert_no_violations(&violations);
+}
+
+fn snapshot_location() -> SnapshotLocation {
+    SnapshotLocation {
+        bucket: bucket_name(),
+        prefix: prefix(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_snapshot_store_meets_the_snapshot_contract() {
+    let test = "s3_snapshot_store_meets_the_snapshot_contract";
+    let Some(url) = endpoint(test) else {
+        return;
+    };
+    let violations = Violations::default();
+    let client = client_allowing(
+        &url,
+        Duration::from_secs(60),
+        &bucket_name(),
+        &violations,
+        allowed_for_snapshots,
+    );
+    let store = S3SnapshotStore::new(client, vt("main"));
+    if let Err(found) = check_snapshot_store_contract(&store, &snapshot_location()).await {
+        for v in &found {
+            println!("violation: {v}");
+        }
+        panic!("{} snapshot contract violation(s)", found.len());
+    }
+    assert_no_violations(&violations);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_snapshot_store_meets_the_snapshot_contract() {
+    let dir = std::env::temp_dir().join(unique("snapshots-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = LocalSnapshotStore::new(dir.clone(), vt("main"));
+    let result = check_snapshot_store_contract(&store, &snapshot_location()).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(found) = result {
+        for v in &found {
+            println!("violation: {v}");
+        }
+        panic!("{} snapshot contract violation(s)", found.len());
+    }
+}
+
+/// A location in another bucket than the client's is refused, and no request is sent.
+#[tokio::test]
+async fn s3_snapshot_store_refuses_another_bucket() {
+    use pulicat_core::{ReadError, SnapshotId, SnapshotStore};
+    let Some(url) = endpoint("s3_snapshot_store_refuses_another_bucket") else {
+        return;
+    };
+    let violations = Violations::default();
+    let client = client_allowing(
+        &url,
+        Duration::from_secs(5),
+        &bucket_name(),
+        &violations,
+        |_| false,
+    );
+    let store = S3SnapshotStore::new(client, vt("main"));
+    let elsewhere = SnapshotLocation {
+        bucket: BucketName::try_from(unique("pulicat-other-")).unwrap(),
+        prefix: prefix(),
+    };
+    let id = SnapshotId::new(1);
+    assert_eq!(
+        store.begin(id, &elsewhere).await.err(),
+        Some(WriteError::Unavailable)
+    );
+    assert_eq!(
+        store.read(id, &elsewhere, 0, 8).await,
+        Err(ReadError::Unavailable)
+    );
+    assert_eq!(
+        store.delete(id, &elsewhere).await,
+        Err(WriteError::Unavailable)
+    );
+    assert_no_violations(&violations);
 }

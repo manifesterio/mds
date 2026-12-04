@@ -8,6 +8,7 @@
 //! | `insert_slot`  | `INSERT INTO <log> (pk, sk, val) VALUES ($1, $2, $3) ON CONFLICT (pk, sk) DO NOTHING` |
 //! | `select_slot`  | `SELECT val FROM <log> WHERE pk = $1 AND sk = $2` |
 //! | `list_slots`   | `SELECT sk, val FROM <log> WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3` |
+//! | `delete_slots` | `DELETE FROM <log> WHERE pk = $1 AND sk BETWEEN $2 AND $3` |
 //! | `insert_chain` | `INSERT INTO <meta> (vt, val, ver) VALUES ($1, $2, 1) ON CONFLICT (vt) DO NOTHING` |
 //! | `update_chain` | `UPDATE <meta> SET val = $2, ver = ver + 1 WHERE vt = $1 AND ver = $3` |
 //! | `select_chain` | `SELECT val, ver FROM <meta> WHERE vt = $1` |
@@ -48,6 +49,7 @@ pub(crate) struct Statements {
     pub insert_slot: String,
     pub select_slot: String,
     pub list_slots: String,
+    pub delete_slots: String,
     pub insert_chain: String,
     pub update_chain: String,
     pub select_chain: String,
@@ -81,6 +83,7 @@ impl Statements {
             list_slots: format!(
                 "SELECT sk, val FROM {log} WHERE pk = $1 AND sk >= $2 ORDER BY sk LIMIT $3"
             ),
+            delete_slots: format!("DELETE FROM {log} WHERE pk = $1 AND sk BETWEEN $2 AND $3"),
             insert_chain: format!(
                 "INSERT INTO {meta} (vt, val, ver) VALUES ($1, $2, 1) ON CONFLICT (vt) DO NOTHING"
             ),

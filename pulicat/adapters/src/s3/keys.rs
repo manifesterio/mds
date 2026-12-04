@@ -78,6 +78,11 @@ impl ObjectKeys {
         self.base.clone().join(CHAIN)
     }
 
+    /// The object of snapshot `id`.
+    pub(crate) fn snapshot(&self, id: u64) -> Path {
+        self.base.clone().join(format!("snap:{id}"))
+    }
+
     pub(crate) fn slot(&self, loglet: &str, position: u64) -> Path {
         self.base
             .clone()

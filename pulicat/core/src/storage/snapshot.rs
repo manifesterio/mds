@@ -305,7 +305,7 @@ pub trait SnapshotStore: Send + Sync {
         id: SnapshotId,
         at: &SnapshotLocation,
     ) -> impl Future<Output = Result<SnapshotUpload, WriteError>> + Send;
-    /// Uploads part `n` (counted from 1) of the object. Uploading the same part again is fine.
+    /// Uploads part `n` (counted from 0) of the object. Uploading the same part again is fine.
     fn put_part(
         &self,
         up: &SnapshotUpload,
@@ -331,16 +331,34 @@ pub trait SnapshotStore: Send + Sync {
     ) -> impl Future<Output = Result<(), WriteError>> + Send;
 }
 
+/// Why keys could not be deleted. Deleting is idempotent, so a caller retries any of these but
+/// `Denied` and `Refused`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrimError {
+    /// The backend could not be reached or did not answer; safe to retry.
+    Unavailable,
+    /// The backend asked us to slow down; back off, then retry.
+    Throttled,
+    /// The backend refuses the permission to delete.
+    Denied,
+    /// The range is not a run of slot keys of one loglet, or it names the chain key. Nothing was
+    /// deleted.
+    Refused,
+}
+
+display_as_debug!(TrimError);
+
 /// Deletes the keys of a trimmed loglet.
 pub trait TrimStore: Send + Sync {
     /// Deletes the keys of one group from `from` through `to` inclusive, highest first, in
     /// batches of at most [`TRIM_BATCH`]. Missing keys are fine. Never touches another group or
-    /// the chain key.
+    /// the chain key. A range whose ends are not slot keys of the same loglet, that run backwards, or that names the
+    /// chain key, is `Refused` and deletes nothing.
     fn delete_run(
         &self,
         from: StoreKey,
         to: StoreKey,
-    ) -> impl Future<Output = Result<(), WriteError>> + Send;
+    ) -> impl Future<Output = Result<(), TrimError>> + Send;
 }
 
 #[cfg(test)]

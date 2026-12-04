@@ -2,7 +2,7 @@
 use crate::{Rng, sub_seed};
 use pulicat_core::{
     Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey, StoreRequest,
-    StoreResponse, StoreValue, StoreVersion, Stored, WriteError, chain_key,
+    StoreResponse, StoreValue, StoreVersion, Stored, TrimError, WriteError, chain_key,
 };
 use std::collections::BTreeMap;
 
@@ -155,15 +155,20 @@ impl MemStore {
         Page::new(items, !more)
     }
 
-    /// Deletes every key from `from` through `to` inclusive, except the chain key; keys that are
-    /// not there are fine. Fails like a write does. Returns how many keys were removed.
-    pub fn delete_run(&mut self, from: &StoreKey, to: &StoreKey) -> Result<usize, WriteError> {
+    /// Deletes every key from `from` through `to` inclusive; keys that are not there are fine.
+    /// Both ends must be slot keys of one loglet, the first not after the last, else the call is refused and deletes nothing.
+    /// Fails like a write does, where an indeterminate answer is `Unavailable` since deleting
+    /// again is harmless. Returns how many keys were removed.
+    pub fn delete_run(&mut self, from: &StoreKey, to: &StoreKey) -> Result<usize, TrimError> {
+        match (from.slot(), to.slot()) {
+            (Some((a, low)), Some((b, high))) if a == b && low <= high => {}
+            _ => return Err(TrimError::Refused),
+        }
         self.write(|s| {
             let doomed: Vec<StoreKey> = s
                 .data
                 .range(from.clone()..=to.clone())
                 .map(|(k, _)| k.clone())
-                .filter(|k| *k != chain_key())
                 .collect();
             for key in &doomed {
                 s.data.remove(key);
@@ -173,6 +178,10 @@ impl MemStore {
                 s.next_version = s.next_version.saturating_add(1);
             }
             Ok(doomed.len())
+        })
+        .map_err(|e| match e {
+            WriteError::Throttled => TrimError::Throttled,
+            WriteError::Unavailable | WriteError::Indeterminate => TrimError::Unavailable,
         })
     }
 

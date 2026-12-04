@@ -8,14 +8,15 @@
 //! | `DispatchFailure` whose cause is a refused connection (nothing was sent)             | NotSent        | `Unavailable`            | `Unavailable` |
 //! | any other `DispatchFailure` (reset, unreachable, other I/O error, unclassified), `TimeoutError`, `ResponseError` (unparseable reply) | MaybeSent | `Indeterminate` | `Unavailable` |
 //! | `ServiceError` with HTTP 5xx (`InternalServerError`, `ServiceUnavailable`, unknown 5xx) | MaybeSent | `Indeterminate` | `Unavailable` |
-//! | `ValidationException`, `ResourceNotFoundException`, access denied, any other 4xx | Rejected | `Unavailable` | `Unavailable` |
+//! | `ValidationException`, `ResourceNotFoundException`, any other 4xx | Rejected | `Unavailable` | `Unavailable` |
+//! | `AccessDeniedException` | Denied | `Unavailable` | `Unavailable` |
 //!
 //! Only a refused connection is known not to have sent anything;
 //! every other transport failure after a request was built counts as possibly sent. The cost of
 //! being wrong is one read-back.
 use aws_sdk_dynamodb::config::http::HttpResponse;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
-use pulicat_core::{ReadError, WriteError};
+use pulicat_core::{ReadError, TrimError, WriteError};
 
 /// What a failed call tells us about whether it took effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub enum Failure {
     NotSent,
     MaybeSent,
     Rejected,
+    /// The service refuses the permission the call needs.
+    Denied,
 }
 
 /// Sorts `error` into a [`Failure`]. Failures that are not the service's own answer are logged
@@ -54,11 +57,15 @@ where
                 | "RequestLimitExceeded",
             ) => Failure::Throttled,
             _ if e.raw().status().is_server_error() => Failure::MaybeSent,
+            Some("AccessDeniedException") => Failure::Denied,
             _ => Failure::Rejected,
         },
         _ => Failure::MaybeSent,
     };
-    if matches!(failure, Failure::NotSent | Failure::Rejected) {
+    if matches!(
+        failure,
+        Failure::NotSent | Failure::Rejected | Failure::Denied
+    ) {
         tracing::warn!(
             error = %error,
             code = ?error.code(),
@@ -91,7 +98,19 @@ pub fn write_error(failure: Failure) -> WriteError {
     match failure {
         Failure::Throttled => WriteError::Throttled,
         Failure::MaybeSent => WriteError::Indeterminate,
-        Failure::ConditionFailed | Failure::NotSent | Failure::Rejected => WriteError::Unavailable,
+        Failure::ConditionFailed | Failure::NotSent | Failure::Rejected | Failure::Denied => {
+            WriteError::Unavailable
+        }
+    }
+}
+
+/// The error of a delete that failed. Deleting twice is harmless, so a failure that may have
+/// been applied is retried like one that was not.
+pub fn trim_error(failure: Failure) -> TrimError {
+    match failure {
+        Failure::Throttled => TrimError::Throttled,
+        Failure::Denied => TrimError::Denied,
+        _ => TrimError::Unavailable,
     }
 }
 
@@ -144,7 +163,7 @@ mod tests {
             ("SomethingNew", 502, Failure::MaybeSent),
             ("ValidationException", 400, Failure::Rejected),
             ("ResourceNotFoundException", 400, Failure::Rejected),
-            ("AccessDeniedException", 403, Failure::Rejected),
+            ("AccessDeniedException", 403, Failure::Denied),
             ("SomethingNew", 404, Failure::Rejected),
         ];
         for (code, status, want) in cases {

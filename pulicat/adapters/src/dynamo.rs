@@ -21,6 +21,10 @@
 //!   `VersionMismatch`. On a slot key it is logged and answers `Unavailable` without a request,
 //!   since slots are write-once.
 //! - `get`: `GetItem` with `ConsistentRead`.
+//! - `delete_run` (trim): `BatchWriteItem` with `DeleteRequest`s of the exact keys of the run,
+//!   at most 25 per request and at most 50 positions between pauses, highest first. Deleting a
+//!   missing item is fine. Items the service leaves unprocessed are sent again up to 6 times,
+//!   waiting 20 ms and doubling each time; then the call answers `Throttled`.
 //! - `list_from`: `Query` on the partition of `from` with `sk >= :from`, `ConsistentRead`,
 //!   `ScanIndexForward = true` and `Limit = limit`. A query reads one partition, and one
 //!   partition is exactly one key group (one loglet's slots, or the chain), so a listing never
@@ -28,19 +32,26 @@
 //!   1 MB) and does not follow `LastEvaluatedKey`, so a page may be shorter than `limit` while
 //!   the run goes on. Only the run of consecutive positions starting exactly at `from` is kept:
 //!   a page cut at a gap is exhausted, and an empty page means `from` itself is missing.
-use crate::errors::{Failure, classify, read_error, write_error};
+//!
+//! # Permissions
+//!
+//! Serving needs `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:Query` on the table.
+//! Trim also needs `dynamodb:BatchWriteItem` and `dynamodb:DeleteItem`. A refusal answers
+//! `TrimError::Denied`.
+use crate::errors::{Failure, classify, read_error, trim_error, write_error};
+use crate::trim::Run;
 use crate::version::{counter_of, version_of};
 use crate::{ItemAddress, KeyShapeError};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::operation::create_table::CreateTableError;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
-    ScalarAttributeType,
+    AttributeDefinition, AttributeValue, BillingMode, DeleteRequest, KeySchemaElement, KeyType,
+    ScalarAttributeType, WriteRequest,
 };
 use pulicat_core::{
     CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
-    StoreValue, StoreVersion, Stored, TableName, VirtualTableId, WriteError, chain_key,
+    StoreValue, StoreVersion, Stored, TableName, TrimError, VirtualTableId, WriteError, chain_key,
 };
 
 /// An item as returned by the service.
@@ -328,6 +339,72 @@ impl CasStore for DynamoStore {
             items,
             cut_at_gap || output.last_evaluated_key().is_none(),
         ))
+    }
+}
+
+/// The most requests of one `BatchWriteItem`.
+const BATCH_WRITE_ITEMS: usize = 25;
+/// How many times unprocessed deletes are sent again before the call gives up.
+const UNPROCESSED_RETRIES: u32 = 6;
+/// The wait before the first resend of unprocessed deletes; it doubles each time.
+const UNPROCESSED_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
+
+impl DynamoStore {
+    /// Sends `requests` as one `BatchWriteItem` and sends what the service left unprocessed
+    /// again, a bounded number of times with a doubling wait.
+    async fn write_batch(&self, requests: Vec<WriteRequest>) -> Result<(), TrimError> {
+        let mut pending = requests;
+        let mut wait = UNPROCESSED_BACKOFF;
+        for attempt in 0..=UNPROCESSED_RETRIES {
+            let sent = self
+                .client
+                .batch_write_item()
+                .request_items(self.table.as_str(), pending)
+                .send()
+                .await
+                .map_err(|e| trim_error(classify(&e)))?;
+            pending = sent
+                .unprocessed_items()
+                .and_then(|left| left.get(self.table.as_str()))
+                .cloned()
+                .unwrap_or_default();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if attempt < UNPROCESSED_RETRIES {
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2);
+            }
+        }
+        tracing::warn!(left = pending.len(), "dynamodb left deletes unprocessed");
+        Err(TrimError::Throttled)
+    }
+}
+
+/// Deletes the items of the run in batches of at most `TRIM_BATCH` positions, highest first,
+/// each batch sent as `BatchWriteItem` requests of at most 25 deletes. It needs
+/// `dynamodb:BatchWriteItem` and `dynamodb:DeleteItem` on the table.
+impl pulicat_core::TrimStore for DynamoStore {
+    async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
+        let run = Run::of(&from, &to)?;
+        for (low, high) in run.batches() {
+            let mut requests = Vec::new();
+            for pos in (low..=high).rev() {
+                let address = self
+                    .address(&run.key(pos))
+                    .map_err(|_| TrimError::Refused)?;
+                let delete = DeleteRequest::builder()
+                    .key("pk", s(address.pk()))
+                    .key("sk", s(address.sk()))
+                    .build()
+                    .map_err(|_| TrimError::Refused)?;
+                requests.push(WriteRequest::builder().delete_request(delete).build());
+            }
+            for chunk in requests.chunks(BATCH_WRITE_ITEMS) {
+                self.write_batch(chunk.to_vec()).await?;
+            }
+        }
+        Ok(())
     }
 }
 

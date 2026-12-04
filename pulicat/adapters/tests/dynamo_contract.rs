@@ -8,7 +8,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use pulicat_adapters::{
     DynamoEndpoint, DynamoStore, StaticCredentials, connect, create_table, execute,
 };
-use pulicat_contract::{Stores, check_store_contract};
+use pulicat_contract::{Stores, check_store_contract, check_trim_contract};
 use pulicat_core::{
     CasStore, ListLimit, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey, StoreRequest,
     StoreResponse, StoreValue, TableName, VirtualTableId, chain_key,
@@ -103,6 +103,34 @@ async fn dynamo_store_meets_the_store_contract() {
             }
             panic!("{} contract violation(s)", violations.len());
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamo_store_meets_the_trim_contract() {
+    let test = "dynamo_store_meets_the_trim_contract";
+    let Some(url) = endpoint(test) else {
+        return;
+    };
+    let patient = client(&url, Duration::from_secs(30)).await;
+    let table = table_name();
+    create_table(&patient, &table).await.unwrap();
+    let (open_client, open_table, slow_table) = (patient.clone(), table.clone(), table.clone());
+    let (slow_client, missing_client) = (patient.clone(), patient);
+    let stores = Stores {
+        open: Box::new(move |vt| {
+            DynamoStore::new(open_client.clone(), open_table.clone(), vt.clone()).unwrap()
+        }),
+        impatient: Box::new(move |vt| {
+            DynamoStore::new(slow_client.clone(), slow_table.clone(), vt.clone()).unwrap()
+        }),
+        missing: DynamoStore::new(missing_client, table_name(), vt("main")).unwrap(),
+    };
+    if let Err(violations) = check_trim_contract(&stores).await {
+        for v in &violations {
+            println!("violation: {v}");
+        }
+        panic!("{} trim contract violation(s)", violations.len());
     }
 }
 

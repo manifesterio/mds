@@ -8,7 +8,8 @@
 //! | class `57P` (admin or crash shutdown, cannot connect now, database dropped): the server may have committed before it ended the session | `MaybeSent` | `Indeterminate` | `Unavailable` |
 //! | class `XX` internal error | `MaybeSent` | `Indeterminate` | `Unavailable` |
 //! | class `53` insufficient resources (including `53300` too many connections), `40001` serialization failure, `40P01` deadlock, `55P03` lock not available, `57014` query canceled (statement timeout): each rolls the statement back | `Throttled` | `Throttled` | `Throttled` |
-//! | anything else (`42P01` undefined table, `42501` insufficient privilege, class `22` data exception, `23505`, ...) | `Rejected` | `Unavailable` | `Unavailable` |
+//! | `42501` insufficient privilege | `Denied` | `Unavailable` | `Unavailable` |
+//! | anything else (`42P01` undefined table, class `22` data exception, `23505`, ...) | `Rejected` | `Unavailable` | `Unavailable` |
 //! | no connection could be obtained from the pool (wait or create timeout, closed pool, failed connect) | `NotSent` | `Unavailable` | `Unavailable` |
 //! | the per-call deadline ran out ([`DEADLINE`]) | `MaybeSent` | `Indeterminate` | `Unavailable` |
 //!
@@ -30,6 +31,8 @@ pub(crate) fn classify_state(state: Option<&SqlState>) -> Failure {
         Failure::MaybeSent
     } else if code.starts_with("53") || matches!(code, "40001" | "40P01" | "55P03" | "57014") {
         Failure::Throttled
+    } else if code == "42501" {
+        Failure::Denied
     } else {
         Failure::Rejected
     }
@@ -39,7 +42,7 @@ pub(crate) fn classify_state(state: Option<&SqlState>) -> Failure {
 /// means the caller or the setup is wrong.
 pub(crate) fn classify(error: &tokio_postgres::Error) -> Failure {
     let failure = classify_state(error.code());
-    if failure == Failure::Rejected {
+    if matches!(failure, Failure::Rejected | Failure::Denied) {
         tracing::warn!(
             error = %error,
             sqlstate = ?error.code().map(SqlState::code),
@@ -70,7 +73,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_table() {
-        use Failure::{MaybeSent, Rejected, Throttled};
+        use Failure::{Denied, MaybeSent, Rejected, Throttled};
         let cases = [
             (None, MaybeSent),
             (Some(SqlState::CONNECTION_FAILURE), MaybeSent),
@@ -82,7 +85,7 @@ mod tests {
             (Some(SqlState::LOCK_NOT_AVAILABLE), Throttled),
             (Some(SqlState::QUERY_CANCELED), Throttled),
             (Some(SqlState::UNDEFINED_TABLE), Rejected),
-            (Some(SqlState::INSUFFICIENT_PRIVILEGE), Rejected),
+            (Some(SqlState::INSUFFICIENT_PRIVILEGE), Denied),
             (Some(SqlState::UNIQUE_VIOLATION), Rejected),
             (Some(SqlState::NUMERIC_VALUE_OUT_OF_RANGE), Rejected),
         ];

@@ -1,7 +1,8 @@
 //! The S3 `CasStore`: a write-ahead log kept as one object per item.
 //!
-//! S3 is used only by conditional PUT and GET of exact object keys. The store never lists a
-//! bucket, deletes, copies, renames, writes in parts, or overwrites without a precondition.
+//! The log is read and written only by conditional PUT and GET of exact object keys. The store
+//! never lists a bucket, copies, renames, writes in parts, or overwrites without a precondition.
+//! Trim alone deletes, by `DeleteObjects` of exact keys.
 //!
 //! # Object keys
 //!
@@ -76,26 +77,41 @@
 //! The SDK's own retries are off: every failure reaches the caller. Each request runs under the
 //! client's `request_timeout`.
 //!
+//! # Trim
+//!
+//! `delete_run` sends one `DeleteObjects` request per 50 positions, naming the exact object keys
+//! of the run from the highest position down. Missing keys are fine.
+//!
+//! # Permissions
+//!
+//! Serving needs `s3:GetObject` and `s3:PutObject` on `<prefix>/vt:*`. Trim also needs
+//! `s3:DeleteObject` there. The store never needs `s3:ListBucket`. A refusal answers
+//! `TrimError::Denied`.
+//!
 //! # Setup
 //!
 //! Operators create the bucket and its access policy; the store never does.
 mod config;
 mod errors;
 mod keys;
+mod snapshot;
 
-use crate::errors::{Failure, read_error, write_error};
+use crate::errors::{Failure, read_error, trim_error, write_error};
+use crate::trim::Run;
 use errors::{Call, classify};
+use futures::StreamExt;
 use futures::future::join_all;
 use keys::{ObjectKeys, Target};
 use object_store::path::Path;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use pulicat_core::{
     BucketName, CasStore, KeyPrefix, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome,
-    ReadError, StoreKey, StoreValue, StoreVersion, Stored, VirtualTableId, WriteError,
+    ReadError, StoreKey, StoreValue, StoreVersion, Stored, TrimError, VirtualTableId, WriteError,
 };
 
 pub use config::{S3Client, S3ConfigError, S3Endpoint, connect_s3, connect_s3_through};
 pub use keys::PrefixUnusable;
+pub use snapshot::S3SnapshotStore;
 
 /// The most value bytes one listing returns, past which a page ends after the item that reached it.
 const PAGE_BYTES: usize = 1_048_576;
@@ -330,6 +346,33 @@ impl CasStore for S3Store {
             async move { self.fetch(key, &path).await }
         });
         assemble(join_all(reads).await)
+    }
+}
+
+/// Deletes the objects of the run with one `DeleteObjects` request per `TRIM_BATCH` positions,
+/// naming the exact keys, highest first. Nothing is listed. It needs `s3:DeleteObject`; a
+/// refusal answers `TrimError::Denied`.
+impl pulicat_core::TrimStore for S3Store {
+    #[allow(clippy::disallowed_methods)]
+    async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
+        let run = Run::of(&from, &to)?;
+        let loglet = format!("{:020}", run.loglet.get());
+        for (low, high) in run.batches() {
+            let paths: Vec<Result<Path, object_store::Error>> = (low..=high)
+                .rev()
+                .map(|pos| Ok(self.keys.slot(&loglet, pos)))
+                .collect();
+            let mut results = self
+                .client
+                .store()
+                .delete_stream(futures::stream::iter(paths).boxed());
+            while let Some(result) = results.next().await {
+                if let Err(e) = result {
+                    return Err(trim_error(classify(Call::Delete, &e)));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

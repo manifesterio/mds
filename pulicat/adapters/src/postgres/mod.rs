@@ -35,6 +35,14 @@
 //!   nothing follows, and the next page is then empty. On the chain key it returns the chain or
 //!   nothing, exhausted.
 //!
+//! - `delete_run` (trim): `DELETE FROM <name>_log WHERE pk = $1 AND sk BETWEEN $2 AND $3`, one
+//!   statement per 50 positions, highest range first. Deleting missing rows is fine.
+//!
+//! # Permissions
+//!
+//! Serving needs `SELECT` and `INSERT` on `<name>_log`, `SELECT`, `INSERT` and `UPDATE` on
+//! `<name>_meta`, and never `UPDATE` on the log. Trim also needs `DELETE` on `<name>_log` only.
+//!
 //! Each statement runs alone in autocommit at the server's default isolation level (READ
 //! COMMITTED). A single-row `INSERT ... ON CONFLICT DO NOTHING` and an `UPDATE ... WHERE ver =
 //! $3` are atomic compare-and-set under it.
@@ -52,18 +60,19 @@ mod config;
 mod errors;
 mod sql;
 
+use crate::trim::Run;
 use crate::version::{counter_of, version_of};
 use crate::{ItemAddress, KeyShapeError};
 use errors::{DEADLINE, classify, classify_pool};
 use pulicat_core::{
     CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
-    StoreValue, StoreVersion, Stored, TableName, VirtualTableId, WriteError,
+    StoreValue, StoreVersion, Stored, TableName, TrimError, VirtualTableId, WriteError,
 };
 use std::sync::Arc;
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
-use crate::errors::{Failure, read_error, write_error};
+use crate::errors::{Failure, read_error, trim_error, write_error};
 pub use config::{
     PostgresClient, PostgresConfigError, PostgresEndpoint, PostgresTls, connect_postgres, pg_config,
 };
@@ -416,6 +425,29 @@ impl CasStore for PostgresStore {
                 Err(ReadError::Unavailable)
             }
         }
+    }
+}
+
+/// Deletes the rows of the run with one statement per `TRIM_BATCH` positions, highest range
+/// first. It needs the `DELETE` privilege on `<name>_log`; a refusal (SQLSTATE `42501`) answers
+/// `TrimError::Denied`.
+impl pulicat_core::TrimStore for PostgresStore {
+    async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
+        let run = Run::of(&from, &to)?;
+        for (low, high) in run.batches() {
+            let (Ok(Target::Slot(first)), Ok(Target::Slot(last))) =
+                (self.target(&run.key(low)), self.target(&run.key(high)))
+            else {
+                return Err(TrimError::Refused);
+            };
+            self.execute(
+                &self.statements.delete_slots,
+                &[&first.pk(), &first.sk(), &last.sk()],
+            )
+            .await
+            .map_err(trim_error)?;
+        }
+        Ok(())
     }
 }
 

@@ -17,7 +17,8 @@
 //! | other 5xx | `Indeterminate` | `Indeterminate` | `Unavailable` |
 //! | transport `Connect` | `Unavailable` | `Unavailable` | `Unavailable` |
 //! | transport `Timeout`, `Interrupted`, `Request`, `Decode`, `Unknown` | `Indeterminate` | `Indeterminate` | `Unavailable` |
-//! | `PermissionDenied`, `Unauthenticated`, other 4xx | `Unavailable` | `Unavailable` | `Unavailable` |
+//! | code `AccessDenied` or `PermissionDenied` | `Unavailable` | `Unavailable` | `Unavailable` |
+//! | `Unauthenticated`, other 4xx | `Unavailable` | `Unavailable` | `Unavailable` |
 //! | `NotFound` without `NoSuchKey` | `Unavailable` | `Unavailable` | `Unavailable` |
 //! | anything else, or no HTTP information at all | `Indeterminate` | `Indeterminate` | `Unavailable` |
 //!
@@ -37,6 +38,8 @@ pub(crate) enum Call {
     Replace,
     /// A read of one object.
     Get,
+    /// A delete of exact objects.
+    Delete,
 }
 
 /// The display text of `error` and of every error in its source chain, with the transport kind
@@ -81,6 +84,8 @@ pub(crate) fn classify(call: Call, error: &Error) -> Failure {
     let status = status_of(&text);
     let failure = if code == Some("NoSuchBucket") {
         Failure::Rejected
+    } else if text.contains("AccessDenied") || matches!(error, Error::PermissionDenied { .. }) {
+        Failure::Denied
     } else if status == Some(409) || status == Some(429) || code == Some("SlowDown") {
         Failure::Throttled
     } else if matches!(
@@ -107,7 +112,10 @@ pub(crate) fn classify(call: Call, error: &Error) -> Failure {
     } else {
         Failure::MaybeSent
     };
-    if matches!(failure, Failure::NotSent | Failure::Rejected) {
+    if matches!(
+        failure,
+        Failure::NotSent | Failure::Rejected | Failure::Denied
+    ) {
         tracing::warn!(?call, error = %error, code, status, "s3 request failed");
     }
     failure
@@ -192,7 +200,7 @@ mod tests {
 
     #[test]
     fn service_answers() {
-        use Failure::{ConditionFailed, MaybeSent, Rejected, Throttled};
+        use Failure::{ConditionFailed, Denied, MaybeSent, Rejected, Throttled};
         let rows: Vec<(&str, Error, [Failure; 3])> = vec![
             (
                 "already exists from 412",
@@ -270,7 +278,7 @@ mod tests {
                     path: path(),
                     source: coded("AccessDenied", "403 Forbidden"),
                 },
-                [Rejected, Rejected, Rejected],
+                [Denied, Denied, Denied],
             ),
             (
                 "unauthenticated",

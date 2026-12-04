@@ -1,4 +1,4 @@
 pulicat-core 3650
-pulicat 7000
+pulicat 7500
 kafka 1000
 manifester 600

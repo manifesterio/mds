@@ -23,7 +23,7 @@ mod kit;
 mod page;
 
 use kit::Ctx;
-use pulicat_core::{CasStore, VirtualTableId};
+use pulicat_core::{CasStore, SnapshotLocation, SnapshotStore, TrimStore, VirtualTableId};
 use std::fmt;
 
 /// The stores one contract run needs, all built by the backend under test.
@@ -128,4 +128,72 @@ pub async fn check_store_contract<S: CasStore>(
     } else {
         Err(found)
     }
+}
+
+/// Runs each named check against a store and a location and records the failure of any that
+/// fail.
+macro_rules! run_snapshot_checks {
+    ($store:expr, $at:expr, $found:expr, $($check:ident),+ $(,)?) => {
+        $(
+            if let Err(what) = checks::$check($store, $at).await {
+                $found.push(ContractViolation { check: stringify!($check), what });
+            }
+        )+
+    };
+}
+
+/// Runs the trim checks against `stores`: deleting the keys of a loglet removes exactly the
+/// named run and nothing else, and refuses a range that is not a run of one loglet's slots.
+///
+/// # Errors
+/// Every violation found, in the order the checks ran.
+pub async fn check_trim_contract<S: CasStore + TrimStore>(
+    stores: &Stores<S>,
+) -> Result<(), Vec<ContractViolation>> {
+    let mut found = Vec::new();
+    let cx = match Ctx::new(stores) {
+        Ok(cx) => cx,
+        Err(what) => {
+            found.push(ContractViolation {
+                check: "open_main",
+                what,
+            });
+            return Err(found);
+        }
+    };
+    run_checks!(
+        &cx,
+        found,
+        trim_deletes_exactly_the_range,
+        trim_is_idempotent,
+        trim_range_with_missing_keys_succeeds,
+        trim_removes_keys_from_reads,
+        trim_crosses_batches,
+        trim_refuses_bad_ranges,
+        trim_leaves_other_virtual_tables,
+    );
+    if found.is_empty() { Ok(()) } else { Err(found) }
+}
+
+/// Runs the snapshot object checks against `store`, which writes under `at`. The snapshot ids
+/// 1 to 5 must be unused there.
+///
+/// # Errors
+/// Every violation found, in the order the checks ran.
+pub async fn check_snapshot_store_contract<S: SnapshotStore>(
+    store: &S,
+    at: &SnapshotLocation,
+) -> Result<(), Vec<ContractViolation>> {
+    let mut found = Vec::new();
+    run_snapshot_checks!(
+        store,
+        at,
+        found,
+        snapshot_round_trips_by_ranges,
+        snapshot_is_never_overwritten,
+        missing_snapshot_reads_none,
+        deleted_snapshot_reads_none,
+        deleting_a_missing_snapshot_is_fine,
+    );
+    if found.is_empty() { Ok(()) } else { Err(found) }
 }

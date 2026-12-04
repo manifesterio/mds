@@ -16,6 +16,8 @@ mod exec;
 mod not_built;
 mod postgres;
 mod s3;
+mod snapshot;
+mod trim;
 mod version;
 
 pub use address::{ItemAddress, KeyShapeError};
@@ -29,5 +31,7 @@ pub use postgres::{
     PostgresTls, TableNameTooLong, connect_postgres, create_postgres_tables, pg_config,
 };
 pub use s3::{
-    PrefixUnusable, S3Client, S3ConfigError, S3Endpoint, S3Store, connect_s3, connect_s3_through,
+    PrefixUnusable, S3Client, S3ConfigError, S3Endpoint, S3SnapshotStore, S3Store, connect_s3,
+    connect_s3_through,
 };
+pub use snapshot::LocalSnapshotStore;
