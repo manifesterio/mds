@@ -181,6 +181,8 @@ struct HeldRead {
     keys: Vec<Key>,
     /// `Get` answers `Got`; `TransactGet` answers `GotMany`.
     single: bool,
+    /// Answers `Captured` with the state instead of reading keys.
+    capture: bool,
     gate: Gate,
     expires: Instant,
 }
@@ -219,29 +221,20 @@ pub struct Replica {
     busy_retries: u64,
     /// Client calls ignored because the same call id was already waiting for its answer.
     ignored_calls: u64,
+    /// The log reported the replica's position trimmed: it refuses everything and makes no log
+    /// calls until it is rebuilt from the snapshot.
+    lost: bool,
     #[cfg(feature = "planted-bugs")]
     bug: Option<ReplicaBug>,
 }
 
 impl Replica {
     /// A replica over `log` that starts from `kv`, a state captured earlier, instead of from
-    /// an empty state.
+    /// an empty state; its id is the log's.
     pub fn from_state(log: VirtualLog, kv: KvState) -> Self {
-        let _ = (log, kv);
-        unimplemented!("starting a replica from a captured state")
-    }
-
-    /// True once the log reports the replica's position trimmed, so it must reload its state
-    /// from the snapshot.
-    pub fn needs_reload(&self) -> bool {
-        unimplemented!("reporting that the replica must reload from the snapshot")
-    }
-
-    /// A replica over `log`; its id is the log's.
-    pub fn new(log: VirtualLog) -> Self {
         Self {
             log,
-            kv: KvState::default(),
+            kv,
             batcher: Batcher {
                 next_seq: 0,
                 queue: VecDeque::new(),
@@ -254,9 +247,21 @@ impl Replica {
             extend: None,
             busy_retries: 0,
             ignored_calls: 0,
+            lost: false,
             #[cfg(feature = "planted-bugs")]
             bug: None,
         }
+    }
+
+    /// True once the log reports the replica's position trimmed, so it must reload its state
+    /// from the snapshot.
+    pub const fn needs_reload(&self) -> bool {
+        self.lost
+    }
+
+    /// A replica over `log` that starts from an empty state.
+    pub fn new(log: VirtualLog) -> Self {
+        Self::from_state(log, KvState::default())
     }
     #[cfg(feature = "planted-bugs")]
     #[must_use]
@@ -364,8 +369,7 @@ impl Replica {
             // Each role gets one call at a time, so a busy answer means the log still holds an
             // earlier call of ours. The call had no effect: an extend is refused to its
             // client, and an append or a read is sent again on a later tick.
-            // Nothing produces this yet; a read that finds its position trimmed is retried.
-            VirtualResult::Trimmed => self.read_refused(),
+            VirtualResult::Trimmed => self.lose(out),
             VirtualResult::Busy => match self.extend.take() {
                 Some((ours, client)) if ours == call => {
                     done(client, ReplicaResult::Refused(Refusal::Unavailable), out);
@@ -379,6 +383,18 @@ impl Replica {
                     }
                 }
             },
+        }
+    }
+
+    /// The position is trimmed: answer everything waiting, and from now on refuse and call nothing.
+    fn lose(&mut self, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        self.lost = true;
+        self.batcher.queue.clear();
+        self.batcher.in_flight = None;
+        let waiting = std::mem::take(&mut self.batcher.waiters).into_values();
+        let held = std::mem::take(&mut self.held).into_iter().map(|h| h.call);
+        for call in waiting.chain(held) {
+            done(call, ReplicaResult::Refused(Refusal::Unavailable), out);
         }
     }
 
@@ -396,6 +412,9 @@ impl Replica {
     /// Starts the next append if none is in flight: as many queued transactions as fit. An
     /// entry the log refused as busy is sent again first.
     fn flush(&mut self, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        if self.lost {
+            return;
+        }
         if let Some(flight) = self.batcher.in_flight.as_mut()
             && flight.refused
         {
@@ -511,7 +530,7 @@ impl Replica {
     /// Starts the log's reading role on something useful if it is idle. `poll` asks for a
     /// read of the log from the applied position; otherwise only a pending tail check starts.
     fn drive(&mut self, poll: bool, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
-        if self.role != ReadRole::Idle {
+        if self.lost || self.role != ReadRole::Idle {
             return;
         }
         if poll {
@@ -535,6 +554,9 @@ impl Replica {
         out: &mut Outbox<ReplicaMsg, ReplicaDest>,
     ) {
         self.role = ReadRole::Idle;
+        if read == VirtualRead::Trimmed {
+            return self.lose(out);
+        }
         let VirtualRead::Entries(entries) = read else {
             // The log is refreshing its chain; the next read starts from the applied position,
             // which is where the next segment begins.
@@ -578,6 +600,9 @@ impl Replica {
 
     fn answer(&self, h: &HeldRead) -> ReplicaResult {
         let at = self.kv.applied();
+        if h.capture {
+            return ReplicaResult::Captured(self.kv.clone());
+        }
         let mut found = h.keys.iter().map(|k| self.kv.get(k).cloned());
         match (h.single, found.next()) {
             (true, Some(found)) => ReplicaResult::Got { at, found },
@@ -651,9 +676,16 @@ impl Replica {
             call,
             keys,
             single,
+            capture: false,
             gate,
             expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
         };
+        self.hold(held, now, out);
+    }
+
+    /// Answers `held` at once if its gate is open, else keeps it until it opens.
+    fn hold(&mut self, held: HeldRead, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
+        let (call, gate, applied) = (held.call, held.gate, self.kv.applied());
         if matches!(gate, Gate::Applied(at) if applied >= at) {
             return done(call, self.answer(&held), out);
         }
@@ -699,6 +731,10 @@ impl StateMachine for Replica {
     fn receive(&mut self, msg: ReplicaMsg, now: Instant) -> Outbox<ReplicaMsg, ReplicaDest> {
         let mut out = Vec::new();
         match msg {
+            ReplicaMsg::Call { call, .. } if self.lost => {
+                let refused = ReplicaResult::Refused(Refusal::Unavailable);
+                done(call, refused, &mut out);
+            }
             ReplicaMsg::Call { call, .. } if self.is_pending(call) => {
                 self.ignored_calls = self.ignored_calls.saturating_add(1);
             }
@@ -710,9 +746,16 @@ impl StateMachine for Replica {
                 ReplicaRequest::TransactGet { keys, consistency } => {
                     self.read(call, keys.0, false, consistency, now, &mut out);
                 }
-                ReplicaRequest::Capture { .. } => {
-                    let refused = ReplicaResult::Refused(Refusal::Unavailable);
-                    done(call, refused, &mut out);
+                ReplicaRequest::Capture { at_least } => {
+                    let held = HeldRead {
+                        call,
+                        keys: Vec::new(),
+                        single: false,
+                        capture: true,
+                        gate: Gate::Applied(at_least),
+                        expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
+                    };
+                    self.hold(held, now, &mut out);
                 }
                 ReplicaRequest::Extend { after, new } => {
                     if self.extend.is_some() {
@@ -1591,5 +1634,163 @@ mod tests {
         assert_eq!(r.state().applied(), LogPos::new(3));
         r.on_tail(LogPos::new(3), Instant::new(0), &mut out);
         assert_eq!(r.waiting_reads(), 0);
+    }
+
+    fn capture(at_least: u64) -> ReplicaRequest {
+        ReplicaRequest::Capture {
+            at_least: LogPos::new(at_least),
+        }
+    }
+
+    fn at_least_get(pos: u64) -> ReplicaRequest {
+        ReplicaRequest::Get {
+            key: key(1),
+            consistency: ReadConsistency::AtLeast(LogPos::new(pos)),
+        }
+    }
+
+    #[test]
+    fn a_capture_of_a_position_already_applied_is_answered_at_once() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(7, 1, None)));
+        rig.run();
+        assert_eq!(rig.answered(1), Some(&committed(0)));
+        rig.wire.clear();
+        rig.call(2, capture(1));
+        let state = rig.r.state().clone();
+        assert!(state.applied() >= LogPos::new(1));
+        assert_eq!(rig.answered(2), Some(&ReplicaResult::Captured(state)));
+        assert!(rig.wire.is_empty());
+    }
+
+    #[test]
+    fn a_capture_waits_for_its_position_and_carries_the_state_then() {
+        let mut rig = Rig::new();
+        rig.foreign(0, 5);
+        rig.foreign(1, 6);
+        rig.call(1, capture(1));
+        assert_eq!(rig.answered(1), None);
+        assert_eq!(rig.r.waiting_reads(), 1);
+        // It does not take the log's read role and sends nothing of its own.
+        assert_eq!(rig.r.role, ReadRole::Idle);
+        assert!(rig.wire.is_empty());
+        rig.tick();
+        rig.run();
+        // One read applies both entries, so the state is above the position that was asked.
+        assert_eq!(rig.r.state().applied(), LogPos::new(2));
+        let state = rig.r.state().clone();
+        assert_eq!(rig.answered(1), Some(&ReplicaResult::Captured(state)));
+        assert_eq!(rig.r.waiting_reads(), 0);
+    }
+
+    #[test]
+    fn a_capture_that_waits_too_long_is_refused() {
+        let mut r = replica();
+        assert!(call(&mut r, 1, capture(5), 0).is_empty());
+        assert_eq!(r.waiting_reads(), 1);
+        let early = r.tick(Instant::new(READ_WAIT_NANOS - 1));
+        assert!(
+            early
+                .iter()
+                .all(|(m, _)| !matches!(m, ReplicaMsg::Done { .. }))
+        );
+        let out = r.tick(Instant::new(READ_WAIT_NANOS));
+        let refused = ReplicaMsg::Done {
+            call: CallId::new(1),
+            result: ReplicaResult::Refused(Refusal::Unavailable),
+        };
+        assert!(out.iter().any(|(m, _)| *m == refused));
+        assert_eq!(r.waiting_reads(), 0);
+    }
+
+    #[test]
+    fn a_replica_started_from_a_state_reads_the_log_from_that_position() {
+        let kv = KvState::restoring(crate::DEDUP_WINDOW, LogPos::new(123));
+        let mut rig = Rig::new();
+        rig.r = Replica::from_state(VirtualLog::new(ReplicaId::new(1)), kv.clone());
+        assert_eq!(rig.r.state(), &kv);
+        rig.tick();
+        rig.run();
+        let first_list = rig.sent.iter().find_map(|r| match r {
+            crate::StoreRequest::ListFrom { from, .. } => Some(from.clone()),
+            _ => None,
+        });
+        let from = crate::StoreKey::for_slot(LogletId::new(1), LogPos::new(123));
+        assert_eq!(first_list, Some(from));
+    }
+
+    #[test]
+    fn a_fresh_replica_does_not_need_a_reload() {
+        assert!(!replica().needs_reload());
+    }
+
+    /// A replica holding an accepted transaction, a held read and a held capture.
+    fn busy_replica() -> Replica {
+        let mut r = replica();
+        call(&mut r, 1, ReplicaRequest::Submit(put_txn(7, 1, None)), 0);
+        call(&mut r, 2, at_least_get(5), 0);
+        call(&mut r, 3, capture(5), 0);
+        assert_eq!((r.pending_txns(), r.waiting_reads()), (1, 2));
+        assert!(!r.needs_reload());
+        r
+    }
+
+    fn unavailable(n: u64) -> ReplicaMsg {
+        ReplicaMsg::Done {
+            call: CallId::new(n),
+            result: ReplicaResult::Refused(Refusal::Unavailable),
+        }
+    }
+
+    /// After the log reports the position trimmed: everything waiting is refused, new calls are
+    /// refused, and the replica makes no more log calls.
+    fn assert_reload(mut r: Replica, out: &Outbox<ReplicaMsg, ReplicaDest>) {
+        assert!(r.needs_reload());
+        for n in 1..=3 {
+            assert!(out.iter().any(|(m, _)| *m == unavailable(n)), "call {n}");
+        }
+        assert_eq!((r.pending_txns(), r.waiting_reads()), (0, 0));
+        let new_calls = [
+            ReplicaRequest::Submit(put_txn(8, 2, None)),
+            linearizable_get(),
+            ReplicaRequest::TransactGet {
+                keys: ReadKeys::try_from(vec![key(1)]).unwrap(),
+                consistency: ReadConsistency::Stale,
+            },
+            capture(0),
+        ];
+        for (n, req) in (10..).zip(new_calls) {
+            let got = call(&mut r, n, req, 1);
+            assert_eq!(got, vec![ReplicaResult::Refused(Refusal::Unavailable)]);
+        }
+        let calls = r.next_call;
+        let out = r.tick(Instant::new(2));
+        assert_eq!(r.next_call, calls);
+        assert!(
+            out.iter()
+                .all(|(m, _)| !matches!(m, ReplicaMsg::Log(VirtualMsg::ToLoglet { .. })))
+        );
+    }
+
+    #[test]
+    fn a_trimmed_read_makes_the_replica_need_a_reload() {
+        let mut r = busy_replica();
+        let mut out = Vec::new();
+        r.on_done(
+            CallId::new(500),
+            VirtualResult::Read(VirtualRead::Trimmed),
+            Instant::new(1),
+            &mut out,
+        );
+        assert_reload(r, &out);
+    }
+
+    #[test]
+    fn a_trimmed_append_makes_the_replica_need_a_reload() {
+        let mut r = busy_replica();
+        let flight = r.batcher.in_flight.as_ref().map(|f| f.call).unwrap();
+        let mut out = Vec::new();
+        r.on_done(flight, VirtualResult::Trimmed, Instant::new(1), &mut out);
+        assert_reload(r, &out);
     }
 }

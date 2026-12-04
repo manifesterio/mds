@@ -13,7 +13,8 @@ use crate::{
     AppendResult, CallId, CasLoglet, Chain, ChainVersion, DataEntry, Dest, EncodedEntry, Instant,
     ListLimit, LogPos, LogletConfig, LogletId, LogletLayout, LogletMsg, LogletRequest,
     LogletResult, Outbox, PutIfVersionOutcome, ReadResult, ReplicaId, ReqId, SealResult,
-    SegmentRef, StateMachine, StoreRequest, StoreResponse, StoredChain, Tail, chain_get_request,
+    SealedSegment, SegmentRef, StateMachine, StoreRequest, StoreResponse, StoredChain, Tail,
+    chain_get_request,
 };
 #[cfg(feature = "planted-bugs")]
 use crate::{StoreValue, chain_key, encode_chain};
@@ -43,8 +44,8 @@ pub enum VirtualRead {
     /// the reader has caught up with the open tail.
     Entries(Vec<(LogPos, DataEntry)>),
     /// The loglet read is sealed at `next`, which is where the following segment starts. The
-    /// cached chain does not show that segment yet and is being refreshed: ask again from
-    /// `next`.
+    /// cached chain does not show that segment yet and is being refreshed, or a sealed segment
+    /// returned nothing below its end. Either way: ask again from `next`.
     SegmentEnd { next: LogPos },
     /// The position is below the chain's first segment, or its loglet is no longer in the
     /// chain. The caller must reload from the snapshot.
@@ -173,10 +174,9 @@ enum LogOp {
 #[derive(Debug)]
 enum Step {
     /// Not sent. It goes out once a chain is cached whose tail is not `sealed`.
-    Waiting {
-        sealed: Option<LogletId>,
-    },
-    Asking,
+    Waiting { sealed: Option<LogletId> },
+    /// Sent to this loglet.
+    Asking(LogletId),
 }
 
 /// An append or a read in progress.
@@ -235,6 +235,13 @@ pub struct VirtualLog {
     replica: ReplicaId,
     next_req: u64,
     cached: Option<StoredChain>,
+    /// When the read that obtained `cached` was sent, or the write if it is our own extend.
+    cached_at: Instant,
+    now: Instant,
+    chain_read_at: Instant,
+    write_at: Instant,
+    max_age: u64,
+    refresh_age: u64,
     loglets: BTreeMap<LogletId, (LogletConfig, CasLoglet)>,
     append: Option<Routed>,
     read: Option<Routed>,
@@ -260,6 +267,12 @@ impl VirtualLog {
             replica,
             next_req: 0,
             cached: None,
+            cached_at: Instant::new(0),
+            now: Instant::new(0),
+            chain_read_at: Instant::new(0),
+            write_at: Instant::new(0),
+            max_age: CHAIN_MAX_AGE_NANOS,
+            refresh_age: CHAIN_REFRESH_NANOS,
             loglets: BTreeMap::new(),
             append: None,
             read: None,
@@ -276,6 +289,14 @@ impl VirtualLog {
     }
     pub const fn replica(&self) -> ReplicaId {
         self.replica
+    }
+    /// Sets how old the cached chain may be, in nanoseconds, before loglet requests stop going
+    /// out; the chain is read again once it is half that old.
+    #[must_use]
+    pub fn with_chain_max_age(mut self, nanos: u64) -> Self {
+        self.max_age = nanos;
+        self.refresh_age = nanos / 2;
+        self
     }
     pub fn stats(&self) -> VirtualStats {
         let mut stats = self.stats;
@@ -302,6 +323,9 @@ impl VirtualLog {
     ) -> Pending {
         let id = ReqId::new(self.replica, self.next_req);
         self.next_req = self.next_req.saturating_add(1);
+        if matches!(req, StoreRequest::PutIfVersion { .. }) {
+            self.write_at = self.now;
+        }
         out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
         Pending {
             id,
@@ -312,17 +336,76 @@ impl VirtualLog {
 
     /// Starts a fresh read of the chain record; a reply to an earlier one is then ignored.
     fn read_chain(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        self.chain_read_at = self.now;
         self.chain_read = Some(self.ask_meta(chain_get_request(), out));
     }
 
-    fn learn(&mut self, found: &StoredChain) {
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|c| found.chain().version() > c.chain().version())
-        {
+    /// Keeps `found`, obtained by a request sent at `at`, if it is newer than the cached chain
+    /// or the same chain read more recently.
+    fn learn(&mut self, found: &StoredChain, at: Instant) {
+        let newer = |c: &StoredChain| match found.chain().version().cmp(&c.chain().version()) {
+            core::cmp::Ordering::Equal => at > self.cached_at,
+            order => order.is_gt(),
+        };
+        if self.cached.as_ref().is_none_or(newer) {
             self.cached = Some(found.clone());
+            self.cached_at = at;
         }
+    }
+
+    /// True if the cached chain lists `id` as a sealed segment or as the tail.
+    fn lists(&self, id: LogletId) -> bool {
+        self.cached.as_ref().is_some_and(|c| {
+            let chain = c.chain();
+            chain.tail().loglet() == id || chain.sealed().iter().any(|s| s.loglet() == id)
+        })
+    }
+
+    /// True if loglet requests may leave: the cached chain is young enough and lists `id`.
+    fn may_ask(&self, id: LogletId) -> bool {
+        let age = self.now.get().saturating_sub(self.cached_at.get());
+        age < self.max_age && self.lists(id)
+    }
+
+    /// Answers `Trimmed` to a call sent to a loglet that the cached chain no longer lists, and
+    /// forgets the loglet.
+    fn drop_unlisted(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        for append in [true, false] {
+            let id = match self.role(append) {
+                Some(Routed {
+                    step: Step::Asking(id),
+                    ..
+                }) => *id,
+                _ => continue,
+            };
+            if !self.lists(id) {
+                self.loglets.remove(&id);
+                let read = VirtualResult::Read(VirtualRead::Trimmed);
+                self.reply_role(
+                    append,
+                    if append { VirtualResult::Trimmed } else { read },
+                    out,
+                );
+            }
+        }
+    }
+
+    /// True if `op` reads below the first segment of the cached chain.
+    fn below_first(&self, op: &LogOp) -> bool {
+        match (op, &self.cached) {
+            (LogOp::Next { from, .. }, Some(c)) => *from < c.chain().first_readable(),
+            _ => false,
+        }
+    }
+
+    /// The end of the sealed segment of `id` in the cached chain.
+    fn sealed_end(&self, id: LogletId) -> Option<LogPos> {
+        let chain = self.cached.as_ref()?.chain();
+        chain
+            .sealed()
+            .iter()
+            .find(|s| s.loglet() == id)
+            .map(SealedSegment::end)
     }
 
     fn seg_for(&self, op: &LogOp) -> Option<Seg> {
@@ -382,6 +465,10 @@ impl VirtualLog {
         for (msg, _) in inner {
             match msg {
                 LogletMsg::ToStore { id: req_id, req } => {
+                    if !self.may_ask(id) {
+                        self.poll(out);
+                        continue;
+                    }
                     let Some((config, _)) = self.loglets.get(&id) else {
                         continue;
                     };
@@ -456,6 +543,18 @@ impl VirtualLog {
                 self.sealed_at(end, out);
             }
             LogletResult::Read(ReadResult::Entries(entries)) => {
+                // A sealed segment holds data up to its end, so an empty page below it means
+                // the store lost data; it is not the end of the log.
+                let from = match self.read.as_ref().map(|r| &r.op) {
+                    Some(LogOp::Next { from, .. }) => Some(*from),
+                    _ => None,
+                };
+                let gap = from.filter(|f| entries.is_empty() && self.sealed_end(id) > Some(*f));
+                if let Some(next) = gap {
+                    let read = VirtualRead::SegmentEnd { next };
+                    self.reply_role(false, VirtualResult::Read(read), out);
+                    return self.poll(out);
+                }
                 let read = VirtualRead::Entries(entries);
                 self.reply_role(false, VirtualResult::Read(read), out);
             }
@@ -493,9 +592,13 @@ impl VirtualLog {
             let Some(mut r) = self.role(append).take() else {
                 continue;
             };
+            if matches!(r.step, Step::Waiting { .. }) && self.below_first(&r.op) {
+                Self::done(r.call, VirtualResult::Read(VirtualRead::Trimmed), out);
+                continue;
+            }
             let seg = match r.step {
                 Step::Waiting { sealed } => self.seg_for(&r.op).filter(|s| Some(s.id) != sealed),
-                Step::Asking => None,
+                Step::Asking(_) => None,
             };
             let Some(seg) = seg else {
                 *self.role(append) = Some(r);
@@ -512,7 +615,7 @@ impl VirtualLog {
             if matches!(r.step, Step::Waiting { sealed: Some(_) }) && append {
                 bump(&mut self.stats.moved);
             }
-            r.step = Step::Asking;
+            r.step = Step::Asking(seg.id);
             let call = r.call;
             *self.role(append) = Some(r);
             self.call_loglet(&seg, call, req, now, out);
@@ -675,7 +778,8 @@ impl VirtualLog {
                 return;
             };
             self.chain_read = None;
-            self.learn(&found);
+            self.learn(&found, self.chain_read_at);
+            self.drop_unlisted(out);
             self.extend_on_chain(&found, now, out);
             self.advance(now, out);
             return;
@@ -695,7 +799,7 @@ impl VirtualLog {
             let version = next.version();
             let call = *call;
             let written = StoredChain::new(next.clone(), token);
-            self.learn(&written);
+            self.learn(&written, self.write_at);
             self.extend = None;
             let result = ExtendResult::Extended { version };
             Self::done(call, VirtualResult::Extend(result), out);
@@ -723,7 +827,8 @@ impl VirtualLog {
                     .into_iter()
                     .flatten()
                     .any(|r| matches!(r.step, Step::Waiting { .. }));
-                if waiting {
+                let age = self.now.get().saturating_sub(self.cached_at.get());
+                if waiting || (self.cached.is_some() && age >= self.refresh_age) {
                     self.poll(out);
                 }
             }
@@ -745,6 +850,7 @@ impl StateMachine for VirtualLog {
 
     fn receive(&mut self, msg: VirtualMsg, now: Instant) -> Outbox<VirtualMsg, VirtualDest> {
         let mut out = Vec::new();
+        self.now = now;
         match msg {
             VirtualMsg::Call { call, req } => self.start_call(call, req, now, &mut out),
             VirtualMsg::FromMeta { id, resp } => self.on_meta(id, resp, now, &mut out),
@@ -761,6 +867,7 @@ impl StateMachine for VirtualLog {
 
     fn tick(&mut self, now: Instant) -> Outbox<VirtualMsg, VirtualDest> {
         let mut out = Vec::new();
+        self.now = now;
         let ids: Vec<LogletId> = self.loglets.keys().copied().collect();
         for id in ids {
             if let Some((_, l)) = self.loglets.get_mut(&id) {
@@ -770,5 +877,289 @@ impl StateMachine for VirtualLog {
         }
         self.tick_chain(&mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BatchId, BucketName, DataEntry, Key, KeyPrefix, Op, OpenSegment, Page, Publish,
+        REASK_TICKS, SealedSegment, SnapshotChecksum, SnapshotId, SnapshotLocation,
+        SnapshotManifest, StoreValue, StoreVersion, Stored, TableName, Txn, TxnId, Value, WallTime,
+        chain_key, encode_chain,
+    };
+    use std::num::NonZeroU32;
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn at(n: u64) -> Instant {
+        Instant::new(n)
+    }
+    fn dcfg() -> LogletConfig {
+        LogletConfig::Dynamo {
+            table: TableName::try_from("pulicat-log".to_string()).unwrap(),
+        }
+    }
+    fn loc() -> SnapshotLocation {
+        SnapshotLocation {
+            bucket: BucketName::try_from("pulicat-snapshots".to_string()).unwrap(),
+            prefix: KeyPrefix::try_from("pulicat".to_string()).unwrap(),
+        }
+    }
+    fn seg(id: u64, start: u64, end: u64) -> SealedSegment {
+        SealedSegment::new(
+            LogletId::new(id),
+            dcfg(),
+            LogPos::new(start),
+            LogPos::new(end),
+        )
+        .unwrap()
+    }
+    fn open_at(id: u64, start: u64) -> OpenSegment {
+        OpenSegment::new(LogletId::new(id), dcfg(), LogPos::new(start))
+    }
+    /// Sealed L1, L2; tail L3 from 90.
+    fn v7() -> Chain {
+        Chain::with_parts(
+            ChainVersion::new(7),
+            vec![seg(1, 0, 40), seg(2, 40, 90)],
+            open_at(3, 90),
+            None,
+            vec![],
+        )
+        .unwrap()
+    }
+    /// Sealed L1, L2, L3 [90, 120); tail L4 from 120.
+    fn v8() -> Chain {
+        v7().extended(dcfg(), LogPos::new(120)).unwrap()
+    }
+    /// A snapshot covering 123 is published: every sealed loglet is garbage, tail L4 from 120.
+    fn v10() -> Chain {
+        let manifest = SnapshotManifest::new(
+            SnapshotId::new(9),
+            LogPos::new(123),
+            loc(),
+            734_003_200,
+            88,
+            SnapshotChecksum::new(0x9a3f_61c2_7d0e_5b14),
+        );
+        let (attempt, _) = v8()
+            .with_attempt(WallTime::new(1_796_378_400_000), loc())
+            .unwrap();
+        match attempt.published(&manifest, WallTime::new(1_796_378_460_000)) {
+            Publish::Next(c) => c,
+            _ => unreachable!("expected a chain to write"),
+        }
+    }
+
+    fn token() -> StoreVersion {
+        StoreVersion::try_from(vec![1]).unwrap()
+    }
+    fn chain_reply(id: ReqId, chain: &Chain) -> VirtualMsg {
+        let value = StoreValue::try_from(encode_chain(chain).unwrap()).unwrap();
+        let found = Stored::new(chain_key(), value, token());
+        VirtualMsg::FromMeta {
+            id,
+            resp: StoreResponse::Get(Ok(Some(found))),
+        }
+    }
+    fn empty_page(loglet: LogletId, id: ReqId) -> VirtualMsg {
+        VirtualMsg::FromLoglet {
+            loglet,
+            id,
+            resp: StoreResponse::ListFrom(Ok(Page::new(vec![], true))),
+        }
+    }
+
+    type Out = Outbox<VirtualMsg, VirtualDest>;
+
+    fn chain_reads(out: &Out) -> Vec<ReqId> {
+        out.iter()
+            .filter_map(|(m, _)| match m {
+                VirtualMsg::ToMeta {
+                    id,
+                    req: StoreRequest::Get { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+    fn loglet_requests(out: &Out) -> Vec<(LogletId, ReqId)> {
+        out.iter()
+            .filter_map(|(m, _)| match m {
+                VirtualMsg::ToLoglet { loglet, id, .. } => Some((*loglet, *id)),
+                _ => None,
+            })
+            .collect()
+    }
+    fn answers(out: &Out) -> Vec<(CallId, VirtualResult)> {
+        out.iter()
+            .filter_map(|(m, _)| match m {
+                VirtualMsg::Done { call, result } => Some((*call, result.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn call(vl: &mut VirtualLog, n: u64, req: VirtualRequest, now: u64) -> Out {
+        vl.receive(
+            VirtualMsg::Call {
+                call: CallId::new(n),
+                req,
+            },
+            at(now),
+        )
+    }
+    fn read_next(from: u64) -> VirtualRequest {
+        VirtualRequest::ReadNext {
+            from: LogPos::new(from),
+            limit: ListLimit::new(NonZeroU32::MIN.saturating_add(63)),
+        }
+    }
+    fn an_entry() -> EncodedEntry {
+        let op = Op::Put {
+            key: Key::try_from(vec![1]).unwrap(),
+            value: Value::try_from(vec![1]).unwrap(),
+            cond: None,
+        };
+        let txn = Txn::new(TxnId::new([1; 16]), vec![op]).unwrap();
+        let batch = BatchId::new(ReplicaId::new(1), 0);
+        EncodedEntry::new(DataEntry::new(batch, vec![txn]).unwrap()).unwrap()
+    }
+
+    /// A log whose cached chain is `chain`, read at time 0, with no call in progress. An
+    /// extend that names a loglet that is not the tail is answered at once, so it only loads
+    /// the chain.
+    fn primed(chain: &Chain) -> VirtualLog {
+        let mut vl = VirtualLog::new(ReplicaId::new(1));
+        let extend = VirtualRequest::Extend {
+            after: LogletId::new(99),
+            new: dcfg(),
+        };
+        let out = call(&mut vl, 100, extend, 0);
+        let id = chain_reads(&out).first().copied().unwrap();
+        let out = vl.receive(chain_reply(id, chain), at(0));
+        let diverged = ExtendResult::Diverged {
+            version: chain.version(),
+        };
+        assert_eq!(
+            answers(&out),
+            vec![(CallId::new(100), VirtualResult::Extend(diverged))]
+        );
+        vl
+    }
+
+    #[test]
+    fn a_read_below_the_first_segment_is_trimmed_and_asks_no_loglet() {
+        let mut vl = primed(&v10());
+        let out = call(&mut vl, 1, read_next(50), SEC);
+        assert_eq!(
+            answers(&out),
+            vec![(CallId::new(1), VirtualResult::Read(VirtualRead::Trimmed))]
+        );
+        assert!(loglet_requests(&out).is_empty());
+    }
+
+    #[test]
+    fn a_stale_chain_holds_back_loglet_requests_until_it_is_read_again() {
+        let mut vl = primed(&v10());
+        let out = call(&mut vl, 1, VirtualRequest::Append(an_entry()), 61 * SEC);
+        assert!(loglet_requests(&out).is_empty());
+        let reads = chain_reads(&out);
+        assert_eq!(reads.len(), 1);
+        let id = reads.first().copied().unwrap();
+        let mut sent = loglet_requests(&vl.receive(chain_reply(id, &v10()), at(61 * SEC)));
+        for _ in 0..REASK_TICKS {
+            sent.extend(loglet_requests(&vl.tick(at(61 * SEC))));
+        }
+        assert!(!sent.is_empty());
+        assert!(sent.iter().all(|(l, _)| *l == LogletId::new(4)));
+    }
+
+    #[test]
+    fn a_loglet_dropped_from_the_chain_answers_its_append_trimmed_and_goes_quiet() {
+        let mut vl = primed(&v7());
+        let out = call(&mut vl, 1, VirtualRequest::Append(an_entry()), SEC);
+        let first = loglet_requests(&out);
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|(l, _)| *l == LogletId::new(3)));
+        // No store reply arrives; the loglet asks again after a minute without a fresh chain.
+        let (mut reads, mut sent) = (Vec::new(), Vec::new());
+        for _ in 0..=REASK_TICKS {
+            let out = vl.tick(at(61 * SEC));
+            reads.extend(chain_reads(&out));
+            sent.extend(loglet_requests(&out));
+        }
+        assert!(sent.is_empty());
+        let latest = reads.last().copied().unwrap();
+        let out = vl.receive(chain_reply(latest, &v10()), at(61 * SEC));
+        assert_eq!(
+            answers(&out),
+            vec![(CallId::new(1), VirtualResult::Trimmed)]
+        );
+        for _ in 0..(REASK_TICKS * 2) {
+            assert!(loglet_requests(&vl.tick(at(61 * SEC))).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_read_of_a_dropped_loglet_is_answered_trimmed() {
+        let mut vl = primed(&v7());
+        let out = call(&mut vl, 1, read_next(95), SEC);
+        assert!(!loglet_requests(&out).is_empty());
+        let mut reads = Vec::new();
+        for _ in 0..=REASK_TICKS {
+            reads.extend(chain_reads(&vl.tick(at(61 * SEC))));
+        }
+        let latest = reads.last().copied().unwrap();
+        let out = vl.receive(chain_reply(latest, &v10()), at(61 * SEC));
+        assert_eq!(
+            answers(&out),
+            vec![(CallId::new(1), VirtualResult::Read(VirtualRead::Trimmed))]
+        );
+    }
+
+    #[test]
+    fn the_chain_is_read_again_once_it_is_half_as_old_as_the_limit() {
+        let mut vl = primed(&v8());
+        assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
+        assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
+        assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS + 1))).is_empty());
+    }
+
+    #[test]
+    fn an_empty_read_inside_a_sealed_segment_is_not_caught_up() {
+        let mut vl = primed(&v8());
+        let out = call(&mut vl, 1, read_next(95), SEC);
+        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(loglet, LogletId::new(3));
+        let out = vl.receive(empty_page(loglet, id), at(SEC));
+        assert_eq!(
+            answers(&out),
+            vec![(
+                CallId::new(1),
+                VirtualResult::Read(VirtualRead::SegmentEnd {
+                    next: LogPos::new(95)
+                })
+            )]
+        );
+        assert_eq!(chain_reads(&out).len(), 1);
+    }
+
+    #[test]
+    fn an_empty_read_at_the_open_tail_is_caught_up() {
+        let mut vl = primed(&v8());
+        let out = call(&mut vl, 1, read_next(125), SEC);
+        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(loglet, LogletId::new(4));
+        let out = vl.receive(empty_page(loglet, id), at(SEC));
+        assert_eq!(
+            answers(&out),
+            vec![(
+                CallId::new(1),
+                VirtualResult::Read(VirtualRead::Entries(vec![]))
+            )]
+        );
     }
 }
