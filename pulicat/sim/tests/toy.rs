@@ -86,6 +86,10 @@ impl World for Ring {
 
     fn crash(&mut self, _addr: u8) {}
 
+    fn stallable(&self) -> Vec<u8> {
+        vec![0, 1, 2]
+    }
+
     fn receive(&mut self, to: u8, msg: Token, now: Instant) -> Outbox<Token, u8> {
         self.in_flight -= 1;
         let out = self.nodes[usize::from(to)].receive(msg, now);
@@ -178,4 +182,46 @@ fn planted_duplication_is_caught_and_reproduces() {
     assert_eq!(again.hash, first.hash);
     assert_eq!(again.event_count, failure.event_index + 1);
     assert!((0..common::seed_count()).all(|s| run_seed(s, false).failure.is_none()));
+}
+
+#[test]
+fn a_stalled_node_loses_nothing_and_resumes() {
+    let cfg = SimConfig {
+        stall_ppm: 100_000,
+        stall_min: 20_000_000,
+        stall_max: 50_000_000,
+        max_events: 600,
+        ..config()
+    };
+    let (mut stalls, mut hashes) = (0, std::collections::BTreeSet::new());
+    for seed in 0..common::seed_count().min(200) {
+        let a = run(seed, &cfg, &mut Ring::new(false), &mut at_most_one_token);
+        let b = run(seed, &cfg, &mut Ring::new(false), &mut at_most_one_token);
+        assert_eq!((a.hash, a.faults), (b.hash, b.faults), "seed {seed}");
+        assert!(a.failure.is_none(), "seed {seed}: {:?}", a.failure);
+        assert_eq!(a.stop, Stop::MaxEvents, "seed {seed}");
+        assert!(a.faults.longest_stall <= cfg.stall_max, "seed {seed}");
+        assert_eq!(a.faults.lost_while_down, 0);
+        stalls += a.faults.stalled;
+        hashes.insert(a.hash);
+    }
+    assert!(stalls > 0, "no stall happened");
+    assert!(hashes.len() > 100);
+}
+
+#[test]
+fn a_stall_ends_by_stall_until() {
+    let cfg = SimConfig {
+        stall_ppm: 1_000_000,
+        stall_min: 30_000_000,
+        stall_max: 30_000_000,
+        stall_until: 100_000_000,
+        max_time: 1_000_000_000,
+        max_events: 100_000,
+        ..config()
+    };
+    let r = run(1, &cfg, &mut Ring::new(false), &mut at_most_one_token);
+    assert_eq!(r.stop, Stop::MaxTime);
+    assert!(r.faults.stalled > 0 && r.faults.stalled < 40);
+    assert_eq!(r.faults.longest_stall, 30_000_000);
 }

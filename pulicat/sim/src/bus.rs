@@ -14,6 +14,16 @@ pub trait World {
     fn crashable(&self) -> Vec<Self::Addr>;
     /// Resets the node at `addr` to a fresh state: nothing is kept from before the crash.
     fn crash(&mut self, addr: Self::Addr);
+    /// Addresses that may stall: stop ticking and receiving for a while, then carry on with
+    /// their state intact. By default none.
+    fn stallable(&self) -> Vec<Self::Addr> {
+        Vec::new()
+    }
+    /// Stalls the world asks for itself, each an address and a length in nanoseconds, taken
+    /// after every event. A node that is stalled or down already is left as it is.
+    fn take_stalls(&mut self) -> Vec<(Self::Addr, u64)> {
+        Vec::new()
+    }
     fn receive(
         &mut self,
         to: Self::Addr,
@@ -51,6 +61,7 @@ pub enum EventKind {
     Delay,
     Crash,
     Lost,
+    Stall,
 }
 
 /// All knobs of a run. Times are nanoseconds; probabilities are parts per million.
@@ -82,6 +93,14 @@ pub struct SimConfig {
     /// From this time on the bus injects no network faults: no drops, duplicates, extra delays
     /// or new crashes. Nodes already down still restart on schedule.
     pub faults_until: u64,
+    /// Per tick of a stallable node: stall it for `stall_min..=stall_max`. Every event for it,
+    /// ticks and deliveries alike, waits and happens in order when the stall ends; nothing is
+    /// lost and its state is kept.
+    pub stall_ppm: u32,
+    pub stall_min: u64,
+    pub stall_max: u64,
+    /// From this time on no new stall starts (one already running ends on schedule).
+    pub stall_until: u64,
 }
 
 impl Default for SimConfig {
@@ -102,6 +121,10 @@ impl Default for SimConfig {
             down_min: 0,
             down_max: 0,
             faults_until: u64::MAX,
+            stall_ppm: 0,
+            stall_min: 0,
+            stall_max: 0,
+            stall_until: u64::MAX,
         }
     }
 }
@@ -115,6 +138,9 @@ pub struct FaultCounts {
     pub crashed: u64,
     /// Deliveries discarded because the target was down.
     pub lost_while_down: u64,
+    pub stalled: u64,
+    /// The longest stall, in nanoseconds.
+    pub longest_stall: u64,
 }
 
 /// A broken invariant, reported by a checker.
@@ -236,6 +262,8 @@ struct Sim<M, A> {
     rng: Rng,
     config: SimConfig,
     down: BTreeSet<A>,
+    /// Nodes that are stalled, and when each stall ends.
+    stalled: BTreeMap<A, u64>,
     faults: FaultCounts,
     rec: Recorder,
 }
@@ -282,6 +310,43 @@ impl<M: Clone + Debug, A: Copy + Ord + Debug> Sim<M, A> {
         }
     }
 
+    /// The event, unless its node is stalled: then it is queued again for when the stall ends.
+    fn unless_stalled(&mut self, now: Instant, event: Event<M, A>) -> Option<Event<M, A>> {
+        let (Event::Deliver { to, .. } | Event::Tick { to } | Event::Restart { to }) = &event;
+        let target = *to;
+        let Some(until) = self.stalled.get(&target).copied() else {
+            return Some(event);
+        };
+        if now.get() < until {
+            self.push(until, event);
+            return None;
+        }
+        self.stalled.remove(&target);
+        Some(event)
+    }
+
+    /// Takes `to` down after its crash, until its restart event.
+    fn start_down(&mut self, now: Instant, to: A) {
+        self.down.insert(to);
+        self.faults.crashed = self.faults.crashed.saturating_add(1);
+        self.rec.add(now, EventKind::Crash, &to, None);
+        let down = self.rng.range(self.config.down_min, self.config.down_max);
+        self.push(now.get().saturating_add(down), Event::Restart { to });
+    }
+
+    /// Stalls `to` for `length`. `ticking` says the node's tick was just taken, so a new one is
+    /// queued for when the stall ends; otherwise its pending tick waits out the stall.
+    fn start_stall(&mut self, now: Instant, to: A, length: u64, ticking: bool) {
+        let until = now.get().saturating_add(length);
+        self.stalled.insert(to, until);
+        self.faults.stalled = self.faults.stalled.saturating_add(1);
+        self.faults.longest_stall = self.faults.longest_stall.max(length);
+        self.rec.add(now, EventKind::Stall, &to, None);
+        if ticking {
+            self.push(until, Event::Tick { to });
+        }
+    }
+
     fn schedule_tick(&mut self, now: Instant, to: A) {
         let jitter = self.rng.range(0, self.config.tick_jitter);
         let delay = self.config.tick_interval.saturating_add(jitter);
@@ -300,12 +365,14 @@ impl fmt::Display for EventKind {
             Self::Delay => "delay",
             Self::Crash => "crash",
             Self::Lost => "lost",
+            Self::Stall => "stall",
         })
     }
 }
 
 /// Runs `world` under `seed` until the queue is empty, a limit is reached or the checker objects.
 /// Prints `sim seed=<seed>` first. Each node ticks forever, so without limits a run never ends.
+#[allow(clippy::too_many_lines)]
 pub fn run<W: World, C: Checker<W>>(
     seed: u64,
     config: &SimConfig,
@@ -324,10 +391,12 @@ pub fn run<W: World, C: Checker<W>>(
         rng: Rng::new(seed),
         config: config.clone(),
         down: BTreeSet::new(),
+        stalled: BTreeMap::new(),
         faults: FaultCounts::default(),
         rec,
     };
     let crashable: BTreeSet<W::Addr> = world.crashable().into_iter().collect();
+    let stallable: BTreeSet<W::Addr> = world.stallable().into_iter().collect();
     for to in world.addrs() {
         sim.schedule_tick(Instant::new(0), to);
     }
@@ -346,6 +415,9 @@ pub fn run<W: World, C: Checker<W>>(
             break;
         }
         let event = entry.remove();
+        let Some(event) = sim.unless_stalled(now, event) else {
+            continue;
+        };
         final_time = now;
         match &event {
             Event::Deliver { to, msg } => sim.rec.add(now, EventKind::Deliver, to, Some(msg)),
@@ -365,11 +437,16 @@ pub fn run<W: World, C: Checker<W>>(
                     && sim.rng.chance(config.crash_ppm) =>
             {
                 world.crash(*to);
-                sim.down.insert(*to);
-                sim.faults.crashed = sim.faults.crashed.saturating_add(1);
-                sim.rec.add(now, EventKind::Crash, to, None);
-                let down = sim.rng.range(config.down_min, config.down_max);
-                sim.push(now.get().saturating_add(down), Event::Restart { to: *to });
+                sim.start_down(now, *to);
+                Vec::new()
+            }
+            Event::Tick { to }
+                if stallable.contains(to)
+                    && now.get() < config.stall_until
+                    && sim.rng.chance(config.stall_ppm) =>
+            {
+                let length = sim.rng.range(config.stall_min, config.stall_max);
+                sim.start_stall(now, *to, length, true);
                 Vec::new()
             }
             Event::Tick { to } => {
@@ -383,6 +460,11 @@ pub fn run<W: World, C: Checker<W>>(
             }
         };
         sim.send(now, outbox);
+        for (to, length) in world.take_stalls() {
+            if !sim.stalled.contains_key(&to) && !sim.down.contains(&to) {
+                sim.start_stall(now, to, length, false);
+            }
+        }
         let index = event_count;
         event_count = index.saturating_add(1);
         if let Err(Violation(message)) = checker.check(world, &event, now) {

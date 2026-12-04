@@ -93,6 +93,14 @@ impl MemStore {
         self.data.values()
     }
 
+    /// The keys held from `from` through `to` inclusive.
+    pub fn keys_between(&self, from: &StoreKey, to: &StoreKey) -> Vec<StoreKey> {
+        self.data
+            .range(from.clone()..=to.clone())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     pub fn peek(&self, key: &StoreKey) -> Option<&Stored> {
         self.data.get(key)
     }
@@ -145,6 +153,27 @@ impl MemStore {
             more = true;
         }
         Page::new(items, !more)
+    }
+
+    /// Deletes every key from `from` through `to` inclusive, except the chain key; keys that are
+    /// not there are fine. Fails like a write does. Returns how many keys were removed.
+    pub fn delete_run(&mut self, from: &StoreKey, to: &StoreKey) -> Result<usize, WriteError> {
+        self.write(|s| {
+            let doomed: Vec<StoreKey> = s
+                .data
+                .range(from.clone()..=to.clone())
+                .map(|(k, _)| k.clone())
+                .filter(|k| *k != chain_key())
+                .collect();
+            for key in &doomed {
+                s.data.remove(key);
+            }
+            if !doomed.is_empty() {
+                // Versions double as a change counter, so a delete moves it too.
+                s.next_version = s.next_version.saturating_add(1);
+            }
+            Ok(doomed.len())
+        })
     }
 
     /// Fails before applying, or applies and then maybe reports `Indeterminate`.

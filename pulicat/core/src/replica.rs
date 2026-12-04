@@ -269,6 +269,13 @@ impl Replica {
         self.bug = Some(bug);
         self
     }
+    /// Runs the nested log with `bug`.
+    #[cfg(feature = "planted-bugs")]
+    #[must_use]
+    pub fn with_virtual_bug(mut self, bug: crate::VirtualBug) -> Self {
+        self.log = self.log.with_bug(bug);
+        self
+    }
     /// Runs the nested loglets with `bug`.
     #[cfg(feature = "planted-bugs")]
     #[must_use]

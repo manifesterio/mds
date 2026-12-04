@@ -223,6 +223,9 @@ pub enum VirtualBug {
     /// After a refused chain write, read the record again and write the chain built from the
     /// old read over it, using the fresh version, so the other admin's extension is lost.
     LostUpdate,
+    /// Send loglet requests however old the cached chain is, and whether or not it lists the
+    /// loglet.
+    NoChainGuard,
 }
 
 fn bump(n: &mut u64) {
@@ -364,6 +367,12 @@ impl VirtualLog {
     /// True if loglet requests may leave: the cached chain is young enough and lists `id`.
     fn may_ask(&self, id: LogletId) -> bool {
         let age = self.now.get().saturating_sub(self.cached_at.get());
+        #[cfg(feature = "planted-bugs")]
+        let age = if self.bug == Some(VirtualBug::NoChainGuard) {
+            0
+        } else {
+            age
+        };
         age < self.max_age && self.lists(id)
     }
 

@@ -10,6 +10,7 @@ pulicat-core = { path = "../core" }
 [dev-dependencies]
 pulicat-contract = { path = "../contract" }
 pulicat-core = { path = "../core", features = ["planted-bugs"] }
+stats_alloc = "0.1.10"
 
 [lints]
 workspace = true
