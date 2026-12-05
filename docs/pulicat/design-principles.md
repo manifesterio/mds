@@ -709,7 +709,7 @@ These are worked through in the design review that follows. Answers will be reco
 **D72. Trim.**
 - The chain keeps a garbage list. Each item records the time it became garbage.
 - Trim marks the due items (chain replace), deletes them whole, then forgets them (chain replace). A crash in the middle of the delete leaves the marks, and the next Trim finishes the job.
-- Grace period: default 24 h. From the environment, at least 1 h. Any value from code, for tests.
+- Grace period: default 24 h. From the environment, at least 120 s (D82). Any value from code, for tests.
 - Deletes run highest key first, in batches of 50 positions:
   - DynamoDB: `BatchWriteItem`, 25 keys per request.
   - Postgres: one `DELETE` per 50 positions. It needs the DELETE privilege only for Trim. Serving still needs only SELECT and INSERT on the log table.
@@ -759,7 +759,7 @@ These are worked through in the design review that follows. Answers will be reco
 
 **D82. The trim grace must be longer than the chain cache age.**
 - A server cut off from the stores keeps serving from its cached chain, which may be up to 60 s old. Trim deletes a loglet together with its seal. If the grace is shorter than the cache age, a stale server can write into a deleted loglet and acknowledge a commit that is not in the log. The whole-server simulation reproduces this with a grace under 60 s.
-- The minimum grace is 1 h (`MIN_TRIM_GRACE_SECS`), well above the 60 s cache age. The simulation trims only after the cache age has passed.
+- The minimum grace is 120 s (`MIN_TRIM_GRACE_SECS`), twice the 60 s cache age; it was 1 h. The simulation trims only after the cache age has passed.
 
 **D83. The large whole-server sweep is `make sim-server`.**
 - `make check` runs 64 seeds. `make sim-server` runs 1,000 seeds in release and prints the coverage table (about 7 min). It is a separate target from `make sim` (about 17 min).
@@ -772,7 +772,7 @@ These are worked through in the design review that follows. Answers will be reco
 ## 10. Operating snapshots and trim
 
 - **When to snapshot:** when the bytes appended since the last snapshot reach the size of the last snapshot. Or when (entries since the snapshot × measured apply time per entry) exceeds the restart budget (e.g. 30 s).
-- **When to trim:** after G = 2 × the longest observed replica lag or downtime. G must be at least the time to write one snapshot, and at least 1 h.
+- **When to trim:** after G = 2 × the longest observed replica lag or downtime. G must be at least the time to write one snapshot, and at least 120 s (the enforced floor).
 - **Permissions:**
   - Trim on DynamoDB needs `dynamodb:BatchWriteItem` (delete). On Postgres it needs DELETE on `<name>_log`. On S3 it needs `s3:DeleteObject`.
   - Snapshots need `s3:PutObject` (multipart), `s3:GetObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the snapshot prefix.

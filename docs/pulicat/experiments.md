@@ -278,7 +278,7 @@ Later, not planned in detail yet:
 - Planted bugs (a dropped snapshot part, a flipped snapshot byte, a `delete_run` past its end, deleting the published snapshot, one server's clock an hour ahead) are each caught. The simulation found no server bug.
 - Coverage over 200 seeds: 1,143 startup loads, 406 reloads, 63 crashes mid-snapshot, 107 mid-trim, 69 mid-reload, 594 loglets and 330 snapshot objects deleted.
 - Findings:
-  - A trim inside the chain cache age lets a cut-off server write into a deleted loglet (D82). The 1 h minimum grace prevents it.
+  - A trim inside the chain cache age lets a cut-off server write into a deleted loglet (D82). The minimum grace, lowered from 1 h to 120 s, prevents it.
   - While an Extend is half done (tail sealed, chain not yet written), a server rereads the chain and the loglet in a loop with no pause. Against a real store this is a burst of requests for the length of that window.
   - A crash during Extend or Snapshot can leave the tail sealed with the chain unchanged. Writes wait until an operator repeats the call, which matches having no automatic triggers.
 - Runtimes: `make check` runs 64 seeds; 200 seeds in release take under 2 min; `make sim-server` (1,000 seeds) takes about 7 min (D83).

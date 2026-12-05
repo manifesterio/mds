@@ -113,7 +113,7 @@ fn a_trim_inside_the_age_of_a_cached_chain_lets_a_stale_server_write_into_a_dele
     // A server that was cut off keeps using the chain it read, for up to a minute. The grace
     // period is what keeps trim from deleting a loglet (and its seal marker) in that time; here
     // the clocks jump past it two seconds after the snapshot, and the stale server's first write
-    // lands in the emptied loglet. The grace period of a real server is an hour at least.
+    // lands in the emptied loglet. The grace period of a real server is two minutes at least.
     let seed = 0;
     let plan = vec![
         at(200, Action::CutOff(2, true)),

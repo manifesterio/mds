@@ -19,7 +19,7 @@
 //! | `PULICAT_SNAPSHOT_BUCKET`  | the S3 bucket snapshots are written to; absent means snapshots are unavailable | unset |
 //! | `PULICAT_SNAPSHOT_S3_ENDPOINT` | endpoint override of the S3 server snapshots go to, whatever backend the log is on; defaults to `PULICAT_S3_ENDPOINT` for `s3`, else AWS. Region and static credentials are those of `PULICAT_AWS_REGION`, `PULICAT_STATIC_ACCESS_KEY` and `PULICAT_STATIC_SECRET_KEY` | unset |
 //! | `PULICAT_SNAPSHOT_PREFIX`  | key prefix of snapshot objects within that bucket | `pulicat`        |
-//! | `PULICAT_TRIM_GRACE_SECS`  | seconds garbage waits before it is deleted; at least 3600 | `86400`  |
+//! | `PULICAT_TRIM_GRACE_SECS`  | seconds garbage waits before it is deleted; at least 120  | `86400`  |
 //! | `PULICAT_SNAPSHOT_BYTES_PER_SEC` | most bytes per second a snapshot writes to S3 | `16777216` |
 //! | `PULICAT_TICK_MILLIS`       | milliseconds between ticks                       | `50`             |
 //! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for any backend | `5000` |
@@ -63,15 +63,18 @@ pub struct Config {
     /// Key prefix of snapshot objects within the snapshot bucket.
     pub snapshot_prefix: KeyPrefix,
     /// How long garbage waits before it may be deleted. A value read from the environment is at
-    /// least an hour; a `Config` built in code may hold any value, including zero, so tests need
+    /// least two minutes; a `Config` built in code may hold any value, including zero, so tests need
     /// not wait.
     pub trim_grace: Duration,
     /// The most bytes per second a snapshot writes to S3.
     pub snapshot_bytes_per_sec: u64,
 }
 
-/// The shortest grace period for garbage, in seconds.
-const MIN_TRIM_GRACE_SECS: u64 = 3600;
+/// The shortest grace period for garbage, in seconds. A server cut off from the stores keeps
+/// serving from its cached chain, which may be up to `CHAIN_MAX_AGE_NANOS` (60 s) old. Trim
+/// deletes a loglet together with its seal, so a shorter grace could let that stale server write
+/// into a deleted loglet and acknowledge a commit that is not in the log. 120 s is twice that age.
+const MIN_TRIM_GRACE_SECS: u64 = 120;
 const DEFAULT_TRIM_GRACE_SECS: u64 = 86_400;
 const DEFAULT_SNAPSHOT_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 
@@ -411,8 +414,10 @@ mod tests {
 
     #[test]
     fn a_short_trim_grace_is_refused() {
-        let err = Config::from_lookup(lookup(&[("PULICAT_TRIM_GRACE_SECS", "3599")])).unwrap_err();
+        let err = Config::from_lookup(lookup(&[("PULICAT_TRIM_GRACE_SECS", "119")])).unwrap_err();
         assert_eq!(err.variable, "PULICAT_TRIM_GRACE_SECS");
+        let config = Config::from_lookup(lookup(&[("PULICAT_TRIM_GRACE_SECS", "120")])).unwrap();
+        assert_eq!(config.trim_grace, Duration::from_secs(120));
         let err = Config::from_lookup(lookup(&[("PULICAT_SNAPSHOT_BUCKET", "No")])).unwrap_err();
         assert_eq!(err.variable, "PULICAT_SNAPSHOT_BUCKET");
         let err =
