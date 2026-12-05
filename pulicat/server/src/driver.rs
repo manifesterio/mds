@@ -459,8 +459,9 @@ impl Driver {
             Event::Loaded(state) => {
                 self.reloading = false;
                 if let Some(kv) = state {
+                    let keys = kv.iter().count();
                     self.replica = self.fresh_replica(kv);
-                    tracing::info!("reloaded from a snapshot");
+                    tracing::info!(keys, "reloaded from a snapshot");
                 }
                 return;
             }

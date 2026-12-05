@@ -229,8 +229,20 @@ where
         let Some(manifest) = chain.snapshot() else {
             return Ok(None);
         };
+        let started = tokio::time::Instant::now();
         match load_snapshot(store, manifest, READ_BYTES).await {
-            Ok(kv) => return Ok(Some(kv)),
+            Ok(kv) => {
+                tracing::info!(
+                    snapshot = manifest.id().get(),
+                    covers = ?manifest.covers(),
+                    bytes = manifest.bytes(),
+                    parts = manifest.parts(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    keys = kv.iter().count(),
+                    "loaded snapshot"
+                );
+                return Ok(Some(kv));
+            }
             Err(cause) => {
                 failed = LoadFailed {
                     id: manifest.id(),
@@ -255,6 +267,7 @@ where
 {
     let chain = read_chain().await?;
     let Some(manifest) = chain.snapshot() else {
+        tracing::info!("no snapshot published; starting from the log");
         return Ok(None);
     };
     let Some(store) = store else {

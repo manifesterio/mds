@@ -140,11 +140,9 @@ cmd_restart() {
   cmd_up || return 1
   say "server log after restart"
   sleep 1
-  cat "$LOGFILE"
-  # The server logs "reloaded from a snapshot" only when a running replica reloads; the load
-  # at startup is silent, so say so when that line is absent.
-  grep -i "snapshot" "$LOGFILE" \
-    || echo "(no snapshot line: the load at startup is not logged; a get after restart shows the data came back)"
+  # The startup load logs "loaded snapshot" with its id, extent and elapsed time.
+  grep -E "loaded snapshot|no snapshot published" "$LOGFILE" \
+    || echo "(no snapshot load line in the log)"
 }
 
 # Shows a response, replacing every base64 bytes field named in $2 by its text next to it.
