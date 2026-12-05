@@ -729,7 +729,7 @@ These are worked through in the design review that follows. Answers will be reco
 - A restored replica still scans the tail loglet from its start to find the tail. The galloping search stays deferred.
 
 **D75. Budgets and dependencies.**
-- The pulicat-core budget is 3,650 LOC. The pulicat budget is 7,600 LOC.
+- The pulicat-core budget is 3,650 LOC. The pulicat budget is 7,700 LOC.
 - Core may depend on serde, postcard, rpds and crc-fast.
 
 **D21. Security: no auth code in v1.**
