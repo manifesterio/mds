@@ -34,7 +34,7 @@ fn run(seed: u64) -> World {
         for key in ["k1", "k2", "k3"] {
             client.get_linearizable(key).await;
         }
-        if let Outcome::Committed(pos) = k3 {
+        if let Outcome::Committed { pos, .. } = k3 {
             client.get_at_least("k3", pos).await;
         }
         client.snapshot().await;
@@ -70,7 +70,7 @@ fn writes_reads_a_snapshot_and_a_restart() {
     let outcomes: Vec<_> = history
         .iter()
         .filter(|e| e.op == "put")
-        .map(|e| matches!(e.outcome, Outcome::Committed(_)))
+        .map(|e| matches!(e.outcome, Outcome::Committed { .. }))
         .collect();
     // k1, the first k2 and k3 commit; the second k2 (not-exists) and the early k3 (exists) abort;
     // the conditional replace of k2 commits; then k4 after the restart.

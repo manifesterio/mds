@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
+use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::Connected;
 use tonic::transport::{Channel, Endpoint};
@@ -107,14 +108,33 @@ impl Connected for Accepted {
     fn connect_info(&self) -> Self::ConnectInfo {}
 }
 
-/// The connections `listener` accepts, as a stream for `serve_with`. A task of the current host
-/// does the accepting, so it ends when the host crashes.
-pub fn incoming(
-    listener: TcpListener,
-    closing: Arc<Closing>,
-) -> ReceiverStream<io::Result<Accepted>> {
+/// The connections a listener accepts, as a stream for `serve_with`. Dropping the stream stops
+/// the accepting.
+#[derive(Debug)]
+pub struct Incoming {
+    accepted: ReceiverStream<io::Result<Accepted>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Stream for Incoming {
+    type Item = io::Result<Accepted>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.accepted).poll_next(cx)
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The connections `listener` accepts. A task of the current host does the accepting, so it ends
+/// when the host crashes.
+pub fn incoming(listener: Arc<TcpListener>, closing: Arc<Closing>) -> Incoming {
     let (accepted, stream) = mpsc::channel(16);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             let next = listener.accept().await.map(|(stream, _)| Accepted {
                 stream: Some(stream),
@@ -126,7 +146,10 @@ pub fn incoming(
             }
         }
     });
-    ReceiverStream::new(stream)
+    Incoming {
+        accepted: ReceiverStream::new(stream),
+        task,
+    }
 }
 
 /// A channel to port `port` of host `host`. It connects on its first call and again after the

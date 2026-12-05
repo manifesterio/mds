@@ -9,9 +9,15 @@
     clippy::doc_markdown
 )]
 
+pub mod counters;
 pub mod harness;
+pub mod history;
+pub mod lin;
 pub mod net;
+pub mod reference;
+pub mod scenario;
 pub mod stores;
 
-pub use harness::{Client, Cond, Event, Harness, Outcome, Signal, World};
+pub use harness::{Action, Bugs, Client, Harness, Signal, Timed, World};
+pub use history::{Cond, Event, Outcome, Violation, Write};
 pub use stores::{SimSnapshotStore, SimStore};
