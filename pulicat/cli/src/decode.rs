@@ -1,6 +1,7 @@
 //! Turns stored values (hex text) into readable JSON, one line per value.
 use pulicat_core::{
-    Chain, Condition, DataEntry, Entry, EntryV, LogletConfig, Op, Txn, decode_chain, decode_entry,
+    Chain, Condition, DataEntry, Entry, EntryV, Garbage, GarbageItem, LogletConfig, Op,
+    SealedSegment, SnapshotLocation, SnapshotManifest, Txn, decode_chain, decode_entry,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -73,28 +74,79 @@ pub fn config_json(config: &LogletConfig) -> Value {
     }
 }
 
+fn sealed_json(s: &SealedSegment) -> Value {
+    json!({
+        "loglet": s.loglet().get(),
+        "config": config_json(s.config()),
+        "start": s.start().get(),
+        "end": s.end().get(),
+    })
+}
+
+fn location_json(at: &SnapshotLocation) -> Value {
+    json!({ "bucket": at.bucket.as_str(), "prefix": at.prefix.as_str() })
+}
+
+fn manifest_json(m: &SnapshotManifest) -> Value {
+    json!({
+        "id": m.id().get(),
+        "covers": m.covers().get(),
+        "location": location_json(m.at()),
+        "bytes": m.bytes(),
+        "parts": m.parts(),
+        "checksum": format!("{:016x}", m.checksum().get()),
+    })
+}
+
+/// Milliseconds since the Unix epoch as UTC `YYYY-MM-DD HH:MM:SS`.
+fn utc_text(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Civil date from a day count (proleptic Gregorian, days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn garbage_json(g: &Garbage) -> Value {
+    let item = match g.item() {
+        GarbageItem::Loglet(s) => json!({ "loglet": sealed_json(s) }),
+        GarbageItem::Snapshot { id, at } => {
+            json!({ "snapshot": { "id": id.get(), "location": location_json(at) } })
+        }
+    };
+    json!({
+        "item": item,
+        "since_unix_ms": g.since().get(),
+        "since": utc_text(g.since().get()),
+        "deleting": g.deleting(),
+    })
+}
+
 pub fn chain_json(chain: &Chain) -> Value {
-    let sealed: Vec<Value> = chain
-        .sealed()
-        .iter()
-        .map(|s| {
-            json!({
-                "loglet": s.loglet().get(),
-                "config": config_json(s.config()),
-                "start": s.start().get(),
-                "end": s.end().get(),
-            })
-        })
-        .collect();
     let tail = chain.tail();
     json!({
         "version": chain.version().get(),
-        "sealed": sealed,
+        "sealed": chain.sealed().iter().map(sealed_json).collect::<Vec<_>>(),
         "tail": {
             "loglet": tail.loglet().get(),
             "config": config_json(tail.config()),
             "start": tail.start().get(),
         },
+        "snapshot": chain.snapshot().map_or(Value::Null, manifest_json),
+        "garbage": chain.garbage().iter().map(garbage_json).collect::<Vec<_>>(),
     })
 }
 
@@ -191,8 +243,9 @@ pub fn run<R: BufRead, W: Write>(kind: Kind, input: R, mut output: W) -> std::io
 mod tests {
     use super::*;
     use pulicat_core::{
-        BatchId, ChainVersion, Key, LogPos, LogletId, OpenSegment, ReplicaId, SealedSegment,
-        TableName, TxnId, Value as StoreVal, Version, encode_chain, encode_entry,
+        BatchId, ChainVersion, Garbage, GarbageItem, Key, LogPos, LogletId, OpenSegment, ReplicaId,
+        SealedSegment, SnapshotChecksum, SnapshotId, SnapshotLocation, SnapshotManifest, TableName,
+        TxnId, Value as StoreVal, Version, WallTime, encode_chain, encode_entry,
     };
 
     fn pg(table: &str) -> LogletConfig {
@@ -213,8 +266,73 @@ mod tests {
         let chain = Chain::new(ChainVersion::new(2), vec![sealed], tail).unwrap();
         let line = hex(&encode_chain(&chain).unwrap());
         let got = line_json(Kind::Chain, &line).unwrap();
-        let want = json!({"version":2,"sealed":[{"loglet":1,"config":{"postgres":{"table":"demo"}},"start":0,"end":4}],"tail":{"loglet":2,"config":{"postgres":{"table":"demo2"}},"start":4}});
+        let want = json!({"version":2,"sealed":[{"loglet":1,"config":{"postgres":{"table":"demo"}},"start":0,"end":4}],"tail":{"loglet":2,"config":{"postgres":{"table":"demo2"}},"start":4},"snapshot":null,"garbage":[]});
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn chain_with_snapshot_and_garbage_decodes_to_json() {
+        let s3 = |prefix: &str| SnapshotLocation {
+            bucket: "bkt".to_string().try_into().unwrap(),
+            prefix: prefix.to_string().try_into().unwrap(),
+        };
+        let old =
+            SealedSegment::new(LogletId::new(1), pg("a"), LogPos::new(0), LogPos::new(4)).unwrap();
+        let kept =
+            SealedSegment::new(LogletId::new(2), pg("b"), LogPos::new(4), LogPos::new(9)).unwrap();
+        let tail = OpenSegment::new(LogletId::new(3), pg("c"), LogPos::new(9));
+        let manifest = SnapshotManifest::new(
+            SnapshotId::new(5),
+            LogPos::new(6),
+            s3("p/5"),
+            1234,
+            2,
+            SnapshotChecksum::new(0xab),
+        );
+        let garbage = vec![
+            Garbage::new(
+                GarbageItem::Loglet(old),
+                WallTime::new(1_700_000_000_000),
+                false,
+            ),
+            Garbage::new(
+                GarbageItem::Snapshot {
+                    id: SnapshotId::new(4),
+                    at: s3("p/4"),
+                },
+                WallTime::new(0),
+                true,
+            ),
+        ];
+        let chain = Chain::with_parts(
+            ChainVersion::new(7),
+            vec![kept],
+            tail,
+            Some(manifest),
+            garbage,
+        )
+        .unwrap();
+        let line = hex(&encode_chain(&chain).unwrap());
+        let got = line_json(Kind::Chain, &line).unwrap();
+        assert_eq!(
+            got["snapshot"],
+            json!({"id":5,"covers":6,"location":{"bucket":"bkt","prefix":"p/5"},"bytes":1234,"parts":2,"checksum":"00000000000000ab"})
+        );
+        assert_eq!(
+            got["garbage"],
+            json!([
+                {"item":{"loglet":{"loglet":1,"config":{"postgres":{"table":"a"}},"start":0,"end":4}},
+                 "since_unix_ms":1_700_000_000_000u64,"since":"2023-11-14 22:13:20","deleting":false},
+                {"item":{"snapshot":{"id":4,"location":{"bucket":"bkt","prefix":"p/4"}}},
+                 "since_unix_ms":0,"since":"1970-01-01 00:00:00","deleting":true}
+            ])
+        );
+    }
+
+    #[test]
+    fn utc_text_handles_leap_days() {
+        assert_eq!(utc_text(951_782_400_000), "2000-02-29 00:00:00");
+        assert_eq!(utc_text(1_709_251_199_999), "2024-02-29 23:59:59");
     }
 
     #[test]
