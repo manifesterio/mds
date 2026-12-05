@@ -9,6 +9,8 @@ use crate::history::{Cond, Event, Outcome, Violation};
 use std::collections::{BTreeMap, HashSet};
 
 const CHECKER: &str = "linearizability";
+/// What a check that gave up for lack of steps says.
+pub const LIN_OUT_OF_STEPS: &str = "the search ran out of steps";
 /// The most operations one history may hold: the search marks them in a 128-bit set.
 const MAX_OPS: usize = 128;
 /// The most search steps before the check gives up and reports that.
@@ -165,6 +167,22 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    /// The mark of a read that has nothing left to wait for and finds `state` as it saw it.
+    fn free_read(&self, done: u128, state: State) -> Option<u128> {
+        self.ops.iter().enumerate().find_map(|(i, op)| {
+            let bit = 1_u128 << i;
+            let waiting = done & bit != 0 || self.before.get(i).copied().unwrap_or(0) & !done != 0;
+            match op.step {
+                Step::Read { key, value }
+                    if !waiting && state.get(key).copied().unwrap_or(0) == value =>
+                {
+                    Some(bit)
+                }
+                _ => None,
+            }
+        })
+    }
+
     fn go(&mut self, done: u128, state: State) -> Option<bool> {
         if done & self.required == self.required {
             return Some(true);
@@ -178,6 +196,12 @@ impl Search<'_> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
             return None;
+        }
+        // A read that can be placed now is placed now: it changes nothing, and placing it later
+        // can only be harder. This keeps a crowd of concurrent reads from being tried in every
+        // order.
+        if let Some(bit) = self.free_read(done, state) {
+            return self.go(done | bit, state);
         }
         for (i, op) in self.ops.iter().enumerate() {
             let bit = 1_u128 << i;
@@ -272,6 +296,6 @@ pub fn check_linearizable(history: &[Event]) -> Result<(), Violation> {
                 ),
             ))
         }
-        None => Err(Violation::new(CHECKER, "the search ran out of steps")),
+        None => Err(Violation::new(CHECKER, LIN_OUT_OF_STEPS)),
     }
 }

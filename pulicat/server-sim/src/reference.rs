@@ -1,10 +1,11 @@
 //! The white box check: the durable log, read from the stores and replayed one transaction at a
 //! time by the reference model, against every answer the clients were given.
 use crate::history::{AbortKind, Event, Outcome, Violation};
+use crate::invariants::ChainHistory;
 use crate::stores::SimStore;
 use pulicat_core::{
-    AbortReason, DEDUP_WINDOW, DataEntry, Entry, EntryV, LogPos, LogletLayout, Op, StoredChain,
-    TxnId, TxnOutcome, Version, chain_key, decode_entry,
+    AbortReason, DEDUP_WINDOW, DataEntry, Entry, EntryV, LogPos, Op, StoreKey, TxnId, TxnOutcome,
+    Version, chain_key, decode_entry,
 };
 use pulicat_sim::{RefModel, RefStats};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,26 +16,28 @@ fn fail(detail: impl Into<String>) -> Violation {
     Violation::new(CHECKER, detail)
 }
 
-/// The committed log: the data entries of the loglets the chain names, from position zero up to
-/// the first position that holds none.
+/// The committed log: every data entry that was written, read from the journal of the stores
+/// (so trim does not remove it), from position zero up to the first position that holds none.
+/// The loglet that owns a position is the one the chain named for it when it last listed it.
 pub fn durable_log(
     meta: &SimStore,
     loglets: &SimStore,
 ) -> Result<Vec<(LogPos, DataEntry)>, Violation> {
-    let Some(stored) = meta.peek(&chain_key()) else {
-        return Ok(Vec::new());
-    };
-    let chain = StoredChain::from_stored(&stored).map_err(|e| fail(format!("chain: {e:?}")))?;
-    let chain = chain.chain();
+    let history = ChainHistory::from_values(&meta.journal(&chain_key()))
+        .map_err(|e| fail(format!("chain: {e:?}")))?;
+    let spans = history.segments();
     let mut log = Vec::new();
     loop {
         let pos = LogPos::new(u64::try_from(log.len()).unwrap_or(u64::MAX));
-        let Some(seg) = chain.locate(pos) else { break };
-        let slot = LogletLayout::new(seg.loglet(), seg.start()).slot_key(pos);
-        let Some(item) = loglets.peek(&slot) else {
+        let owner = spans
+            .iter()
+            .find(|(_, (start, end))| *start <= pos && end.is_none_or(|end| pos < end));
+        let Some((loglet, _)) = owner else { break };
+        let slot = StoreKey::for_slot(*loglet, pos);
+        let Some(value) = loglets.journal(&slot).pop() else {
             break;
         };
-        match decode_entry(item.value().as_bytes()) {
+        match decode_entry(&value) {
             Ok(EntryV::V1(Entry::Data(data))) => log.push((pos, data)),
             Ok(EntryV::V1(Entry::Seal)) => break,
             Err(e) => return Err(fail(format!("entry {pos:?}: {e:?}"))),

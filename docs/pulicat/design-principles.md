@@ -757,6 +757,13 @@ These are worked through in the design review that follows. Answers will be reco
 - Its stores wrap the sim's `MemStore` and `MemSnapshotStore` outside the simulated hosts, so data survives crashes.
 - Store stalls and lost answers end at the adapter's request timeout, as a real adapter's do.
 
+**D82. The trim grace must be longer than the chain cache age.**
+- A server cut off from the stores keeps serving from its cached chain, which may be up to 60 s old. Trim deletes a loglet together with its seal. If the grace is shorter than the cache age, a stale server can write into a deleted loglet and acknowledge a commit that is not in the log. The whole-server simulation reproduces this with a grace under 60 s.
+- The minimum grace is 1 h (`MIN_TRIM_GRACE_SECS`), well above the 60 s cache age. The simulation trims only after the cache age has passed.
+
+**D83. The large whole-server sweep is `make sim-server`.**
+- `make check` runs 64 seeds. `make sim-server` runs 1,000 seeds in release and prints the coverage table (about 7 min). It is a separate target from `make sim` (about 17 min).
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
 

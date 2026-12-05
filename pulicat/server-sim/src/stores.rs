@@ -2,15 +2,20 @@
 //! state lives outside the simulated hosts, so it survives a server crash or restart, as a real
 //! backend would.
 use crate::counters::Counters;
+use crate::history::Violation;
+use crate::hooks::{Probe, Reached};
+use crate::invariants::{Call, Item, check_delete, check_grace, check_snapshot_delete};
 use pulicat_core::{
-    CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, SnapshotId,
-    SnapshotLocation, SnapshotStore, SnapshotUpload, StoreKey, StoreRequest, StoreResponse,
-    StoreValue, StoreVersion, Stored, TrimError, TrimStore, WriteError,
+    CasStore, Chain, ListLimit, LogPos, LogletId, Page, PutIfAbsentOutcome, PutIfVersionOutcome,
+    ReadError, SnapshotId, SnapshotLocation, SnapshotStore, SnapshotUpload, StoreKey, StoreRequest,
+    StoreResponse, StoreValue, StoreVersion, Stored, TrimError, TrimStore, WriteError, chain_key,
+    decode_chain,
 };
 use pulicat_sim::{
     MemSnapshotStore, MemStore, Rng, SnapRequest, SnapResponse, SnapshotFaults, StoreFaults,
     sub_seed,
 };
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -23,6 +28,8 @@ fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// How long a real adapter waits for a backend before it gives up on a call.
 pub const ADAPTER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long every call to a store takes at least.
+const BASE_DELAY: Duration = Duration::from_millis(1);
 /// The longest extra delay a slow call takes.
 const MAX_DELAY_MS: u64 = 150;
 
@@ -48,6 +55,8 @@ pub struct LinkFaults {
 pub struct LinkControl {
     faults: Arc<Mutex<LinkFaults>>,
     partitioned: Arc<AtomicBool>,
+    /// Only the snapshot store is out of reach.
+    snapshots_cut: Arc<AtomicBool>,
 }
 
 impl LinkControl {
@@ -58,6 +67,18 @@ impl LinkControl {
     /// While partitioned, every call stalls until the adapter times out.
     pub fn set_partitioned(&self, on: bool) {
         self.partitioned.store(on, Ordering::SeqCst);
+    }
+
+    /// While cut, every call to the snapshot store stalls until the adapter times out.
+    pub fn set_snapshots_cut(&self, on: bool) {
+        self.snapshots_cut.store(on, Ordering::SeqCst);
+    }
+
+    /// The link to the snapshot store.
+    pub(crate) fn snapshot_link(&self, seed: u64, counters: Counters, boost: u32) -> Link {
+        let mut link = Link::new(self.clone(), seed, counters, SNAPSHOT_LINK, boost);
+        link.also_cut_by = Some(Arc::clone(&self.snapshots_cut));
+        link
     }
 }
 
@@ -73,7 +94,7 @@ enum Fate {
 
 /// How a call to a store failed, before it is put in the words of the trait it came through.
 #[derive(Clone, Copy, Debug)]
-enum Failure {
+pub(crate) enum Failure {
     Unavailable,
     Throttled,
     Indeterminate,
@@ -82,7 +103,7 @@ enum Failure {
 }
 
 impl Failure {
-    fn write(self) -> WriteError {
+    pub(crate) fn write(self) -> WriteError {
         match self {
             Self::Unavailable => WriteError::Unavailable,
             Self::Throttled => WriteError::Throttled,
@@ -90,14 +111,14 @@ impl Failure {
         }
     }
 
-    fn read(self) -> ReadError {
+    pub(crate) fn read(self) -> ReadError {
         match self {
             Self::Throttled => ReadError::Throttled,
             _ => ReadError::Unavailable,
         }
     }
 
-    fn trim(self) -> TrimError {
+    pub(crate) fn trim(self) -> TrimError {
         match self {
             Self::Throttled => TrimError::Throttled,
             _ => TrimError::Unavailable,
@@ -119,6 +140,7 @@ pub struct Link {
     /// Lost answers and stalls are this many times likelier on this link: a store a server
     /// rarely calls would otherwise seldom see them.
     boost: u32,
+    also_cut_by: Option<Arc<AtomicBool>>,
 }
 
 impl Link {
@@ -135,6 +157,46 @@ impl Link {
             counters,
             names,
             boost,
+            also_cut_by: None,
+        }
+    }
+
+    /// Runs `apply` the way the link allows: after a delay, or not at all, or and then the answer
+    /// is lost. A `write` that the link makes indeterminate is applied; any other call that
+    /// fails is not.
+    pub(crate) async fn run<T>(
+        &self,
+        write: bool,
+        apply: impl FnOnce() -> T,
+    ) -> Result<T, Failure> {
+        let (delay, fate) = self.decide();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        match fate {
+            Fate::Pass => Ok(apply()),
+            Fate::Error { throttled } => Err(if throttled {
+                Failure::Throttled
+            } else {
+                Failure::Unavailable
+            }),
+            Fate::Indeterminate => {
+                if write {
+                    apply();
+                    Err(Failure::Indeterminate)
+                } else {
+                    Err(Failure::Unavailable)
+                }
+            }
+            Fate::LostAnswer => {
+                apply();
+                tokio::time::sleep(ADAPTER_TIMEOUT).await;
+                Err(Failure::TimedOut)
+            }
+            Fate::Stall => {
+                tokio::time::sleep(ADAPTER_TIMEOUT).await;
+                Err(Failure::TimedOut)
+            }
         }
     }
 
@@ -150,15 +212,21 @@ impl Link {
         faults.lost_answer_ppm = faults.lost_answer_ppm.saturating_mul(self.boost);
         faults.stall_ppm = faults.stall_ppm.saturating_mul(self.boost);
         let mut rng = locked(&self.rng);
+        // A call to a real store takes some time, which also keeps a server that retries at once
+        // from looping without the simulated time moving on.
         let delay = if rng.chance(faults.delay_ppm) {
             self.count(0);
-            Duration::from_millis(rng.range(1, MAX_DELAY_MS))
+            BASE_DELAY + Duration::from_millis(rng.range(1, MAX_DELAY_MS))
         } else {
-            Duration::ZERO
+            BASE_DELAY
         };
         let roll = u32::try_from(rng.below(1_000_000)).unwrap_or(u32::MAX);
         let mut edge = faults.error_ppm;
-        let fate = if self.control.partitioned.load(Ordering::SeqCst) {
+        let cut = self
+            .also_cut_by
+            .as_ref()
+            .is_some_and(|cut| cut.load(Ordering::SeqCst));
+        let fate = if cut || self.control.partitioned.load(Ordering::SeqCst) {
             self.count(5);
             Fate::Stall
         } else if roll < edge {
@@ -188,6 +256,88 @@ impl Link {
     }
 }
 
+/// Watches the stores for deletes the chain does not allow. It reads the chain from the meta
+/// store at the moment of each delete, and keeps the violations it finds.
+#[derive(Clone)]
+pub struct Referee {
+    meta: SimStore,
+    found: Arc<Mutex<Vec<Violation>>>,
+    grace_ms: u64,
+    /// The true time in Unix milliseconds: what the wall clocks read when none of them is wrong.
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl std::fmt::Debug for Referee {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Referee")
+    }
+}
+
+impl Referee {
+    pub fn new(
+        meta: SimStore,
+        grace_ms: u64,
+        now: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            meta,
+            found: Arc::default(),
+            grace_ms,
+            now: Arc::new(now),
+        }
+    }
+
+    /// The chain record as the meta store holds it now.
+    fn chain(&self) -> Option<Chain> {
+        let stored = self.meta.peek(&chain_key())?;
+        decode_chain(stored.value().as_bytes()).ok()
+    }
+
+    fn flag(&self, violation: Result<(), Violation>) {
+        if let Err(violation) = violation {
+            locked(&self.found).push(violation);
+        }
+    }
+
+    /// Slots of loglets are about to be deleted.
+    fn loglet_delete(&self, keys: &[StoreKey]) {
+        let Some(chain) = self.chain() else { return };
+        self.flag(check_delete(&chain, keys));
+        let mut loglets: Vec<LogletId> = keys
+            .iter()
+            .filter_map(StoreKey::slot)
+            .map(|s| s.0)
+            .collect();
+        loglets.dedup();
+        for loglet in loglets {
+            let now = (self.now)();
+            self.flag(check_grace(
+                &chain,
+                Item::Loglet(loglet),
+                now,
+                self.grace_ms,
+            ));
+        }
+    }
+
+    /// A snapshot object is about to be deleted.
+    fn snapshot_delete(&self, id: SnapshotId) {
+        let Some(chain) = self.chain() else { return };
+        self.flag(check_snapshot_delete(&chain, id));
+        let now = (self.now)();
+        self.flag(check_grace(&chain, Item::Snapshot(id), now, self.grace_ms));
+    }
+
+    /// Records a violation another part of the simulation found.
+    pub fn report(&self, violation: Violation) {
+        locked(&self.found).push(violation);
+    }
+
+    pub fn violations(&self) -> Vec<Violation> {
+        locked(&self.found).clone()
+    }
+}
+
 /// Deliberate defects in the backend, for checking that the checkers see them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StoreBugs {
@@ -197,6 +347,8 @@ pub struct StoreBugs {
     pub hide_slot_ppm: u32,
     /// A put-if-absent on a slot that exists overwrites it.
     pub overwrite_ppm: u32,
+    /// A delete of a run of slots also deletes every slot of the next loglet.
+    pub delete_overrun_ppm: u32,
 }
 
 #[derive(Debug)]
@@ -205,6 +357,10 @@ struct Inner {
     rng: Rng,
     bugs: StoreBugs,
     counters: Counters,
+    /// Every value that was written under each key and took effect, oldest first. Deletes do not
+    /// touch it: it is what the log held, whatever trim removed since.
+    journal: BTreeMap<StoreKey, Vec<Vec<u8>>>,
+    referee: Option<Referee>,
 }
 
 impl Inner {
@@ -217,6 +373,13 @@ impl Inner {
             StoreRequest::PutIfAbsent { key, .. } if Self::is_slot(key) => Some(key.clone()),
             _ => None,
         };
+        let written = match &req {
+            StoreRequest::PutIfAbsent { key, value }
+            | StoreRequest::PutIfVersion { key, value, .. } => {
+                Some((key.clone(), value.as_bytes().to_vec()))
+            }
+            _ => None,
+        };
         let hidden = match &req {
             StoreRequest::Get { key } => {
                 Self::is_slot(key) && self.rng.chance(self.bugs.hide_slot_ppm)
@@ -225,6 +388,14 @@ impl Inner {
             _ => false,
         };
         let response = self.mem.handle(req);
+        let took_effect = matches!(
+            response,
+            StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_)))
+                | StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))
+        );
+        if took_effect && let Some((key, value)) = written {
+            self.journal.entry(key).or_default().push(value);
+        }
         match response {
             StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_)))
                 if self.rng.chance(self.bugs.drop_acked_ppm) =>
@@ -232,6 +403,9 @@ impl Inner {
                 if let Some(key) = slot_write {
                     self.counters.bump("bug.dropped_writes");
                     let _ = self.mem.delete_run(&key, &key);
+                    if let Some(values) = self.journal.get_mut(&key) {
+                        values.pop();
+                    }
                 }
                 response
             }
@@ -248,6 +422,35 @@ impl Inner {
             other => other,
         }
     }
+
+    /// Deletes a run of slots, after the referee has seen what goes.
+    fn delete_run(&mut self, from: &StoreKey, to: &StoreKey) -> Result<usize, TrimError> {
+        let overrun = match from.slot() {
+            Some((loglet, _)) if self.rng.chance(self.bugs.delete_overrun_ppm) => {
+                loglet.get().checked_add(1).map(|next| {
+                    let next = LogletId::new(next);
+                    (
+                        StoreKey::for_slot(next, LogPos::new(0)),
+                        StoreKey::for_slot(next, LogPos::new(u64::MAX)),
+                    )
+                })
+            }
+            _ => None,
+        };
+        if let Some(referee) = &self.referee {
+            let mut doomed = self.mem.keys_between(from, to);
+            if let Some((low, high)) = &overrun {
+                doomed.extend(self.mem.keys_between(low, high));
+            }
+            referee.loglet_delete(&doomed);
+        }
+        let deleted = self.mem.delete_run(from, to);
+        if let Some((low, high)) = overrun {
+            self.counters.bump("bug.delete_overruns");
+            let _ = self.mem.delete_run(&low, &high);
+        }
+        deleted
+    }
 }
 
 /// A key-value store, shared by every server of a run. A handle made with [`SimStore::via`] goes
@@ -256,6 +459,7 @@ impl Inner {
 pub struct SimStore {
     state: Arc<Mutex<Inner>>,
     link: Option<Link>,
+    probe: Option<Arc<Probe>>,
 }
 
 impl SimStore {
@@ -275,11 +479,21 @@ impl SimStore {
             rng: Rng::new(sub_seed(seed ^ 0xb06)),
             bugs,
             counters,
+            journal: BTreeMap::new(),
+            referee: None,
         };
         Self {
             state: Arc::new(Mutex::new(inner)),
             link: None,
+            probe: None,
         }
+    }
+
+    /// The same store, with deletes checked by `referee`.
+    #[must_use]
+    pub fn watched(self, referee: Referee) -> Self {
+        locked(&self.state).referee = Some(referee);
+        self
     }
 
     /// The same store, reached through `link`.
@@ -288,7 +502,15 @@ impl SimStore {
         Self {
             state: Arc::clone(&self.state),
             link: Some(link),
+            probe: self.probe.clone(),
         }
+    }
+
+    /// The same handle, reporting what it does to `probe`.
+    #[must_use]
+    pub fn probed(mut self, probe: Arc<Probe>) -> Self {
+        self.probe = Some(probe);
+        self
     }
 
     /// Every stored item, in key order: key, value and version bytes.
@@ -313,6 +535,16 @@ impl SimStore {
         locked(&self.state).mem.peek(key).cloned()
     }
 
+    /// Every value written under `key` that took effect, oldest first, including those a
+    /// delete removed since.
+    pub fn journal(&self, key: &StoreKey) -> Vec<Vec<u8>> {
+        locked(&self.state)
+            .journal
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// How many versions the store has issued; it changes whenever the stored data does.
     pub fn writes(&self) -> u64 {
         locked(&self.state).mem.writes()
@@ -321,41 +553,14 @@ impl SimStore {
     /// Runs `req` on the store: through the link if there is one, which may delay it, fail it,
     /// apply it and lose the answer, or never apply it.
     async fn call(&self, req: StoreRequest) -> Result<StoreResponse, Failure> {
-        let Some(link) = &self.link else {
-            return Ok(locked(&self.state).handle(req));
-        };
         let write = matches!(
             req,
             StoreRequest::PutIfAbsent { .. } | StoreRequest::PutIfVersion { .. }
         );
-        let (delay, fate) = link.decide();
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-        match fate {
-            Fate::Pass => Ok(locked(&self.state).handle(req)),
-            Fate::Error { throttled } => Err(if throttled {
-                Failure::Throttled
-            } else {
-                Failure::Unavailable
-            }),
-            Fate::Indeterminate => {
-                if write {
-                    locked(&self.state).handle(req);
-                    Err(Failure::Indeterminate)
-                } else {
-                    Err(Failure::Unavailable)
-                }
-            }
-            Fate::LostAnswer => {
-                locked(&self.state).handle(req);
-                tokio::time::sleep(ADAPTER_TIMEOUT).await;
-                Err(Failure::TimedOut)
-            }
-            Fate::Stall => {
-                tokio::time::sleep(ADAPTER_TIMEOUT).await;
-                Err(Failure::TimedOut)
-            }
+        let apply = || locked(&self.state).handle(req);
+        match &self.link {
+            None => Ok(apply()),
+            Some(link) => link.run(write, apply).await,
         }
     }
 }
@@ -410,68 +615,272 @@ impl CasStore for SimStore {
 
 impl TrimStore for SimStore {
     async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
-        let fate = self.link.as_ref().map(Link::decide);
-        if let Some((delay, fate)) = fate {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+        let mut crash = false;
+        let mut apply = || {
+            let deleted = locked(&self.state).delete_run(&from, &to);
+            if let Some(probe) = &self.probe {
+                let count = probe.deleted();
+                let serving = probe.serving();
+                crash = probe
+                    .hooks
+                    .reached(probe.host, Reached::Deletes(count), serving);
             }
-            match fate {
-                Fate::Pass => {}
-                Fate::Error { throttled } => {
-                    return Err(if throttled {
-                        Failure::Throttled.trim()
-                    } else {
-                        Failure::Unavailable.trim()
-                    });
-                }
-                Fate::Indeterminate => {
-                    let _ = locked(&self.state).mem.delete_run(&from, &to);
-                    return Err(Failure::Indeterminate.trim());
-                }
-                Fate::LostAnswer => {
-                    let _ = locked(&self.state).mem.delete_run(&from, &to);
-                    tokio::time::sleep(ADAPTER_TIMEOUT).await;
-                    return Err(Failure::TimedOut.trim());
-                }
-                Fate::Stall => {
-                    tokio::time::sleep(ADAPTER_TIMEOUT).await;
-                    return Err(Failure::TimedOut.trim());
-                }
-            }
+            deleted
+        };
+        let result = match &self.link {
+            None => Ok(apply()),
+            Some(link) => link.run(true, apply).await,
+        };
+        if crash {
+            std::future::pending::<()>().await;
         }
-        locked(&self.state).mem.delete_run(&from, &to).map(|_| ())
+        match result {
+            Ok(deleted) => deleted.map(|_| ()),
+            Err(failure) => Err(failure.trim()),
+        }
     }
+}
+
+/// Deliberate defects in the snapshot store.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapshotBugs {
+    /// A part is acknowledged and not kept.
+    pub drop_part_ppm: u32,
+    /// A read returns its first byte flipped.
+    pub corrupt_read_ppm: u32,
+    /// A delete removes the newest object instead of the one named.
+    pub delete_newest_ppm: u32,
+}
+
+#[derive(Debug)]
+struct Snaps {
+    mem: MemSnapshotStore,
+    rng: Rng,
+    bugs: SnapshotBugs,
+    counters: Counters,
+    /// Every object that was completed, as stored then: deletes do not touch it.
+    shadow: BTreeMap<SnapshotId, Vec<Vec<u8>>>,
+    referee: Option<Referee>,
+}
+
+/// What a server's connection to the snapshot store adds to the store.
+#[derive(Clone, Debug)]
+struct Tap {
+    link: Link,
+    probe: Arc<Probe>,
 }
 
 /// A snapshot store, shared by every server of a run.
 #[derive(Clone, Debug)]
 pub struct SimSnapshotStore {
-    state: Arc<Mutex<MemSnapshotStore>>,
+    state: Arc<Mutex<Snaps>>,
+    tap: Option<Tap>,
 }
+
+/// The names a snapshot link counts its faults under.
+pub const SNAPSHOT_LINK: LinkNames = [
+    "snapshots.delay",
+    "snapshots.error",
+    "snapshots.indeterminate",
+    "snapshots.lost_answer",
+    "snapshots.stall",
+    "snapshots.partitioned",
+];
 
 impl SimSnapshotStore {
     /// A store that never fails.
     pub fn new(seed: u64) -> Self {
-        let state = MemSnapshotStore::new(seed, SnapshotFaults::default());
+        Self::with_bugs(seed, SnapshotBugs::default(), Counters::default(), None)
+    }
+
+    /// A store with deliberate defects, whose deletes `referee` watches.
+    pub fn with_bugs(
+        seed: u64,
+        bugs: SnapshotBugs,
+        counters: Counters,
+        referee: Option<Referee>,
+    ) -> Self {
+        let state = Snaps {
+            mem: MemSnapshotStore::new(seed, SnapshotFaults::default()),
+            rng: Rng::new(sub_seed(seed ^ 0x5b06)),
+            bugs,
+            counters,
+            shadow: BTreeMap::new(),
+            referee,
+        };
         Self {
             state: Arc::new(Mutex::new(state)),
+            tap: None,
         }
     }
 
-    /// Every call to the store goes through here, like [`SimStore`]'s.
-    fn run(&self, req: SnapRequest) -> SnapResponse {
-        locked(&self.state).handle(req)
+    /// The same store, reached through one server's `link`.
+    #[must_use]
+    pub fn via(&self, link: Link, probe: Arc<Probe>) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            tap: Some(Tap { link, probe }),
+        }
     }
 
-    /// The ids of the completed objects.
+    /// The ids of the completed objects that are still stored.
     pub fn object_ids(&self) -> Vec<SnapshotId> {
-        locked(&self.state).object_ids().collect()
+        locked(&self.state).mem.object_ids().collect()
     }
 
     /// The bytes of a completed object.
     pub fn object(&self, id: SnapshotId, at: &SnapshotLocation) -> Option<Vec<u8>> {
         let state = locked(&self.state);
-        state.object(id, at).map(<[Vec<u8>]>::concat)
+        state.mem.object(id, at).map(<[Vec<u8>]>::concat)
+    }
+
+    /// Every object that was ever completed, as parts, whether it was deleted since or not.
+    pub fn completed(&self) -> BTreeMap<SnapshotId, Vec<Vec<u8>>> {
+        locked(&self.state).shadow.clone()
+    }
+
+    /// Runs `req` on the store, as the server's link and the hooks allow.
+    async fn call(&self, req: SnapRequest) -> Result<SnapResponse, Failure> {
+        let Some(tap) = &self.tap else {
+            return Ok(self.apply(req, None).0);
+        };
+        let (call, id) = match &req {
+            SnapRequest::Begin { id, .. } => (Some(Call::Begin), *id),
+            SnapRequest::PutPart { up, .. } => (Some(Call::PutPart), up.id()),
+            SnapRequest::Complete { up } => (Some(Call::Complete), up.id()),
+            SnapRequest::Read { id, .. } | SnapRequest::Delete { id, .. } => (None, *id),
+        };
+        // The guard lives to the end of the call, or to the moment the caller drops it.
+        let _flight = call.map(|call| {
+            let (flight, violation) = tap.probe.enter(call, id);
+            if let Some(violation) = violation {
+                self.report(violation);
+            }
+            flight
+        });
+        if let SnapRequest::Read { offset: 0, .. } = &req {
+            self.count_load(&tap.probe);
+            let (host, serving) = (tap.probe.host, tap.probe.serving());
+            if tap.probe.hooks.reached(host, Reached::LoadStart, serving) {
+                std::future::pending::<()>().await;
+            }
+        }
+        let write = !matches!(req, SnapRequest::Read { .. });
+        let mut crash = false;
+        let result = tap
+            .link
+            .run(write, || {
+                let (response, crashes) = self.apply(req, Some(&tap.probe));
+                crash = crashes;
+                response
+            })
+            .await;
+        if crash {
+            std::future::pending::<()>().await;
+        }
+        result
+    }
+
+    fn report(&self, violation: Violation) {
+        let referee = locked(&self.state).referee.clone();
+        if let Some(referee) = referee {
+            referee.report(violation);
+        }
+    }
+
+    /// A server starts reading a snapshot object: at startup, or to catch up.
+    fn count_load(&self, probe: &Probe) {
+        let name = if probe.serving() {
+            "snapshots.reloads"
+        } else {
+            "snapshots.startup_loads"
+        };
+        locked(&self.state).counters.bump(name);
+    }
+
+    /// Applies `req` to the store, with the bugs, and tells whether a crash is armed where the
+    /// call got to.
+    fn apply(&self, req: SnapRequest, probe: Option<&Arc<Probe>>) -> (SnapResponse, bool) {
+        let mut state = locked(&self.state);
+        let s = &mut *state;
+        let mut reached = None;
+        let response = match req {
+            SnapRequest::PutPart { up, n, bytes } => {
+                if s.rng.chance(s.bugs.drop_part_ppm) {
+                    s.counters.bump("bug.dropped_parts");
+                    reached = Some(Reached::Part(n));
+                    SnapResponse::PutPart(Ok(()))
+                } else {
+                    let out = s.mem.handle(SnapRequest::PutPart { up, n, bytes });
+                    reached = Some(Reached::Part(n));
+                    out
+                }
+            }
+            SnapRequest::Complete { up } => {
+                let (id, at) = (up.id(), up.location().clone());
+                let out = s.mem.handle(SnapRequest::Complete { up });
+                if matches!(out, SnapResponse::Complete(Ok(()))) {
+                    if let Some(parts) = s.mem.object(id, &at) {
+                        s.shadow.insert(id, parts.to_vec());
+                    }
+                    reached = Some(Reached::Completed);
+                }
+                out
+            }
+            SnapRequest::Read {
+                id,
+                at,
+                offset,
+                len,
+            } => {
+                let out = s.mem.handle(SnapRequest::Read {
+                    id,
+                    at,
+                    offset,
+                    len,
+                });
+                match out {
+                    SnapResponse::Read(Ok(Some(mut bytes)))
+                        if !bytes.is_empty() && s.rng.chance(s.bugs.corrupt_read_ppm) =>
+                    {
+                        s.counters.bump("bug.corrupt_reads");
+                        if let Some(first) = bytes.first_mut() {
+                            *first ^= 0xff;
+                        }
+                        SnapResponse::Read(Ok(Some(bytes)))
+                    }
+                    other => other,
+                }
+            }
+            SnapRequest::Delete { id, at } => {
+                let newest = s.mem.object_ids().max();
+                let id = match newest {
+                    Some(newest) if s.rng.chance(s.bugs.delete_newest_ppm) => {
+                        s.counters.bump("bug.delete_newest");
+                        newest
+                    }
+                    _ => id,
+                };
+                if s.mem.holds(id, &at)
+                    && let Some(referee) = &s.referee
+                {
+                    referee.snapshot_delete(id);
+                }
+                let out = s.mem.handle(SnapRequest::Delete { id, at });
+                if let Some(probe) = probe {
+                    reached = Some(Reached::Deletes(probe.deleted()));
+                }
+                out
+            }
+            other @ SnapRequest::Begin { .. } => s.mem.handle(other),
+        };
+        let crash = match (probe, reached) {
+            (Some(probe), Some(reached)) => {
+                probe.hooks.reached(probe.host, reached, probe.serving())
+            }
+            _ => false,
+        };
+        (response, crash)
     }
 }
 
@@ -481,9 +890,10 @@ impl SnapshotStore for SimSnapshotStore {
         id: SnapshotId,
         at: &SnapshotLocation,
     ) -> Result<SnapshotUpload, WriteError> {
-        match self.run(SnapRequest::Begin { id, at: at.clone() }) {
-            SnapResponse::Begin(r) => r,
-            other => unreachable!("a begin was answered with {other:?}"),
+        match self.call(SnapRequest::Begin { id, at: at.clone() }).await {
+            Ok(SnapResponse::Begin(r)) => r,
+            Ok(other) => unreachable!("a begin was answered with {other:?}"),
+            Err(failure) => Err(failure.write()),
         }
     }
 
@@ -493,20 +903,23 @@ impl SnapshotStore for SimSnapshotStore {
         n: u32,
         bytes: Vec<u8>,
     ) -> Result<(), WriteError> {
-        match self.run(SnapRequest::PutPart {
+        let req = SnapRequest::PutPart {
             up: up.clone(),
             n,
             bytes,
-        }) {
-            SnapResponse::PutPart(r) => r,
-            other => unreachable!("a put-part was answered with {other:?}"),
+        };
+        match self.call(req).await {
+            Ok(SnapResponse::PutPart(r)) => r,
+            Ok(other) => unreachable!("a put-part was answered with {other:?}"),
+            Err(failure) => Err(failure.write()),
         }
     }
 
     async fn complete(&self, up: SnapshotUpload) -> Result<(), WriteError> {
-        match self.run(SnapRequest::Complete { up }) {
-            SnapResponse::Complete(r) => r,
-            other => unreachable!("a complete was answered with {other:?}"),
+        match self.call(SnapRequest::Complete { up }).await {
+            Ok(SnapResponse::Complete(r)) => r,
+            Ok(other) => unreachable!("a complete was answered with {other:?}"),
+            Err(failure) => Err(failure.write()),
         }
     }
 
@@ -517,21 +930,24 @@ impl SnapshotStore for SimSnapshotStore {
         offset: u64,
         len: u32,
     ) -> Result<Option<Vec<u8>>, ReadError> {
-        match self.run(SnapRequest::Read {
+        let req = SnapRequest::Read {
             id,
             at: at.clone(),
             offset,
             len,
-        }) {
-            SnapResponse::Read(r) => r,
-            other => unreachable!("a read was answered with {other:?}"),
+        };
+        match self.call(req).await {
+            Ok(SnapResponse::Read(r)) => r,
+            Ok(other) => unreachable!("a read was answered with {other:?}"),
+            Err(failure) => Err(failure.read()),
         }
     }
 
     async fn delete(&self, id: SnapshotId, at: &SnapshotLocation) -> Result<(), WriteError> {
-        match self.run(SnapRequest::Delete { id, at: at.clone() }) {
-            SnapResponse::Delete(r) => r,
-            other => unreachable!("a delete was answered with {other:?}"),
+        match self.call(SnapRequest::Delete { id, at: at.clone() }).await {
+            Ok(SnapResponse::Delete(r)) => r,
+            Ok(other) => unreachable!("a delete was answered with {other:?}"),
+            Err(failure) => Err(failure.write()),
         }
     }
 }

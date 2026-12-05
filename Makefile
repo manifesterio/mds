@@ -1,4 +1,4 @@
-.PHONY: check check-all sim
+.PHONY: check check-all sim sim-server
 
 FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim
 # The kafka crates that do not pull in the pulicat server or its backends.
@@ -34,3 +34,7 @@ check-all:
 
 sim:
 	SIM_SEEDS=10000 cargo test --release -p pulicat-sim -- --nocapture
+
+# The whole-server simulation over many seeds, in release; prints the coverage table.
+sim-server:
+	SIM_SEEDS=1000 cargo test --release -p pulicat-server-sim -- --nocapture

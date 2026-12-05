@@ -59,7 +59,7 @@ Next:            what the next checkpoint would do
 | E11 | Monorepo layout and an extraction-ready pulicat | Haiku, Sonnet | C11-0, C11a, C11b, C11c, C11d | **done**: pulicat under `pulicat/`, server as a library on injected connections, in-process gRPC, `pulicat` CLI, `tracing`, Kafka skeleton and `manifester` binary, monorepo dependency rules (D60); pulicat 5,208 LOC, kafka 176, manifester 303 |
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
-| E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **in progress** (branch `exp/E9-turmoil`): C9a done (server seams, one-server simulation, same-seed replay); C9b next; decisions D76–D81 |
+| E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -248,9 +248,9 @@ Later, not planned in detail yet:
 
 ## E9. Whole-server simulation (turmoil) (Sonnet)
 
-**Status:** in progress on branch `exp/E9-turmoil`.
+**Status:** done on branch `exp/E9-turmoil`, not yet merged.
 
-**Goal:** run the real server (tokio driver, gRPC, timeouts, snapshot encoder, startup load and reload, Admin RPCs) inside a deterministic turmoil simulation with several servers, injected in-memory stores and simulated gRPC clients, under network, process, store and clock faults (D76–D81).
+**Goal:** run the real server (tokio driver, gRPC, timeouts, snapshot encoder, startup load and reload, Admin RPCs) inside a deterministic turmoil simulation with several servers, injected in-memory stores and simulated gRPC clients, under network, process, store and clock faults (D76–D83).
 
 **Checkpoints:**
 - **C9-0:** design: turmoil, the `Env` seams, the encoder task, and the `server-sim` layout. Approved.
@@ -264,6 +264,24 @@ Later, not planned in detail yet:
 - A seed replays to the same trace (full history with timings, plus a store digest), checked for 300 seeds.
 - Finding: on a restart, turmoil drops the old host's tasks in an order set by process-wide task ids, so connections closed in a different order between two runs of one seed and drew different latencies. The harness now closes a restarted host's connections in accept order.
 - pulicat 7,833 of 7,850 lines.
+
+**C9b result:**
+- Three servers, a client per server, and fault links between each server and the stores: delay, error, indeterminate answers, lost answers, stalls and cut-offs, plus network partitions, clock skew and restarts.
+- Checkers: a Wing–Gong–Lowe linearizability search over Submit and Get (linearizable and at_least reads), and a replay of the durable log against the reference model, which every acknowledged write must match.
+- Planted bugs (dropped acknowledged write, overwrite, retry under a new transaction id, hidden newest slot) are each caught. The simulation found no server bug.
+- Finding: a server that hits a store error during its startup bootstrap exits, and the simulation restarts it.
+
+**C9c result:**
+- Admin Extend, Snapshot and Trim run from an operator host, which repeats a call that got no answer. The snapshot store has its own fault link.
+- Crash points: after a snapshot part, after complete, during a trim's deletes, and during a snapshot load. Servers restart 100 to 1,600 ms later.
+- New invariants: snapshot contents equal the reference state at `covers`; trim never deletes anything the chain references, and only after the grace on the true clock; one snapshot at a time per process; one `put_part` in flight per upload; every call after the faults heal is answered, and every server serves at the end. A static check forbids unbounded channels in the server.
+- Planted bugs (a dropped snapshot part, a flipped snapshot byte, a `delete_run` past its end, deleting the published snapshot, one server's clock an hour ahead) are each caught. The simulation found no server bug.
+- Coverage over 200 seeds: 1,143 startup loads, 406 reloads, 63 crashes mid-snapshot, 107 mid-trim, 69 mid-reload, 594 loglets and 330 snapshot objects deleted.
+- Findings:
+  - A trim inside the chain cache age lets a cut-off server write into a deleted loglet (D82). The 1 h minimum grace prevents it.
+  - While an Extend is half done (tail sealed, chain not yet written), a server rereads the chain and the loglet in a loop with no pause. Against a real store this is a burst of requests for the length of that window.
+  - A crash during Extend or Snapshot can leave the tail sealed with the chain unchanged. Writes wait until an operator repeats the call, which matches having no automatic triggers.
+- Runtimes: `make check` runs 64 seeds; 200 seeds in release take under 2 min; `make sim-server` (1,000 seeds) takes about 7 min (D83).
 
 ## E10. Store-contract suite (Sonnet)
 

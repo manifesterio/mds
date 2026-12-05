@@ -2,8 +2,12 @@
 //! wall clock and replica ids, a history of what the clients did and a hash of a whole run.
 use crate::counters::Counters;
 use crate::history::{AbortInfo, AbortKind, Cond, Event, Outcome, Write};
+use crate::hooks::{Hooks, Probe};
+use crate::invariants::ChainHistory;
 use crate::net::{Closing, channel, incoming};
-use crate::stores::{Link, LinkControl, LinkNames, SimSnapshotStore, SimStore, StoreBugs};
+use crate::stores::{
+    Link, LinkControl, LinkNames, Referee, SimSnapshotStore, SimStore, SnapshotBugs, StoreBugs,
+};
 use pulicat_adapters::DynamoEndpoint;
 use pulicat_core::{
     BucketName, LogletConfig, ReplicaId, SnapshotLocation, TableName, VirtualTableId,
@@ -17,7 +21,7 @@ use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
 use pulicat_server::run::{Connections, serve_with};
 use pulicat_sim::{Rng, sub_seed};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,16 +35,26 @@ use turmoil::net::TcpListener;
 pub const CLIENT_PORT: u16 = 50051;
 /// Where a server listens for the `Admin` service.
 pub const ADMIN_PORT: u16 = 50052;
+/// How long the garbage of a run waits before trim may delete it: between 30 and 120 seconds,
+/// drawn from the seed.
+pub fn trim_grace(seed: u64) -> Duration {
+    Duration::from_secs(30 + sub_seed(seed ^ 0x9ace) % 91)
+}
+
 /// What the simulated wall clock reads when the simulation starts, in Unix milliseconds.
 pub const EPOCH_MS: u64 = 1_700_000_000_000;
 /// How long a simulation may run, in simulated time.
 const SIM_DURATION: Duration = Duration::from_secs(3600);
+/// How much simulated time one step of the simulation covers.
+const TICK_MS: u64 = 2;
 /// How long a client waits for one attempt before it tries again, and how long it pauses between
 /// attempts.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(700);
 const RETRY_PAUSE: Duration = Duration::from_millis(50);
 /// How many attempts a client makes before it gives up on a call, and how many a call that must
 /// be answered makes.
+/// How long an admin call may take before the client gives up on it.
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTEMPTS: u32 = 3;
 const PATIENT_ATTEMPTS: u32 = 400;
 
@@ -72,6 +86,42 @@ pub struct Bugs {
     pub hide_slot_ppm: u32,
     /// A client that retries a submit sends it under a new transaction id.
     pub retry_new_txn_id: bool,
+    /// The snapshot store acknowledges a part and keeps nothing.
+    pub snapshot_drops_parts_ppm: u32,
+    /// A read of a snapshot object returns a flipped byte.
+    pub snapshot_corrupt_read_ppm: u32,
+    /// A delete of a snapshot object removes the newest object instead.
+    pub snapshot_delete_newest_ppm: u32,
+    /// A delete of a run of loglet slots also deletes the whole next loglet.
+    pub loglet_delete_overrun_ppm: u32,
+    /// One server's wall clock jumps far ahead while the others keep true time.
+    pub lone_clock_jump: bool,
+}
+
+/// An admin call waiting for the admin client: the server, the call, and how many times an
+/// operator tries it before giving up on it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Queued {
+    server: usize,
+    call: AdminCall,
+    tries: u32,
+}
+
+/// How often an operator repeats an admin call that failed, and how long they wait first.
+const OPERATOR_TRIES: u32 = 4;
+const OPERATOR_PAUSE: Duration = Duration::from_secs(2);
+
+/// What an admin call asks of a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminCall {
+    /// Extend the log to a new loglet in table number `table`; `stale` names the loglet before
+    /// the tail as the one to extend.
+    Extend {
+        table: u8,
+        stale: bool,
+    },
+    Snapshot,
+    Trim,
 }
 
 /// One server's connections to the stores, and the switches that break them.
@@ -80,11 +130,18 @@ pub struct ServerLinks {
     pub control: LinkControl,
     meta: Link,
     loglets: Link,
+    snapshots: Link,
 }
 
 /// A flag one part of a scenario sets for another to wait on.
 #[derive(Clone, Debug, Default)]
-pub struct Signal(Arc<AtomicBool>);
+pub struct Signal(Arc<SignalState>);
+
+#[derive(Debug, Default)]
+struct SignalState {
+    set: AtomicBool,
+    changed: tokio::sync::Notify,
+}
 
 impl Signal {
     pub fn new() -> Self {
@@ -92,17 +149,24 @@ impl Signal {
     }
 
     pub fn set(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.set.store(true, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
     }
 
     pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.set.load(Ordering::SeqCst)
     }
 
     /// Waits, in simulated time, until the flag is set.
     pub async fn wait(&self) {
-        while !self.is_set() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_set() {
+                return;
+            }
+            changed.await;
         }
     }
 }
@@ -116,8 +180,16 @@ pub struct World {
     pub snapshots: SimSnapshotStore,
     /// Milliseconds added to every server's wall clock; a scenario can raise it.
     pub skew: Arc<AtomicU64>,
+    /// Milliseconds added to one server's wall clock alone.
+    lone_skew: Arc<Mutex<BTreeMap<u64, u64>>>,
     pub counters: Counters,
     pub bugs: Bugs,
+    pub hooks: Arc<Hooks>,
+    referee: Referee,
+    /// Whether each server host has started serving since it last started.
+    serving: Arc<Mutex<BTreeMap<u64, Arc<AtomicBool>>>>,
+    admin_queue: Arc<Mutex<VecDeque<Queued>>>,
+    admin_wake: Arc<tokio::sync::Notify>,
     links: Arc<Mutex<BTreeMap<u64, ServerLinks>>>,
     history: Arc<Mutex<Vec<Event>>>,
 }
@@ -134,18 +206,86 @@ impl World {
             drop_acked_ppm: bugs.drop_acked_ppm,
             hide_slot_ppm: bugs.hide_slot_ppm,
             overwrite_ppm: bugs.overwrite_ppm,
+            delete_overrun_ppm: bugs.loglet_delete_overrun_ppm,
         };
+        let snapshot_bugs = SnapshotBugs {
+            drop_part_ppm: bugs.snapshot_drops_parts_ppm,
+            corrupt_read_ppm: bugs.snapshot_corrupt_read_ppm,
+            delete_newest_ppm: bugs.snapshot_delete_newest_ppm,
+        };
+        let skew = Arc::new(AtomicU64::new(0));
+        let meta = SimStore::new(sub_seed(seed ^ 1));
+        let true_skew = Arc::clone(&skew);
+        let grace_ms = u64::try_from(trim_grace(seed).as_millis()).unwrap_or(u64::MAX);
+        let referee = Referee::new(meta.clone(), grace_ms, move || {
+            elapsed_ms()
+                .saturating_add(EPOCH_MS)
+                .saturating_add(true_skew.load(Ordering::SeqCst))
+        });
+        let snapshots = SimSnapshotStore::with_bugs(
+            sub_seed(seed ^ 3),
+            snapshot_bugs,
+            counters.clone(),
+            Some(referee.clone()),
+        );
         Self {
             seed,
-            meta: SimStore::new(sub_seed(seed ^ 1)),
-            loglets: SimStore::with_bugs(sub_seed(seed ^ 2), loglet_bugs, counters.clone()),
-            snapshots: SimSnapshotStore::new(sub_seed(seed ^ 3)),
-            skew: Arc::new(AtomicU64::new(0)),
+            meta,
+            loglets: SimStore::with_bugs(sub_seed(seed ^ 2), loglet_bugs, counters.clone())
+                .watched(referee.clone()),
+            snapshots,
+            skew,
+            lone_skew: Arc::default(),
+            hooks: Arc::new(Hooks::new(counters.clone())),
             counters,
             bugs,
+            referee,
+            serving: Arc::default(),
+            admin_queue: Arc::default(),
+            admin_wake: Arc::default(),
             links: Arc::default(),
             history: Arc::default(),
         }
+    }
+
+    /// What the invariants that watch the stores found.
+    pub fn violations(&self) -> Vec<crate::history::Violation> {
+        self.referee.violations()
+    }
+
+    /// Every chain record the meta store held.
+    ///
+    /// # Errors
+    /// If a record does not decode.
+    pub fn chain_history(&self) -> Result<ChainHistory, pulicat_core::DecodeError> {
+        ChainHistory::from_values(&self.meta.journal(&pulicat_core::chain_key()))
+    }
+
+    /// Whether each server host is serving.
+    pub fn serving(&self) -> BTreeMap<u64, bool> {
+        let serving = self
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        serving
+            .iter()
+            .map(|(host, up)| (*host, up.load(Ordering::SeqCst)))
+            .collect()
+    }
+
+    /// The flag that says whether server `host` serves.
+    pub fn serving_flag(&self, host: u64) -> Arc<AtomicBool> {
+        let mut serving = self
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(serving.entry(host).or_default())
+    }
+
+    pub(crate) fn admin_queue(&self) -> std::sync::MutexGuard<'_, VecDeque<Queued>> {
+        self.admin_queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The connections server `host` holds to the stores. Every incarnation of the host gets the
@@ -176,21 +316,29 @@ impl World {
                         LOGLET_LINK,
                         1,
                     ),
+                    snapshots: control.snapshot_link(seed(3), self.counters.clone(), 40),
                     control,
                 }
             })
             .clone()
     }
 
-    /// The simulated wall clock: a fixed start, the simulated time elapsed, and the skew.
-    pub fn wall_clock(&self) -> WallClock {
+    /// The simulated wall clock of server `host`: a fixed start, the simulated time elapsed, the
+    /// skew every clock has and the skew of this clock alone.
+    pub fn wall_clock(&self, host: u64) -> WallClock {
         let skew = Arc::clone(&self.skew);
+        let lone = Arc::clone(&self.lone_skew);
         WallClock::from_fn(move || {
-            let elapsed = turmoil::sim_elapsed().unwrap_or_default();
-            let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            let lone = lone
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&host)
+                .copied()
+                .unwrap_or(0);
             EPOCH_MS
-                .saturating_add(elapsed)
+                .saturating_add(elapsed_ms())
                 .saturating_add(skew.load(Ordering::SeqCst))
+                .saturating_add(lone)
         })
     }
 
@@ -207,17 +355,24 @@ impl World {
             ReplicaId::new((u128::from(high) << 64) | u128::from(low))
         });
         let links = self.links(host);
-        let loglets = self.loglets.via(links.loglets);
+        let probe = Arc::new(Probe::new(
+            usize::try_from(host).unwrap_or(0),
+            Arc::clone(&self.hooks),
+            self.serving_flag(host),
+        ));
+        let loglets = self.loglets.via(links.loglets).probed(Arc::clone(&probe));
         let injected = Injected {
             meta: Arc::new(self.meta.via(links.meta)) as Arc<dyn DynStore>,
             loglets: Arc::new(move |config| match config {
                 LogletConfig::Dynamo { .. } => Some(Arc::new(loglets.clone()) as Arc<dyn DynStore>),
                 _ => None,
             }),
-            snapshots: Some(Arc::new(self.snapshots.clone()) as Arc<dyn DynSnapshotStore>),
+            snapshots: Some(
+                Arc::new(self.snapshots.via(links.snapshots, probe)) as Arc<dyn DynSnapshotStore>
+            ),
         };
         Env {
-            wall: self.wall_clock(),
+            wall: self.wall_clock(host),
             ids,
             encoder: Encoder::Task,
             backend: Some(injected),
@@ -246,7 +401,7 @@ impl World {
         config.tick = Duration::from_millis(20);
         config.snapshot_bucket =
             Some(BucketName::try_from("sim-snapshots".to_owned()).expect("a valid bucket"));
-        config.trim_grace = Duration::from_secs(1);
+        config.trim_grace = trim_grace(self.seed);
         config.snapshot_bytes_per_sec = 1 << 30;
         config
     }
@@ -335,12 +490,23 @@ pub struct Client {
     seen: BTreeMap<String, (u64, u32, Vec<u8>)>,
     /// The highest log position this client was told about.
     high: u64,
+    /// Sends every attempt to this server while set.
+    pinned: Option<usize>,
+}
+
+/// Waits for `fut` at most [`ADMIN_TIMEOUT`].
+async fn within<F: Future>(fut: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::time::timeout(ADMIN_TIMEOUT, fut).await
 }
 
 /// Simulated milliseconds since the simulation started.
 pub fn now_ms() -> u64 {
     let elapsed = turmoil::sim_elapsed().unwrap_or_default();
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn elapsed_ms() -> u64 {
+    now_ms()
 }
 
 /// Whether a client tries the call again: the server is unavailable, or the connection broke
@@ -397,7 +563,13 @@ impl Client {
             rng: Rng::new(sub_seed(sub_seed(world.seed ^ 0xc11e) ^ index as u64)),
             seen: BTreeMap::new(),
             high: 0,
+            pinned: None,
         }
+    }
+
+    /// Sends every attempt to server number `server`, or lets the client choose again.
+    pub fn pin(&mut self, server: Option<usize>) {
+        self.pinned = server;
     }
 
     pub fn index(&self) -> usize {
@@ -429,6 +601,10 @@ impl Client {
 
     /// Sends the next attempt to a server: usually the last one, sometimes another.
     fn pick(&mut self) -> usize {
+        if let Some(server) = self.pinned {
+            self.current = server;
+            return server;
+        }
         let count = self.servers.len() as u64;
         if count > 1 && self.rng.chance(500_000) {
             self.current = usize::try_from(self.rng.below(count)).unwrap_or(0);
@@ -649,35 +825,107 @@ impl Client {
         self.read("get_at_least", key, level, false).await
     }
 
-    /// Asks the server for a snapshot.
+    /// Asks the server the client last used for a snapshot.
     pub async fn snapshot(&mut self) -> Outcome {
+        let server = self.current;
+        self.admin(server, AdminCall::Snapshot).await
+    }
+
+    /// Does the admin call `call` on server number `server`, once, and waits at most
+    /// [`ADMIN_TIMEOUT`] for the answer.
+    pub async fn admin(&mut self, server: usize, call: AdminCall) -> Outcome {
         let start = now_ms();
-        let mut result = None;
-        for attempt in 0..PATIENT_ATTEMPTS {
-            if attempt > 0 {
-                tokio::time::sleep(RETRY_PAUSE).await;
-            }
-            let at = self.pick();
-            let Some(mut admin) = self.admin.get(at).cloned() else {
-                break;
-            };
-            let call = admin.snapshot(pb::SnapshotRequest {});
-            match tokio::time::timeout(ATTEMPT_TIMEOUT, call).await {
-                Err(_) => self.reconnect(at),
-                Ok(Err(status)) if broken(status.code()) => {}
-                Ok(done) => {
-                    result = Some(done);
-                    break;
-                }
-            }
-        }
-        let outcome = match result {
-            Some(Ok(_)) => Outcome::Done,
-            Some(Err(status)) => Outcome::Failed(format!("{:?}", status.code())),
-            None => Outcome::Failed("gave up".to_owned()),
+        let name = self.servers.get(server).copied().unwrap_or_default();
+        let Some(mut admin) = self.admin.get(server).cloned() else {
+            return Outcome::Failed("no such server".to_owned());
         };
-        let event = self.event("snapshot", "", start, outcome);
+        let (op, outcome) = match call {
+            AdminCall::Snapshot => {
+                let done = within(admin.snapshot(pb::SnapshotRequest {})).await;
+                let names = ("snapshots.done", "snapshots.failed");
+                (
+                    "snapshot",
+                    self.admin_outcome(server, names, done.map(|r| r.map(|_| ()))),
+                )
+            }
+            AdminCall::Trim => {
+                let done = within(admin.trim(pb::TrimRequest {})).await;
+                if let Ok(Ok(response)) = &done {
+                    for item in &response.get_ref().deleted {
+                        let name = match item.item {
+                            Some(pb::garbage_item::Item::Loglet(_)) => "trims.loglets_deleted",
+                            _ => "trims.snapshots_deleted",
+                        };
+                        self.world.counters.bump(name);
+                    }
+                }
+                let names = ("trims.done", "trims.failed");
+                (
+                    "trim",
+                    self.admin_outcome(server, names, done.map(|r| r.map(|_| ()))),
+                )
+            }
+            AdminCall::Extend { table, stale } => {
+                let request = self.extend_request(table, stale);
+                let done = within(admin.extend(request)).await;
+                let names = ("extends.done", "extends.failed");
+                (
+                    "extend",
+                    self.admin_outcome(server, names, done.map(|r| r.map(|_| ()))),
+                )
+            }
+        };
+        let mut event = self.event(op, "", start, outcome);
+        event.server = name;
         self.record(event)
+    }
+
+    /// The loglet after the chain's tail (or, when `stale`, before it) is the one an extend
+    /// asks to extend; the new loglet is in one of a few tables.
+    fn extend_request(&self, table: u8, stale: bool) -> pb::ExtendRequest {
+        let tail = self
+            .world
+            .meta
+            .peek(&pulicat_core::chain_key())
+            .and_then(|s| pulicat_core::StoredChain::from_stored(&s).ok())
+            .map_or(1, |c| c.chain().tail().loglet().get());
+        let after = if stale {
+            tail.saturating_sub(1).max(1)
+        } else {
+            tail
+        };
+        let table = format!("loglet-{}", char::from(b'a' + table % 4));
+        pb::ExtendRequest {
+            after,
+            new: Some(pb::LogletConfig {
+                backend: Some(pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet {
+                    table,
+                })),
+            }),
+        }
+    }
+
+    /// Counts how an admin call ended under `names` (done, failed) and says it in the history.
+    fn admin_outcome<T>(
+        &mut self,
+        server: usize,
+        names: (&'static str, &'static str),
+        done: Result<Result<T, Status>, tokio::time::error::Elapsed>,
+    ) -> Outcome {
+        let outcome = match done {
+            Ok(Ok(_)) => Outcome::Done,
+            Ok(Err(status)) => Outcome::Failed(format!("{:?}", status.code())),
+            Err(_) => {
+                self.reconnect(server);
+                Outcome::Failed("timeout".to_owned())
+            }
+        };
+        self.world.counters.bump(if outcome == Outcome::Done {
+            names.0
+        } else {
+            names.1
+        });
+        outcome
     }
 }
 
@@ -702,6 +950,17 @@ pub enum Action {
     Faults(usize, crate::stores::LinkFaults),
     /// Cuts server `.0` off from the stores, or reconnects it.
     CutOff(usize, bool),
+    /// Cuts server `.0` off from the snapshot store alone, or reconnects it.
+    CutOffSnapshots(usize, bool),
+    /// Asks server `.0` to do an admin call, once.
+    Admin(usize, AdminCall),
+    /// Like `Admin`, but an operator who sees the call fail repeats it, on the next server each
+    /// time, a few times.
+    Operator(usize, AdminCall),
+    /// Crashes server `.0` the next time it reaches `.1`, and restarts it a little later.
+    Arm(usize, crate::hooks::CrashPoint),
+    /// Moves the wall clock of server `.0` alone forward.
+    SkewServer(usize, u64),
     /// Ends every fault: repairs and releases the network, restarts what is down, quiets the
     /// links. Clients waiting for the heal go on.
     Heal,
@@ -725,6 +984,9 @@ pub struct Harness<'a> {
     /// Set when the faults end.
     pub healed: Signal,
     healed_at: Option<u64>,
+    /// Set when the plan has nothing left to do.
+    pub plan_done: Signal,
+    rng: Rng,
 }
 
 impl std::fmt::Debug for Harness<'_> {
@@ -750,6 +1012,7 @@ impl Harness<'_> {
         let mut builder = turmoil::Builder::new();
         builder
             .rng_seed(seed)
+            .tick_duration(Duration::from_millis(TICK_MS))
             .epoch(std::time::UNIX_EPOCH + Duration::from_millis(EPOCH_MS))
             .simulation_duration(SIM_DURATION);
         if let Some((min, max)) = latency {
@@ -766,6 +1029,8 @@ impl Harness<'_> {
             down: BTreeSet::new(),
             healed: Signal::new(),
             healed_at: None,
+            plan_done: Signal::new(),
+            rng: Rng::new(sub_seed(seed ^ 0xc7a5)),
         }
     }
 
@@ -783,11 +1048,14 @@ impl Harness<'_> {
         let starts = Arc::new(AtomicU64::new(0));
         let closing = Arc::new(Closing::default());
         self.closings.insert(name, Arc::clone(&closing));
+        let serving = world.serving_flag(host);
         self.sim.host(name, move || {
             let world = world.clone();
             let closing = Arc::clone(&closing);
+            let serving = Arc::clone(&serving);
             let incarnation = starts.fetch_add(1, Ordering::SeqCst);
             async move {
+                serving.store(false, Ordering::SeqCst);
                 closing.finish();
                 let any = IpAddr::from(Ipv4Addr::UNSPECIFIED);
                 let client = Arc::new(TcpListener::bind((any, CLIENT_PORT)).await?);
@@ -801,6 +1069,7 @@ impl Harness<'_> {
                     };
                     let env = world.env(host, incarnation);
                     if let Ok(running) = serve_with(env, connections, world.config()).await {
+                        serving.store(true, Ordering::SeqCst);
                         std::future::pending::<()>().await;
                         drop(running);
                     } else {
@@ -850,6 +1119,67 @@ impl Harness<'_> {
         let world = self.world.clone();
         self.sim.client(name, async move {
             script(Client::of(&world, index, servers)).await;
+            Ok(())
+        });
+    }
+
+    /// Adds a client host that carries out the admin calls the plan asks for, each on its own
+    /// task, and ends when the plan has nothing left to do and every call is over. Add it after
+    /// the other clients.
+    pub fn admin_client(&mut self, name: &'static str, servers: Vec<&'static str>) {
+        let index = self.clients.len();
+        self.clients.push(name);
+        let world = self.world.clone();
+        let done = self.plan_done.clone();
+        self.sim.client(name, async move {
+            let mut tasks = Vec::new();
+            loop {
+                let next = world.admin_queue().pop_front();
+                match next {
+                    Some(Queued {
+                        server,
+                        call,
+                        tries,
+                    }) => {
+                        let (world, servers) = (world.clone(), servers.clone());
+                        let me = index + tasks.len() + 1;
+                        tasks.push(tokio::spawn(async move {
+                            let mut client = Client::of(&world, me, servers.clone());
+                            let mut server = server;
+                            for attempt in 0..tries {
+                                if attempt > 0 {
+                                    world.counters.bump("admin.retries");
+                                    tokio::time::sleep(OPERATOR_PAUSE).await;
+                                    server = (server + 1) % servers.len();
+                                }
+                                // An answer that says no (a newer snapshot exists, the request
+                                // is refused) is final; one that never came is tried again.
+                                let again = match client.admin(server, call).await {
+                                    Outcome::Failed(why) => {
+                                        matches!(
+                                            why.as_str(),
+                                            "Unavailable" | "Unknown" | "Cancelled" | "timeout"
+                                        )
+                                    }
+                                    _ => false,
+                                };
+                                if !again {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    None if done.is_set() => break,
+                    None => {
+                        // A call is queued with a wake-up; the plan being over is not.
+                        let wake = world.admin_wake.notified();
+                        let _ = tokio::time::timeout(Duration::from_millis(100), wake).await;
+                    }
+                }
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
             Ok(())
         });
     }
@@ -918,11 +1248,39 @@ impl Harness<'_> {
             }
             Action::Faults(s, faults) => self.world.links(s as u64).control.set_faults(faults),
             Action::CutOff(s, on) => self.world.links(s as u64).control.set_partitioned(on),
+            Action::CutOffSnapshots(s, on) => {
+                self.world.links(s as u64).control.set_snapshots_cut(on);
+            }
             Action::Heal => self.heal(),
+            Action::Admin(server, call) | Action::Operator(server, call) => {
+                let tries = if matches!(action, Action::Operator(..)) {
+                    OPERATOR_TRIES
+                } else {
+                    1
+                };
+                self.world.admin_queue().push_back(Queued {
+                    server,
+                    call,
+                    tries,
+                });
+                self.world.admin_wake.notify_one();
+            }
+            Action::Arm(s, point) => self.world.hooks.arm(s, point),
+            Action::SkewServer(s, ms) => {
+                counters.bump("clock.lone_jumps");
+                *self
+                    .world
+                    .lone_skew
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(s as u64)
+                    .or_default() += ms;
+            }
         }
     }
 
     fn heal(&mut self) {
+        self.world.hooks.disarm();
         for c in 0..self.clients.len() {
             for s in 0..self.servers.len() {
                 if let Some((c, s)) = self.pair(c, s) {
@@ -939,19 +1297,36 @@ impl Harness<'_> {
             let control = self.world.links(s as u64).control;
             control.set_faults(crate::stores::LinkFaults::default());
             control.set_partitioned(false);
+            control.set_snapshots_cut(false);
         }
         self.healed_at = Some(now_ms_of(&self.sim));
         self.healed.set();
     }
 
-    /// Runs the simulation to its end, doing each action of `plan` at its time.
-    pub fn run_plan(&mut self, mut plan: Vec<Timed>) -> turmoil::Result {
-        plan.sort_by_key(|t| t.at_ms);
-        let mut plan = plan.into_iter().peekable();
+    /// Runs the simulation to its end, doing each action of `plan` at its time. A server that a
+    /// crash point took down is restarted a little later.
+    pub fn run_plan(&mut self, plan: Vec<Timed>) -> turmoil::Result {
+        let mut due: BTreeMap<(u64, u64), Action> = BTreeMap::new();
+        let mut seq = 0_u64;
+        for timed in plan {
+            due.insert((timed.at_ms, seq), timed.action);
+            seq += 1;
+        }
         loop {
             let now = now_ms_of(&self.sim);
-            while let Some(timed) = plan.next_if(|t| t.at_ms <= now) {
-                self.apply(timed.action);
+            while let Some(entry) = due.first_entry()
+                && entry.key().0 <= now
+            {
+                self.apply(entry.remove());
+            }
+            for host in self.world.hooks.take() {
+                self.apply(Action::Crash(host));
+                let back = now + 100 + self.rng.below(1_500);
+                due.insert((back, seq), Action::Restart(host));
+                seq += 1;
+            }
+            if due.is_empty() {
+                self.plan_done.set();
             }
             if self.sim.step()? {
                 return Ok(());

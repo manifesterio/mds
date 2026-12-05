@@ -4,6 +4,7 @@
 use pulicat_server_sim::scenario::{self, Bugs, COMMON, RARE, Run};
 use pulicat_server_sim::{Outcome, Violation};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How many seeds a test runs: `SIM_SEEDS`, a few dozen by default so the fast check stays fast.
 fn seeds() -> u64 {
@@ -16,6 +17,21 @@ fn seeds() -> u64 {
 /// From this many seeds up, the coverage test also requires the rare paths.
 const RARE_FROM: u64 = 200;
 
+/// The run of `seed` with no defects. A run is the slow part of a test, and several tests look
+/// at the same ones, so each is made once.
+fn cached(seed: u64) -> Arc<Run> {
+    type Cell = Arc<OnceLock<Arc<Run>>>;
+    static RUNS: OnceLock<Mutex<BTreeMap<u64, Cell>>> = OnceLock::new();
+    let cell = {
+        let mut runs = RUNS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(runs.entry(seed).or_default())
+    };
+    Arc::clone(cell.get_or_init(|| Arc::new(scenario::run(seed, Bugs::default()))))
+}
+
 fn first_violation(run: &Run, checker: &str) -> Option<Violation> {
     scenario::check_all(run)
         .into_iter()
@@ -25,7 +41,7 @@ fn first_violation(run: &Run, checker: &str) -> Option<Violation> {
 #[test]
 fn every_run_is_correct() {
     for seed in 0..seeds() {
-        let run = scenario::run(seed, Bugs::default());
+        let run = cached(seed);
         let violations = scenario::check_all(&run);
         assert!(violations.is_empty(), "seed {seed}: {violations:#?}");
     }
@@ -35,7 +51,7 @@ fn every_run_is_correct() {
 fn runs_commit_and_read() {
     // A run that did nothing would pass every check, so the history must hold real work.
     for seed in 0..seeds() {
-        let run = scenario::run(seed, Bugs::default());
+        let run = cached(seed);
         let commits = run
             .history
             .iter()
@@ -56,7 +72,7 @@ fn runs_commit_and_read() {
 #[test]
 fn every_call_after_the_faults_heal_is_answered() {
     for seed in 0..seeds() {
-        let run = scenario::run(seed, Bugs::default());
+        let run = cached(seed);
         assert!(run.heal_ms > 0, "seed {seed}: the faults never ended");
         let late: Vec<_> = run
             .history
@@ -84,10 +100,7 @@ fn every_call_after_the_faults_heal_is_answered() {
 #[test]
 fn a_seed_replays_to_the_same_trace_with_every_fault_on() {
     for seed in 0..seeds().max(32) {
-        let (first, second) = (
-            scenario::run(seed, Bugs::default()),
-            scenario::run(seed, Bugs::default()),
-        );
+        let (first, second) = (cached(seed), scenario::run(seed, Bugs::default()));
         assert_eq!(first.history, second.history, "seed {seed}");
         assert_eq!(
             first.world.trace_hash(),
@@ -99,9 +112,8 @@ fn a_seed_replays_to_the_same_trace_with_every_fault_on() {
 
 #[test]
 fn different_seeds_do_different_things() {
-    let hashes: std::collections::BTreeSet<u64> = (0..8)
-        .map(|s| scenario::run(s, Bugs::default()).world.trace_hash())
-        .collect();
+    let hashes: std::collections::BTreeSet<u64> =
+        (0..8).map(|s| cached(s).world.trace_hash()).collect();
     assert_eq!(hashes.len(), 8);
 }
 
@@ -110,7 +122,7 @@ fn every_path_is_reached() {
     let n = seeds();
     let mut total: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in 0..n {
-        for (name, count) in scenario::coverage(&scenario::run(seed, Bugs::default())) {
+        for (name, count) in scenario::coverage(&cached(seed)) {
             *total.entry(name).or_default() += count;
         }
     }
@@ -122,6 +134,13 @@ fn every_path_is_reached() {
     assert!(
         missing.is_empty(),
         "never reached in {n} seeds: {missing:?}"
+    );
+    // The linearizability search may give up on a history with a great many calls that never
+    // got an answer; it must be seldom, or the check says little.
+    let gave_up = total.get("lin.gave_up").copied().unwrap_or(0);
+    assert!(
+        gave_up * 10 <= n,
+        "the search gave up on {gave_up} of {n} runs"
     );
 }
 
@@ -180,4 +199,89 @@ fn a_store_that_hides_written_slots_is_caught() {
         ..Bugs::default()
     };
     caught_by("hidden slots", "linearizability", bugs);
+}
+
+// ----- the snapshot, trim and reload paths -----
+
+#[test]
+fn every_server_answers_a_read_after_the_faults_heal() {
+    for seed in 0..seeds() {
+        let run = cached(seed);
+        for server in ["s0", "s1", "s2"] {
+            let answered = run.history.iter().any(|e| {
+                e.server == server
+                    && e.start_ms >= run.heal_ms
+                    && matches!(e.outcome, Outcome::Value { .. })
+            });
+            assert!(
+                answered,
+                "seed {seed}: {server} answered no read after the heal"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_store_that_loses_a_part_is_caught_and_the_server_stays_unavailable() {
+    let bugs = Bugs {
+        snapshot_drops_parts_ppm: 1_000_000,
+        ..Bugs::default()
+    };
+    caught_by("snapshot that lost a part", "snapshot_contents", bugs);
+    // Every restart finds a snapshot its checksum refuses: the server does not start, and
+    // never serves a wrong value.
+    let seed = caught_by("snapshot that lost a part", "available", bugs);
+    let run = scenario::run(seed, bugs);
+    let found: Vec<_> = scenario::check_all(&run)
+        .into_iter()
+        .map(|v| v.checker)
+        .collect();
+    for wrong in ["linearizability", "reference"] {
+        assert!(!found.contains(&wrong), "seed {seed}: {found:?}");
+    }
+}
+
+#[test]
+fn a_snapshot_read_that_returns_wrong_bytes_leaves_the_server_unavailable_not_wrong() {
+    let bugs = Bugs {
+        snapshot_corrupt_read_ppm: 1_000_000,
+        ..Bugs::default()
+    };
+    let seed = caught_by("corrupt snapshot reads", "available", bugs);
+    let run = scenario::run(seed, bugs);
+    let found: Vec<_> = scenario::check_all(&run)
+        .into_iter()
+        .map(|v| v.checker)
+        .collect();
+    for wrong in ["linearizability", "reference", "snapshot_contents"] {
+        assert!(!found.contains(&wrong), "seed {seed}: {found:?}");
+    }
+    caught_by("corrupt snapshot reads", "answered", bugs);
+}
+
+#[test]
+fn a_loglet_delete_that_overruns_its_range_is_caught() {
+    let bugs = Bugs {
+        loglet_delete_overrun_ppm: 1_000_000,
+        ..Bugs::default()
+    };
+    caught_by("loglet delete past its end", "trim_referenced", bugs);
+}
+
+#[test]
+fn a_snapshot_delete_that_removes_the_published_snapshot_is_caught() {
+    let bugs = Bugs {
+        snapshot_delete_newest_ppm: 1_000_000,
+        ..Bugs::default()
+    };
+    caught_by("snapshot delete of the newest", "trim_referenced", bugs);
+}
+
+#[test]
+fn a_wall_clock_that_jumps_ahead_on_one_server_makes_trim_early_and_is_caught() {
+    let bugs = Bugs {
+        lone_clock_jump: true,
+        ..Bugs::default()
+    };
+    caught_by("one fast clock", "trim_grace", bugs);
 }

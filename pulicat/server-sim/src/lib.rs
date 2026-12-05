@@ -12,12 +12,14 @@
 pub mod counters;
 pub mod harness;
 pub mod history;
+pub mod hooks;
+pub mod invariants;
 pub mod lin;
 pub mod net;
 pub mod reference;
 pub mod scenario;
 pub mod stores;
 
-pub use harness::{Action, Bugs, Client, Harness, Signal, Timed, World};
+pub use harness::{Action, AdminCall, Bugs, Client, Harness, Signal, Timed, World, trim_grace};
 pub use history::{Cond, Event, Outcome, Violation, Write};
 pub use stores::{SimSnapshotStore, SimStore};
