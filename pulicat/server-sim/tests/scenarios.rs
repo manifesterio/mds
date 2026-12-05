@@ -19,6 +19,7 @@ fn setup(plan: Vec<Timed>) -> Setup {
         clients: 2,
         keys: 3,
         calls: 16,
+        pace_ms: 200,
         latency: (1, 5),
         heal_ms: 70_000,
         plan,

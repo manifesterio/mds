@@ -33,10 +33,11 @@ usage: tools/sim-playground.sh <command>
   help                          this text
   list                          bug and scenario names
   run <seed> [flags]            one run: setup, fault plan, timeline, checks, coverage
-                                flags: --bug <name> (repeatable), --section setup,plan,timeline,checks,coverage
+                                flags: --bug <name> (repeatable), --section setup,plan,timeline,checks,coverage,
+                                --calls <n> (calls per client), --duration <secs> (simulated time until the faults heal)
   bug <name> [seed]             run a seed (default 0) with one planted bug
-  replay <seed>                 run a seed twice and compare the histories
-  sweep <from> <to> [flags]     seeds from..to, one line per failing seed
+  replay <seed> [flags]         run a seed twice and compare the histories (--calls, --duration)
+  sweep <from> <to> [flags]     seeds from..to, one line per failing seed (--bug, --calls, --duration)
   stale-trim                    the known hazard of a trim inside the age of a cached chain
   scenarios                     the hand-written scenario tests, with their names
 USAGE
@@ -49,7 +50,7 @@ case "$cmd" in
   list) build; explore --list ;;
   run) build; page explore "${1:?seed needed}" "${@:2}" ;;
   bug) build; page explore "${2:-0}" --bug "${1:?bug name needed}" ;;
-  replay) build; explore replay "${1:?seed needed}" ;;
+  replay) build; explore replay "${1:?seed needed}" "${@:2}" ;;
   sweep) build; explore sweep "${1:?from needed}" "${2:?to needed}" "${@:3}" ;;
   stale-trim) build; page explore 0 --scenario stale-trim ;;
   scenarios)

@@ -1,7 +1,7 @@
 //! A playground for the whole-server simulation: run a seed and read what it did, replay it,
 //! plant a defect, or sweep a range of seeds. Run it with `--list` for the names.
 use pulicat_server_sim::hooks::CrashPoint;
-use pulicat_server_sim::scenario::{Run, Setup, check_all, coverage, execute, run};
+use pulicat_server_sim::scenario::{Depth, Run, Setup, check_noting, coverage, execute, run_with};
 use pulicat_server_sim::stores::LinkFaults;
 use pulicat_server_sim::{Action, AdminCall, Bugs, Cond, Event, Outcome, Timed, Violation};
 use std::collections::BTreeMap;
@@ -294,7 +294,7 @@ fn shorten(detail: &str) -> String {
     format!("{head} ...")
 }
 
-fn print_checks(r: &Run, violations: &[Violation]) {
+fn print_checks(r: &Run, violations: &[Violation], lin_gave_up: bool) {
     println!("== Checks");
     let mut names: Vec<&str> = CHECKERS.to_vec();
     for v in violations {
@@ -304,7 +304,9 @@ fn print_checks(r: &Run, violations: &[Violation]) {
     }
     for name in names {
         let found: Vec<&Violation> = violations.iter().filter(|v| v.checker == name).collect();
-        if found.is_empty() {
+        if found.is_empty() && name == "linearizability" && lin_gave_up {
+            println!("  {name:<20} INCONCLUSIVE (history too long for the search)");
+        } else if found.is_empty() {
             println!("  {name:<20} PASS");
         }
         for v in found {
@@ -344,6 +346,7 @@ struct Options {
     bug_names: Vec<String>,
     sections: Vec<String>,
     scenario: Option<String>,
+    depth: Depth,
     rest: Vec<String>,
 }
 
@@ -353,6 +356,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         bug_names: Vec::new(),
         sections: SECTIONS.iter().map(|s| (*s).to_owned()).collect(),
         scenario: None,
+        depth: Depth::default(),
         rest: Vec::new(),
     };
     let mut it = args.iter();
@@ -382,6 +386,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 }
                 o.scenario = Some(name.clone());
             }
+            "--calls" => {
+                let n = number(it.next(), "--calls")?;
+                if n == 0 {
+                    return Err("--calls must be at least 1".to_owned());
+                }
+                o.depth.calls = Some(n);
+            }
+            "--duration" => {
+                let secs = number(it.next(), "--duration")?;
+                o.depth.duration_ms = Some(secs.saturating_mul(1000));
+            }
             other => o.rest.push(other.to_owned()),
         }
     }
@@ -403,6 +418,7 @@ fn stale_trim(seed: u64) -> Setup {
         clients: 2,
         keys: 3,
         calls: 16,
+        pace_ms: 200,
         latency: (1, 5),
         heal_ms: 70_000,
         plan: vec![
@@ -425,15 +441,15 @@ fn show(seed: u64, o: &Options) -> bool {
         )
     } else {
         // The planted clock jump adds to the plan inside `run`, so show the plan it ran.
-        let mut setup = Setup::random(seed);
-        let r = run(seed, o.bugs);
+        let mut setup = Setup::random_with(seed, o.depth);
+        let r = run_with(seed, o.bugs, o.depth);
         if o.bugs.lone_clock_jump {
             setup = lone_clock_plan(seed, setup);
         }
         (r, setup, "random plan")
     };
     let grace_ms = u64::try_from(pulicat_server_sim::trim_grace(seed).as_millis()).unwrap_or(0);
-    let violations = check_all(&run);
+    let (violations, lin_gave_up) = check_noting(&run);
     let bugs = if o.bug_names.is_empty() {
         "none".to_owned()
     } else {
@@ -455,7 +471,7 @@ fn show(seed: u64, o: &Options) -> bool {
         print_timeline(&run);
     }
     if want("checks") {
-        print_checks(&run, &violations);
+        print_checks(&run, &violations, lin_gave_up);
     }
     if want("coverage") {
         print_coverage(&run);
@@ -489,12 +505,20 @@ fn list() {
         println!("  {name:<24} {what}");
     }
     println!("\nsections (--section a,b): {}", SECTIONS.join(","));
+    println!("\ndepth (run, replay and sweep):");
+    println!("  --calls <n>              calls per client (default: drawn from the seed, 14..22)");
+    println!(
+        "  --duration <secs>        simulated seconds until the faults heal (default: about 70);\n  \
+         {:<24} longer runs get more fault rounds, snapshots and trims, and calls spread out",
+        ""
+    );
 }
 
 fn usage() {
     println!(
-        "usage:\n  explore <seed> [--bug name]... [--section list] [--scenario name]\n  \
-         explore replay <seed>\n  explore sweep <from> <to> [--bug name]...\n  explore --list"
+        "usage:\n  explore <seed> [--bug name]... [--section list] [--scenario name] [--calls n] [--duration secs]\n  \
+         explore replay <seed> [--calls n] [--duration secs]\n  \
+         explore sweep <from> <to> [--bug name]... [--calls n] [--duration secs]\n  explore --list"
     );
 }
 
@@ -511,7 +535,10 @@ fn go(args: &[String]) -> Result<bool, String> {
         }
         Some("replay") => {
             let seed = number(o.rest.get(1), "seed")?;
-            let (a, b) = (run(seed, o.bugs), run(seed, o.bugs));
+            let (a, b) = (
+                run_with(seed, o.bugs, o.depth),
+                run_with(seed, o.bugs, o.depth),
+            );
             let same = a.history == b.history;
             println!("seed {seed}: {} calls each", a.history.len());
             println!("  first run   {:016x}", history_hash(&a));
@@ -528,7 +555,7 @@ fn go(args: &[String]) -> Result<bool, String> {
             let (mut total, mut failed) = (0, 0);
             for seed in from..=to {
                 total += 1;
-                let violations = check_all(&run(seed, o.bugs));
+                let (violations, _) = check_noting(&run_with(seed, o.bugs, o.depth));
                 if !violations.is_empty() {
                     failed += 1;
                     let mut names: Vec<&str> = violations.iter().map(|v| v.checker).collect();

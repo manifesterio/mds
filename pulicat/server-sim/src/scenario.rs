@@ -5,7 +5,7 @@ use crate::harness::{Action, AdminCall, Harness, Timed, trim_grace};
 use crate::history::{AbortKind, Cond, Event, Outcome, Violation};
 use crate::hooks::CrashPoint;
 use crate::invariants::{check_answered, check_serving, check_snapshot_contents};
-use crate::lin::{LIN_OUT_OF_STEPS, check_linearizable};
+use crate::lin::{LIN_OUT_OF_STEPS, LIN_TOO_LONG, check_linearizable};
 use crate::reference::{check_reference, durable_log, landed};
 use crate::stores::LinkFaults;
 use pulicat_sim::{Rng, sub_seed};
@@ -34,13 +34,13 @@ pub struct Run {
 async fn workload(
     mut client: crate::harness::Client,
     keys: Vec<String>,
-    calls: u64,
+    (calls, pace_ms): (u64, u64),
     healed: crate::harness::Signal,
     plan_done: crate::harness::Signal,
 ) {
     let me = client.index();
     for n in 0..calls {
-        tokio::time::sleep(Duration::from_millis(client.below(200))).await;
+        tokio::time::sleep(Duration::from_millis(client.below(pace_ms))).await;
         let key = keys
             .get(usize::try_from(client.below(keys.len() as u64)).unwrap_or(0))
             .cloned()
@@ -161,34 +161,67 @@ pub struct Setup {
     pub clients: usize,
     pub keys: u64,
     pub calls: u64,
+    /// A client waits up to this long, in milliseconds, before each call.
+    pub pace_ms: u64,
     /// The shortest and longest time a message takes, in milliseconds.
     pub latency: (u64, u64),
     pub heal_ms: u64,
     pub plan: Vec<Timed>,
 }
 
+/// How much longer than the default a run goes. `None` keeps what the seed draws.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Depth {
+    /// Calls per client.
+    pub calls: Option<u64>,
+    /// Simulated milliseconds until the faults heal.
+    pub duration_ms: Option<u64>,
+}
+
+/// How long one round of snapshots, trims and faults takes in a long run: a trim comes at
+/// least a snapshot's loglet age (60 seconds) after the snapshot, with room to spare.
+const ROUND_MS: u64 = 70_000;
+
 impl Setup {
     /// A setup drawn from `seed`.
     pub fn random(seed: u64) -> Self {
+        Self::random_with(seed, Depth::default())
+    }
+
+    /// A setup drawn from `seed`, with the calls and the time asked for in `depth`. The draws
+    /// of the default setup come first and are the same; the extra rounds of a longer run
+    /// draw from a stream of their own.
+    pub fn random_with(seed: u64, depth: Depth) -> Self {
         let mut rng = Rng::new(sub_seed(seed ^ 0x5ce_11a));
         let clients = usize::try_from(rng.range(2, 4)).unwrap_or(2);
         let keys = rng.range(3, 5);
-        let calls = rng.range(14, 22);
+        let drawn_calls = rng.range(14, 22);
         let min_ms = rng.range(0, 3);
         let max_ms = min_ms + rng.range(2, 40);
         let early = rng.range(6_000, 12_000);
-        let heal_ms = LATE_MS + rng.range(4_000, 8_000);
+        let drawn_heal = LATE_MS + rng.range(4_000, 8_000);
         let count = rng.range(10, 20);
         let mut plan = episodes(&mut rng, clients, (0, early * 9 / 10), count);
         // Faults while trim runs.
         let count = rng.range(3, 6);
         plan.extend(episodes(&mut rng, clients, (LATE_MS, 4_500), count));
         let grace_ms = u64::try_from(trim_grace(seed).as_millis()).unwrap_or(u64::MAX);
+        let calls = depth.calls.unwrap_or(drawn_calls);
+        let heal_ms = depth
+            .duration_ms
+            .map_or(drawn_heal, |d| d.max(LATE_MS + 8_000));
         plan.extend(admin_plan(&mut rng, grace_ms, heal_ms));
+        let mut pace_ms = 200;
+        if depth.duration_ms.is_some() {
+            plan.extend(more_rounds(seed, clients, grace_ms, heal_ms));
+            // Spread the calls over most of the run.
+            pace_ms = pace_ms.max(heal_ms * 8 / 5 / calls.max(1));
+        }
         Self {
             clients,
             keys,
             calls,
+            pace_ms,
             latency: (min_ms, max_ms),
             heal_ms,
             plan,
@@ -196,9 +229,61 @@ impl Setup {
     }
 }
 
+/// Rounds after the first 70 seconds: each has faults, a snapshot, sometimes extends, a clock
+/// jump past the grace period and trims at least 62 seconds after the snapshot, and faults
+/// while the trims run. Rounds stop early enough that their trims end before the heal.
+fn more_rounds(seed: u64, clients: usize, grace_ms: u64, heal_ms: u64) -> Vec<Timed> {
+    let mut rng = Rng::new(sub_seed(seed ^ 0x10_9e57));
+    let server = |rng: &mut Rng| usize::try_from(rng.below(SERVERS.len() as u64)).unwrap_or(0);
+    let mut plan = Vec::new();
+    let mut start = LATE_MS + 5_000;
+    while start + ROUND_MS + 2_000 <= heal_ms {
+        let count = rng.range(8, 16);
+        plan.extend(episodes(&mut rng, clients, (start, 55_000), count));
+        for _ in 0..rng.below(3) {
+            let call = AdminCall::Extend {
+                table: u8::try_from(rng.below(4)).unwrap_or(0),
+                stale: rng.chance(150_000),
+            };
+            let at = start + rng.range(100, 40_000);
+            plan.push(timed(at, Action::Operator(server(&mut rng), call)));
+        }
+        let snapshot = start + rng.range(0, 1_500);
+        if rng.chance(300_000) {
+            let point = CrashPoint::AfterPart(0);
+            plan.push(timed(snapshot - 1, Action::Arm(server(&mut rng), point)));
+        }
+        plan.push(timed(
+            snapshot,
+            Action::Operator(server(&mut rng), AdminCall::Snapshot),
+        ));
+        plan.push(timed(
+            snapshot + 62_000,
+            Action::Skew(grace_ms + rng.range(1_000, 20_000)),
+        ));
+        let trims = snapshot + 63_000;
+        let count = rng.range(3, 6);
+        plan.extend(episodes(&mut rng, clients, (trims, 3_000), count));
+        for _ in 0..rng.range(1, 3) {
+            let at = trims + rng.range(0, 3_000);
+            plan.push(timed(
+                at,
+                Action::Operator(server(&mut rng), AdminCall::Trim),
+            ));
+        }
+        start += ROUND_MS;
+    }
+    plan
+}
+
 /// Runs the seed: servers, clients and faults all drawn from it, with the defects in `bugs`.
 pub fn run(seed: u64, bugs: Bugs) -> Run {
-    let mut setup = Setup::random(seed);
+    run_with(seed, bugs, Depth::default())
+}
+
+/// Like `run`, with the calls and the time asked for in `depth`.
+pub fn run_with(seed: u64, bugs: Bugs, depth: Depth) -> Run {
+    let mut setup = Setup::random_with(seed, depth);
     if bugs.lone_clock_jump {
         // One server's clock runs an hour ahead; before the others' clocks jump, it asks for a
         // trim, which finds every item of the earlier snapshots ripe.
@@ -294,6 +379,7 @@ pub fn execute(seed: u64, bugs: Bugs, setup: Setup) -> Run {
         clients,
         keys,
         calls,
+        pace_ms,
         latency,
         heal_ms,
         plan,
@@ -312,7 +398,7 @@ pub fn execute(seed: u64, bugs: Bugs, setup: Setup) -> Run {
         let (keys, healed) = (keys.clone(), harness.healed.clone());
         let plan_done = harness.plan_done.clone();
         harness.client_of(name, SERVERS.to_vec(), move |client| {
-            workload(client, keys, calls, healed, plan_done)
+            workload(client, keys, (calls, pace_ms), healed, plan_done)
         });
     }
     harness.admin_client("admin", SERVERS.to_vec());
@@ -329,6 +415,12 @@ pub fn execute(seed: u64, bugs: Bugs, setup: Setup) -> Run {
 
 /// Every invariant, each checked on its own, so a run that breaks several reports all of them.
 pub fn check_all(run: &Run) -> Vec<Violation> {
+    check_noting(run).0
+}
+
+/// `check_all`, and whether the linearizability search ran out of steps and so decided nothing.
+pub fn check_noting(run: &Run) -> (Vec<Violation>, bool) {
+    let mut lin_gave_up = false;
     let mut found = Vec::new();
     if let Some(error) = &run.error {
         found.push(Violation::new("simulation", error.clone()));
@@ -345,10 +437,12 @@ pub fn check_all(run: &Run) -> Vec<Violation> {
     if let Err(violation) = check_serving(&run.world.serving()) {
         found.push(violation);
     }
-    if let Err(violation) = check_linearizable(&run.history)
-        && !gave_up(&violation)
-    {
-        found.push(violation);
+    if let Err(violation) = check_linearizable(&run.history) {
+        if gave_up(&violation) {
+            lin_gave_up = true;
+        } else {
+            found.push(violation);
+        }
     }
     match durable_log(&run.world.meta, &run.world.loglets) {
         Ok(log) => {
@@ -367,13 +461,13 @@ pub fn check_all(run: &Run) -> Vec<Violation> {
         }
         Err(violation) => found.push(violation),
     }
-    found
+    (found, lin_gave_up)
 }
 
-/// Whether the linearizability search stopped for lack of steps and so says nothing. The
+/// Whether the linearizability search stopped for lack of steps or room and so says nothing. The
 /// reference check, which needs no search, still covers every answer in such a history.
 fn gave_up(violation: &Violation) -> bool {
-    violation.detail == LIN_OUT_OF_STEPS
+    violation.detail == LIN_OUT_OF_STEPS || violation.detail == LIN_TOO_LONG
 }
 
 /// The counters `coverage` reports that a short sweep must all reach.

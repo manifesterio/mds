@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashSet};
 const CHECKER: &str = "linearizability";
 /// What a check that gave up for lack of steps says.
 pub const LIN_OUT_OF_STEPS: &str = "the search ran out of steps";
+/// The detail of the violation for a history longer than the search can hold.
+pub const LIN_TOO_LONG: &str = "more operations than the checker holds";
 /// The most operations one history may hold: the search marks them in a 128-bit set.
 const MAX_OPS: usize = 128;
 /// The most search steps before the check gives up and reports that.
@@ -148,10 +150,7 @@ fn operations(history: &[Event]) -> Result<Vec<Op>, Violation> {
         });
     }
     if ops.len() > MAX_OPS {
-        return Err(Violation::new(
-            CHECKER,
-            "more operations than the checker holds",
-        ));
+        return Err(Violation::new(CHECKER, LIN_TOO_LONG));
     }
     Ok(ops)
 }
