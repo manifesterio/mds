@@ -58,10 +58,10 @@ Next:            what the next checkpoint would do
 | E7b | Postgres store (`tokio-postgres`, `deadpool-postgres`) | Sonnet | C7b-0, C7b-c, C7b-1/2 | **done**: one store over two tables (`<name>_log` with no version column, `<name>_meta` with `ver`); the contract now promises replaces only on `chain`; MemStore, DynamoDB and Postgres pass all 15 checks; total 4,681 LOC |
 | E11 | Monorepo layout and an extraction-ready pulicat | Haiku, Sonnet | C11-0, C11a, C11b, C11c, C11d | **done**: pulicat under `pulicat/`, server as a library on injected connections, in-process gRPC, `pulicat` CLI, `tracing`, Kafka skeleton and `manifester` binary, monorepo dependency rules (D60); pulicat 5,208 LOC, kafka 176, manifester 303 |
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
-| E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done on branch `exp/E8-snapshots`, not merged yet**: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
+| E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
+| E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **in progress** (branch `exp/E9-turmoil`): C9a done (server seams, one-server simulation, same-seed replay); C9b next; decisions D76–D81 |
 
 Later, not planned in detail yet:
-- E9: turmoil layer
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
 
 ---
@@ -225,7 +225,7 @@ Later, not planned in detail yet:
 
 ## E8. Snapshots and trim (Sonnet)
 
-**Status:** done on branch `exp/E8-snapshots`, not merged yet.
+**Status:** done, on main at 4cb8c5b.
 
 **Hypothesis:** a replica can snapshot its state to S3, and the log can be trimmed behind the snapshot, without losing data or breaking stale caches (D67–D75).
 
@@ -245,6 +245,25 @@ Later, not planned in detail yet:
 - **C8c:** Admin `Snapshot` and `Trim`, startup load, replica reload, and e2e on all three backends.
 
 **Next:** E9 (turmoil layer).
+
+## E9. Whole-server simulation (turmoil) (Sonnet)
+
+**Status:** in progress on branch `exp/E9-turmoil`.
+
+**Goal:** run the real server (tokio driver, gRPC, timeouts, snapshot encoder, startup load and reload, Admin RPCs) inside a deterministic turmoil simulation with several servers, injected in-memory stores and simulated gRPC clients, under network, process, store and clock faults (D76–D81).
+
+**Checkpoints:**
+- **C9-0:** design: turmoil, the `Env` seams, the encoder task, and the `server-sim` layout. Approved.
+- **C9a:** the seams, and a one-server simulation of the happy path.
+- **C9b:** several servers, faults, the linearizability checker, planted bugs, and coverage.
+- **C9c:** snapshot, trim, crash and reload scenarios, and seed sweeps in `make`.
+
+**C9a result:**
+- The server takes an `Env` (`serve_with`); the placeholder for injected stores is gone (not-built list 5 → 4).
+- `pulicat/server-sim` runs one server and a client as turmoil hosts over in-memory stores: puts, conditionals, linearizable and at_least reads, Admin Snapshot, and a restart that loads the snapshot.
+- A seed replays to the same trace (full history with timings, plus a store digest), checked for 300 seeds.
+- Finding: on a restart, turmoil drops the old host's tasks in an order set by process-wide task ids, so connections closed in a different order between two runs of one seed and drew different latencies. The harness now closes a restarted host's connections in accept order.
+- pulicat 7,833 of 7,850 lines.
 
 ## E10. Store-contract suite (Sonnet)
 

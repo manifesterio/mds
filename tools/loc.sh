@@ -5,7 +5,7 @@
 # counted, and generated code lives in target/, so it never is.
 # Systems:
 #   pulicat-core : pulicat/core
-#   pulicat      : every pulicat/*/src (core included) except sim and contract
+#   pulicat      : every pulicat/*/src (core included) except sim, contract and server-sim
 #   kafka        : every kafka/**/src except kafka/sim
 #   manifester   : every bin/*/src
 # Budgets: tools/loc-budget.txt (lines "<system> N"); LOC_BUDGET_FILE overrides the path.
@@ -90,7 +90,7 @@ pulicat_counted=()
 pulicat_excluded=()
 while IFS= read -r crate; do
     case "$crate" in
-        pulicat/sim|pulicat/contract) pulicat_excluded+=("$crate") ;;
+        pulicat/sim|pulicat/contract|pulicat/server-sim) pulicat_excluded+=("$crate") ;;
         *) pulicat_counted+=("$crate") ;;
     esac
 done < <(crates pulicat -maxdepth 2)

@@ -1,0 +1,4 @@
+# Makes tokio's internal random choices (such as which ready branch of a select! goes first)
+# follow the seed the simulations give it, so a simulated run can be replayed exactly.
+[build]
+rustflags = ["--cfg", "tokio_unstable"]

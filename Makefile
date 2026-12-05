@@ -1,6 +1,6 @@
 .PHONY: check check-all sim
 
-FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract
+FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim
 # The kafka crates that do not pull in the pulicat server or its backends.
 KAFKA = -p mds-kafka-proto -p mds-kafka-protocol -p mds-kafka-controller-core \
 	-p mds-kafka-controller-server -p mds-kafka-broker-core -p mds-kafka-broker-storage \

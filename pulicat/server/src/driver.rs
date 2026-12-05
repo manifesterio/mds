@@ -46,6 +46,7 @@
 //!
 //! A dropped responder makes the waiting handler get [`CallError::Abandoned`], which is
 //! `UNAVAILABLE`. For a submit that is safe, because the client retries with the same `txn_id`.
+use crate::env::{DynStore, Injected, ReplicaIds};
 use crate::snapshots::{LOAD_ATTEMPTS, LOAD_BACKOFF, Snapshots, load_current, read_chain};
 use pulicat_adapters::{
     DynamoClient, DynamoStore, PostgresClient, PostgresStore, S3Endpoint, S3Store, connect_s3,
@@ -176,6 +177,8 @@ pub enum AnyStore {
     Dynamo(DynamoStore),
     Postgres(PostgresStore),
     S3(S3Store),
+    /// A store the caller supplied.
+    Injected(Arc<dyn DynStore>),
 }
 
 impl AnyStore {
@@ -185,15 +188,17 @@ impl AnyStore {
             Self::Dynamo(store) => pulicat_adapters::execute(store, req).await,
             Self::Postgres(store) => pulicat_adapters::execute(store, req).await,
             Self::S3(store) => pulicat_adapters::execute(store, req).await,
+            Self::Injected(store) => store.execute(req).await,
         }
     }
 
     /// Deletes the slot keys of one loglet from `from` through `to`.
     pub async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
         match self {
-            Self::Dynamo(store) => store.delete_run(from, to).await,
-            Self::Postgres(store) => store.delete_run(from, to).await,
-            Self::S3(store) => store.delete_run(from, to).await,
+            Self::Dynamo(store) => TrimStore::delete_run(store, from, to).await,
+            Self::Postgres(store) => TrimStore::delete_run(store, from, to).await,
+            Self::S3(store) => TrimStore::delete_run(store, from, to).await,
+            Self::Injected(store) => store.delete_run(from, to).await,
         }
     }
 }
@@ -217,6 +222,8 @@ pub enum BackendClient {
     S3 {
         endpoint: S3Endpoint,
     },
+    /// Stores the caller supplied.
+    Injected(Injected),
 }
 
 /// Builds loglet stores that share one backend client and one virtual table.
@@ -233,6 +240,7 @@ impl BackendClient {
             Self::Dynamo(_) => "dynamo",
             Self::Postgres(_) => "postgres",
             Self::S3 { .. } => "s3",
+            Self::Injected(_) => "injected",
         }
     }
 }
@@ -270,6 +278,14 @@ impl StoreFactory {
                     .map(AnyStore::S3)
                     .map_err(|e| format!("s3 loglet prefix {prefix:?} cannot be used: {e}"))
             }
+            (BackendClient::Injected(injected), config) => (injected.loglets)(config)
+                .map(AnyStore::Injected)
+                .ok_or_else(|| {
+                    format!(
+                        "loglet backend {} is not served by this process",
+                        loglet_backend_name(config)
+                    )
+                }),
             (client, config) => Err(format!(
                 "loglet backend {} is not served by this process, which runs {}",
                 loglet_backend_name(config),
@@ -371,6 +387,7 @@ pub struct Driver {
     snapshots: Option<Snapshots>,
     /// How old the replica's copy of the chain may get before it reads it again, in nanoseconds.
     chain_max_age: u64,
+    ids: ReplicaIds,
     /// True while a reload task runs, or when there is nothing to reload from.
     reloading: bool,
 }
@@ -398,9 +415,17 @@ impl Driver {
             ticks_since_sweep: 0,
             snapshots: None,
             chain_max_age: CHAIN_MAX_AGE_NANOS,
+            ids: ReplicaIds::random(),
             reloading: false,
         };
         (driver, Handle { events: events_tx })
+    }
+
+    /// The same driver drawing the ids of its replicas from `ids`.
+    #[must_use]
+    pub fn with_ids(mut self, ids: ReplicaIds) -> Self {
+        self.ids = ids;
+        self
     }
 
     /// The same driver, reloading its replica from snapshots in `snapshots` whenever the replica
@@ -421,9 +446,9 @@ impl Driver {
         self
     }
 
-    /// A replica over a new virtual log with a new random id, starting from `kv`.
+    /// A replica over a new virtual log with a new id, starting from `kv`.
     fn fresh_replica(&self, kv: KvState) -> Replica {
-        let log = VirtualLog::new(random_replica_id()).with_chain_max_age(self.chain_max_age);
+        let log = VirtualLog::new(self.ids.next()).with_chain_max_age(self.chain_max_age);
         Replica::from_state(log, kv)
     }
 

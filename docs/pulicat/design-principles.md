@@ -732,6 +732,31 @@ These are worked through in the design review that follows. Answers will be reco
 - The pulicat-core budget is 3,650 LOC. The pulicat budget is 7,700 LOC.
 - Core may depend on serde, postcard, rpds and crc-fast.
 
+**D76. The whole-server simulation uses turmoil (0.7.2), not madsim.**
+- Reason: turmoil runs the real tonic, hyper and h2 over a simulated TCP stack, and it is a plain dependency of one crate. madsim replaces tonic's transport, and needs `--cfg madsim`, patched forks (including getrandom) and a second full target directory.
+
+**D77. The server takes an `Env`.**
+- `Env` holds a wall clock, a replica-id source, the snapshot encoder mode and an optional injected backend: a meta store, a loglet-store lookup that may refuse a backend, and an optional snapshot store.
+- `serve` is `serve_with(Env::real(), ..)`.
+- Injected stores are object-safe `DynStore` and `DynSnapshotStore` traits, with blanket impls over the core store traits.
+- Reason: the simulation controls time, randomness and storage without the server depending on the simulation crates.
+
+**D78. The simulation runs the snapshot encoder as a task.**
+- In the simulation the encoder is `Encoder::Task`, a tokio task with the same demand-driven handoff as the thread. The request channel is bounded to one.
+- Reason: an OS thread makes timing nondeterministic under turmoil. The bound of two parts in memory and the handoff code stay exercised.
+
+**D79. `tokio_unstable` is set workspace-wide.**
+- `--cfg tokio_unstable` is set in `.cargo/config.toml` for the whole workspace, so turmoil seeds tokio's internal RNG (the order of ready `select!` branches) from the simulation seed.
+- Reason: one target directory. The flag only unlocks APIs.
+
+**D80. The line budget rises for the simulation seams.**
+- The `pulicat` budget rises from 7,700 to 7,850 LOC. `pulicat-core` stays at 3,650 LOC.
+
+**D81. The whole-server simulation is `pulicat/server-sim`.**
+- It is excluded from the line budget, like `pulicat/sim`. No crate may depend on it.
+- Its stores wrap the sim's `MemStore` and `MemSnapshotStore` outside the simulated hosts, so data survives crashes.
+- Store stalls and lost answers end at the adapter's request timeout, as a real adapter's do.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
 

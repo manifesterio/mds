@@ -2,18 +2,19 @@
 //! reload, the guard that allows one snapshot at a time, and the two admin calls.
 use crate::config::Config;
 use crate::driver::{AnyStore, Handle, StoreFactory};
+use crate::env::{DynSnapshotStore, Encoder, Env, WallClock};
 use crate::pb;
 use pulicat_adapters::{S3SnapshotStore, connect_s3};
 use pulicat_core::{
     Chain, GarbageItem, KvState, Publish, PutIfVersionOutcome, ReadError, ReplicaRequest,
     ReplicaResult, SNAPSHOT_PART_BYTES, SealedSegment, SnapshotError, SnapshotId, SnapshotLocation,
-    SnapshotManifest, SnapshotReader, SnapshotStore, SnapshotWriter, StoreKey, StoreResponse,
-    StoredChain, TrimError, WallTime, WriteError, chain_get_request, frame_len,
+    SnapshotManifest, SnapshotReader, SnapshotWriter, StoreKey, StoreResponse, StoredChain,
+    TrimError, WriteError, chain_get_request, frame_len,
 };
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -57,51 +58,60 @@ fn write_again(_: &WriteError) -> bool {
     true
 }
 
-/// The wall clock in milliseconds since the Unix epoch. Only the server reads it.
-pub fn wall_ms() -> WallTime {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    WallTime::new(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
-}
-
 /// Uploads the parts of one snapshot object: `begin`, one `put_part` per part in order, then
-/// `complete`. The parts come from `parts`, which runs on a thread of its own and builds a part
-/// only when the uploader asks for one, right after it took the previous one: so one part is
-/// uploading while the next is built, and no more are held. Uploading is paced to
+/// `complete`. The parts come from `parts`, which runs on a thread of its own (or, with
+/// [`Encoder::Task`], a task) and builds a part only when the uploader asks for one, right after
+/// it took the previous one: so one part is uploading while the next is built, and no more are held. Uploading is paced to
 /// `bytes_per_sec`, and a failed call is retried with a pause, since a part is idempotent by
 /// number. Returns the number of parts.
-pub async fn upload_parts<S: SnapshotStore>(
+pub async fn upload_parts<S: DynSnapshotStore + ?Sized>(
     store: &S,
     id: SnapshotId,
     at: &SnapshotLocation,
     mut parts: impl Iterator<Item = Vec<u8>> + Send + 'static,
     bytes_per_sec: u64,
+    encoder: Encoder,
 ) -> Result<u32, WriteError> {
-    let (want, mut wanted) = mpsc::unbounded_channel::<()>();
+    // At most one request is outstanding: the uploader asks again only after taking a part.
+    let (want, mut wanted) = mpsc::channel::<()>(1);
     let (give, mut given) = mpsc::channel::<Option<Vec<u8>>>(1);
-    // A thread of its own rather than a blocking-pool task: it spends its life waiting for the
-    // uploader, and a paused test clock never advances while a pool task is pending.
-    std::thread::spawn(move || {
-        while wanted.blocking_recv().is_some() {
-            let part = parts.next();
-            let last = part.is_none();
-            if give.blocking_send(part).is_err() || last {
-                break;
-            }
+    match encoder {
+        // A thread of its own rather than a blocking-pool task: it spends its life waiting for
+        // the uploader, and a paused test clock never advances while a pool task is pending.
+        Encoder::Thread => {
+            std::thread::spawn(move || {
+                while wanted.blocking_recv().is_some() {
+                    let part = parts.next();
+                    let last = part.is_none();
+                    if give.blocking_send(part).is_err() || last {
+                        break;
+                    }
+                }
+            });
         }
-    });
+        Encoder::Task => {
+            tokio::spawn(async move {
+                while wanted.recv().await.is_some() {
+                    let part = parts.next();
+                    let last = part.is_none();
+                    if give.send(part).await.is_err() || last {
+                        break;
+                    }
+                }
+            });
+        }
+    }
     async {
         let up = retry(|| store.begin(id, at), write_again).await?;
         let (start, mut sent, mut n) = (tokio::time::Instant::now(), 0_u128, 0_u32);
-        let _ = want.send(());
+        let _ = want.try_send(());
         loop {
             let Some(next) = given.recv().await else {
                 return Err(WriteError::Unavailable);
             };
             let Some(part) = next else { break };
             // The next part is built while this one uploads.
-            let _ = want.send(());
+            let _ = want.try_send(());
             let nanos = sent.saturating_mul(1_000_000_000) / u128::from(bytes_per_sec.max(1));
             let due = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
             tokio::time::sleep_until(start + due).await;
@@ -140,7 +150,7 @@ pub enum LoadError {
 
 /// Builds the state a snapshot holds, reading the object in ranges of at most `read_bytes` and
 /// feeding it to the decoder one frame at a time, so it never holds the whole object.
-pub async fn load_snapshot<S: SnapshotStore>(
+pub async fn load_snapshot<S: DynSnapshotStore + ?Sized>(
     store: &S,
     manifest: &SnapshotManifest,
     read_bytes: u32,
@@ -209,7 +219,7 @@ pub async fn load_current<S, F, Fut>(
     backoff: Duration,
 ) -> Result<Option<KvState>, LoadFailed>
 where
-    S: SnapshotStore,
+    S: DynSnapshotStore + ?Sized,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Chain, Status>>,
 {
@@ -237,7 +247,7 @@ where
                     covers = ?manifest.covers(),
                     bytes = manifest.bytes(),
                     parts = manifest.parts(),
-                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     keys = kv.iter().count(),
                     "loaded snapshot"
                 );
@@ -261,7 +271,7 @@ pub async fn startup_state<S, F, Fut>(
     mut read_chain: F,
 ) -> Result<Option<KvState>, BoxError>
 where
-    S: SnapshotStore,
+    S: DynSnapshotStore + ?Sized,
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Chain, Status>>,
 {
@@ -379,13 +389,15 @@ impl SnapshotGate {
 /// Where a driver loads snapshots from when its replica falls behind the trimmed log.
 #[derive(Clone, Debug)]
 pub struct Snapshots {
-    pub store: Arc<S3SnapshotStore>,
+    pub store: Arc<dyn DynSnapshotStore>,
 }
 
 /// Everything the admin calls `Snapshot` and `Trim` need beyond the driver and the chain.
 #[derive(Debug)]
 pub struct SnapshotAdmin {
-    pub store: Arc<S3SnapshotStore>,
+    pub store: Arc<dyn DynSnapshotStore>,
+    pub wall: WallClock,
+    pub encoder: Encoder,
     pub location: SnapshotLocation,
     pub bytes_per_sec: u64,
     pub grace: Duration,
@@ -422,7 +434,7 @@ pub async fn snapshot(
     };
     let covers = kv.applied();
     let (_, id) = update_chain(meta, |c| {
-        c.with_attempt(wall_ms(), admin.location.clone())
+        c.with_attempt(admin.wall.now(), admin.location.clone())
             .map(|(next, id)| Step::Write(next, id))
             .map_err(|e| Status::internal(format!("the attempt cannot be recorded: {e:?}")))
     })
@@ -431,7 +443,8 @@ pub async fn snapshot(
     let writer = SnapshotWriter::new(kv, id, SNAPSHOT_PART_BYTES);
     let writer = Arc::new(Mutex::new(Some(writer)));
     let (store, at, rate) = (&*admin.store, &admin.location, admin.bytes_per_sec);
-    upload_parts(store, id, at, Shared(Arc::clone(&writer)), rate)
+    let parts = Shared(Arc::clone(&writer));
+    upload_parts(store, id, at, parts, rate, admin.encoder)
         .await
         .map_err(|e| Status::unavailable(format!("the upload failed: {e:?}")))?;
     let finished = writer.lock().ok().and_then(|mut w| w.take());
@@ -441,7 +454,7 @@ pub async fn snapshot(
     let manifest =
         SnapshotManifest::new(id, covers, admin.location.clone(), bytes, count, checksum);
 
-    let (chain, ()) = update_chain(meta, |c| match c.published(&manifest, wall_ms()) {
+    let (chain, ()) = update_chain(meta, |c| match c.published(&manifest, admin.wall.now()) {
         Publish::Next(next) => Ok(Step::Write(next, ())),
         Publish::Done => Ok(Step::Keep(())),
         Publish::Abandoned | Publish::Superseded => Err(Status::aborted("the chain refuses it")),
@@ -510,7 +523,7 @@ pub async fn trim(
     factory: &StoreFactory,
 ) -> Result<pb::TrimResponse, Status> {
     let grace_ms = u64::try_from(admin.grace.as_millis()).unwrap_or(u64::MAX);
-    let now = wall_ms();
+    let now = admin.wall.now();
     let (_, items) = update_chain(meta, |c| {
         let due: Vec<GarbageItem> = c
             .due(now, grace_ms)
@@ -542,14 +555,25 @@ pub async fn trim(
     })
 }
 
-/// The snapshot store and settings `config` asks for; `None` when it names no snapshot bucket.
-pub fn admin_from(config: &Config) -> Result<Option<Arc<SnapshotAdmin>>, BoxError> {
+/// The snapshot store and settings `config` asks for; `None` when it names no snapshot bucket,
+/// or when `env` supplies stores and none for snapshots.
+pub fn admin_from(config: &Config, env: &Env) -> Result<Option<Arc<SnapshotAdmin>>, BoxError> {
     let Some(bucket) = &config.snapshot_bucket else {
         return Ok(None);
     };
-    let client = connect_s3(&config.snapshot_endpoint, bucket)?;
+    let store: Arc<dyn DynSnapshotStore> = if let Some(injected) = &env.backend {
+        let Some(store) = &injected.snapshots else {
+            return Ok(None);
+        };
+        Arc::clone(store)
+    } else {
+        let client = connect_s3(&config.snapshot_endpoint, bucket)?;
+        Arc::new(S3SnapshotStore::new(client, config.virtual_table.clone()))
+    };
     Ok(Some(Arc::new(SnapshotAdmin {
-        store: Arc::new(S3SnapshotStore::new(client, config.virtual_table.clone())),
+        store,
+        wall: env.wall.clone(),
+        encoder: env.encoder,
         location: SnapshotLocation {
             bucket: bucket.clone(),
             prefix: config.snapshot_prefix.clone(),
@@ -568,12 +592,13 @@ pub fn admin_from(config: &Config) -> Result<Option<Arc<SnapshotAdmin>>, BoxErro
 )]
 mod tests {
     use super::*;
-    use pulicat_core::SnapshotUpload;
+    use crate::env::Encoder;
     use pulicat_core::{
         BatchId, BucketName, ChainVersion, DataEntry, Key, KeyPrefix, LogPos, LogletConfig,
         LogletId, Op, OpenSegment, ReplicaId, SnapshotWriter, TableName, Txn, TxnId, UploadToken,
         Value, frame_len,
     };
+    use pulicat_core::{SnapshotStore, SnapshotUpload};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -718,9 +743,16 @@ mod tests {
             completed: Arc::clone(&store.completed),
             max_ahead: Arc::clone(&max_ahead),
         };
-        let count = upload_parts(&store, SnapshotId::new(1), &location(), parts, u64::MAX)
-            .await
-            .unwrap();
+        let count = upload_parts(
+            &store,
+            SnapshotId::new(1),
+            &location(),
+            parts,
+            u64::MAX,
+            Encoder::Thread,
+        )
+        .await
+        .unwrap();
         assert_eq!(count, 20);
         assert_eq!(store.max_in_flight.load(Ordering::SeqCst), 1);
         assert!(store.max_bytes_in_flight.load(Ordering::SeqCst) <= 1000);
@@ -734,6 +766,40 @@ mod tests {
             store.object.lock().unwrap().as_ref().map(Vec::len),
             Some(20_000)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_encoder_uploads_the_same_parts_as_the_thread_encoder() {
+        let mut uploaded = Vec::new();
+        for encoder in [Encoder::Thread, Encoder::Task] {
+            let store = Fake {
+                put_delay: Duration::from_millis(10),
+                ..Fake::default()
+            };
+            let max_ahead = Arc::new(AtomicUsize::new(0));
+            let parts = Counted {
+                left: 20,
+                size: 1000,
+                pulled: Arc::new(AtomicUsize::new(0)),
+                completed: Arc::clone(&store.completed),
+                max_ahead: Arc::clone(&max_ahead),
+            };
+            let count = upload_parts(
+                &store,
+                SnapshotId::new(1),
+                &location(),
+                parts,
+                u64::MAX,
+                encoder,
+            )
+            .await
+            .unwrap();
+            assert_eq!(count, 20, "{encoder:?}");
+            assert!(max_ahead.load(Ordering::SeqCst) <= 2, "{encoder:?}");
+            uploaded.push(store.parts.lock().unwrap().clone());
+        }
+        assert_eq!(uploaded[0], uploaded[1]);
+        assert_eq!(uploaded[0].len(), 20);
     }
 
     #[tokio::test]
@@ -753,7 +819,15 @@ mod tests {
         let run = {
             let store = Arc::clone(&store);
             tokio::spawn(async move {
-                upload_parts(&*store, SnapshotId::new(1), &location(), parts, u64::MAX).await
+                upload_parts(
+                    &*store,
+                    SnapshotId::new(1),
+                    &location(),
+                    parts,
+                    u64::MAX,
+                    Encoder::Thread,
+                )
+                .await
             })
         };
         tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -782,6 +856,7 @@ mod tests {
             &location(),
             plain(5, 1000),
             1000,
+            Encoder::Thread,
         )
         .await
         .unwrap();
@@ -804,6 +879,7 @@ mod tests {
             &location(),
             plain(4, 10),
             u64::MAX,
+            Encoder::Thread,
         )
         .await
         .unwrap();

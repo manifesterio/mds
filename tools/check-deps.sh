@@ -10,6 +10,7 @@
 #   pulicat-server                : must not depend on pulicat-sim
 #   pulicat-proto                 : depends on no other pulicat crate
 #   pulicat-cli                   : no crate depends on it
+#   pulicat-server-sim            : no crate depends on it (normal, dev or build)
 #   tracing-subscriber            : only the binary packages listed in log_installers may have it
 #                                   as a normal dependency (dev-dependencies are fine)
 #   pulicat-*                     : depends on no workspace crate outside pulicat/ (any kind)
@@ -130,6 +131,9 @@ while read -r pkg dep kind pkg_folder dep_folder; do
     fi
     if [[ "$dep" == "pulicat-cli" ]]; then
         fail "$pkg must not depend on pulicat-cli ($kind)"
+    fi
+    if [[ "$dep" == "pulicat-server-sim" ]]; then
+        fail "$pkg must not depend on pulicat-server-sim ($kind)"
     fi
 done <<<"$edges"
 

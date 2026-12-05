@@ -1,0 +1,363 @@
+//! A whole server on stores the test supplies: in-memory stores injected through `serve_with`,
+//! real gRPC over in-process connections, and a wall clock and replica ids the test controls.
+//! Needs no backend.
+use pulicat_adapters::DynamoEndpoint;
+use pulicat_core::{
+    BucketName, CasStore, Chain, KvState, LogletConfig, Page, PutIfAbsentOutcome,
+    PutIfVersionOutcome, ReadError, ReplicaId, SnapshotId, SnapshotLocation, SnapshotStore,
+    SnapshotUpload, StoreKey, StoreValue, StoreVersion, Stored, StoredChain, TableName, TrimError,
+    TrimStore, UploadToken, VirtualTableId, WriteError,
+};
+use pulicat_proto::in_process;
+use pulicat_server::config::{BackendConfig, Config};
+use pulicat_server::driver::{AnyStore, BackendClient, Driver, StoreFactory, Stores};
+use pulicat_server::env::{
+    DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds, WallClock,
+};
+use pulicat_server::pb;
+use pulicat_server::pb::admin_client::AdminClient;
+use pulicat_server::pb::kv_client::KvClient;
+use pulicat_server::run::{Connections, Running, serve_with};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+
+const GRACE_MS: u64 = 5_000;
+
+/// An in-memory store with the storage contract's semantics, enough for one server.
+#[derive(Default)]
+struct Mem {
+    data: Mutex<(BTreeMap<StoreKey, Stored>, u64)>,
+}
+
+impl CasStore for Mem {
+    async fn put_if_absent(
+        &self,
+        key: StoreKey,
+        value: StoreValue,
+    ) -> Result<PutIfAbsentOutcome, WriteError> {
+        let mut guard = self.data.lock().unwrap();
+        let (data, next) = &mut *guard;
+        if data.contains_key(&key) {
+            return Ok(PutIfAbsentOutcome::AlreadyExists);
+        }
+        *next += 1;
+        let version = StoreVersion::try_from(next.to_be_bytes().to_vec()).unwrap();
+        data.insert(key.clone(), Stored::new(key, value, version.clone()));
+        Ok(PutIfAbsentOutcome::Written(version))
+    }
+
+    async fn put_if_version(
+        &self,
+        key: StoreKey,
+        value: StoreValue,
+        expected: StoreVersion,
+    ) -> Result<PutIfVersionOutcome, WriteError> {
+        let mut guard = self.data.lock().unwrap();
+        let (data, next) = &mut *guard;
+        match data.get(&key) {
+            Some(stored) if *stored.version() == expected => {
+                *next += 1;
+                let version = StoreVersion::try_from(next.to_be_bytes().to_vec()).unwrap();
+                data.insert(key.clone(), Stored::new(key, value, version.clone()));
+                Ok(PutIfVersionOutcome::Written(version))
+            }
+            _ => Ok(PutIfVersionOutcome::VersionMismatch),
+        }
+    }
+
+    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
+        Ok(self.data.lock().unwrap().0.get(&key).cloned())
+    }
+
+    async fn list_from(
+        &self,
+        from: StoreKey,
+        limit: pulicat_core::ListLimit,
+    ) -> Result<Page, ReadError> {
+        let guard = self.data.lock().unwrap();
+        let mut items = Vec::new();
+        let mut want = Some(from);
+        while items.len() < limit.get().get() as usize {
+            let Some(item) = want.as_ref().and_then(|k| guard.0.get(k)) else {
+                break;
+            };
+            want = item.key().next_slot();
+            items.push(item.clone());
+        }
+        let exhausted = want.is_none_or(|k| !guard.0.contains_key(&k));
+        Ok(Page::new(items, exhausted))
+    }
+}
+
+impl TrimStore for Mem {
+    async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
+        let mut guard = self.data.lock().unwrap();
+        let doomed: Vec<StoreKey> = guard.0.range(from..=to).map(|(k, _)| k.clone()).collect();
+        for key in doomed {
+            guard.0.remove(&key);
+        }
+        Ok(())
+    }
+}
+
+/// Snapshot objects in memory, by id.
+#[derive(Default)]
+struct MemSnapshots {
+    uploads: Mutex<BTreeMap<u64, BTreeMap<u32, Vec<u8>>>>,
+    objects: Mutex<BTreeMap<u64, Vec<u8>>>,
+}
+
+impl SnapshotStore for MemSnapshots {
+    async fn begin(
+        &self,
+        id: SnapshotId,
+        at: &SnapshotLocation,
+    ) -> Result<SnapshotUpload, WriteError> {
+        let token = UploadToken::try_from(b"t".to_vec()).unwrap();
+        Ok(SnapshotUpload::new(id, at.clone(), token))
+    }
+
+    async fn put_part(
+        &self,
+        up: &SnapshotUpload,
+        n: u32,
+        bytes: Vec<u8>,
+    ) -> Result<(), WriteError> {
+        let mut uploads = self.uploads.lock().unwrap();
+        uploads.entry(up.id().get()).or_default().insert(n, bytes);
+        Ok(())
+    }
+
+    async fn complete(&self, up: SnapshotUpload) -> Result<(), WriteError> {
+        let parts = self.uploads.lock().unwrap().remove(&up.id().get());
+        let whole = parts.unwrap_or_default().into_values().flatten().collect();
+        self.objects.lock().unwrap().insert(up.id().get(), whole);
+        Ok(())
+    }
+
+    async fn read(
+        &self,
+        id: SnapshotId,
+        _at: &SnapshotLocation,
+        offset: u64,
+        len: u32,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let objects = self.objects.lock().unwrap();
+        let Some(object) = objects.get(&id.get()) else {
+            return Ok(None);
+        };
+        let start = usize::try_from(offset).unwrap().min(object.len());
+        let end = (start + len as usize).min(object.len());
+        Ok(Some(object[start..end].to_vec()))
+    }
+
+    async fn delete(&self, id: SnapshotId, _at: &SnapshotLocation) -> Result<(), WriteError> {
+        self.objects.lock().unwrap().remove(&id.get());
+        Ok(())
+    }
+}
+
+fn table(name: &str) -> TableName {
+    TableName::try_from(name.to_owned()).unwrap()
+}
+
+fn config() -> Config {
+    let endpoint = DynamoEndpoint {
+        endpoint_url: None,
+        region: "us-east-1".to_owned(),
+        request_timeout: Duration::from_secs(1),
+        static_credentials: None,
+    };
+    let mut config = Config::new(
+        VirtualTableId::try_from("injected".to_owned()).unwrap(),
+        table("meta"),
+        table("loglet"),
+        BackendConfig::Dynamo(endpoint),
+    );
+    config.tick = Duration::from_millis(20);
+    config.snapshot_bucket = Some(BucketName::try_from("sim-snapshots".to_owned()).unwrap());
+    config.trim_grace = Duration::from_millis(GRACE_MS);
+    config
+}
+
+/// Stores that serve only `DynamoDB` loglets: a loglet on any other backend is refused.
+fn injected() -> (Injected, Arc<Mem>, Arc<MemSnapshots>) {
+    let meta = Arc::new(Mem::default());
+    let loglets = Arc::new(Mem::default());
+    let snapshots = Arc::new(MemSnapshots::default());
+    let served = Arc::clone(&loglets);
+    let injected = Injected {
+        meta: Arc::clone(&meta) as Arc<dyn DynStore>,
+        loglets: Arc::new(move |config| match config {
+            LogletConfig::Dynamo { .. } => Some(Arc::clone(&served) as Arc<dyn DynStore>),
+            _ => None,
+        }),
+        snapshots: Some(Arc::clone(&snapshots) as Arc<dyn DynSnapshotStore>),
+    };
+    (injected, meta, snapshots)
+}
+
+struct Served {
+    _running: Running,
+    kv: KvClient<Channel>,
+    admin: AdminClient<Channel>,
+    meta: Arc<Mem>,
+    snapshots: Arc<MemSnapshots>,
+}
+
+async fn start(env: impl FnOnce(Injected) -> Env) -> Served {
+    let (injected, meta, snapshots) = injected();
+    let (client, kv_channel) = in_process::pair();
+    let (admin, admin_channel) = in_process::pair();
+    let running = serve_with(env(injected), Connections { client, admin }, config())
+        .await
+        .unwrap();
+    Served {
+        _running: running,
+        kv: KvClient::new(kv_channel),
+        admin: AdminClient::new(admin_channel),
+        meta,
+        snapshots,
+    }
+}
+
+fn env_of(injected: Injected, wall: WallClock, ids: ReplicaIds) -> Env {
+    Env {
+        wall,
+        ids,
+        encoder: Encoder::Task,
+        backend: Some(injected),
+    }
+}
+
+fn put(key: &str, value: &[u8]) -> pb::SubmitRequest {
+    let put = pb::Put {
+        key: key.as_bytes().to_vec(),
+        value: value.to_vec(),
+        cond: None,
+    };
+    pb::SubmitRequest {
+        txn_id: vec![7; 16],
+        ops: vec![pb::Op {
+            op: Some(pb::op::Op::Put(put)),
+        }],
+    }
+}
+
+async fn submit(kv: &mut KvClient<Channel>, request: pb::SubmitRequest) {
+    for _ in 0..100 {
+        match kv.submit(request.clone()).await {
+            Ok(_) => return,
+            Err(s) if s.code() == Code::Unavailable => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(s) => panic!("{s}"),
+        }
+    }
+    panic!("the server stayed unavailable");
+}
+
+async fn chain_of(meta: &Mem) -> Chain {
+    let stored = meta.get(pulicat_core::chain_key()).await.unwrap().unwrap();
+    StoredChain::from_stored(&stored).unwrap().chain().clone()
+}
+
+#[tokio::test]
+async fn an_injected_server_serves_puts_gets_and_snapshots() {
+    let mut s = start(|i| {
+        env_of(
+            i,
+            WallClock::from_fn(|| 1_000_000),
+            ReplicaIds::from_fn(|| ReplicaId::new(1)),
+        )
+    })
+    .await;
+    submit(&mut s.kv, put("k", b"v")).await;
+    let request = pb::GetRequest {
+        key: b"k".to_vec(),
+        consistency: Some(pb::ReadConsistency {
+            level: Some(pb::read_consistency::Level::Linearizable(
+                pb::Linearizable {},
+            )),
+        }),
+    };
+    let got = s.kv.get(request).await.unwrap().into_inner();
+    assert_eq!(got.state.unwrap().found.unwrap().value, b"v");
+
+    let done = s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap();
+    assert!(done.into_inner().bytes > 0);
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_extend_to_a_backend_the_injected_stores_do_not_serve_is_invalid() {
+    let mut s = start(|i| env_of(i, WallClock::system(), ReplicaIds::random())).await;
+    let extend = pb::ExtendRequest {
+        after: 1,
+        new: Some(pb::LogletConfig {
+            backend: Some(pb::loglet_config::Backend::Postgres(pb::PostgresLoglet {
+                table: "elsewhere".to_owned(),
+            })),
+        }),
+    };
+    let status: Status = s.admin.extend(extend).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+}
+
+#[tokio::test]
+async fn the_snapshot_and_trim_grace_use_the_injected_clock() {
+    let now = Arc::new(AtomicU64::new(1_000_000));
+    let clock = Arc::clone(&now);
+    let mut s = start(|i| {
+        let wall = WallClock::from_fn(move || clock.load(Ordering::SeqCst));
+        env_of(i, wall, ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, put("k", b"v")).await;
+    s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap();
+
+    let chain = chain_of(&s.meta).await;
+    assert!(!chain.garbage().is_empty());
+    assert!(chain.garbage().iter().all(|g| g.since().get() == 1_000_000));
+
+    now.store(1_000_000 + GRACE_MS - 1, Ordering::SeqCst);
+    let early = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
+    assert!(early.deleted.is_empty(), "{early:?}");
+    assert!(!early.waiting.is_empty());
+
+    now.store(1_000_000 + GRACE_MS, Ordering::SeqCst);
+    let due = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
+    assert!(!due.deleted.is_empty(), "{due:?}");
+}
+
+#[tokio::test]
+async fn replica_ids_come_from_the_injected_source() {
+    let drawn = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&drawn);
+    let ids = ReplicaIds::from_fn(move || {
+        ReplicaId::new(u128::from(counter.fetch_add(1, Ordering::SeqCst)) + 100)
+    });
+    let _ = start(|i| env_of(i, WallClock::system(), ids.clone())).await;
+    assert!(drawn.load(Ordering::SeqCst) >= 1, "the server drew no id");
+
+    let (injected, meta, _) = injected();
+    let factory = StoreFactory {
+        client: BackendClient::Injected(injected.clone()),
+        virtual_table: VirtualTableId::try_from("injected".to_owned()).unwrap(),
+    };
+    let stores = Stores {
+        meta: Arc::new(AnyStore::Injected(meta as Arc<dyn DynStore>)),
+        loglets: BTreeMap::new(),
+        factory,
+    };
+    let before = drawn.load(Ordering::SeqCst);
+    let (driver, _handle) = Driver::new(ids.next(), stores, Duration::from_secs(1));
+    let driver = driver.with_ids(ids.clone()).with_state(KvState::default());
+    drop(driver);
+    assert_eq!(drawn.load(Ordering::SeqCst), before + 2);
+    assert_eq!(ids.next(), ReplicaId::new(u128::from(before + 2) + 100));
+}

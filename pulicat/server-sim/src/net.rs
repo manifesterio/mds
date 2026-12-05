@@ -1,0 +1,141 @@
+//! gRPC over `turmoil`'s simulated TCP: the server accepts on a `turmoil` listener, a client
+//! connects through a `turmoil` stream.
+use hyper_util::rt::TokioIo;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::server::Connected;
+use tonic::transport::{Channel, Endpoint};
+use turmoil::net::{TcpListener, TcpStream};
+
+/// How the connections a server host accepted are closed when the host is restarted.
+///
+/// Tokio drops the tasks of a stopped runtime in an order that depends on process-wide task ids,
+/// and every connection that closes sends a message whose delay is drawn from the simulation's
+/// random numbers, so the order would change what a run does. While a restart is under way the
+/// connections are parked instead of closed, and [`Closing::finish`] closes them in the order
+/// they were accepted.
+#[derive(Debug, Default)]
+pub struct Closing {
+    restarting: AtomicBool,
+    accepted: AtomicU64,
+    parked: Mutex<Vec<(u64, TcpStream)>>,
+}
+
+impl Closing {
+    fn parked(&self) -> std::sync::MutexGuard<'_, Vec<(u64, TcpStream)>> {
+        self.parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Call before the host is restarted: connections that drop from now on are parked.
+    pub fn begin(&self) {
+        self.restarting.store(true, Ordering::SeqCst);
+    }
+
+    /// Call on the restarted host: closes the parked connections in the order they were accepted.
+    pub fn finish(&self) {
+        self.restarting.store(false, Ordering::SeqCst);
+        let mut parked = std::mem::take(&mut *self.parked());
+        parked.sort_by_key(|(seq, _)| *seq);
+        drop(parked);
+    }
+}
+
+/// One accepted connection, in the form tonic's server takes.
+#[derive(Debug)]
+pub struct Accepted {
+    stream: Option<TcpStream>,
+    seq: u64,
+    closing: Arc<Closing>,
+}
+
+impl Accepted {
+    fn stream(&mut self) -> Pin<&mut TcpStream> {
+        let stream = self.stream.as_mut().expect("a stream lives until dropped");
+        Pin::new(stream)
+    }
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take()
+            && self.closing.restarting.load(Ordering::SeqCst)
+        {
+            self.closing.parked().push((self.seq, stream));
+        }
+    }
+}
+
+impl AsyncRead for Accepted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.stream().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Accepted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.stream().poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.stream().poll_shutdown(cx)
+    }
+}
+
+impl Connected for Accepted {
+    type ConnectInfo = ();
+
+    fn connect_info(&self) -> Self::ConnectInfo {}
+}
+
+/// The connections `listener` accepts, as a stream for `serve_with`. A task of the current host
+/// does the accepting, so it ends when the host crashes.
+pub fn incoming(
+    listener: TcpListener,
+    closing: Arc<Closing>,
+) -> ReceiverStream<io::Result<Accepted>> {
+    let (accepted, stream) = mpsc::channel(16);
+    tokio::spawn(async move {
+        loop {
+            let next = listener.accept().await.map(|(stream, _)| Accepted {
+                stream: Some(stream),
+                seq: closing.accepted.fetch_add(1, Ordering::SeqCst),
+                closing: Arc::clone(&closing),
+            });
+            if accepted.send(next).await.is_err() {
+                break;
+            }
+        }
+    });
+    ReceiverStream::new(stream)
+}
+
+/// A channel to port `port` of host `host`. It connects on its first call and again after the
+/// connection breaks, which is how a client finds a server that restarted.
+pub fn channel(host: &str, port: u16) -> Channel {
+    let target = (host.to_owned(), port);
+    let connector = tower::service_fn(move |_uri| {
+        let target = target.clone();
+        async move { Ok::<_, io::Error>(TokioIo::new(TcpStream::connect(target).await?)) }
+    });
+    Endpoint::from_static("http://sim.invalid").connect_with_connector_lazy(connector)
+}

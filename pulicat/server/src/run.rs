@@ -3,20 +3,18 @@
 //! serves both gRPC services. The connections can be TCP listeners ([`Connections::bind`]) or any
 //! other stream tonic accepts, such as `pulicat_proto::in_process`.
 use crate::config::{BackendConfig, Config, Listen};
-use crate::driver::{
-    AnyStore, BackendClient, Driver, StoreFactory, Stores, bootstrap, random_replica_id,
-};
+use crate::driver::{AnyStore, BackendClient, Driver, StoreFactory, Stores, bootstrap};
+use crate::env::Env;
 use crate::pb::{admin_server::AdminServer, kv_server::KvServer};
 use crate::service::{AdminService, KvService};
 use crate::snapshots::{self, Snapshots};
 use pulicat_adapters::{
     DynamoStore, PostgresStore, S3Store, connect, connect_postgres, connect_s3,
 };
-use pulicat_core::{CasStore, KeyPrefix, LogletConfig, TableName};
+use pulicat_core::{KeyPrefix, LogletConfig, TableName};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -67,8 +65,8 @@ impl Connections<TcpIncoming, TcpIncoming> {
     }
 }
 
-/// Brings a server up on `connections`. Returns once the driver runs and both services are
-/// started.
+/// Brings a server up on `connections` with the real clock, ids and backend. Returns once the
+/// driver runs and both services are started.
 ///
 /// Logs go through `tracing`; the host process installs the subscriber. Every event the server
 /// emits while serving is inside a `pulicat` span with the `virtual_table` field.
@@ -86,16 +84,15 @@ where
     AIo::ConnectInfo: Clone + Send + Sync + 'static,
     AErr: Into<BoxError> + Send + 'static,
 {
-    let span = tracing::info_span!("pulicat", virtual_table = config.virtual_table.as_str());
-    start(connections, config, span.clone())
-        .instrument(span)
-        .await
+    serve_with(Env::real(), connections, config).await
 }
 
-async fn start<C, A, CIo, CErr, AIo, AErr>(
+/// Like [`serve`], but takes the clock, the replica ids, the snapshot encoder and optionally the
+/// stores from `env`.
+pub async fn serve_with<C, A, CIo, CErr, AIo, AErr>(
+    env: Env,
     connections: Connections<C, A>,
     config: Config,
-    span: Span,
 ) -> Result<Running, BoxError>
 where
     C: Stream<Item = Result<CIo, CErr>> + Send + 'static,
@@ -107,145 +104,132 @@ where
     AIo::ConnectInfo: Clone + Send + Sync + 'static,
     AErr: Into<BoxError> + Send + 'static,
 {
-    let (client, meta, first_loglet) = Box::pin(connect_backend(&config)).await?;
-    let meta = Arc::new(meta);
-    bootstrap(&meta, first_loglet).await?;
-    let factory = StoreFactory {
-        client,
-        virtual_table: config.virtual_table.clone(),
-    };
-    let stores = Stores {
-        meta,
-        loglets: BTreeMap::new(),
-        factory: factory.clone(),
-    };
-    let admin = snapshots::admin_from(&config)?;
-    let snapshot_store = admin.as_ref().map(|a| Arc::clone(&a.store));
-    let read_chain = || {
+    let span = tracing::info_span!("pulicat", virtual_table = config.virtual_table.as_str());
+    let serving = span.clone();
+    let start = async move {
+        let (client, meta, first_loglet) = Box::pin(connect_backend(&config, &env)).await?;
+        let meta = Arc::new(meta);
+        bootstrap(&meta, first_loglet).await?;
+        let factory = StoreFactory {
+            client,
+            virtual_table: config.virtual_table.clone(),
+        };
+        let stores = Stores {
+            meta,
+            loglets: BTreeMap::new(),
+            factory: factory.clone(),
+        };
+        let admin = snapshots::admin_from(&config, &env)?;
+        let snapshot_store = admin.as_ref().map(|a| Arc::clone(&a.store));
+        let read_chain = || {
+            let meta = Arc::clone(&stores.meta);
+            async move { snapshots::read_chain(&meta).await }
+        };
+        let start_state = Box::pin(snapshots::startup_state(
+            snapshot_store.as_deref(),
+            read_chain,
+        ))
+        .await?;
         let meta = Arc::clone(&stores.meta);
-        async move { snapshots::read_chain(&meta).await }
-    };
-    let start_state = Box::pin(snapshots::startup_state(
-        snapshot_store.as_deref(),
-        read_chain,
-    ))
-    .await?;
-    let meta = Arc::clone(&stores.meta);
-    let (mut driver, handle) = Driver::new(random_replica_id(), stores, config.tick);
-    if let Some(kv) = start_state {
-        driver = driver.with_state(kv);
-    }
-    if let Some(store) = snapshot_store {
-        driver = driver.with_snapshots(Snapshots { store });
-    }
+        let (driver, handle) = Driver::new(env.ids.next(), stores, config.tick);
+        let mut driver = driver.with_ids(env.ids.clone());
+        if let Some(kv) = start_state {
+            driver = driver.with_state(kv);
+        }
+        if let Some(store) = snapshot_store {
+            driver = driver.with_snapshots(Snapshots { store });
+        }
 
-    let (stop, stopped) = watch::channel(false);
-    let kv = Server::builder()
-        .add_service(KvServer::new(KvService::new(handle.clone())))
-        .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
-    let admin = Server::builder()
-        .add_service(AdminServer::new(AdminService::new(
-            handle, factory, meta, admin,
-        )))
-        .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
-    let tasks = vec![
-        tokio::spawn(driver.run().instrument(span.clone())),
-        tokio::spawn(
-            async move {
-                if let Err(e) = kv.await {
-                    tracing::error!(service = "client", error = %e, "service stopped with an error");
+        let (stop, stopped) = watch::channel(false);
+        let kv = Server::builder()
+            .add_service(KvServer::new(KvService::new(handle.clone())))
+            .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
+        let admin = Server::builder()
+            .add_service(AdminServer::new(AdminService::new(
+                handle, factory, meta, admin,
+            )))
+            .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
+        let tasks = vec![
+            tokio::spawn(driver.run().instrument(span.clone())),
+            tokio::spawn(
+                async move {
+                    if let Err(e) = kv.await {
+                        tracing::error!(service = "client", error = %e, "service stopped with an error");
+                    }
                 }
-            }
-            .instrument(span.clone()),
-        ),
-        tokio::spawn(
-            async move {
-                if let Err(e) = admin.await {
-                    tracing::error!(service = "admin", error = %e, "service stopped with an error");
+                .instrument(span.clone()),
+            ),
+            tokio::spawn(
+                async move {
+                    if let Err(e) = admin.await {
+                        tracing::error!(service = "admin", error = %e, "service stopped with an error");
+                    }
                 }
-            }
-            .instrument(span.clone()),
-        ),
-    ];
-    tracing::info!("serving");
-    Ok(Running { stop, tasks, span })
+                .instrument(span.clone()),
+            ),
+        ];
+        tracing::info!("serving");
+        Ok(Running { stop, tasks, span })
+    };
+    Box::pin(start).instrument(serving).await
 }
 
-/// Connects to the backend `config` names: its client, the store of the chain record and the
-/// configuration of the first loglet.
+/// Connects to the backend `config` names, or takes `env`'s stores: its client, the store of
+/// the chain record and the configuration of the first loglet.
 async fn connect_backend(
     config: &Config,
+    env: &Env,
 ) -> Result<(BackendClient, AnyStore, LogletConfig), BoxError> {
-    let parts = match &config.backend {
+    let table = config.first_loglet_table.clone();
+    let first = match &config.backend {
+        BackendConfig::Dynamo(_) => LogletConfig::Dynamo { table },
+        BackendConfig::Postgres(_) => LogletConfig::Postgres { table },
+        BackendConfig::S3 { bucket, .. } => LogletConfig::S3 {
+            bucket: bucket.clone(),
+            prefix: key_prefix(&table)?,
+        },
+    };
+    if let Some(injected) = &env.backend {
+        let meta = AnyStore::Injected(Arc::clone(&injected.meta));
+        return Ok((BackendClient::Injected(injected.clone()), meta, first));
+    }
+    let (client, meta) = match &config.backend {
         BackendConfig::Dynamo(endpoint) => {
             let client = connect(endpoint).await;
-            let meta = AnyStore::Dynamo(DynamoStore::new(
+            let meta = DynamoStore::new(
                 client.clone(),
                 config.meta_table.clone(),
                 config.virtual_table.clone(),
-            )?);
-            let first = LogletConfig::Dynamo {
-                table: config.first_loglet_table.clone(),
-            };
-            (BackendClient::Dynamo(client), meta, first)
+            )?;
+            (BackendClient::Dynamo(client), AnyStore::Dynamo(meta))
         }
         BackendConfig::Postgres(endpoint) => {
             let client = connect_postgres(endpoint)?;
-            let meta = AnyStore::Postgres(PostgresStore::new(
+            let meta = PostgresStore::new(
                 client.clone(),
                 config.meta_table.clone(),
                 config.virtual_table.clone(),
-            )?);
-            let first = LogletConfig::Postgres {
-                table: config.first_loglet_table.clone(),
-            };
-            (BackendClient::Postgres(client), meta, first)
+            )?;
+            (BackendClient::Postgres(client), AnyStore::Postgres(meta))
         }
         BackendConfig::S3 { endpoint, bucket } => {
-            let client = connect_s3(endpoint, bucket)?;
-            let meta = AnyStore::S3(S3Store::new(
-                client,
+            let meta = S3Store::new(
+                connect_s3(endpoint, bucket)?,
                 key_prefix(&config.meta_table)?,
                 config.virtual_table.clone(),
-            )?);
-            let first = LogletConfig::S3 {
-                bucket: bucket.clone(),
-                prefix: key_prefix(&config.first_loglet_table)?,
+            )?;
+            let client = BackendClient::S3 {
+                endpoint: endpoint.clone(),
             };
-            (
-                BackendClient::S3 {
-                    endpoint: endpoint.clone(),
-                },
-                meta,
-                first,
-            )
+            (client, AnyStore::S3(meta))
         }
     };
-    Ok(parts)
+    Ok((client, meta, first))
 }
 
 /// The S3 key prefix a table name stands for.
 fn key_prefix(table: &TableName) -> Result<KeyPrefix, BoxError> {
     KeyPrefix::try_from(table.as_str().to_owned()).map_err(|e| e.to_string().into())
-}
-
-/// Hands out the stores a server runs on, so a test can supply in-memory ones.
-pub trait StoreProvider {
-    type Store: CasStore + 'static;
-    /// The store that holds the chain record.
-    fn meta_store(&self) -> Arc<Self::Store>;
-    /// The store for the loglet with this configuration.
-    fn loglet_store(&self, config: &LogletConfig) -> Arc<Self::Store>;
-}
-
-/// Like [`serve`], but takes its stores from `stores`, so a whole server can run in simulation.
-#[allow(clippy::unused_async)]
-pub async fn serve_with_stores<S: StoreProvider, C, A>(
-    _stores: S,
-    _connections: Connections<C, A>,
-    _tick: Duration,
-) -> Result<Running, BoxError> {
-    unimplemented!("serving a server from injected stores, for whole-server simulation")
 }
 
 async fn wait_for(mut stopped: watch::Receiver<bool>) {
