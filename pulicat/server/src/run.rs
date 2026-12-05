@@ -8,6 +8,7 @@ use crate::driver::{
 };
 use crate::pb::{admin_server::AdminServer, kv_server::KvServer};
 use crate::service::{AdminService, KvService};
+use crate::snapshots::{self, Snapshots};
 use pulicat_adapters::{
     DynamoStore, PostgresStore, S3Store, connect, connect_postgres, connect_s3,
 };
@@ -106,7 +107,76 @@ where
     AIo::ConnectInfo: Clone + Send + Sync + 'static,
     AErr: Into<BoxError> + Send + 'static,
 {
-    let (client, meta, first_loglet) = match &config.backend {
+    let (client, meta, first_loglet) = Box::pin(connect_backend(&config)).await?;
+    let meta = Arc::new(meta);
+    bootstrap(&meta, first_loglet).await?;
+    let factory = StoreFactory {
+        client,
+        virtual_table: config.virtual_table.clone(),
+    };
+    let stores = Stores {
+        meta,
+        loglets: BTreeMap::new(),
+        factory: factory.clone(),
+    };
+    let admin = snapshots::admin_from(&config)?;
+    let snapshot_store = admin.as_ref().map(|a| Arc::clone(&a.store));
+    let read_chain = || {
+        let meta = Arc::clone(&stores.meta);
+        async move { snapshots::read_chain(&meta).await }
+    };
+    let start_state = Box::pin(snapshots::startup_state(
+        snapshot_store.as_deref(),
+        read_chain,
+    ))
+    .await?;
+    let meta = Arc::clone(&stores.meta);
+    let (mut driver, handle) = Driver::new(random_replica_id(), stores, config.tick);
+    if let Some(kv) = start_state {
+        driver = driver.with_state(kv);
+    }
+    if let Some(store) = snapshot_store {
+        driver = driver.with_snapshots(Snapshots { store });
+    }
+
+    let (stop, stopped) = watch::channel(false);
+    let kv = Server::builder()
+        .add_service(KvServer::new(KvService::new(handle.clone())))
+        .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
+    let admin = Server::builder()
+        .add_service(AdminServer::new(AdminService::new(
+            handle, factory, meta, admin,
+        )))
+        .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
+    let tasks = vec![
+        tokio::spawn(driver.run().instrument(span.clone())),
+        tokio::spawn(
+            async move {
+                if let Err(e) = kv.await {
+                    tracing::error!(service = "client", error = %e, "service stopped with an error");
+                }
+            }
+            .instrument(span.clone()),
+        ),
+        tokio::spawn(
+            async move {
+                if let Err(e) = admin.await {
+                    tracing::error!(service = "admin", error = %e, "service stopped with an error");
+                }
+            }
+            .instrument(span.clone()),
+        ),
+    ];
+    tracing::info!("serving");
+    Ok(Running { stop, tasks, span })
+}
+
+/// Connects to the backend `config` names: its client, the store of the chain record and the
+/// configuration of the first loglet.
+async fn connect_backend(
+    config: &Config,
+) -> Result<(BackendClient, AnyStore, LogletConfig), BoxError> {
+    let parts = match &config.backend {
         BackendConfig::Dynamo(endpoint) => {
             let client = connect(endpoint).await;
             let meta = AnyStore::Dynamo(DynamoStore::new(
@@ -151,47 +221,7 @@ where
             )
         }
     };
-    let meta = Arc::new(meta);
-    bootstrap(&meta, first_loglet).await?;
-    let factory = StoreFactory {
-        client,
-        virtual_table: config.virtual_table.clone(),
-    };
-    let stores = Stores {
-        meta,
-        loglets: BTreeMap::new(),
-        factory: factory.clone(),
-    };
-    let (driver, handle) = Driver::new(random_replica_id(), stores, config.tick);
-
-    let (stop, stopped) = watch::channel(false);
-    let kv = Server::builder()
-        .add_service(KvServer::new(KvService::new(handle.clone())))
-        .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
-    let admin = Server::builder()
-        .add_service(AdminServer::new(AdminService::new(handle, factory)))
-        .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
-    let tasks = vec![
-        tokio::spawn(driver.run().instrument(span.clone())),
-        tokio::spawn(
-            async move {
-                if let Err(e) = kv.await {
-                    tracing::error!(service = "client", error = %e, "service stopped with an error");
-                }
-            }
-            .instrument(span.clone()),
-        ),
-        tokio::spawn(
-            async move {
-                if let Err(e) = admin.await {
-                    tracing::error!(service = "admin", error = %e, "service stopped with an error");
-                }
-            }
-            .instrument(span.clone()),
-        ),
-    ];
-    tracing::info!("serving");
-    Ok(Running { stop, tasks, span })
+    Ok(parts)
 }
 
 /// The S3 key prefix a table name stands for.

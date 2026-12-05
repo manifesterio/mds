@@ -17,6 +17,7 @@
 //! | `PULICAT_DYNAMO_ENDPOINT`   | endpoint override, for DynamoDB Local; read only for `dynamo` | unset (AWS)      |
 //! | `PULICAT_AWS_REGION`        | AWS region; read only for `dynamo` and `s3`            | `us-east-1`      |
 //! | `PULICAT_SNAPSHOT_BUCKET`  | the S3 bucket snapshots are written to; absent means snapshots are unavailable | unset |
+//! | `PULICAT_SNAPSHOT_S3_ENDPOINT` | endpoint override of the S3 server snapshots go to, whatever backend the log is on; defaults to `PULICAT_S3_ENDPOINT` for `s3`, else AWS. Region and static credentials are those of `PULICAT_AWS_REGION`, `PULICAT_STATIC_ACCESS_KEY` and `PULICAT_STATIC_SECRET_KEY` | unset |
 //! | `PULICAT_SNAPSHOT_PREFIX`  | key prefix of snapshot objects within that bucket | `pulicat`        |
 //! | `PULICAT_TRIM_GRACE_SECS`  | seconds garbage waits before it is deleted; at least 3600 | `86400`  |
 //! | `PULICAT_SNAPSHOT_BYTES_PER_SEC` | most bytes per second a snapshot writes to S3 | `16777216` |
@@ -55,9 +56,15 @@ pub struct Config {
     /// The bucket snapshots are written to. `None` until snapshots are set up: snapshots are
     /// unavailable.
     pub snapshot_bucket: Option<BucketName>,
+    /// How to reach the S3 server snapshots are written to. Snapshots live in S3 whatever backend
+    /// the log is on; [`Config::new`] derives this from the backend (the same endpoint for an S3
+    /// backend, else the regional AWS endpoint), and code may replace it.
+    pub snapshot_endpoint: S3Endpoint,
     /// Key prefix of snapshot objects within the snapshot bucket.
     pub snapshot_prefix: KeyPrefix,
-    /// How long garbage waits before it may be deleted.
+    /// How long garbage waits before it may be deleted. A value read from the environment is at
+    /// least an hour; a `Config` built in code may hold any value, including zero, so tests need
+    /// not wait.
     pub trim_grace: Duration,
     /// The most bytes per second a snapshot writes to S3.
     pub snapshot_bytes_per_sec: u64,
@@ -132,6 +139,20 @@ fn error(variable: &'static str, problem: impl std::fmt::Display) -> ConfigError
     }
 }
 
+/// The S3 endpoint snapshots use when nothing says otherwise: the backend's own for S3, else
+/// the regional AWS endpoint.
+fn default_snapshot_endpoint(backend: &BackendConfig) -> S3Endpoint {
+    match backend {
+        BackendConfig::S3 { endpoint, .. } => endpoint.clone(),
+        _ => S3Endpoint {
+            endpoint_url: None,
+            region: "us-east-1".to_owned(),
+            request_timeout: Duration::from_secs(5),
+            static_credentials: None,
+        },
+    }
+}
+
 fn default_snapshot_prefix() -> KeyPrefix {
     KeyPrefix::try_from("pulicat".to_owned()).unwrap_or_else(|_| unreachable!("a valid prefix"))
 }
@@ -190,6 +211,7 @@ impl Config {
             virtual_table,
             meta_table,
             first_loglet_table,
+            snapshot_endpoint: default_snapshot_endpoint(&backend),
             backend,
             tick: DEFAULT_TICK,
             snapshot_bucket: None,
@@ -278,7 +300,15 @@ impl Config {
         }
         let (snapshot_bucket, snapshot_prefix, trim_grace, snapshot_bytes_per_sec) =
             snapshot_settings(&get)?;
+        let mut snapshot_endpoint = default_snapshot_endpoint(&backend);
+        if let Some(url) = get("PULICAT_SNAPSHOT_S3_ENDPOINT") {
+            snapshot_endpoint.endpoint_url = Some(url);
+        }
+        snapshot_endpoint.region = region();
+        snapshot_endpoint.request_timeout = request_timeout;
+        snapshot_endpoint.static_credentials = static_credentials()?;
         Ok(Self {
+            snapshot_endpoint,
             virtual_table: VirtualTableId::try_from(required("PULICAT_VIRTUAL_TABLE")?)
                 .map_err(|e| error("PULICAT_VIRTUAL_TABLE", e))?,
             meta_table: named("PULICAT_META_TABLE")?,
@@ -345,6 +375,38 @@ mod tests {
         assert_eq!(config.snapshot_prefix.as_str(), "a/b");
         assert_eq!(config.trim_grace, Duration::from_secs(3600));
         assert_eq!(config.snapshot_bytes_per_sec, 1000);
+    }
+
+    #[test]
+    fn snapshots_reach_s3_through_their_own_endpoint_on_any_backend() {
+        let config = Config::from_lookup(lookup(&[
+            ("PULICAT_SNAPSHOT_S3_ENDPOINT", "http://localhost:8333"),
+            ("PULICAT_AWS_REGION", "eu-west-1"),
+            ("PULICAT_STATIC_ACCESS_KEY", "k"),
+            ("PULICAT_STATIC_SECRET_KEY", "s"),
+        ]))
+        .unwrap();
+        let endpoint = config.snapshot_endpoint;
+        assert_eq!(
+            endpoint.endpoint_url.as_deref(),
+            Some("http://localhost:8333")
+        );
+        assert_eq!(endpoint.region, "eu-west-1");
+        assert!(endpoint.static_credentials.is_some());
+    }
+
+    #[test]
+    fn an_s3_backend_sends_snapshots_to_its_own_endpoint_by_default() {
+        let config = Config::from_lookup(lookup(&[
+            ("PULICAT_BACKEND", "s3"),
+            ("PULICAT_S3_BUCKET", "pulicat"),
+            ("PULICAT_S3_ENDPOINT", "http://localhost:8333"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            config.snapshot_endpoint.endpoint_url.as_deref(),
+            Some("http://localhost:8333")
+        );
     }
 
     #[test]

@@ -58,9 +58,9 @@ Next:            what the next checkpoint would do
 | E7b | Postgres store (`tokio-postgres`, `deadpool-postgres`) | Sonnet | C7b-0, C7b-c, C7b-1/2 | **done**: one store over two tables (`<name>_log` with no version column, `<name>_meta` with `ver`); the contract now promises replaces only on `chain`; MemStore, DynamoDB and Postgres pass all 15 checks; total 4,681 LOC |
 | E11 | Monorepo layout and an extraction-ready pulicat | Haiku, Sonnet | C11-0, C11a, C11b, C11c, C11d | **done**: pulicat under `pulicat/`, server as a library on injected connections, in-process gRPC, `pulicat` CLI, `tracing`, Kafka skeleton and `manifester` binary, monorepo dependency rules (D60); pulicat 5,208 LOC, kafka 176, manifester 303 |
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
+| E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done on branch `exp/E8-snapshots`, not merged yet**: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 
 Later, not planned in detail yet:
-- E8: snapshot and trim admin RPCs (interfaces only)
 - E9: turmoil layer
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
 
@@ -222,6 +222,29 @@ Later, not planned in detail yet:
 - Full `make sim`, with all previous results unchanged.
 **C6a:** the DynamoDB adapter, tested against DynamoDB Local.
 **C6b:** the server driver and gRPC, with an end-to-end smoke test.
+
+## E8. Snapshots and trim (Sonnet)
+
+**Status:** done on branch `exp/E8-snapshots`, not merged yet.
+
+**Hypothesis:** a replica can snapshot its state to S3, and the log can be trimmed behind the snapshot, without losing data or breaking stale caches (D67–D75).
+
+**Success criteria:**
+- [x] The chain rules and the snapshot format hold.
+- [x] A stale chain is refused, and capture and reload work.
+- [x] Simulation of snapshots and trim under faults passes. It catches the 4 planted bugs.
+- [x] Trim and S3 snapshot storage pass the contract checks on DynamoDB, Postgres and S3.
+- [x] Admin `Snapshot` and `Trim`, startup load and replica reload work end to end on all three backends.
+
+**Checkpoints:**
+- **C8-0:** types, and the state on persistent maps.
+- **C8a-1:** chain rules and the snapshot format.
+- **C8a-2:** stale-chain guard, capture and reload.
+- **C8a-3:** simulation of snapshots and trim under faults, with 4 planted bugs caught.
+- **C8b:** trim and S3 snapshot storage on DynamoDB, Postgres and S3, with contract checks.
+- **C8c:** Admin `Snapshot` and `Trim`, startup load, replica reload, and e2e on all three backends.
+
+**Next:** E9 (turmoil layer).
 
 ## E10. Store-contract suite (Sonnet)
 

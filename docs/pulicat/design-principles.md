@@ -675,5 +675,73 @@ These are worked through in the design review that follows. Answers will be reco
 - A loglet whose storage cannot be read answers `FAILED_PRECONDITION`. The check reads one slot no loglet uses (loglet 0, position 0); a read error does not tell a missing table or bucket from an outage, so one code covers both.
 - Before this, either case sealed the tail and left an unreachable one, and no later `Extend` could seal it, so the log was stuck for good.
 
+**D67. Snapshots and trim follow the Delos and Corfu pattern, at loglet granularity, plus a time-based grace period (like Delta Lake VACUUM).**
+- In v1, operators call the Admin `Snapshot` and `Trim` RPCs by hand.
+- There are no automatic triggers and no background jobs.
+
+**D68. Snapshot flow.**
+- Seal the tail with `Extend` (same config). P is the seal position.
+- The replica answers `Capture` with an O(1) copy of its state, once it has applied P. Q is its applied position, and Q ≥ P.
+- The attempt is recorded in the chain's garbage list. Its id is that chain version.
+- Upload the object.
+- A version-checked chain replace publishes the manifest. It retires the previous snapshot into garbage, and it drops every sealed loglet that ends at or before Q into garbage.
+- At most one snapshot runs per process. Snapshots from different processes are not prevented. The first to publish wins, and the others answer `ABORTED` and stay as garbage.
+
+**D69. Snapshots live only in S3, whatever backend holds the log.**
+- One object per snapshot, at `<prefix>/vt:<virtual table>/snap:<id>`.
+- Written by multipart upload, in parts of at most 64 MiB. Completing the upload sends `If-None-Match: *`, so an object is never overwritten. Loads read it back with ranged GETs.
+- The manifest (id, covers, location, bytes, parts, checksum) lives in the chain.
+- A local-file store with the same behaviour serves the tests.
+- Settings: `PULICAT_SNAPSHOT_BUCKET`, `PULICAT_SNAPSHOT_PREFIX` and `PULICAT_SNAPSHOT_S3_ENDPOINT`.
+
+**D70. No resource spikes.**
+- The replica state uses rpds persistent maps, with `Arc` keys and values. Copying it is O(1). A write while a copy is held copies only one path. imbl was rejected because it pulls `rand_core` into core.
+- Encoding runs on its own thread, never on the driver task. It hands each part to the uploader only when the uploader asks. So at most 2 parts are in memory, 128 MiB.
+- Uploads are paced by `PULICAT_SNAPSHOT_BYTES_PER_SEC` (default 16 MiB/s).
+- Loading streams the object frame by frame.
+- Tier-1 gates count allocations and bytes held. They do not time anything.
+
+**D71. Checksums are CRC-64/NVME (crc-fast).**
+- Each frame has its own checksum. The manifest holds a checksum over the whole object.
+- Both are checked on every load.
+- A missing or bad object makes the loader re-read the chain and retry 5 times. After that it refuses to start, and it names the snapshot.
+
+**D72. Trim.**
+- The chain keeps a garbage list. Each item records the time it became garbage.
+- Trim marks the due items (chain replace), deletes them whole, then forgets them (chain replace). A crash in the middle of the delete leaves the marks, and the next Trim finishes the job.
+- Grace period: default 24 h. From the environment, at least 1 h. Any value from code, for tests.
+- Deletes run highest key first, in batches of 50 positions:
+  - DynamoDB: `BatchWriteItem`, 25 keys per request.
+  - Postgres: one `DELETE` per 50 positions. It needs the DELETE privilege only for Trim. Serving still needs only SELECT and INSERT on the log table.
+  - S3: `DeleteObjects` with exact keys, never LIST.
+- A refused permission answers `PERMISSION_DENIED`.
+- Trim takes no position. The old `covers` field is reserved.
+
+**D73. A gap is never the end of the log.**
+- A loglet request is sent only while the cached chain is younger than 60 s and still lists that loglet. The chain is re-read at 30 s.
+- A call on a loglet the chain no longer lists, or a read below the chain's first loglet, is answered `Trimmed`. The replica then refuses calls until the server reloads it from the snapshot.
+- An empty read inside a sealed loglet re-reads the chain. It does not report the reader as caught up.
+- Reason: trimming deletes a loglet's seal marker, and that marker is what otherwise protects stale caches.
+
+**D74. Accepted limits.**
+- There is no chain re-read before an upload completes. An object that completes after its attempt was trimmed is an accepted leak. That was the user's decision. The sim counts these leaks.
+- Multipart uploads that never complete are cleaned up by a bucket lifecycle rule (`AbortIncompleteMultipartUpload`).
+- A restored replica still scans the tail loglet from its start to find the tail. The galloping search stays deferred.
+
+**D75. Budgets and dependencies.**
+- The pulicat-core budget is 3,650 LOC. The pulicat budget is 7,600 LOC.
+- Core may depend on serde, postcard, rpds and crc-fast.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
+
+---
+
+## 10. Operating snapshots and trim
+
+- **When to snapshot:** when the bytes appended since the last snapshot reach the size of the last snapshot. Or when (entries since the snapshot × measured apply time per entry) exceeds the restart budget (e.g. 30 s).
+- **When to trim:** after G = 2 × the longest observed replica lag or downtime. G must be at least the time to write one snapshot, and at least 1 h.
+- **Permissions:**
+  - Trim on DynamoDB needs `dynamodb:BatchWriteItem` (delete). On Postgres it needs DELETE on `<name>_log`. On S3 it needs `s3:DeleteObject`.
+  - Snapshots need `s3:PutObject` (multipart), `s3:GetObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the snapshot prefix.
+- **Lifecycle:** set an `AbortIncompleteMultipartUpload` rule on the snapshot bucket.

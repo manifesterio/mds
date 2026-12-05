@@ -7,9 +7,11 @@
 //! unreachable backend) is refused with `FAILED_PRECONDITION`. In both cases nothing is written,
 //! so the log stays as it was and a later `Extend` can name other storage.
 use crate::convert::{self, ConvertError};
-use crate::driver::{Handle, StoreFactory};
+use crate::driver::{AnyStore, Handle, StoreFactory};
 use crate::pb;
+use crate::snapshots::{self, SnapshotAdmin};
 use pulicat_core::{ReplicaRequest, ReplicaResult};
+use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
 /// Serves the `Kv` service.
@@ -23,6 +25,8 @@ pub struct KvService {
 pub struct AdminService {
     driver: Handle,
     factory: StoreFactory,
+    meta: Arc<AnyStore>,
+    snapshots: Option<Arc<SnapshotAdmin>>,
 }
 
 impl KvService {
@@ -32,9 +36,29 @@ impl KvService {
 }
 
 impl AdminService {
-    /// `factory` builds the stores `Extend` checks a new loglet against.
-    pub fn new(driver: Handle, factory: StoreFactory) -> Self {
-        Self { driver, factory }
+    /// `factory` builds the stores `Extend` checks a new loglet against and `Trim` deletes
+    /// from; `meta` holds the chain record. Without `snapshots`, `Snapshot` and `Trim` answer
+    /// `FAILED_PRECONDITION`.
+    pub fn new(
+        driver: Handle,
+        factory: StoreFactory,
+        meta: Arc<AnyStore>,
+        snapshots: Option<Arc<SnapshotAdmin>>,
+    ) -> Self {
+        Self {
+            driver,
+            factory,
+            meta,
+            snapshots,
+        }
+    }
+
+    fn snapshot_admin(&self) -> Result<&SnapshotAdmin, Status> {
+        self.snapshots.as_deref().ok_or_else(|| {
+            Status::failed_precondition(
+                "no snapshot bucket is configured (PULICAT_SNAPSHOT_BUCKET)",
+            )
+        })
     }
 }
 
@@ -110,13 +134,18 @@ impl pb::admin_server::Admin for AdminService {
         &self,
         _request: Request<pb::SnapshotRequest>,
     ) -> Result<Response<pb::SnapshotResponse>, Status> {
-        Err(Status::unimplemented("snapshots are not implemented yet"))
+        let admin = self.snapshot_admin()?;
+        let table = self.factory.virtual_table.as_str();
+        let done = snapshots::snapshot(admin, &self.driver, &self.meta, table).await?;
+        Ok(Response::new(done))
     }
 
     async fn trim(
         &self,
         _request: Request<pb::TrimRequest>,
     ) -> Result<Response<pb::TrimResponse>, Status> {
-        Err(Status::unimplemented("trimming is not implemented yet"))
+        let admin = self.snapshot_admin()?;
+        let done = snapshots::trim(admin, &self.meta, &self.factory).await?;
+        Ok(Response::new(done))
     }
 }

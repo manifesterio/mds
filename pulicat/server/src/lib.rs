@@ -20,6 +20,7 @@ pub mod convert;
 pub mod driver;
 pub mod run;
 pub mod service;
+pub mod snapshots;
 
 /// The generated protobuf and gRPC types, from `pulicat-proto`.
 pub use pulicat_proto::v1 as pb;

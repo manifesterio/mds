@@ -7,6 +7,12 @@
 //! - `Store`: the result of a store call, already wrapped as `ReplicaMsg::Log(FromMeta ..)` or
 //!   `ReplicaMsg::Log(FromLoglet ..)`; it is fed to the replica unchanged.
 //! - `Tick`: sent by a timer every `tick` interval; the driver calls `Replica::tick`.
+//! - `Loaded`: the result of a reload. After every event the driver asks the replica whether the
+//!   log below its position was trimmed (`needs_reload`). If so, and a snapshot store is set, it
+//!   starts one task that loads the published snapshot; the replica refuses every call meanwhile.
+//!   When the state arrives the driver replaces the replica with `Replica::from_state` over a
+//!   new virtual log with a new random replica id, so store answers meant for the old replica
+//!   are ignored.
 //!
 //! Each step returns an outbox, and every message in it is routed by its destination:
 //!
@@ -40,14 +46,15 @@
 //!
 //! A dropped responder makes the waiting handler get [`CallError::Abandoned`], which is
 //! `UNAVAILABLE`. For a submit that is safe, because the client retries with the same `txn_id`.
+use crate::snapshots::{LOAD_ATTEMPTS, LOAD_BACKOFF, Snapshots, load_current, read_chain};
 use pulicat_adapters::{
     DynamoClient, DynamoStore, PostgresClient, PostgresStore, S3Endpoint, S3Store, connect_s3,
 };
 use pulicat_core::{
-    CallId, Chain, Instant, LogletConfig, Outbox, PutIfAbsentOutcome, ReadError, Replica,
-    ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreKey,
-    StoreRequest, StoreResponse, VirtualDest, VirtualLog, VirtualMsg, WriteError,
-    chain_create_request,
+    CHAIN_MAX_AGE_NANOS, CallId, Chain, Instant, KvState, LogletConfig, Outbox, PutIfAbsentOutcome,
+    ReadError, Replica, ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult,
+    StateMachine, StoreKey, StoreRequest, StoreResponse, TrimError, TrimStore, VirtualDest,
+    VirtualLog, VirtualMsg, WriteError, chain_create_request,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -62,6 +69,9 @@ pub const EVENT_QUEUE: usize = 8192;
 
 /// How long a responder may wait for its answer.
 pub const RESPONDER_TTL: Duration = Duration::from_secs(30);
+
+/// How long a failed reload waits before the driver tries again.
+const RELOAD_PAUSE: Duration = Duration::from_secs(5);
 
 /// How many ticks pass between sweeps of the responder map.
 pub const SWEEP_EVERY_TICKS: u32 = 20;
@@ -78,6 +88,8 @@ pub enum Event {
     Store(ReplicaMsg),
     /// The timer fired.
     Tick,
+    /// A reload finished: the state to continue from, or `None` when it failed.
+    Loaded(Option<KvState>),
 }
 
 /// Why a call produced no `ReplicaResult`. All of them are `UNAVAILABLE`.
@@ -108,6 +120,11 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Asks the driver to tick now, in addition to its timer.
+    pub fn tick(&self) {
+        let _ = self.events.try_send(Event::Tick);
+    }
+
     /// Sends `req` to the driver and waits for its answer. Does not wait for room in the queue.
     pub async fn call(&self, req: ReplicaRequest) -> Result<ReplicaResult, CallError> {
         let (reply, answer) = oneshot::channel();
@@ -168,6 +185,15 @@ impl AnyStore {
             Self::Dynamo(store) => pulicat_adapters::execute(store, req).await,
             Self::Postgres(store) => pulicat_adapters::execute(store, req).await,
             Self::S3(store) => pulicat_adapters::execute(store, req).await,
+        }
+    }
+
+    /// Deletes the slot keys of one loglet from `from` through `to`.
+    pub async fn delete_run(&self, from: StoreKey, to: StoreKey) -> Result<(), TrimError> {
+        match self {
+            Self::Dynamo(store) => store.delete_run(from, to).await,
+            Self::Postgres(store) => store.delete_run(from, to).await,
+            Self::S3(store) => store.delete_run(from, to).await,
         }
     }
 }
@@ -342,6 +368,11 @@ pub struct Driver {
     responders: BTreeMap<CallId, Responder>,
     next_call: u64,
     ticks_since_sweep: u32,
+    snapshots: Option<Snapshots>,
+    /// How old the replica's copy of the chain may get before it reads it again, in nanoseconds.
+    chain_max_age: u64,
+    /// True while a reload task runs, or when there is nothing to reload from.
+    reloading: bool,
 }
 
 /// Where to send the answer of one call.
@@ -365,8 +396,42 @@ impl Driver {
             responders: BTreeMap::new(),
             next_call: 0,
             ticks_since_sweep: 0,
+            snapshots: None,
+            chain_max_age: CHAIN_MAX_AGE_NANOS,
+            reloading: false,
         };
         (driver, Handle { events: events_tx })
+    }
+
+    /// The same driver, reloading its replica from snapshots in `snapshots` whenever the replica
+    /// falls behind the trimmed log.
+    #[must_use]
+    pub fn with_snapshots(mut self, snapshots: Snapshots) -> Self {
+        self.snapshots = Some(snapshots);
+        self
+    }
+
+    /// The same driver whose replica reads the chain again once its copy is `age` old. This
+    /// bounds how long a replica that stopped applying can go on without noticing that the log
+    /// below it was trimmed.
+    #[must_use]
+    pub fn with_chain_max_age(mut self, age: Duration) -> Self {
+        self.chain_max_age = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
+        self.replica = self.fresh_replica(KvState::default());
+        self
+    }
+
+    /// A replica over a new virtual log with a new random id, starting from `kv`.
+    fn fresh_replica(&self, kv: KvState) -> Replica {
+        let log = VirtualLog::new(random_replica_id()).with_chain_max_age(self.chain_max_age);
+        Replica::from_state(log, kv)
+    }
+
+    /// The same driver, starting from `kv` instead of an empty state.
+    #[must_use]
+    pub fn with_state(mut self, kv: KvState) -> Self {
+        self.replica = self.fresh_replica(kv);
+        self
     }
 
     /// Runs until every `Handle` is dropped. Spawns the timer, then loops over events.
@@ -374,6 +439,9 @@ impl Driver {
         tokio::spawn(timer(self.events_tx.clone(), self.tick));
         while let Some(event) = self.events.recv().await {
             self.on_event(event);
+            if self.replica.needs_reload() && !self.reloading {
+                self.start_reload();
+            }
         }
     }
 
@@ -388,6 +456,14 @@ impl Driver {
                 self.replica.receive(ReplicaMsg::Call { call, req }, now)
             }
             Event::Store(msg) => self.replica.receive(msg, now),
+            Event::Loaded(state) => {
+                self.reloading = false;
+                if let Some(kv) = state {
+                    self.replica = self.fresh_replica(kv);
+                    tracing::info!("reloaded from a snapshot");
+                }
+                return;
+            }
             Event::Tick => {
                 self.ticks_since_sweep += 1;
                 if self.ticks_since_sweep >= SWEEP_EVERY_TICKS {
@@ -455,6 +531,38 @@ impl Driver {
                 let _ = events
                     .send(Event::Store(ReplicaMsg::Log(reply(resp))))
                     .await;
+            }
+            .instrument(tracing::Span::current()),
+        );
+    }
+
+    /// Starts the task that loads the published snapshot. Without a snapshot store there is
+    /// nothing to load from: the replica stays refusing, and the error is logged once.
+    fn start_reload(&mut self) {
+        self.reloading = true;
+        let (Some(snapshots), Some(events)) = (self.snapshots.clone(), self.events_tx.upgrade())
+        else {
+            tracing::error!("the log below this replica was trimmed and no snapshot store is set");
+            return;
+        };
+        let meta = Arc::clone(&self.stores.meta);
+        tracing::warn!("the log below this replica was trimmed; reloading from a snapshot");
+        tokio::spawn(
+            async move {
+                let read = || {
+                    let meta = Arc::clone(&meta);
+                    async move { read_chain(&meta).await }
+                };
+                let loaded =
+                    load_current(&*snapshots.store, read, LOAD_ATTEMPTS, LOAD_BACKOFF).await;
+                let state = if let Ok(Some(kv)) = loaded {
+                    Some(kv)
+                } else {
+                    tracing::error!(result = ?loaded.err(), "no snapshot could be loaded");
+                    tokio::time::sleep(RELOAD_PAUSE).await;
+                    None
+                };
+                let _ = events.send(Event::Loaded(state)).await;
             }
             .instrument(tracing::Span::current()),
         );

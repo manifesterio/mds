@@ -175,6 +175,13 @@ fn take<'a, T: serde::Deserialize<'a>>(
     }
 }
 
+/// The length of the frame at the start of `bytes`, or `None` if `bytes` ends inside it. A frame
+/// has no fixed header, so a reader that fetches an object in ranges learns where a frame ends
+/// by asking this of what it holds so far.
+pub fn frame_len(bytes: &[u8]) -> Result<Option<usize>, SnapshotError> {
+    Ok(take::<Frame>(bytes)?.map(|(_, used)| used))
+}
+
 impl SnapshotReader {
     pub fn new(manifest: &SnapshotManifest) -> Self {
         Self {
@@ -511,6 +518,21 @@ mod tests {
             all.extend_from_slice(&frame.payload);
         }
         assert_eq!(manifest.checksum().get(), crc(&all));
+    }
+
+    #[test]
+    fn a_frame_length_is_known_once_the_whole_frame_is_held() {
+        let (parts, _) = write(&many_keys(), 9, 4096);
+        let joined: Vec<u8> = parts.iter().flatten().copied().collect();
+        let mut at = 0;
+        for part in &parts {
+            let rest = &joined[at..];
+            assert_eq!(frame_len(rest), Ok(Some(part.len())));
+            assert_eq!(frame_len(&rest[..part.len() - 1]), Ok(None));
+            assert_eq!(frame_len(&part[..1]), Ok(None));
+            at += part.len();
+        }
+        assert_eq!(frame_len(&[]), Ok(None));
     }
 
     #[test]
