@@ -764,6 +764,17 @@ These are worked through in the design review that follows. Answers will be reco
 **D83. The large whole-server sweep is `make sim-server`.**
 - `make check` runs 64 seeds. `make sim-server` runs 1,000 seeds in release and prints the coverage table (about 7 min). It is a separate target from `make sim` (about 17 min).
 
+**D84. `Submit` gains an Append op.**
+- `Append { key, value, n }` adds `n` (at least 1) to the counter at `key`, where a missing counter counts as 0. It stores `value` at `key` followed by `/` and the new counter as 20 zero-padded digits. The response returns each Append's new counter.
+- It is one op of a `Submit`, so it commits atomically with the other ops and their conditions.
+- Reason: a sequence and the entries it numbers commit in one transaction, with no read followed by a version-checked put, and no retries when several clients write one sequence.
+- To settle at the types checkpoint of its experiment: how the counter is encoded, whether `Put` and `Delete` may touch a counter key, and what happens when a counter would pass `u64`.
+
+**D85. A prefix Scan read.**
+- `Scan { prefix, from, limit, consistency }` returns the keys under `prefix`, at or after `from`, in ascending byte order, with their values and versions, all read at one log position, and a cursor for the next page. Page limits are set at the types checkpoint.
+- Reason: listing without index keys that clients keep by hand.
+- Not added, by decision: expiring keys, range delete and watch. Deadlines stay in values, deletes are paged, and clients poll.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
 

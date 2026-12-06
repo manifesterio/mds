@@ -3,6 +3,10 @@
 The Kafka-compatible system lives beside pulicat in this repository and builds into one binary,
 `manifester`, whose process runs the roles it is told to.
 
+Documents: [decisions.md](decisions.md) (K1, K2, …), [design.md](design.md) (how the broker keeps
+its state in pulicat), [plan.md](plan.md) (the order of work, starting with the E12 gates) and
+[conventions.md](conventions.md).
+
 ## Layout
 
 | folder | package | what it is |
