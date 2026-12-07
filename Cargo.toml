@@ -13,6 +13,7 @@ members = [
     "kafka/sim",
     "bin/manifester",
     "tests/e2e",
+    "tests/kafka-conformance",
 ]
 
 [workspace.package]

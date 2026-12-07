@@ -4,7 +4,7 @@ FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim
 # The kafka crates that do not pull in the pulicat server or its backends.
 KAFKA = -p mds-kafka-proto -p mds-kafka-controller-core \
 	-p mds-kafka-controller-server -p mds-kafka-broker-core -p mds-kafka-broker-storage \
-	-p mds-kafka-broker-server -p mds-kafka-sim
+	-p mds-kafka-broker-server -p mds-kafka-sim -p mds-kafka-conformance
 # Copied crates whose memory-budget tests need one process per test, so they run under cargo-nextest.
 VENDORED = -p mds-kafka-protocol -p mds-kafka-protocol-model
 

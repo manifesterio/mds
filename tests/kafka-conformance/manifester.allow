@@ -1,0 +1,2 @@
+# Cases that `manifester` must pass, one name per line, sorted. A name is added here when a
+# broker slice makes the case pass, and never removed. Comments start with #.

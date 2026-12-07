@@ -1,0 +1,24 @@
+[package]
+name = "mds-kafka-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+bytes = "1"
+futures = "0.3"
+mds-kafka-broker-core = { path = "../../kafka/broker/core" }
+mds-kafka-protocol = { path = "../../kafka/protocol" }
+tokio = { version = "1", features = ["net", "io-util", "time", "rt-multi-thread"] }
+
+[dev-dependencies]
+libtest-mimic = "0.8"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+harness = false
+
+[lints]
+workspace = true

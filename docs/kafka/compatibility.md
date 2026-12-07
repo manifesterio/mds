@@ -180,6 +180,13 @@ A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
   answers when ACLs deny the ID. The Java client, librdkafka and franz-go treat it as fatal, where
   a retriable error would make them retry for 20 to 60 seconds. The transaction APIs are not
   advertised.
+- **Auto-creation follows 3.9.1, except internal names (K14).** Metadata with
+  `allow_auto_topic_creation` creates an unknown topic with `num.partitions` (1), and a
+  cluster-wide setting turns that off. `__consumer_offsets`, `__transaction_state` and
+  `__cluster_metadata` are never auto-created. v1 differs from 3.9.1 here: 3.9.1 creates
+  `__consumer_offsets` and `__transaction_state` with 50 partitions each when Metadata names
+  them, and v1 never does. 3.9.1 answers UNKNOWN_TOPIC_OR_PARTITION for `__cluster_metadata`, as
+  v1 does. The difference has no conformance case.
 - **Idempotent producers are served.** InitProducerId with a null `transactional_id` hands out a
   producer ID and epoch, and Produce checks sequence numbers (K2).
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
@@ -193,7 +200,11 @@ A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
   reassignment (K7). Metadata spreads partitions across the live brokers by hash and any broker
   accepts any partition, so a client that asks for a partition's leader gets a broker that will
   serve it.
-- **Broker configs.** DescribeConfigs and the alter APIs act on topic configs. How broker configs
-  are answered is not decided yet.
+- **Broker configs.** DescribeConfigs for a broker or broker-logger resource answers Kafka 3.9.1's
+  default broker configs. AlterConfigs and IncrementalAlterConfigs on a broker resource are
+  accepted and ignored; Kafka 3.9.1 applies dynamic broker configs and refuses the others.
 - **No leader epochs.** Brokers have no leader epochs: Metadata reports −1, and
   OffsetForLeaderEpoch is not served.
+- **Replication factor is accepted and ignored (K15).** CreateTopics accepts any factor of 1 or
+  more, or -1, and describes it back. 3.9.1 refuses a factor above the live brokers with
+  INVALID_REPLICATION_FACTOR; v1 does not.

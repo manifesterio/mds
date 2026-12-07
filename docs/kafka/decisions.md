@@ -107,3 +107,38 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - A config name that is not one of Kafka 3.9.1's 36 answers INVALID_CONFIG, as 3.9.1 does.
 - Reason: clients set many configs by habit and fail if they are refused; applying only what the
   design can honour keeps the broker honest, and the document says which is which.
+
+**K14. Topics are auto-created as in Kafka 3.9.1, except internal names.**
+- A Metadata request with `allow_auto_topic_creation` creates an unknown topic with `num.partitions`
+  (1), as the 3.9.1 defaults do.
+- The internal names `__consumer_offsets`, `__transaction_state` and `__cluster_metadata` are never
+  auto-created.
+- A cluster-wide setting turns auto-creation off.
+- The reference broker for the conformance suite runs with Kafka's defaults.
+- Reason: clients and tests rely on auto-creation by habit, and the broker has no group or
+  transaction state held in topics, so creating those names would make topics nothing reads.
+- Known difference: v1 never auto-creates `__consumer_offsets` or `__transaction_state`. Kafka 3.9.1
+  creates both, with 50 partitions each, when a Metadata request names them. The difference is
+  deliberate and has no conformance case, because a case on it could never join the `manifester`
+  allow-list.
+
+**K15. Replication factor is accepted and ignored.**
+- CreateTopics accepts any replication factor ≥ 1, or -1, and keeps it so that it is described
+  back. It has no effect: the data lives on S3.
+- Reason: frameworks such as Kafka Connect ask for 3 even on a one-broker dev cluster. Kafka 3.9.1
+  refuses a factor above the live brokers with INVALID_REPLICATION_FACTOR, so this is a listed
+  difference.
+
+**K16. Kafka 3.9.1's default broker settings.**
+- Wherever a client can observe a broker setting, v1 uses Kafka 3.9.1's default. Examples:
+  `group.min.session.timeout.ms` 6000, `group.max.session.timeout.ms`, `message.max.bytes`
+  1048588, `num.partitions` 1.
+- Reason: the conformance suite runs on a reference with defaults, and clients are tuned for them.
+
+**K17. Broker-resource configs are described with Kafka 3.9.1's defaults, and changes to them are ignored.**
+- DescribeConfigs for a broker or broker-logger resource answers Kafka 3.9.1's default broker
+  configs (K16). AlterConfigs and IncrementalAlterConfigs on a broker resource are accepted and
+  ignored.
+- Reason: brokers are stateless and have almost nothing worth changing at runtime; tools such as
+  `kafka-configs --entity-type brokers` keep working. nisshi does the same. Kafka 3.9.1 applies
+  dynamic broker configs and refuses the others, so this is a listed difference.

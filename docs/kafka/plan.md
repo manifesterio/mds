@@ -95,6 +95,9 @@ grow", and an agent can write broker code against them without supervision of ev
   - It runs on Apache Kafka 3.9.1 in Podman (all green) and on `manifester` (an allow-list,
     starting empty).
   - Seed the tables with what solace-nisshi learned the hard way (list below).
+  - A case asserts only 3.9.1 behaviour that v1 commits to, so that every name in `reference.pass`
+    can one day join `manifester.allow`. A deliberate difference is documented in
+    `compatibility.md` and gets no case.
 - **C12d: the external suites.**
   - `tools/compat/{franz-go,librdkafka,kafka-cli,kafka-java}/`, each with `run.sh`, `tests.allow`
     and `FINDINGS.md`, as solace-nisshi has them in `compat/`. Each takes a bootstrap address.
@@ -118,6 +121,7 @@ grow", and an agent can write broker code against them without supervision of ev
   - `make compat-<suite>` targets and a `make compat-reference` that runs everything against
     Kafka 3.9.1; a script that fails a change which removes a test from any allow-list.
   - Update `docs/kafka/README.md`, the status table, and the not-built list.
+  - The broker's own tests check that it advertises exactly the Serve rows of compatibility.md.
 
 **What solace-nisshi learned, as conformance cases:**
 - A fetch at an offset inside a batch returns the whole batch; otherwise a consumer at the last
@@ -154,7 +158,6 @@ Not blocking E12; each is asked at the checkpoint that needs it.
   remove them, or keep the name for the library brokers use to talk to pulicat? (Before E14.)
 - Where pulicat's servers run: inside each broker process, or as their own processes? It decides
   whether brokers read from a local replica. (Before E14.)
-- How DescribeConfigs and the alter APIs answer for broker configs. (Before C12c.)
 - Line budgets for the test-harness crates. (C12-0.)
 
 ## Environment and references
