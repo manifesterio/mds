@@ -207,7 +207,7 @@ impl DynamoStore {
 pub async fn create_table(
     client: &Client,
     table: &TableName,
-) -> Result<(), aws_sdk_dynamodb::Error> {
+) -> Result<(), Box<aws_sdk_dynamodb::Error>> {
     let attribute = |name: &str| {
         AttributeDefinition::builder()
             .attribute_name(name)
@@ -223,10 +223,18 @@ pub async fn create_table(
     let result = client
         .create_table()
         .table_name(table.as_str())
-        .attribute_definitions(attribute("pk")?)
-        .attribute_definitions(attribute("sk")?)
-        .key_schema(key("pk", KeyType::Hash)?)
-        .key_schema(key("sk", KeyType::Range)?)
+        .attribute_definitions(
+            attribute("pk").map_err(|e| Box::new(aws_sdk_dynamodb::Error::from(e)))?,
+        )
+        .attribute_definitions(
+            attribute("sk").map_err(|e| Box::new(aws_sdk_dynamodb::Error::from(e)))?,
+        )
+        .key_schema(
+            key("pk", KeyType::Hash).map_err(|e| Box::new(aws_sdk_dynamodb::Error::from(e)))?,
+        )
+        .key_schema(
+            key("sk", KeyType::Range).map_err(|e| Box::new(aws_sdk_dynamodb::Error::from(e)))?,
+        )
         .billing_mode(BillingMode::PayPerRequest)
         .send()
         .await;
@@ -236,7 +244,7 @@ pub async fn create_table(
                 .as_service_error()
                 .is_some_and(CreateTableError::is_resource_in_use_exception) =>
         {
-            Err(e.into())
+            Err(Box::new(e.into()))
         }
         _ => Ok(()),
     }

@@ -1,0 +1,44 @@
+[package]
+name = "mds-kafka-protocol-model"
+description = "Kafka JSON protocol definitions, bootstrapping Nisshi sans I/O"
+license = "Apache-2.0"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+expect_used = "deny"
+unwrap_used = "deny"
+
+[lints.rust]
+deprecated_in_future = "warn"
+elided_lifetimes_in_paths = "deny"
+linker_messages = "allow"
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+non_ascii_idents = "forbid"
+nonstandard_style = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+unreachable_pub = "warn"
+unsafe_code = "forbid"
+unused_import_braces = "warn"
+unused_labels = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+unused_results = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[dependencies]
+convert_case = "0.12.0"
+lazy_static = "1.5.1"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+regex = "1.13.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+syn = { version = "3.0.9", features = ["extra-traits", "full"] }
+tracing = "0.1.44"

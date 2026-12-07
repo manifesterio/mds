@@ -16,6 +16,8 @@
 #   pulicat-*                     : depends on no workspace crate outside pulicat/ (any kind)
 #   mds-kafka-controller-*        : the only pulicat crate they may depend on is pulicat-proto
 #   other mds-kafka-*             : depend on no pulicat crate
+#   mds-kafka-protocol(-model)    : vendored; any mds-kafka-* crate may depend on them, and the pulicat-*
+#                                   rule above already keeps every pulicat crate from doing so
 #   outside pulicat/              : only manifester may depend on pulicat-server
 #   mds-kafka-controller-core,
 #   mds-kafka-broker-core         : no normal dependency on tokio, tonic, prost or any *-server crate

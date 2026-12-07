@@ -1,8 +1,73 @@
 [package]
 name = "mds-kafka-protocol"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+description = "A Kafka protocol implementation using serde"
+keywords = ["kafka", "serde", "quote", "syn", "proc-macro2"]
+license = "Apache-2.0"
+edition = "2024"
+version = "0.1.0"
+publish = false
 
-[lints]
-workspace = true
+[lints.clippy]
+all = "warn"
+expect_used = "deny"
+unwrap_used = "deny"
+
+[lints.rust]
+deprecated_in_future = "warn"
+elided_lifetimes_in_paths = "deny"
+missing_copy_implementations = "allow"
+missing_debug_implementations = "allow"
+non_ascii_idents = "forbid"
+nonstandard_style = "deny"
+rust_2018_idioms = "deny"
+unreachable_pub = "allow"
+unsafe_code = "forbid"
+unused_import_braces = "warn"
+unused_labels = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "allow"
+unused_results = "warn"
+unused_variables = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+
+[dependencies]
+arbitrary = { version = "1.5.0", features = ["derive"], optional = true }
+bytes = { version = "1.12.1", features = ["serde"] }
+crc-fast = "1.10.0"
+flate2 = "1.1.11"
+lz4 = "1.28.1"
+mds-kafka-protocol-model = { path = "../protocol-model" }
+serde = { version = "1.0.229", features = ["derive"] }
+snap = "1.1.2"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+zstd = "0.14.3"
+
+[build-dependencies]
+convert_case = "0.12.0"
+glob = "0.3.4"
+mds-kafka-protocol-model = { path = "../protocol-model" }
+prettyplease = "0.3.0"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+serde_json = "1.0.154"
+syn = { version = "3.0.9", features = ["extra-traits", "full"] }
+
+[dev-dependencies]
+bytes = { version = "1.12.1", features = ["serde"] }
+cap = { version = "0.1.2", features = ["stats"] }
+criterion = { version = "0.8.2", features = ["async_tokio", "html_reports"] }
+pretty_assertions = "1.4.1"
+proptest = "1.12.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[features]
+arbitrary = ["dep:arbitrary"]
+diagnostics = []
+
+[[bench]]
+name = "decode_bench"
+harness = false

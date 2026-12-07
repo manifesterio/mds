@@ -35,8 +35,10 @@ a simulation and fuzzing all green on Kafka 3.9.1, broker work becomes "make the
 grow", and an agent can write broker code against them without supervision of every line.
 
 **Success criteria (each shown as a command and its output):**
-1. The vendored protocol code builds without `rama`, `clap` or `tracing-subscriber`, its own tests,
-   proptests and fuzz targets run, and code generation is reproducible.
+1. The vendored protocol code builds without `rama`, `clap` or `tracing-subscriber` (the last stays
+   as a test dependency only), its own tests and proptests run, and code generation is
+   reproducible. Fuzzing comes from upstream nisshi; we fuzz again only when we change the
+   decoders.
 2. `docs/kafka/compatibility.md` lists every Kafka 3.9.1 API key, and a test fails when the table
    and the broker's advertised versions differ.
 3. The conformance suite passes on Apache Kafka 3.9.1 in Podman, three runs in a row.
@@ -64,13 +66,18 @@ grow", and an agent can write broker code against them without supervision of ev
   - Propose whether the test-harness crates count toward a line budget (the vendored code does
     not, K9).
 - **C12a: vendor the protocol code.**
-  - Copy `nisshi-sans-io` (with its `message/` descriptors, tests and fuzz targets) into
-    `kafka/protocol` as `mds-kafka-protocol`, and `nisshi-model` into `kafka/protocol-model`. Pin
-    the upstream commit in `kafka/protocol/VENDORED.md`, keep the license headers, add a NOTICE.
-  - Remove `rama`, `clap` and `tracing-subscriber`: drop `src/input.rs` and the benchmark binary,
-    replace the one error conversion, give the tests a plain subscriber or none.
-  - Exclude both crates from the line budget in `tools/loc.sh`; let `tools/check-deps.sh` allow
-    kafka crates to depend on them and forbid it for pulicat crates.
+  - Copy `nisshi-sans-io` (with its `message/` descriptors, tests and benchmark, no fuzz targets)
+    into `kafka/protocol` as `mds-kafka-protocol`, and `nisshi-model` into `kafka/protocol-model`.
+    Pin the upstream commit and list every change in `kafka/protocol/VENDORED.md`, keep the license
+    headers, add a NOTICE.
+  - Remove `rama` and `clap`: drop `src/input.rs`, the benchmark binaries and the matcher impls that
+    `build.rs` generates. Drop `tracing-subscriber` from the library (the error variant and its
+    conversion) and keep it as a dev-dependency for the tests that check log output; the tests that
+    only wrote a log file get no subscriber.
+  - Move the toolchain to Rust 1.98 (with the `pulicat-adapters` and `pulicat-server` fixes and one
+    workspace lint allow that 1.98 needs).
+  - Exclude both crates from the line budget in `tools/loc.sh` and add the `kafka-gates` budget; let
+    `tools/check-deps.sh` allow kafka crates to depend on them and forbid it for pulicat crates.
 - **C12b: the compatibility contract.**
   - Write `docs/kafka/compatibility.md`, in the form of nisshi's: one row per API key, the
     versions advertised, whether v1 serves it, and every difference from Kafka 3.9.1; a table of
@@ -152,6 +159,7 @@ Not blocking E12; each is asked at the checkpoint that needs it.
 
 ## Environment and references
 
+- Toolchain: Rust 1.98 (`rust-toolchain.toml`).
 - Checked on 2026-12-06: Go 1.27.4, OpenJDK 21.0.2, Maven 3.8.6, Gradle 9.9.1, clang 21, CMake
   4.5.0, Podman 6.2.0 (machine running).
 - **Disk:** 11 GiB free. Kafka's build, librdkafka, container images and `target/` will not fit.

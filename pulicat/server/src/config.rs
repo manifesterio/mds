@@ -361,7 +361,7 @@ mod tests {
         let config = Config::from_lookup(lookup(&[])).unwrap();
         assert_eq!(config.snapshot_bucket, None);
         assert_eq!(config.snapshot_prefix.as_str(), "pulicat");
-        assert_eq!(config.trim_grace, Duration::from_secs(86_400));
+        assert_eq!(config.trim_grace, Duration::from_hours(24));
         assert_eq!(config.snapshot_bytes_per_sec, 16 * 1024 * 1024);
     }
 

@@ -60,8 +60,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - `nisshi-sans-io` and `nisshi-model` from solace-nisshi (Apache-2.0), generated from the Kafka
   3.9.1 message descriptors, are copied into `kafka/protocol` (`mds-kafka-protocol`) and
   `kafka/protocol-model`, with the upstream commit pinned and a NOTICE for attribution.
-- They are trimmed of `rama` and `clap` (used only by `src/input.rs` and the benchmark binary) and
-  of `tracing-subscriber` (one error conversion and some tests).
+- They are trimmed of `rama` and `clap`: `rama` is used by `src/input.rs`, the benchmark binary and
+  the matcher impls that `build.rs` generates; `clap` by the benchmark binary. `tracing-subscriber`
+  is removed from the library (one error conversion) and kept only as a test dependency, for the
+  tests that check what is logged.
 - The vendored code does not count toward the kafka line budget.
 - Reason: it is the only candidate built for both directions (decode requests, encode responses)
   with the full 3.9.1 version ranges, record-batch fuzzing and a broker already running on it.
@@ -73,5 +75,6 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Before any broker code: `compatibility.md` (written in E12) checked against what the broker
   advertises; a conformance suite proven green on Apache Kafka 3.9.1; the franz-go, librdkafka,
   Kafka command-line and Kafka 3.9.1 Java suites, each with an allow-list that only grows; a
-  simulation with its invariant checkers; fuzzing of the protocol code.
+  simulation with its invariant checkers. The protocol code's fuzzing comes from upstream nisshi; we
+  fuzz it again only when we change the decoders.
 - The broker's code is done when these gates pass, not when it looks done.

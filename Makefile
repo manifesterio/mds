@@ -2,15 +2,19 @@
 
 FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim
 # The kafka crates that do not pull in the pulicat server or its backends.
-KAFKA = -p mds-kafka-proto -p mds-kafka-protocol -p mds-kafka-controller-core \
+KAFKA = -p mds-kafka-proto -p mds-kafka-controller-core \
 	-p mds-kafka-controller-server -p mds-kafka-broker-core -p mds-kafka-broker-storage \
 	-p mds-kafka-broker-server -p mds-kafka-sim
+# Copied crates whose memory-budget tests need one process per test, so they run under cargo-nextest.
+VENDORED = -p mds-kafka-protocol -p mds-kafka-protocol-model
 
 # Fast loop: core, sim and the store contract, and the kafka crates.
 check:
-	cargo fmt $(FAST) $(KAFKA) -- --check
-	cargo clippy $(FAST) $(KAFKA) --all-targets -- -D warnings
+	cargo fmt $(FAST) $(KAFKA) $(VENDORED) -- --check
+	cargo clippy $(FAST) $(KAFKA) $(VENDORED) --all-targets -- -D warnings
 	cargo test $(FAST) $(KAFKA)
+	cargo nextest run $(VENDORED)
+	cargo test --doc $(VENDORED)
 	tools/check-deps.sh
 	tools/check-module-cycles.sh
 	tools/loc.sh
@@ -26,7 +30,9 @@ check:
 check-all:
 	CARGO_TARGET_DIR=target/all cargo fmt --all -- --check
 	CARGO_TARGET_DIR=target/all cargo clippy --workspace --all-targets -- -D warnings
-	CARGO_TARGET_DIR=target/all cargo test --workspace
+	CARGO_TARGET_DIR=target/all cargo test --workspace --exclude mds-kafka-protocol --exclude mds-kafka-protocol-model
+	CARGO_TARGET_DIR=target/all cargo nextest run $(VENDORED)
+	CARGO_TARGET_DIR=target/all cargo test --doc $(VENDORED)
 	tools/check-deps.sh
 	tools/check-module-cycles.sh
 	tools/loc.sh
