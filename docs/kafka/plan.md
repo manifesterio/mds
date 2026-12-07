@@ -84,8 +84,9 @@ grow", and an agent can write broker code against them without supervision of ev
     topic configs and which ones apply.
   - Keep the advertised APIs as one table in code that the broker will use, and a test that
     compares it with the document. Nothing unserved is ever advertised.
-  - Questions for this checkpoint (answer, do not assume): what InitProducerId answers when given
-    a `transactional.id`; whether CreatePartitions is in v1; which topic configs apply.
+  - Questions for this checkpoint, answered: InitProducerId with a `transactional.id` answers
+    TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11); CreatePartitions is in v1 (K12); the topic configs
+    fall into three classes (K13).
 - **C12c: the conformance suite, red first.**
   - A test crate (proposed: `tests/kafka-conformance`) whose cases take a bootstrap address, built
     on a thin client over `mds-kafka-protocol` and tokio. One file per Kafka API, cases as
@@ -153,8 +154,7 @@ Not blocking E12; each is asked at the checkpoint that needs it.
   remove them, or keep the name for the library brokers use to talk to pulicat? (Before E14.)
 - Where pulicat's servers run: inside each broker process, or as their own processes? It decides
   whether brokers read from a local replica. (Before E14.)
-- InitProducerId with a `transactional.id`, CreatePartitions, and which topic configs apply.
-  (C12b.)
+- How DescribeConfigs and the alter APIs answer for broker configs. (Before C12c.)
 - Line budgets for the test-harness crates. (C12-0.)
 
 ## Environment and references

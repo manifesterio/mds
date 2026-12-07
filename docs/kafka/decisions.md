@@ -14,6 +14,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 **K2. The v1 scope.**
 - In: the idempotent producer, classic consumer groups, retention and DeleteRecords.
 - Out: transactions. Every other API is decided one at a time in `compatibility.md`, written in E12.
+- The APIs served in v1 are those marked Serve in `compatibility.md`.
 
 **K3. Brokers are stateless and write a shared write-ahead log, WarpStream-style.**
 - A broker batches the produce requests it receives, from many partitions of many topics, for up
@@ -78,3 +79,31 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   simulation with its invariant checkers. The protocol code's fuzzing comes from upstream nisshi; we
   fuzz it again only when we change the decoders.
 - The broker's code is done when these gates pass, not when it looks done.
+
+**K11. Transactions are out of v1, and answer TRANSACTIONAL_ID_AUTHORIZATION_FAILED.**
+- FindCoordinator with key_type 1 (transaction) and InitProducerId with a non-null
+  `transactional_id` answer TRANSACTIONAL_ID_AUTHORIZATION_FAILED (53). The transaction APIs are
+  never advertised.
+- Reason: 53 is what Kafka 3.9.1 answers when ACLs deny the ID, and the Java client, librdkafka and
+  franz-go all treat it as fatal. COORDINATOR_NOT_AVAILABLE (15) would make them retry for 20 to 60
+  seconds.
+
+**K12. CreatePartitions is in v1.**
+- Versions 0 to 3. It is one version-checked Put of the topic's partition count, growing only
+  (otherwise INVALID_PARTITIONS). `validate_only` is supported. Explicit assignments are accepted
+  and ignored.
+- Reason: clients and tests use it to grow a topic, and with no replicas or owners (K7) it is a
+  single write.
+
+**K13. Topic configs fall into three classes.**
+- Applied: `cleanup.policy=delete`, `retention.ms`, `retention.bytes`, `max.message.bytes`,
+  `message.timestamp.type`, `message.timestamp.before.max.ms`, `message.timestamp.after.max.ms`,
+  `message.timestamp.difference.max.ms`.
+- Accepted now and applied when compaction is built: `cleanup.policy=compact`,
+  `min.compaction.lag.ms`, `max.compaction.lag.ms`, `delete.retention.ms`,
+  `min.cleanable.dirty.ratio`.
+- Accepted, stored and described, no effect: the other 24, including the `compression.*` settings
+  (batches are stored as the producer sent them).
+- A config name that is not one of Kafka 3.9.1's 36 answers INVALID_CONFIG, as 3.9.1 does.
+- Reason: clients set many configs by habit and fail if they are refused; applying only what the
+  design can honour keeps the broker honest, and the document says which is which.

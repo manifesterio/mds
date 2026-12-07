@@ -1,0 +1,199 @@
+# Compatibility with Apache Kafka 3.9.1
+
+This page says what the Kafka broker on pulicat (the `manifester` broker role) will answer, API by
+API, and where it differs from Apache Kafka 3.9.1 (K1). The tables are the contract that the
+conformance suite and the external client suites are checked against. Table 1 is also compiled
+into the broker as `APIS` in `kafka/broker/core/src/advertised.rs`, and a test keeps the two equal:
+change one without the other and `cargo test` fails.
+
+The ranges in Table 1 and the configs in Table 3 were read from a real Apache Kafka 3.9.1 broker
+(`kafka-broker-api-versions.sh` and `kafka-configs.sh --describe --all`), single node, default
+settings.
+
+In the v1 column:
+
+- **Serve 0–N**: v1 serves the API, in the full range that Kafka 3.9.1 advertises. Nothing is
+  advertised until the broker serves it, so no broker advertises anything yet.
+- **No**: v1 does not serve the API and never advertises it.
+
+A client that sends a request for an API the broker did not advertise gets its connection closed,
+as with Kafka.
+
+## Table 1. APIs that Kafka 3.9.1 advertises
+
+| API | Key | Kafka 3.9.1 | v1 | Notes |
+| --- | --: | --- | --- | --- |
+| Produce | 0 | 0–11 | Serve 0–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
+| Fetch | 1 | 0–17 | Serve 0–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
+| ListOffsets | 2 | 0–9 | Serve 0–9 |  |
+| Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers and spreads partitions across them by hash (K7). |
+| OffsetCommit | 8 | 0–9 | Serve 0–9 |  |
+| OffsetFetch | 9 | 0–9 | Serve 0–9 |  |
+| FindCoordinator | 10 | 0–6 | Serve 0–6 | key_type 0 (group) answers a broker. key_type 1 (transaction) answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). |
+| JoinGroup | 11 | 0–9 | Serve 0–9 | Classic group protocol only. |
+| Heartbeat | 12 | 0–4 | Serve 0–4 |  |
+| LeaveGroup | 13 | 0–5 | Serve 0–5 |  |
+| SyncGroup | 14 | 0–5 | Serve 0–5 |  |
+| DescribeGroups | 15 | 0–5 | Serve 0–5 |  |
+| ListGroups | 16 | 0–5 | Serve 0–5 |  |
+| SaslHandshake | 17 | 0–1 | No | SASL is out; SaslHandshake is not advertised. |
+| ApiVersions | 18 | 0–4 | Serve 0–4 |  |
+| CreateTopics | 19 | 0–7 | Serve 0–7 | Applies the topic configs in Table 3. |
+| DeleteTopics | 20 | 0–6 | Serve 0–6 |  |
+| DeleteRecords | 21 | 0–2 | Serve 0–2 | Moves the start offset of the log (K2). |
+| InitProducerId | 22 | 0–5 | Serve 0–5 | A non-null transactional_id answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). |
+| OffsetForLeaderEpoch | 23 | 0–4 | No | Metadata reports leader epoch −1, so clients never call it. |
+| AddPartitionsToTxn | 24 | 0–5 | No | Transactions are out (K11). |
+| AddOffsetsToTxn | 25 | 0–4 | No | Transactions are out (K11). |
+| EndTxn | 26 | 0–4 | No | Transactions are out (K11). |
+| WriteTxnMarkers | 27 | 0–1 | No | Transactions are out (K11); a broker-to-broker call. |
+| TxnOffsetCommit | 28 | 0–4 | No | Transactions are out (K11). |
+| DescribeAcls | 29 | 0–3 | No | No ACLs. |
+| CreateAcls | 30 | 0–3 | No | No ACLs. |
+| DeleteAcls | 31 | 0–3 | No | No ACLs. |
+| DescribeConfigs | 32 | 0–4 | Serve 0–4 | Lists all 36 topic configs (Table 3). Broker configs: see Differences. |
+| AlterConfigs | 33 | 0–2 | Serve 0–2 | Same configs as IncrementalAlterConfigs. |
+| AlterReplicaLogDirs | 34 | 0–2 | No | Log directories do not exist: brokers hold no partition data on disk. |
+| DescribeLogDirs | 35 | 0–4 | No | No log directories to describe; used by kafka-log-dirs and Admin describeLogDirs. |
+| SaslAuthenticate | 36 | 0–2 | No | SASL is out. |
+| CreatePartitions | 37 | 0–3 | Serve 0–3 | Growing the partition count only; validate_only works; explicit assignments are accepted and ignored (K12). |
+| CreateDelegationToken | 38 | 0–3 | No | No delegation tokens. |
+| RenewDelegationToken | 39 | 0–2 | No | No delegation tokens. |
+| ExpireDelegationToken | 40 | 0–2 | No | No delegation tokens. |
+| DescribeDelegationToken | 41 | 0–3 | No | No delegation tokens. |
+| DeleteGroups | 42 | 0–2 | Serve 0–2 |  |
+| ElectLeaders | 43 | 0–2 | No | No leaders to elect; used by kafka-leader-election. |
+| IncrementalAlterConfigs | 44 | 0–1 | Serve 0–1 | Same configs as AlterConfigs; APPEND and SUBTRACT on list configs. |
+| AlterPartitionReassignments | 45 | 0–0 | No | Partitions have no replicas or owners to reassign (K7). |
+| ListPartitionReassignments | 46 | 0–0 | No | Partitions have no replicas or owners to reassign (K7). |
+| OffsetDelete | 47 | 0–0 | Serve 0–0 | Deletes a classic group's committed offsets; refused with GROUP_SUBSCRIBED_TO_TOPIC while the group subscribes to the topic, as Kafka does. |
+| DescribeClientQuotas | 48 | 0–1 | No | No quotas. |
+| AlterClientQuotas | 49 | 0–1 | No | No quotas. |
+| DescribeUserScramCredentials | 50 | 0–0 | No | SASL is out, so there are no SCRAM credentials. |
+| AlterUserScramCredentials | 51 | 0–0 | No | SASL is out, so there are no SCRAM credentials. |
+| DescribeQuorum | 55 | 0–2 | No | KRaft quorum API; there is no quorum. |
+| UpdateFeatures | 57 | 0–1 | No | No feature flags; used by kafka-features. |
+| DescribeCluster | 60 | 0–1 | Serve 0–1 | Answered from the same data as Metadata. |
+| DescribeProducers | 61 | 0–0 | No | Not served; used by kafka-transactions describe-producers. |
+| UnregisterBroker | 64 | 0–0 | No | KRaft broker registration; brokers register in pulicat. |
+| DescribeTransactions | 65 | 0–0 | No | Transactions are out (K11). |
+| ListTransactions | 66 | 0–1 | No | Transactions are out (K11). |
+| ConsumerGroupHeartbeat | 68 | 0–0 | No | KIP-848 group protocol; consumers use the classic protocol by default. |
+| ConsumerGroupDescribe | 69 | 0–0 | No | KIP-848 groups are not served; classic groups use DescribeGroups. |
+| ListClientMetricsResources | 74 | 0–0 | No | Client telemetry (KIP-714) is not served. |
+| DescribeTopicPartitions | 75 | 0–0 | No | Not served; Metadata answers the same question. |
+| AddRaftVoter | 80 | 0–0 | No | KRaft quorum API; there is no quorum. |
+| RemoveRaftVoter | 81 | 0–0 | No | KRaft quorum API; there is no quorum. |
+
+## Table 2. APIs that Kafka 3.9.1 does not advertise
+
+The message descriptors of Kafka 3.9.1 define these 27 keys. A 3.9.1 broker does not advertise
+them (it prints 18 as UNSUPPORTED and leaves 9 out), because they are controller-only, between
+brokers, or unstable. v1 never advertises them either. No row of Table 1 has one of these keys.
+
+| API | Key | Descriptor range | v1 | Notes |
+| --- | --: | --- | --- | --- |
+| LeaderAndIsr | 4 | 0–7 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| StopReplica | 5 | 0–4 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| UpdateMetadata | 6 | 0–8 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| ControlledShutdown | 7 | 0–3 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| Vote | 52 | 0–1 | never | KRaft controller-only; its broker does not advertise it. |
+| BeginQuorumEpoch | 53 | 0–1 | never | KRaft controller-only; its broker does not advertise it. |
+| EndQuorumEpoch | 54 | 0–1 | never | KRaft controller-only; its broker does not advertise it. |
+| AlterPartition | 56 | 0–3 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| Envelope | 58 | 0–0 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| FetchSnapshot | 59 | 0–1 | never | KRaft controller-only; its broker does not advertise it. |
+| BrokerRegistration | 62 | 0–4 | never | KRaft controller-only; its broker does not advertise it. |
+| BrokerHeartbeat | 63 | 0–1 | never | KRaft controller-only; its broker does not advertise it. |
+| AllocateProducerIds | 67 | 0–0 | never | Broker-to-broker or broker-to-controller; its broker does not advertise it. |
+| ControllerRegistration | 70 | 0–0 | never | KRaft controller-only; its broker does not advertise it. |
+| GetTelemetrySubscriptions | 71 | 0–0 | never | Telemetry needs a client-metrics receiver, so a default 3.9.1 broker lists it as unsupported. |
+| PushTelemetry | 72 | 0–0 | never | Telemetry needs a client-metrics receiver, so a default 3.9.1 broker lists it as unsupported. |
+| AssignReplicasToDirs | 73 | 0–0 | never | KRaft controller-only; its broker does not advertise it. |
+| ShareGroupHeartbeat | 76 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| ShareGroupDescribe | 77 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| ShareFetch | 78 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| ShareAcknowledge | 79 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| UpdateRaftVoter | 82 | 0–0 | never | KRaft controller-only; its broker does not advertise it. |
+| InitializeShareGroupState | 83 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| ReadShareGroupState | 84 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| WriteShareGroupState | 85 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| DeleteShareGroupState | 86 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+| ReadShareGroupStateSummary | 87 | 0–0 | never | Share groups are unstable in 3.9.1; its broker does not advertise them. |
+
+## Table 3. Topic configs
+
+A topic has the 36 configs that Kafka 3.9.1 describes. The broker stores every config a client
+sets, returns all 36 with DescribeConfigs (the 3.9.1 default for each one not set), and applies
+the configs by class:
+
+- **Applied**: the broker acts on it now.
+- **Accepted, applied with compaction**: stored and described now; it takes effect when
+  compaction is built (K13).
+- **Accepted, no effect**: stored and described, and nothing else.
+
+A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
+
+| Config | 3.9.1 default | v1 class | Notes |
+| --- | --- | --- | --- |
+| `cleanup.policy` | `delete` | Applied | `delete` is applied. `compact` is accepted and applied when compaction is built; until then it has no effect. |
+| `compression.gzip.level` | `-1` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
+| `compression.lz4.level` | `9` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
+| `compression.type` | `producer` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
+| `compression.zstd.level` | `3` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
+| `delete.retention.ms` | `86400000` | Accepted, applied with compaction | Stored and described now. |
+| `file.delete.delay.ms` | `60000` | Accepted, no effect | Stored and described. |
+| `flush.messages` | `9223372036854775807` | Accepted, no effect | Stored and described. |
+| `flush.ms` | `9223372036854775807` | Accepted, no effect | Stored and described. |
+| `follower.replication.throttled.replicas` | (empty) | Accepted, no effect | Stored and described. |
+| `index.interval.bytes` | `4096` | Accepted, no effect | Stored and described. |
+| `leader.replication.throttled.replicas` | (empty) | Accepted, no effect | Stored and described. |
+| `local.retention.bytes` | `-2` | Accepted, no effect | Stored and described. |
+| `local.retention.ms` | `-2` | Accepted, no effect | Stored and described. |
+| `max.compaction.lag.ms` | `9223372036854775807` | Accepted, applied with compaction | Stored and described now. |
+| `max.message.bytes` | `1048588` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `message.downconversion.enable` | `true` | Accepted, no effect | Stored and described. |
+| `message.format.version` | `3.0-IV1` | Accepted, no effect | Stored and described. |
+| `message.timestamp.after.max.ms` | `9223372036854775807` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `message.timestamp.before.max.ms` | `9223372036854775807` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `message.timestamp.difference.max.ms` | `9223372036854775807` | Applied | Deprecated in Kafka 3.9.1, which still applies it. |
+| `message.timestamp.type` | `CreateTime` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `min.cleanable.dirty.ratio` | `0.5` | Accepted, applied with compaction | Stored and described now. |
+| `min.compaction.lag.ms` | `0` | Accepted, applied with compaction | Stored and described now. |
+| `min.insync.replicas` | `1` | Accepted, no effect | Stored and described. |
+| `preallocate` | `false` | Accepted, no effect | Stored and described. |
+| `remote.log.copy.disable` | `false` | Accepted, no effect | Stored and described. |
+| `remote.log.delete.on.disable` | `false` | Accepted, no effect | Stored and described. |
+| `remote.storage.enable` | `false` | Accepted, no effect | Stored and described. |
+| `retention.bytes` | `-1` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `retention.ms` | `604800000` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `segment.bytes` | `1073741824` | Accepted, no effect | Stored and described. |
+| `segment.index.bytes` | `10485760` | Accepted, no effect | Stored and described. |
+| `segment.jitter.ms` | `0` | Accepted, no effect | Stored and described. |
+| `segment.ms` | `604800000` | Accepted, no effect | Stored and described. |
+| `unclean.leader.election.enable` | `false` | Accepted, no effect | Stored and described. |
+
+## Differences from Kafka 3.9.1
+
+- **No transactions (K11).** FindCoordinator with key_type 1 (transaction) and InitProducerId with
+  a non-null `transactional_id` answer TRANSACTIONAL_ID_AUTHORIZATION_FAILED (53), which 3.9.1
+  answers when ACLs deny the ID. The Java client, librdkafka and franz-go treat it as fatal, where
+  a retriable error would make them retry for 20 to 60 seconds. The transaction APIs are not
+  advertised.
+- **Idempotent producers are served.** InitProducerId with a null `transactional_id` hands out a
+  producer ID and epoch, and Produce checks sequence numbers (K2).
+- **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
+  one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
+  `validate_only` works. Explicit replica assignments are accepted and ignored.
+- **Topic configs fall into three classes (K13).** See Table 3. Compression settings do not
+  recompress: batches are stored as the producer sent them, and `compression.type` has no effect.
+- **No ACLs, no SASL, no delegation tokens, no quotas.** Every client is anonymous and unlimited.
+  The APIs for them are not advertised.
+- **No replicas and no leaders.** The cluster has no controller election and no partition
+  reassignment (K7). Metadata spreads partitions across the live brokers by hash and any broker
+  accepts any partition, so a client that asks for a partition's leader gets a broker that will
+  serve it.
+- **Broker configs.** DescribeConfigs and the alter APIs act on topic configs. How broker configs
+  are answered is not decided yet.
+- **No leader epochs.** Brokers have no leader epochs: Metadata reports −1, and
+  OffsetForLeaderEpoch is not served.

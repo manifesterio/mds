@@ -1,0 +1,54 @@
+use std::collections::BTreeSet;
+
+use mds_kafka_broker_core::advertised::{APIS, V1, advertised};
+
+use crate::common::table_rows;
+
+#[test]
+fn advertised_yields_only_served_rows() {
+    let expected: Vec<i16> = APIS
+        .iter()
+        .filter(|a| matches!(a.v1, V1::Serve(_)))
+        .map(|a| a.key)
+        .collect();
+    let actual: Vec<i16> = advertised().map(|(key, _)| key).collect();
+    assert_eq!(
+        actual, expected,
+        "keys from advertised() against the Serve rows of APIS"
+    );
+    assert!(
+        actual.is_empty(),
+        "no broker serves anything yet, but advertised() yields {actual:?}"
+    );
+}
+
+#[test]
+fn keys_are_unique_and_sorted() {
+    let keys: Vec<i16> = APIS.iter().map(|a| a.key).collect();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        keys, sorted,
+        "keys of APIS against the sorted, de-duplicated keys"
+    );
+}
+
+#[test]
+fn no_unadvertised_key_is_in_apis() {
+    let table_2: BTreeSet<i16> = table_rows("Table 2")
+        .iter()
+        .map(|cells| {
+            cells[1]
+                .parse()
+                .unwrap_or_else(|e| panic!("key `{}`: {e}", cells[1]))
+        })
+        .collect();
+    assert_eq!(table_2.len(), 27, "Table 2 lists 27 keys");
+    let clash: Vec<i16> = APIS
+        .iter()
+        .map(|a| a.key)
+        .filter(|k| table_2.contains(k))
+        .collect();
+    assert!(clash.is_empty(), "keys in both APIS and Table 2: {clash:?}");
+}
