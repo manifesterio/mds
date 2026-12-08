@@ -3,6 +3,7 @@
 #   tools/kafka-reference.sh start   single-node KRaft in Podman, container mds-kafka-ref,
 #                                    reachable at localhost:19092; returns once the broker answers
 #   tools/kafka-reference.sh stop    removes the container
+# KAFKA_NUM_PARTITIONS, when set, is passed as the broker's num.partitions (unset: Kafka's default, 1).
 # Settings are Kafka's defaults, with two exceptions. The StandardAuthorizer allows everything that
 # has no ACL, and one ACL denies every transactional id, so that the broker itself answers
 # TRANSACTIONAL_ID_AUTHORIZATION_FAILED to transactional requests, as the manifester broker does.
@@ -24,6 +25,10 @@ start() {
         echo "kafka-reference: $NAME already exists; run stop first" >&2
         exit 1
     fi
+    local partitions=()
+    if [[ -n "${KAFKA_NUM_PARTITIONS:-}" ]]; then
+        partitions=(-e "KAFKA_NUM_PARTITIONS=$KAFKA_NUM_PARTITIONS")
+    fi
     podman run -d --name "$NAME" -p "$PORT:$PORT" \
         -e KAFKA_NODE_ID=1 \
         -e KAFKA_PROCESS_ROLES=broker,controller \
@@ -39,6 +44,7 @@ start() {
         -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
         -e KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer \
         -e KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND=true \
+        ${partitions[@]+"${partitions[@]}"} \
         "$IMAGE" >/dev/null
 
     local waited=0

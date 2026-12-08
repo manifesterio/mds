@@ -1,0 +1,41 @@
+# Classes, and single Class.method tests, left out of the candidate set, with the reason. One name per line, then the reason.
+DelayedFetchTest starts its own cluster or uses no broker, never the external broker
+DelayedRemoteFetchTest starts its own cluster or uses no broker, never the external broker
+KRaftClusterTest starts its own cluster or uses no broker, never the external broker
+RaftClusterSnapshotTest starts its own cluster or uses no broker, never the external broker
+MetadataVersionIntegrationTest starts its own cluster or uses no broker, never the external broker
+ProducerIdsIntegrationTest starts its own cluster or uses no broker, never the external broker
+KafkaServerKRaftRegistrationTest starts its own cluster or uses no broker, never the external broker
+ZkMigrationFailoverTest starts its own cluster or uses no broker, never the external broker
+ZkMigrationIntegrationTest starts its own cluster or uses no broker, never the external broker
+ProducerCompressionTest starts its own cluster or uses no broker, never the external broker
+DynamicBrokerReconfigurationTest starts its own cluster or uses no broker, never the external broker
+AbstractAuthorizerIntegrationTest has no tests
+FixedPortTestUtils has no tests
+IntegrationTestUtils has no tests
+CustomQuotaCallbackTest needs TLS or SASL, not served for now
+DelegationTokenEndToEndAuthorizationTest needs TLS or SASL, not served for now
+DelegationTokenEndToEndAuthorizationWithOwnerTest needs TLS or SASL, not served for now
+DescribeAuthorizedOperationsTest needs TLS or SASL, not served for now
+GroupEndToEndAuthorizationTest needs TLS or SASL, not served for now
+GssapiAuthenticationTest needs TLS or SASL, not served for now
+MetricsTest needs TLS or SASL, not served for now
+MultipleListenersWithAdditionalJaasContextTest needs TLS or SASL, not served for now
+MultipleListenersWithDefaultJaasContextTest needs TLS or SASL, not served for now
+SaslClientsWithInvalidCredentialsTest needs TLS or SASL, not served for now
+SaslGssapiSslEndToEndAuthorizationTest needs TLS or SASL, not served for now
+SaslMultiMechanismConsumerTest needs TLS or SASL, not served for now
+SaslOAuthBearerSslEndToEndAuthorizationTest needs TLS or SASL, not served for now
+SaslPlainPlaintextConsumerTest needs TLS or SASL, not served for now
+SaslPlainSslEndToEndAuthorizationTest needs TLS or SASL, not served for now
+SaslPlaintextConsumerTest needs TLS or SASL, not served for now
+SaslScramSslEndToEndAuthorizationTest needs TLS or SASL, not served for now
+SaslSslAdminIntegrationTest needs TLS or SASL, not served for now
+SaslSslConsumerTest needs TLS or SASL, not served for now
+SslAdminIntegrationTest needs TLS or SASL, not served for now
+SslConsumerTest needs TLS or SASL, not served for now
+SslEndToEndAuthorizationTest needs TLS or SASL, not served for now
+SslProducerSendTest needs TLS or SASL, not served for now
+UserClientIdQuotaTest needs TLS or SASL, not served for now
+UserQuotaTest needs TLS or SASL, not served for now
+PlaintextConsumerTest.testConsumeMessagesWithLogAppendTime flaky on Kafka 3.9.1: compares the broker's LogAppendTime with the test JVM clock in an ~11 ms window; the broker runs in the Podman VM

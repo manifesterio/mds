@@ -1,0 +1,24 @@
+# Tests left out of the candidate set, with the reason. Local-only (TEST_F_LOCAL) and manual
+# (TEST_F_MANUAL) tests are left out by run.sh itself and are not listed here.
+0097_ssl_verify needs SSL
+0126_oauthbearer_oidc needs SASL OAUTHBEARER and an OIDC server
+0135_sasl_credentials needs SASL
+0142_reauthentication needs SASL re-authentication
+0101_fetch_from_follower needs a multi-broker cluster with rack ids
+0139_offset_validation_mock runs only against librdkafka's mock cluster, no broker is used
+0150_telemetry_mock runs only against librdkafka's mock cluster, no broker is used
+0170_share_consumer_subscription share groups need Kafka 4.2, not 3.9.1
+0171_share_consumer_consume share groups need Kafka 4.2, not 3.9.1
+0172_share_consumer_acknowledge share groups need Kafka 4.2, not 3.9.1
+0173_share_consumer_commit_async share groups need Kafka 4.2, not 3.9.1
+0174_share_consumer_concurrency share groups need Kafka 4.2, not 3.9.1
+0175_share_consumer_groups share groups need Kafka 4.2, not 3.9.1
+0176_share_consumer_commit_sync share groups need Kafka 4.2, not 3.9.1
+0177_share_consumer_transactions share groups need Kafka 4.2, not 3.9.1
+0178_share_consumer_close share groups need Kafka 4.2, not 3.9.1
+0179_share_consumer_destroy share groups need Kafka 4.2, not 3.9.1
+0180_share_consumer_config share groups need Kafka 4.2, not 3.9.1
+0181_share_consumer_topic_delete share groups need Kafka 4.2, not 3.9.1
+0184_share_consumer_topic_recreate share groups need Kafka 4.2, not 3.9.1
+0185_share_consumer_max_poll_interval share groups need Kafka 4.2, not 3.9.1
+0102_static_group_rebalance flaky on Kafka 3.9.1: passed, failed and timed out across five reference runs

@@ -134,6 +134,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   `group.min.session.timeout.ms` 6000, `group.max.session.timeout.ms`, `message.max.bytes`
   1048588, `num.partitions` 1.
 - Reason: the conformance suite runs on a reference with defaults, and clients are tuned for them.
+- `num.partitions` and `auto.create.topics.enable` are cluster settings, with Kafka 3.9.1's defaults (1 and
+  true). A test suite may set them, as librdkafka's runs with 4 partitions.
 
 **K17. Broker-resource configs are described with Kafka 3.9.1's defaults, and changes to them are ignored.**
 - DescribeConfigs for a broker or broker-logger resource answers Kafka 3.9.1's default broker

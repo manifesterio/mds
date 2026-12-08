@@ -1,0 +1,2 @@
+# Scenarios that the manifester broker is expected to pass. One name per line, sorted.
+# Each name must also be in reference.pass. Starts empty: the broker serves nothing yet.
