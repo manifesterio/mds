@@ -60,6 +60,7 @@ Next:            what the next checkpoint would do
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
+| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d, C13e | **planned**: C13-0 waiting for approval |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -319,3 +320,78 @@ Later, not planned in detail yet:
 **C11c:** `tracing`. Then `ops/` became `tools/`.
 **C11d:** the Kafka skeleton, `bin/manifester`, `tests/e2e`, `deploy/Containerfile` (not built yet), the dependency rules and per-system budgets.
 - Parallel e2e tests once drew table names from a microsecond clock and silently shared tables. Names are now unique per test, and test setup fails when a table already exists.
+
+## E13. Append and prefix Scan (Sonnet, Opus for refactors)
+
+**Status:** C13-0 (this plan), waiting for approval. Branch `exp/E13-append-scan` from main e9f47b3.
+
+**Hypothesis:** pulicat can number entries with an `Append` op inside `Submit` (D84) and list keys with a prefix `Scan` read at one log position (D85). Both run in the replica's in-memory state, so no store changes, and S3 still sees no LIST. The existing harnesses (KV sweep, replica world, server simulation, backend runs) can prove them without new machinery.
+
+**Scope:** pulicat only. No Kafka code and no Kafka names in pulicat. The backends hold only the log and snapshots, so the adapters and the store contract (`check_store_contract`) do not change.
+
+### What the survey found (facts the plan rests on)
+
+- The replica state is `KvState` (`core/kv.rs`): a persistent map `Key -> (Version, Value)` plus a dedup table of `TxnId -> TxnOutcome`. Apply checks every condition against the state as it stood before the transaction, then writes.
+- On a retry, dedup returns the stored outcome. Today that outcome is `Committed(Version)`. So an Append's counters must be stored in the outcome, which changes the dedup encoding and the snapshot format (format byte `1`).
+- Reads (`Get`, `TransactGet`) are answered from one `KvState` at one applied position, behind the consistency gate. The ordered range `entries_after` (used by the snapshot writer) already exists. Scan reuses both.
+- Keys are 1..=1,024 arbitrary bytes with no reserved space. An Append writes `key/` plus 20 digits, so an Append key can be at most 1,003 bytes. `decimal20` already exists.
+- `Txn::new` refuses two ops on the same key. It cannot see the derived `key/…` keys, which depend on state.
+- Adding `Op::Append` as the last variant keeps old log entries decodable (postcard varint tags). A binary from before E13 cannot decode an entry with an Append. A mixed-version cluster must finish upgrading before the first Append (an accepted limit, written in the docs).
+- The server simulation's linearizability checker models only single-key puts and reads. Append and Scan are checked there by the reference replay instead.
+- Line budget: `tools/loc.sh` reports pulicat-core 3,635 / 3,650 and pulicat **7,841** / 7,850 (not 7,833).
+
+### Decisions to settle at C13a (each with my recommendation)
+
+1. **Counter encoding.** The counter at `key` is an ordinary value: exactly 20 ASCII digits, zero-padded, the same as the suffix of the entry keys. A `Get` shows it readably, and the format matches the keys it numbers.
+2. **Put and Delete on a counter key.** They are allowed; a counter is plain data. A Put may set a counter (for example, to start a sequence at an offset), and a Delete resets it to 0. To make this safe, two rules apply:
+   - An Append on a value that is not 20 digits aborts with a new reason, `NotACounter`.
+   - An Append whose entry key `key/<new>` already exists aborts with `KeyExists`. So entries are write-once, and a reset counter can never overwrite one.
+   - Inside one transaction, `Txn::new` refuses any other op whose key starts with an Append key followed by `/`. This is a new `TxnError`, answered with INVALID_ARGUMENT.
+3. **A counter would pass `u64`.** The transaction aborts with a new reason, `CounterOverflow`, at the Append's index, and writes nothing. It is a normal abort, because it depends on the state. `n` is a `NonZeroU64`.
+4. **Scan page limits and the cursor.**
+   - `limit` is 1..=1,000 keys. A page also stops before its keys plus values pass 1 MiB, always returning at least one key. With 1 KiB keys and 64 KiB values, every page stays far below gRPC's 4 MiB default.
+   - The cursor is plain, not opaque: the response's `last` key. The next page passes it as `after`. The request starts with either `from` (inclusive) or `after` (exclusive).
+   - `from` and `after` must start with `prefix`, or the request is INVALID_ARGUMENT. `prefix` is 0..=1,024 bytes, and an empty prefix scans the whole table.
+   - The response carries `at`. A later page that wants to read no older state passes `AtLeast(at)`. Each page is one consistent position; pages are not one snapshot.
+5. **The stored outcome (found by the survey, not in D84).**
+   - `Committed` becomes `Committed { version, counters }`, with one counter per Append in op order.
+   - The snapshot format byte goes to `2`, and the reader keeps format `1`, whose outcomes have no counters.
+   - Alternative: refuse format-1 snapshots, which is about 10 lines less but forces a fresh snapshot after the upgrade.
+
+Example tables (call → result) are written at C13a. For instance: counter missing, then `Append(k, v, n=3)` → `Committed { counters: [3] }`, `k = "00000000000000000003"`, `k/00000000000000000003 = v`.
+
+### Checkpoints
+
+The order is types, core, backend checks, simulation, gRPC. Each logic checkpoint is red then green, and both runs go in its report.
+
+| Checkpoint | Content | Tests that gate it |
+|---|---|---|
+| **C13-0** | This plan. | — |
+| **C13a** | Types and signatures only, with bodies `unimplemented!`: <br>• `Op::Append { key: CounterKey, value, n: NonZeroU64 }` (`CounterKey` is 1..=1,003 bytes) <br>• `AbortReason::{NotACounter, CounterOverflow}`, `TxnError::AppendOverlap` <br>• `TxnOutcome::Committed { version, counters }` <br>• `ScanPrefix`, `ScanStart::{From, After}`, `ScanLimit`, `MAX_SCAN_BYTES` <br>• `ReplicaRequest::Scan`, `ReplicaResult::Scanned { at, items, last }` <br>• snapshot format 2 <br>• the draft proto messages (text in this doc only) <br>• the example tables for decisions 1–5 | `make check` green with no behaviour change; the Committed shape change compiles everywhere |
+| **C13b** | Core: Append apply, the overlap rule, counters in dedup and snapshots (reading formats 1 and 2), Scan behind the read gate. | Red, then green: <br>• KV unit tests from the agreed tables <br>• retry returns the same counters <br>• snapshot round-trip with counters, and a pinned format-1 snapshot still loads <br>• an old entry without Append still decodes <br>• Scan answers under Stale, Linearizable and AtLeast, at one `at` <br>• pages: limit, 1 MiB cut, `after`, prefix edges (empty prefix, a key equal to the prefix, `0xFF` bytes) |
+| **C13c** | Checks on every backend. A shared Append/Scan suite (in `pulicat/contract`, outside the budget) runs the server's replica driver over MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. | Red, then green, on all four: <br>• entries with Appends round-trip through each log, including a near-limit entry <br>• restart replay and snapshot reload give the same counters and Scan results <br>• a retry after a lost answer returns the same counters <br>• Scan issues no store request beyond the consistency gate's tail read (counted on MemStore); the existing no-LIST rule on S3 still holds <br>• 5 runs per backend; only tests that pass 5 of 5 are gated |
+| **C13d** | Simulation. <br>• Core `make sim`: Append in the KV sweep and the replica world; Scan in the reads; `RefModel` learns counters; new checks that each Scan page equals the reference at its `at`, that Linearizable and AtLeast scans are fresh, and that counters are dense and returned once. <br>• Server sim: append and scan clients; the reference replay checks counters and pages. | <br>• 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (counter advanced by 1 rather than n; an Append that overwrites an existing entry; a Scan page that drops the key at its cut) <br>• `make sim` at 10k seeds and `make sim-server` at 1,000 seeds green <br>• per-seed trace hashes for seeds 0..200 replay identically |
+| **C13e** | gRPC API: <br>• `Op.append = 4` <br>• `Committed.counters` <br>• `rpc Scan` <br>• edge conversions and the status-code table in `kv.proto` <br>• the CLI `decode entry` shows Appends <br>• per-backend e2e through gRPC <br>• docs: D86 onward, status table | Red, then green: <br>• conversion tests (oversize `CounterKey`, `from` outside the prefix, limit 0 or 1,001 → INVALID_ARGUMENT) <br>• e2e on all three backends and in process <br>• `make check` and `make check-all` with all backends |
+
+### Budget
+
+- **Lines (estimate):**
+  - core +250: types 50, Append and overlap 70, outcome and snapshot format 40, Scan 70, limits 20.
+  - server, proto and cli +130.
+  - The tests, sim, server-sim and contract are outside the budget.
+- **Proposed raise (you agreed to one; these numbers are yours to confirm):**
+  - pulicat-core 3,650 → 3,950.
+  - pulicat 7,850 → 8,300.
+  - Raise once at C13a, and report the actual counts at each checkpoint.
+- **Kill signals:** stop and ask if any of these happens:
+  - core goes past +400;
+  - `make sim` takes more than 25 min (about 15 today) or `make sim-server` more than 10;
+  - any D-decision other than D84 and D85 needs to change.
+- **Runs:** every build, test and Podman run happens on the Air (rsync from the repo root). `make sim` and the 5-run backend loops run detached under `caffeinate`.
+
+### Roles
+
+- Sonnet writes C13b–C13e.
+- Opus at high effort does the `Committed` shape change across crates at C13a (a refactor).
+- Haiku does the budget, docs and status-table edits.
+- I write the briefs, review the diffs, and run every claim myself with real exit codes.
