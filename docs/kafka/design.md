@@ -124,6 +124,9 @@ One `Submit` per segment:
   a partition, so the cache rarely misses.
 - A `Submit` that aborts (duplicate, out of order, fenced) is answered per partition after the
   broker re-reads what it needs.
+- A duplicate batch is answered with its original offset, read from the log entry that carries the
+  producer and sequence. Only a producer's last 5 batches are answered, as in Kafka; an older
+  duplicate gets OUT_OF_ORDER_SEQUENCE_NUMBER.
 
 ## Background jobs
 
