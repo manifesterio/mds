@@ -3,6 +3,8 @@
 #   BOOTSTRAP_SERVERS  the broker (default localhost:19092), written to test.conf as bootstrap.servers
 #   MODE=allow         (default) run only the tests in tests.allow; any failure, or an allowed test that
 #                      reports no result (missing, skipped, crashed), fails the run
+#   MODE=ceiling       run only the test numbers of reference.pass; any name in reference.pass that does
+#                      not pass fails the run, and passing names outside it are printed, not failed
 #   MODE=reference     run every candidate test and write the passing names, sorted, to reference.pass
 #   TEST_TIMEOUT       hang guard per test number, in seconds (default 900); the runner's own per-test
 #                      timeouts (test.timeout.multiplier in test.conf) apply inside it
@@ -30,7 +32,7 @@ WORK="$(cd "$WORK" && pwd)"
 SRC="$WORK/src"
 TESTS_DIR="$SRC/tests"
 
-if [[ "$MODE" != allow && "$MODE" != reference ]]; then echo "MODE must be allow or reference" >&2; exit 2; fi
+if [[ "$MODE" != allow && "$MODE" != ceiling && "$MODE" != reference ]]; then echo "MODE must be allow, ceiling or reference" >&2; exit 2; fi
 
 if [[ ! -d "$SRC" ]]; then
     git clone -q --depth 1 --branch "$LIBRDKAFKA_VERSION" https://github.com/confluentinc/librdkafka.git "$SRC" || exit 1
@@ -71,7 +73,11 @@ bad="$(comm -13 <(awk '{print $1}' <<<"$reg") <(excluded))"
 if [[ -n "$bad" ]]; then echo "excluded.txt names no registered test:" >&2; echo "$bad" >&2; exit 1; fi
 candidates="$(awk '$2 == "-" {print $1}' <<<"$reg" | LC_ALL=C sort | comm -23 - <(excluded))"
 
-if [[ "$MODE" == allow ]]; then names="$(allowed)"; else names="$candidates"; fi
+case "$MODE" in
+    allow) names="$(allowed)" ;;
+    ceiling) names="$(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u)" ;;
+    *) names="$candidates" ;;
+esac
 unknown="$(comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(printf '%s\n' "$candidates"))"
 if [[ -n "$unknown" ]]; then echo "not candidate tests:" >&2; echo "$unknown" >&2; exit 1; fi
 
@@ -83,6 +89,7 @@ export DYLD_LIBRARY_PATH="$SRC/src:$SRC/src-cpp" LD_LIBRARY_PATH="$SRC/src:$SRC/
 guard=(); for t in timeout gtimeout; do command -v "$t" >/dev/null && { guard=("$t" "$TEST_TIMEOUT"); break; }; done
 
 results="$WORK/results.txt"; : >"$results"
+extra="$WORK/extra.txt"; : >"$extra"
 mkdir -p "$WORK/logs"
 start=$SECONDS
 for num in $(awk '{sub(/_.*/, ""); print}' <<<"$names" | sort -u); do
@@ -90,6 +97,11 @@ for num in $(awk '{sub(/_.*/, ""); print}' <<<"$names" | sort -u); do
     # the runner matches TESTS by test number and its table lists every test of that number
     (cd "$TESTS_DIR" && TESTS="$num" "${guard[@]}" ./test-runner -p1 -L) >"$log" 2>&1
     sed $'s/\x1b\\[[0-9;]*m//g' "$log" | grep -E '^\| ' | awk -F'|' '{gsub(/ /, "", $2); gsub(/ /, "", $3); print $2, $3}' >"$WORK/table.txt"
+    if [[ "$MODE" == ceiling ]]; then
+        # passing names of this number that are outside the ceiling, for information
+        awk -v n="$num" '$2 == "PASSED" && index($1, n "_") == 1 {print $1}' "$WORK/table.txt" |
+            grep -vxF -f <(printf '%s\n' "$names") >>"$extra"
+    fi
     for name in $(grep -E "^${num}_" <<<"$names"); do
         state="$(awk -v n="$name" '$1 == n {print $2}' "$WORK/table.txt")"
         case "$state" in
@@ -111,4 +123,8 @@ if [[ "$MODE" == reference ]]; then
     echo "run time: $((SECONDS - start)) s"
 fi
 echo "librdkafka $LIBRDKAFKA_VERSION ($MODE) against $BOOTSTRAP_SERVERS: passed $passed, failed $failed, no result $((noresult + skipped))"
-if [[ "$MODE" == allow ]]; then (( failed == 0 && noresult == 0 && skipped == 0 )) || exit 1; fi
+if [[ "$MODE" == ceiling && -s "$extra" ]]; then echo "passing outside the ceiling: $(tr '\n' ' ' <"$extra")"; fi
+if [[ "$MODE" != reference ]]; then
+    grep -vE ' PASS$' "$results" | awk '{print "not passing: " $1}' >&2
+    (( failed == 0 && noresult == 0 && skipped == 0 )) || exit 1
+fi

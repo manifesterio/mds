@@ -3,8 +3,11 @@
 #   BOOTSTRAP_SERVERS  the broker (default localhost:19092); the tests get it as EXTERNAL_BOOTSTRAP
 #   MODE=allow         (default) run only the classes of the names in tests.allow; any failure, or an
 #                      allowed test that reports no result (missing, skipped, crashed), fails the run
+#   MODE=ceiling       run only the classes that contain a name of reference.pass; any name in
+#                      reference.pass that does not pass fails the run, and passing names outside it are
+#                      printed, not failed
 #   MODE=reference     run every candidate class and write the passing names, sorted, to reference.pass
-#   CLASS_TIMEOUT      seconds allowed for one class (default 360); a class that runs out leaves no result
+#   CLASS_TIMEOUT      seconds allowed for one class (default 900); a class that runs out leaves no result
 #   JAVA_HOME          a JDK 17 (default /opt/homebrew/opt/openjdk@17 when that exists)
 #   GRADLE_HEAP        heap of the Gradle daemon (default 1g)
 # The candidate set is every non-abstract class under core/src/test/scala/integration, minus the classes
@@ -20,7 +23,8 @@ KAFKA_VERSION=3.9.1
 KAFKA_COMMIT=f745dfdcee2b9851204ddbbcd423626ab87294bc   # the commit the tag points at
 BOOTSTRAP_SERVERS="${BOOTSTRAP_SERVERS:-localhost:19092}"
 MODE="${MODE:-allow}"
-CLASS_TIMEOUT="${CLASS_TIMEOUT:-360}"
+# 900 s: a class of the full run (the slowest takes about 10 minutes) never ran out at this limit; at 360 s one did
+CLASS_TIMEOUT="${CLASS_TIMEOUT:-900}"
 GRADLE_HEAP="${GRADLE_HEAP:-1g}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$HERE/../../../target/compat/kafka-java"
@@ -33,8 +37,8 @@ if [[ -z "${JAVA_HOME:-}" && -d /opt/homebrew/opt/openjdk@17 ]]; then
 fi
 export GRADLE_USER_HOME="$WORK/gradle-home"
 
-if [[ "$MODE" != allow && "$MODE" != reference ]]; then
-    echo "MODE must be allow or reference" >&2; exit 2
+if [[ "$MODE" != allow && "$MODE" != ceiling && "$MODE" != reference ]]; then
+    echo "MODE must be allow, ceiling or reference" >&2; exit 2
 fi
 
 if [[ ! -d "$SRC" ]]; then
@@ -80,11 +84,12 @@ for m in $(excluded_methods); do
 done
 if [[ -n "${bad//$'\n'/}" ]]; then echo "excluded.txt names no test class or method:" >&2; echo "$bad" >&2; exit 1; fi
 all="$(comm -23 <(echo "$every") <(excluded_classes))"
-if [[ "$MODE" == allow ]]; then
-    classes="$(allowed | cut -d. -f1 | LC_ALL=C sort -u)"
-else
-    classes="$all"
-fi
+ceiling() { sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u; }
+case "$MODE" in
+    allow) classes="$(allowed | cut -d. -f1 | LC_ALL=C sort -u)" ;;
+    ceiling) classes="$(ceiling | cut -d. -f1 | LC_ALL=C sort -u)" ;;
+    *) classes="$all" ;;
+esac
 echo "kafka-java: $(grep -c . <<<"$classes") candidate classes"
 
 if [[ -z "$classes" ]]; then
@@ -161,9 +166,14 @@ if [[ "$MODE" == reference ]]; then
     exit 0
 fi
 
-# allow mode: every allowed name must have passed
+# allow and ceiling modes: every allowed (ceiling) name must have passed
+wanted() { if [[ "$MODE" == ceiling ]]; then ceiling; else allowed; fi; }
+if [[ "$MODE" == ceiling ]]; then
+    extra="$(grep ' PASS$' "$results" | awk '{print $1}' | LC_ALL=C sort -u | comm -23 - <(wanted))"
+    [[ -n "$extra" ]] && echo "passing outside the ceiling: $(tr '\n' ' ' <<<"$extra")"
+fi
 bad=0
-for name in $(allowed); do
+for name in $(wanted); do
     grep -qxF "$name PASS" "$results" || { echo "not passing: $name" >&2; bad=1; }
 done
 echo "kafka-java $KAFKA_VERSION ($MODE) against $BOOTSTRAP_SERVERS: passed $passed, failed $failed, no result $noresult (classes)"

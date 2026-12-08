@@ -65,3 +65,11 @@ No result in run 3 (9, skipped):
 - **Scenario `noautocreate`** (needs a broker with auto-create off): 0045 topic_remove and
   non_exist_and_partchange, 0107, 0111.
 - **Known issue flags** (skipped by the runner): 0028, 0047.
+
+## Flakiness
+
+Five full reference runs on 2026-12-08 on the build machine, each against a fresh Kafka 3.9.1 with
+`num.partitions=4`, `MODE=reference`. Durations 1212 to 1234 s (1223, 1212, 1234, 1213 and 1234 s). Every run
+passed the same 77 tests, all of them in `reference.pass`, and had the same 12 failures and 9 tests with no result.
+No test passed in some runs only. `0049_consume_conn_close` timed out once in an earlier ceiling run on the same
+machine and passed in all five of these runs, so it stays in the ceiling.

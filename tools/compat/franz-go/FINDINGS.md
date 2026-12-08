@@ -55,3 +55,9 @@ on any broker, including none. They are in the candidate set because the brief s
 - `TestIssueProduceBrokerTooOldFailsRecords`: needs a broker that no longer takes Produce v2.
 - `TestOAuthAuth`, `TestSCRAMAuth`, `TestSCRAMAuthBadCredentials`: need SASL brokers
   (`KGO_TEST_OAUTH_SEEDS`, `KGO_TEST_SCRAM_SEEDS`); v1 has no SASL.
+
+## Flakiness
+
+Five full reference runs on 2026-12-08 on the build machine, each against a fresh Kafka 3.9.1, `MODE=reference`.
+Durations 360 to 373 s (367, 360, 360, 365 and 373 s). Every run passed the same 147 tests, all of them in
+`reference.pass`, and had the same failure (`TestTxnEtl`) and the same 10 skips. No test passed in some runs only.

@@ -3,6 +3,7 @@
 #   BOOTSTRAP_SERVERS  the broker (default localhost:19092), passed to the tests as KGO_SEEDS
 #   MODE=allow         (default) run only the tests in tests.allow; any failure, or an allowed test that
 #                      reports no result (missing, skipped, crashed), fails the run
+#   MODE=ceiling       run only the tests in reference.pass; any of them that does not pass fails the run
 #   MODE=reference     run every test of pkg/kgo and write the passing names, sorted, to reference.pass
 #   TEST_TIMEOUT       per-test timeout (default 5m)
 #   KGO_TEST_RECORDS   records per test (default 10000, as upstream's CI)
@@ -40,15 +41,19 @@ if [[ "$MODE" == allow ]]; then
     if [[ -n "$missing" ]]; then
         echo "tests.allow names not in reference.pass:" >&2; echo "$missing" >&2; exit 1
     fi
-elif [[ "$MODE" != reference ]]; then
-    echo "MODE must be allow or reference" >&2; exit 2
+elif [[ "$MODE" != reference && "$MODE" != ceiling ]]; then
+    echo "MODE must be allow, ceiling or reference" >&2; exit 2
 fi
 
 BIN="$WORK/kgo.test"
 (cd "$SRC/pkg/kgo" && go test -c -o "$BIN" .) || { echo "franz-go: build failed" >&2; exit 1; }
 
 all="$("$BIN" -test.list '^Test' | LC_ALL=C sort)"
-if [[ "$MODE" == allow ]]; then names="$(allowed)"; else names="$all"; fi
+case "$MODE" in
+    allow) names="$(allowed)" ;;
+    ceiling) names="$(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u)" ;;
+    *) names="$all" ;;
+esac
 
 export KGO_SEEDS="$BOOTSTRAP_SERVERS" KGO_TEST_RF=1 KGO_LOG_LEVEL=none
 export KGO_TEST_RECORDS="${KGO_TEST_RECORDS:-10000}"
@@ -75,4 +80,7 @@ if [[ "$MODE" == reference ]]; then
     echo "skipped: $(grep -c ' SKIP$' "$results")"
 fi
 echo "franz-go $FRANZ_GO_VERSION ($MODE) against $BOOTSTRAP_SERVERS: passed $passed, failed $failed, no result $noresult"
-if [[ "$MODE" == allow ]]; then (( failed == 0 && noresult == 0 )) || exit 1; fi
+if [[ "$MODE" != reference ]]; then
+    grep -vE ' PASS$' "$results" | awk '{print "not passing: " $1}' >&2
+    (( failed == 0 && noresult == 0 )) || exit 1
+fi

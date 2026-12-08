@@ -201,7 +201,7 @@ index 4b7d882..abf3af9 100755
      if (isKRaftTest()) {
        Using.resource(createAdminClient(brokers, listenerName, adminClientConfig)) { admin =>
          TestUtils.createTopicWithAdmin(
-@@ -200,6 +218,51 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
+@@ -200,6 +218,57 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
      }
    }
  
@@ -240,9 +240,15 @@ index 4b7d882..abf3af9 100755
 +      val deadline = System.currentTimeMillis() + 30000
 +      var leaders = Map.empty[Int, Int]
 +      while (leaders.size < math.max(numPartitions, 1) && System.currentTimeMillis() < deadline) {
-+        val desc = admin.describeTopics(Collections.singleton(topic)).allTopicNames().get(30, java.util.concurrent.TimeUnit.SECONDS)
-+        leaders = desc.get(topic).partitions().asScala
-+          .filter(_.leader() != null).map(p => p.partition() -> p.leader().id()).toMap
++        // Right after the create, the broker can still answer UnknownTopicOrPartition: that means not visible yet.
++        leaders = try {
++          val desc = admin.describeTopics(Collections.singleton(topic)).allTopicNames().get(30, java.util.concurrent.TimeUnit.SECONDS)
++          desc.get(topic).partitions().asScala
++            .filter(_.leader() != null).map(p => p.partition() -> p.leader().id()).toMap
++        } catch {
++          case e: java.util.concurrent.ExecutionException
++            if e.getCause.isInstanceOf[org.apache.kafka.common.errors.UnknownTopicOrPartitionException] => Map.empty[Int, Int]
++        }
 +        if (leaders.size < math.max(numPartitions, 1)) Thread.sleep(100)
 +      }
 +      if (leaders.size < math.max(numPartitions, 1)) throw new KafkaException(s"Topic $topic has no leader for every partition")
@@ -253,7 +259,7 @@ index 4b7d882..abf3af9 100755
    /**
     * Create a topic in ZooKeeper using a customized replica assignment.
     * Wait until the leader is elected and the metadata is propagated to all brokers.
-@@ -210,7 +273,11 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
+@@ -210,7 +279,11 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
      partitionReplicaAssignment: collection.Map[Int, Seq[Int]],
      listenerName: ListenerName = listenerName
    ): scala.collection.immutable.Map[Int, Int] =
@@ -318,7 +324,7 @@ index 3046682..144436b 100755
      }
  
      try {
-@@ -468,6 +474,17 @@ object TestUtils extends Logging {
+@@ -468,6 +474,24 @@ object TestUtils extends Logging {
          }
      }
  
@@ -326,8 +332,15 @@ index 3046682..144436b 100755
 +      // External broker: no embedded brokers to inspect, so wait for a leader through the admin client.
 +      var leaders = scala.collection.immutable.Map.empty[Int, Int]
 +      waitUntilTrue(() => {
-+        val desc = admin.describeTopics(Collections.singleton(topic)).allTopicNames().get(30, TimeUnit.SECONDS).get(topic)
-+        leaders = desc.partitions().asScala.filter(_.leader() != null).map(p => p.partition() -> p.leader().id()).toMap
++        // Right after the create, the broker can still answer UnknownTopicOrPartition: that means not visible yet.
++        leaders = try {
++          val desc = admin.describeTopics(Collections.singleton(topic)).allTopicNames().get(30, TimeUnit.SECONDS).get(topic)
++          desc.partitions().asScala.filter(_.leader() != null).map(p => p.partition() -> p.leader().id()).toMap
++        } catch {
++          case e: java.util.concurrent.ExecutionException
++            if e.getCause.isInstanceOf[org.apache.kafka.common.errors.UnknownTopicOrPartitionException] =>
++            scala.collection.immutable.Map.empty[Int, Int]
++        }
 +        leaders.size == effectiveNumPartitions
 +      }, s"Topic [$topic] has no leader for every partition", waitTimeMs = 30000L)
 +      return leaders.toMap

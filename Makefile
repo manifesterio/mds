@@ -1,22 +1,31 @@
-.PHONY: check check-all sim sim-server
+.PHONY: check check-all sim sim-server compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-java compat-reference
 
 FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim
-# The kafka crates that do not pull in the pulicat server or its backends.
-KAFKA = -p mds-kafka-proto -p mds-kafka-controller-core \
+# The kafka crates that do not pull in the pulicat server or its backends, without the simulation.
+KAFKA_TESTED = -p mds-kafka-proto -p mds-kafka-controller-core \
 	-p mds-kafka-controller-server -p mds-kafka-broker-core -p mds-kafka-broker-storage \
-	-p mds-kafka-broker-server -p mds-kafka-sim -p mds-kafka-conformance
+	-p mds-kafka-broker-server -p mds-kafka-conformance
+KAFKA = $(KAFKA_TESTED) -p mds-kafka-sim
+# Seeds the kafka simulation runs in the fast check.
+KAFKA_SIM_SEEDS = 500
+# Where the compat-* targets find the broker.
+BOOTSTRAP_SERVERS ?= localhost:19092
 # Copied crates whose memory-budget tests need one process per test, so they run under cargo-nextest.
 VENDORED = -p mds-kafka-protocol -p mds-kafka-protocol-model
 
-# Fast loop: core, sim and the store contract, and the kafka crates.
+# Fast loop: core, sim and the store contract, and the kafka crates. The kafka tests include the
+# advertised-versions test and the conformance suite against `manifester` with its allow-list (it
+# needs no broker while the list is empty). The vendored protocol crates run under nextest.
 check:
 	cargo fmt $(FAST) $(KAFKA) $(VENDORED) -- --check
 	cargo clippy $(FAST) $(KAFKA) $(VENDORED) --all-targets -- -D warnings
-	cargo test $(FAST) $(KAFKA)
+	cargo test $(FAST) $(KAFKA_TESTED)
+	SIM_SEEDS=$(KAFKA_SIM_SEEDS) cargo test -p mds-kafka-sim
 	cargo nextest run $(VENDORED)
 	cargo test --doc $(VENDORED)
 	tools/check-deps.sh
 	tools/check-module-cycles.sh
+	tools/check-allow-lists.sh
 	tools/loc.sh
 	tools/not-built.sh
 
@@ -44,3 +53,24 @@ sim:
 # The whole-server simulation over many seeds, in release; prints the coverage table.
 sim-server:
 	SIM_SEEDS=1000 cargo test --release -p pulicat-server-sim -- --nocapture
+
+# The external client suites against the broker at BOOTSTRAP_SERVERS, in allow mode: only the tests in
+# the suite's tests.allow run, and any failure fails. Start a broker first; for the reference broker,
+# tools/kafka-reference.sh start (librdkafka wants KAFKA_NUM_PARTITIONS=4 for the reference).
+compat-franz-go:
+	BOOTSTRAP_SERVERS=$(BOOTSTRAP_SERVERS) MODE=allow tools/compat/franz-go/run.sh
+
+compat-librdkafka:
+	BOOTSTRAP_SERVERS=$(BOOTSTRAP_SERVERS) MODE=allow tools/compat/librdkafka/run.sh
+
+compat-kafka-cli:
+	BOOTSTRAP_SERVERS=$(BOOTSTRAP_SERVERS) MODE=allow tools/compat/kafka-cli/run.sh
+
+compat-kafka-java:
+	BOOTSTRAP_SERVERS=$(BOOTSTRAP_SERVERS) MODE=allow tools/compat/kafka-java/run.sh
+
+# The ceiling against Kafka 3.9.1, each suite on its own freshly started reference broker (Podman): only
+# the tests named in each reference.pass run, and any of them that does not pass fails. FULL=1 runs every
+# candidate instead and fails if a suite's passing names differ from its reference.pass (45 to 60 minutes).
+compat-reference:
+	tools/compat-reference.sh

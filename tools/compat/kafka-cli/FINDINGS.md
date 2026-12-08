@@ -44,3 +44,8 @@ Failures on the reference: none.
   not found.
 - `configs_broker_describe` asserts three 3.9.1 defaults (`num.partitions`, `log.retention.hours`,
   `auto.create.topics.enable`), which is what v1 describes (K17).
+
+## Flakiness
+
+Five full reference runs on 2026-12-08 on the build machine, each against a fresh Kafka 3.9.1, `MODE=reference`.
+Every run took 87 s and passed the same 17 tests, all of them in `reference.pass`. No test passed in some runs only.
