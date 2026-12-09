@@ -1,6 +1,6 @@
 //! The storage contract: the only IO boundary. Requests and responses are plain data,
 //! so the simulator can inject faults on any call without knowing the backend.
-use crate::{LogPos, LogletId};
+use crate::{LogPos, LogletId, decimal};
 use std::num::NonZeroU32;
 
 bounded_bytes!(
@@ -74,17 +74,6 @@ impl StoreKey {
         const { assert!(N >= 1 && N <= 1024) };
         Self(bytes.to_vec())
     }
-}
-
-/// The value of exactly 20 ASCII digits, or `None` for any other bytes or a value past `u64`.
-fn decimal(digits: &[u8]) -> Option<u64> {
-    if digits.len() != 20 {
-        return None;
-    }
-    digits.iter().try_fold(0_u64, |n, b| {
-        let digit = b.checked_sub(b'0').filter(|d| *d <= 9)?;
-        n.checked_mul(10)?.checked_add(u64::from(digit))
-    })
 }
 
 newtype!(

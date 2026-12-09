@@ -72,6 +72,17 @@ pub(crate) fn decimal20(mut n: u64) -> [u8; 20] {
     out
 }
 
+/// The value of exactly 20 ASCII digits, or `None` for any other bytes or a value past `u64`.
+pub(crate) fn decimal(digits: &[u8]) -> Option<u64> {
+    if digits.len() != 20 {
+        return None;
+    }
+    digits.iter().try_fold(0_u64, |n, b| {
+        let digit = b.checked_sub(b'0').filter(|d| *d <= 9)?;
+        n.checked_mul(10)?.checked_add(u64::from(digit))
+    })
+}
+
 impl ChainVersion {
     /// The following version; `None` on overflow.
     pub fn next(self) -> Option<Self> {

@@ -195,6 +195,8 @@ struct HeldRead {
     single: bool,
     /// Answers `Captured` with the state instead of reading keys.
     capture: bool,
+    /// Answers `Scanned` with this page instead of reading keys.
+    scan: Option<Scan>,
     gate: Gate,
     expires: Instant,
 }
@@ -625,6 +627,10 @@ impl Replica {
         if h.capture {
             return ReplicaResult::Captured(self.kv.clone());
         }
+        if let Some(scan) = &h.scan {
+            let (items, cursor) = self.kv.scan(scan);
+            return ReplicaResult::Scanned { at, items, cursor };
+        }
         let mut found = h.keys.iter().map(|k| self.kv.get(k).cloned());
         match (h.single, found.next()) {
             (true, Some(found)) => ReplicaResult::Got { at, found },
@@ -678,8 +684,23 @@ impl Replica {
         now: Instant,
         out: &mut Outbox<ReplicaMsg, ReplicaDest>,
     ) {
+        let gate = self.gate(consistency);
+        let held = HeldRead {
+            call,
+            keys,
+            single,
+            capture: false,
+            scan: None,
+            gate,
+            expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
+        };
+        self.hold(held, now, out);
+    }
+
+    /// What a read of this consistency waits for.
+    fn gate(&self, consistency: ReadConsistency) -> Gate {
         let applied = self.kv.applied();
-        let gate = match consistency {
+        match consistency {
             ReadConsistency::Stale => Gate::Applied(applied),
             ReadConsistency::Linearizable if self.planted_skip_tail_check() => {
                 Gate::Applied(applied)
@@ -693,16 +714,7 @@ impl Replica {
                 };
                 Gate::Applied(above)
             }
-        };
-        let held = HeldRead {
-            call,
-            keys,
-            single,
-            capture: false,
-            gate,
-            expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
-        };
-        self.hold(held, now, out);
+        }
     }
 
     /// Answers `held` at once if its gate is open, else keeps it until it opens.
@@ -768,13 +780,25 @@ impl StateMachine for Replica {
                 ReplicaRequest::TransactGet { keys, consistency } => {
                     self.read(call, keys.0, false, consistency, now, &mut out);
                 }
-                ReplicaRequest::Scan { .. } => unimplemented!("serving a scan"),
+                ReplicaRequest::Scan { scan, consistency } => {
+                    let held = HeldRead {
+                        call,
+                        keys: Vec::new(),
+                        single: false,
+                        capture: false,
+                        scan: Some(scan),
+                        gate: self.gate(consistency),
+                        expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
+                    };
+                    self.hold(held, now, &mut out);
+                }
                 ReplicaRequest::Capture { at_least } => {
                     let held = HeldRead {
                         call,
                         keys: Vec::new(),
                         single: false,
                         capture: true,
+                        scan: None,
                         gate: Gate::Applied(at_least),
                         expires: Instant::new(now.get().saturating_add(READ_WAIT_NANOS)),
                     };
@@ -1821,5 +1845,77 @@ mod tests {
         let mut out = Vec::new();
         r.on_done(flight, VirtualResult::Trimmed, Instant::new(1), &mut out);
         assert_reload(r, &out);
+    }
+
+    fn scan_all(consistency: ReadConsistency) -> ReplicaRequest {
+        let prefix = crate::ScanPrefix::try_from(vec![]).unwrap();
+        let limit = crate::ScanLimit::try_from(10).unwrap();
+        ReplicaRequest::Scan {
+            scan: Scan::new(prefix, None, limit).unwrap(),
+            consistency,
+        }
+    }
+
+    fn scanned(rig: &Rig, n: u64) -> Option<(LogPos, usize)> {
+        match rig.answered(n) {
+            Some(ReplicaResult::Scanned { at, items, .. }) => Some((*at, items.len())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_stale_scan_reports_the_applied_position() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.run();
+        rig.call(2, scan_all(ReadConsistency::Stale));
+        assert_eq!(scanned(&rig, 2), Some((rig.r.state().applied(), 1)));
+        assert_eq!(rig.r.state().applied(), LogPos::new(1));
+    }
+
+    #[test]
+    fn a_linearizable_or_at_least_scan_sees_a_write_made_elsewhere() {
+        let mut rig = Rig::new();
+        rig.foreign(0, 5);
+        rig.call(1, scan_all(ReadConsistency::Linearizable));
+        rig.call(2, scan_all(ReadConsistency::AtLeast(LogPos::new(0))));
+        rig.tick();
+        rig.run();
+        for n in [1, 2] {
+            let (at, items) = scanned(&rig, n).unwrap();
+            assert!(at >= LogPos::new(1), "call {n}");
+            assert_eq!(items, 1, "call {n}");
+        }
+    }
+
+    #[test]
+    fn a_scan_waits_for_its_position_like_a_get() {
+        let mut rig = Rig::new();
+        rig.call(1, scan_all(ReadConsistency::AtLeast(LogPos::new(3))));
+        assert_eq!(rig.answered(1), None);
+        assert_eq!(rig.r.waiting_reads(), 1);
+    }
+
+    #[test]
+    fn a_scan_sends_nothing_a_get_would_not() {
+        let mut rig = Rig::new();
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.run();
+        rig.sent.clear();
+        rig.call(2, scan_all(ReadConsistency::Stale));
+        rig.run();
+        assert!(rig.sent.is_empty() && rig.wire.is_empty());
+        assert!(rig.answered(2).is_some());
+        // A linearizable scan costs what a linearizable get costs.
+        rig.call(3, linearizable_get());
+        rig.run();
+        let get_cost = rig.requests();
+        assert!(rig.answered(3).is_some());
+        rig.sent.clear();
+        rig.call(4, scan_all(ReadConsistency::Linearizable));
+        rig.run();
+        assert!(rig.answered(4).is_some());
+        assert_eq!(rig.requests(), get_cost);
+        assert!(!rig.requests().contains(&"put"));
     }
 }

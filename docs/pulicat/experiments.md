@@ -60,7 +60,7 @@ Next:            what the next checkpoint would do
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
-| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d, C13e | **in progress**: C13-0 approved (D86–D90); C13a waiting for approval |
+| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d, C13e | **in progress**: C13-0, C13a, C13b approved; core Append and Scan built red-green |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -323,7 +323,7 @@ Later, not planned in detail yet:
 
 ## E13. Append and prefix Scan (Sonnet, Opus for refactors)
 
-**Status:** C13-0 approved, with decisions D86–D90. C13a (types) waiting for approval. Branch `exp/E13-append-scan` from main e9f47b3.
+**Status:** C13-0, C13a and C13b approved (decisions D86–D90). C13c next. Branch `exp/E13-append-scan` from main e9f47b3.
 
 **Hypothesis:** pulicat can number entries with an `Append` op inside `Submit` (D84) and list keys with a prefix `Scan` read at one log position (D85). Both run in the replica's in-memory state, so no store changes, and S3 still sees no LIST. The existing harnesses (KV sweep, replica world, server simulation, backend runs) can prove them without new machinery.
 
@@ -464,6 +464,7 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 | A14 | | `[Append(k, ..), Put(k/1, ..)]`, or any op on a key starting `k/` | refused by `Txn::new`: `AppendOverlap` (INVALID_ARGUMENT) | nothing |
 | A15 | | `[Append(k, ..), Append(k, ..)]` | refused: `DuplicateKey` (as today) | nothing |
 | A16 | | `Append` with a 1,004-byte key, or `n = 0` | refused at the edge (INVALID_ARGUMENT) | nothing |
+| A17 | `k = 99999999999999999999` (20 digits, above `MAX`) | `Append(k, w, 1)` | `Aborted { 0, NotACounter }` (approved at C13b) | unchanged |
 
 **Scan.** The state holds `a`, `a/1`, `a/2`, `a/3`, `b`, `b/1`, `0xFF`, `0xFF 0xFF`. The cursor is `None` exactly when no key under the prefix follows the last item returned.
 

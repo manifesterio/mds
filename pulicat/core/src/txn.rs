@@ -1,5 +1,5 @@
 //! Transactions, read consistency and scans.
-use crate::{BoundsError, Key, LogPos, TxnId, Value, Version, check_len};
+use crate::{BoundsError, Key, LogPos, TxnId, Value, Version, check_len, decimal, decimal20};
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
@@ -36,21 +36,21 @@ impl CounterKey {
     }
     /// The key of entry `counter`: this key, `/`, and `counter` as 20 zero-padded digits.
     pub fn entry_key(&self, counter: u64) -> Key {
-        let _ = (self, counter);
-        unimplemented!("building the entry key of a counter")
+        let mut bytes = self.0.as_bytes().to_vec();
+        bytes.push(b'/');
+        bytes.extend_from_slice(&decimal20(counter));
+        Key::try_from(bytes).unwrap_or_else(|_| self.0.clone())
     }
 }
 
 /// A counter's stored value: `n` as 20 zero-padded ASCII digits.
 pub fn counter_value(n: u64) -> Value {
-    let _ = n;
-    unimplemented!("encoding a counter value")
+    Value::from_array(decimal20(n))
 }
 
 /// The counter `value` holds, or `None` if it is not exactly 20 ASCII digits.
 pub fn parse_counter(value: &Value) -> Option<u64> {
-    let _ = value;
-    unimplemented!("parsing a counter value")
+    decimal(value.as_bytes())
 }
 
 newtype!(
@@ -154,6 +154,17 @@ impl Txn {
         let mut seen = BTreeSet::new();
         if !ops.iter().all(|op| seen.insert(op.key())) {
             return Err(TxnError::DuplicateKey);
+        }
+        let under = |key: &Key, parent: &Key| {
+            let rest = key.as_bytes().strip_prefix(parent.as_bytes());
+            rest.is_some_and(|rest| rest.first() == Some(&b'/'))
+        };
+        let overlap = ops.iter().any(|op| match op {
+            Op::Append { key, .. } => ops.iter().any(|other| under(other.key(), key.as_key())),
+            _ => false,
+        });
+        if overlap {
+            return Err(TxnError::AppendOverlap);
         }
         Ok(Self { id, ops })
     }
@@ -264,8 +275,18 @@ impl Scan {
         start: Option<ScanStart>,
         limit: ScanLimit,
     ) -> Result<Self, StartOutsidePrefix> {
-        let _ = (prefix, start, limit);
-        unimplemented!("checking that the scan start lies under the prefix")
+        let first = match &start {
+            Some(ScanStart::From(key) | ScanStart::After(key)) => Some(key),
+            None => None,
+        };
+        if first.is_some_and(|key| !key.as_bytes().starts_with(prefix.as_bytes())) {
+            return Err(StartOutsidePrefix);
+        }
+        Ok(Self {
+            prefix,
+            start,
+            limit,
+        })
     }
     pub fn prefix(&self) -> &ScanPrefix {
         &self.prefix
@@ -310,5 +331,124 @@ mod tests {
             Txn::new(id(), vec![put(1), put(2), put(1)]),
             Err(TxnError::DuplicateKey)
         );
+    }
+
+    fn bytes_key(b: &[u8]) -> Key {
+        Key::try_from(b.to_vec()).unwrap()
+    }
+    fn append(k: &[u8]) -> Op {
+        Op::Append {
+            key: CounterKey::try_from(k.to_vec()).unwrap(),
+            value: Value::try_from(vec![]).unwrap(),
+            n: NonZeroU64::MIN,
+        }
+    }
+    fn put_at(k: &[u8]) -> Op {
+        Op::Put {
+            key: bytes_key(k),
+            value: Value::try_from(vec![]).unwrap(),
+            cond: None,
+        }
+    }
+
+    #[test]
+    fn counters_are_exactly_twenty_digits() {
+        let good = Value::try_from(b"00000000000000000003".to_vec()).unwrap();
+        assert_eq!(parse_counter(&good), Some(3));
+        assert_eq!(counter_value(3), good);
+        let max = Value::try_from(b"18446744073709551615".to_vec()).unwrap();
+        assert_eq!(parse_counter(&max), Some(u64::MAX));
+        assert_eq!(counter_value(u64::MAX), max);
+        for bad in [
+            &b""[..],
+            b"3",
+            b"abc",
+            b"0000000000000000000a",
+            b"000000000000000000003",
+            b"+0000000000000000003",
+            b"18446744073709551616",
+            b"99999999999999999999",
+        ] {
+            let value = Value::try_from(bad.to_vec()).unwrap();
+            assert_eq!(parse_counter(&value), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn entry_key_is_the_key_a_slash_and_twenty_digits() {
+        let key = CounterKey::try_from(b"k".to_vec()).unwrap();
+        assert_eq!(key.entry_key(3).as_bytes(), b"k/00000000000000000003");
+        let longest = CounterKey::try_from(vec![7; CounterKey::MAX_LEN]).unwrap();
+        assert_eq!(longest.entry_key(1).as_bytes().len(), Key::MAX_LEN);
+    }
+
+    #[test]
+    fn a_counter_key_of_1004_bytes_is_refused() {
+        assert!(CounterKey::try_from(vec![1; 1003]).is_ok());
+        assert!(CounterKey::try_from(vec![1; 1004]).is_err());
+        assert!(CounterKey::try_from(vec![]).is_err());
+    }
+
+    #[test]
+    fn an_op_under_an_append_key_is_refused() {
+        let overlapping = [
+            vec![append(b"k"), put_at(b"k/00000000000000000001")],
+            vec![append(b"k"), put_at(b"k/x")],
+            vec![put_at(b"k/x"), append(b"k")],
+            vec![append(b"k"), append(b"k/a")],
+            vec![append(b"k/a"), append(b"k")],
+        ];
+        for ops in overlapping {
+            assert_eq!(Txn::new(id(), ops), Err(TxnError::AppendOverlap));
+        }
+    }
+
+    #[test]
+    fn keys_beside_an_append_key_are_not_overlap() {
+        for other in [&b"kx"[..], b"k0", b"j/1", b"k-"] {
+            assert!(Txn::new(id(), vec![append(b"k"), put_at(other)]).is_ok());
+        }
+        assert!(Txn::new(id(), vec![append(b"k"), append(b"m")]).is_ok());
+    }
+
+    #[test]
+    fn two_appends_on_one_key_are_a_duplicate() {
+        assert_eq!(
+            Txn::new(id(), vec![append(b"k"), append(b"k")]),
+            Err(TxnError::DuplicateKey)
+        );
+    }
+
+    #[test]
+    fn a_scan_start_outside_the_prefix_is_refused() {
+        let prefix = ScanPrefix::try_from(b"a/".to_vec()).unwrap();
+        let limit = ScanLimit::try_from(10).unwrap();
+        for start in [
+            ScanStart::From(bytes_key(b"b")),
+            ScanStart::After(bytes_key(b"b")),
+            ScanStart::From(bytes_key(b"a")),
+        ] {
+            assert_eq!(
+                Scan::new(prefix.clone(), Some(start), limit),
+                Err(StartOutsidePrefix)
+            );
+        }
+        for start in [
+            None,
+            Some(ScanStart::From(bytes_key(b"a/"))),
+            Some(ScanStart::After(bytes_key(b"a/2"))),
+        ] {
+            assert!(Scan::new(prefix.clone(), start, limit).is_ok());
+        }
+        let all = ScanPrefix::try_from(vec![]).unwrap();
+        assert!(Scan::new(all, Some(ScanStart::From(bytes_key(b"z"))), limit).is_ok());
+    }
+
+    #[test]
+    fn scan_limit_is_1_to_1000() {
+        assert!(ScanLimit::try_from(0).is_err());
+        assert_eq!(ScanLimit::try_from(1).map(ScanLimit::get), Ok(1));
+        assert_eq!(ScanLimit::try_from(1000).map(ScanLimit::get), Ok(1000));
+        assert!(ScanLimit::try_from(1001).is_err());
     }
 }

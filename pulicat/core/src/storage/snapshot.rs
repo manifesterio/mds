@@ -1,8 +1,8 @@
 //! Snapshots of the state machine: the framed byte format, the traits that store snapshot
 //! objects, and the trait that deletes the keys of a trimmed loglet.
 use crate::{
-    Groups, Key, KvState, LogPos, ReadError, SnapshotChecksum, SnapshotId, SnapshotLocation,
-    SnapshotManifest, StoreKey, TxnId, TxnOutcome, WriteError,
+    AbortReason, Groups, Key, KvState, LogPos, OpIndex, ReadError, SnapshotChecksum, SnapshotId,
+    SnapshotLocation, SnapshotManifest, StoreKey, TxnId, TxnOutcome, Version, WriteError,
 };
 use crc_fast::{CrcAlgorithm, Digest};
 
@@ -53,13 +53,48 @@ fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).unwrap_or_default()
 }
 
-/// The snapshot format written and read. Format 2 records each commit's Append counters.
+/// The snapshot format written. Format 2 records each commit's Append counters; format 1, which
+/// has none, is still read.
 const FORMAT: u8 = 2;
 
 /// The stream of payloads starts with a record of format, applied position, dedup window, key
 /// count and group count. Then come the keys with their versions and values in key order, then
 /// the dedup groups oldest first: a position and the outcome of each transaction applied there.
 type Group = (LogPos, Vec<(TxnId, TxnOutcome)>);
+
+/// An outcome as format 1 stored it: a commit had no counters.
+#[derive(serde::Deserialize)]
+enum LegacyOutcome {
+    Committed(Version),
+    Aborted {
+        failed_op: OpIndex,
+        reason: AbortReason,
+    },
+}
+
+impl From<LegacyOutcome> for TxnOutcome {
+    fn from(old: LegacyOutcome) -> Self {
+        match old {
+            LegacyOutcome::Committed(version) => Self::Committed {
+                version,
+                counters: Vec::new(),
+            },
+            LegacyOutcome::Aborted { failed_op, reason } => Self::Aborted { failed_op, reason },
+        }
+    }
+}
+
+/// The next group in `rest`, in format 1 if `legacy`.
+fn take_group(rest: &[u8], legacy: bool) -> Result<Option<(Group, usize)>, SnapshotError> {
+    if !legacy {
+        return take(rest);
+    }
+    let old = take::<(LogPos, Vec<(TxnId, LegacyOutcome)>)>(rest)?;
+    Ok(old.map(|((pos, group), used)| {
+        let group = group.into_iter().map(|(id, o)| (id, o.into())).collect();
+        ((pos, group), used)
+    }))
+}
 
 /// Turns a state into the framed parts of a snapshot object, one part at a time. It encodes
 /// records only until a part is full, resumes after the last key it wrote and takes the groups
@@ -160,6 +195,8 @@ pub struct SnapshotReader {
     manifest: SnapshotManifest,
     kv: KvState,
     started: bool,
+    /// The snapshot is in format 1.
+    legacy: bool,
     keys: u64,
     groups: u64,
     buf: Vec<u8>,
@@ -191,6 +228,7 @@ impl SnapshotReader {
             manifest: manifest.clone(),
             kv: KvState::default(),
             started: false,
+            legacy: false,
             keys: 0,
             groups: 0,
             buf: Vec::new(),
@@ -222,9 +260,10 @@ impl SnapshotReader {
                 else {
                     break;
                 };
-                if format != FORMAT || covers != self.manifest.covers() {
+                if !matches!(format, 1 | FORMAT) || covers != self.manifest.covers() {
                     return Err(SnapshotError::Malformed);
                 }
+                self.legacy = format == 1;
                 self.kv = KvState::restoring(window, covers);
                 (self.started, self.keys, self.groups) = (true, keys, groups);
                 used
@@ -236,7 +275,7 @@ impl SnapshotReader {
                 self.keys = self.keys.saturating_sub(1);
                 used
             } else if self.groups > 0 {
-                let Some(((pos, group), used)) = take::<Group>(rest)? else {
+                let Some(((pos, group), used)) = take_group(rest, self.legacy)? else {
                     break;
                 };
                 self.kv.restore_group(pos, group);
@@ -717,5 +756,90 @@ mod tests {
         for part_bytes in [1024, 4096, 64 * 1024] {
             round_trip(&state, part_bytes);
         }
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// A snapshot written by the code before Appends existed (format 1), from a state of window
+    /// 10 with two entries: a put, an aborted check, then a put and a delete.
+    const FORMAT_ONE_PART: &str = "05004c01020a01020400000002010002020200020100000000000000000000000000000000000002000000000000000000000000000000010001010103000000000000000000000000000000000100f7fec0f8beb9df81ff01";
+
+    fn format_one_manifest() -> SnapshotManifest {
+        SnapshotManifest::new(
+            SnapshotId::new(5),
+            LogPos::new(2),
+            location(),
+            89,
+            1,
+            SnapshotChecksum::new(18_375_669_219_444_408_183),
+        )
+    }
+
+    #[test]
+    fn a_format_one_snapshot_loads_with_empty_counters() {
+        let restored = read(&[unhex(FORMAT_ONE_PART)], &format_one_manifest(), 4096).unwrap();
+        let mut expected = KvState::new(10);
+        apply(
+            &mut expected,
+            0,
+            vec![
+                txn(1, vec![put(1, 3)]),
+                txn(
+                    2,
+                    vec![Op::Check {
+                        key: key(9),
+                        cond: Condition::Exists,
+                    }],
+                ),
+            ],
+        );
+        let delete = Op::Delete {
+            key: key(1),
+            cond: None,
+        };
+        apply(&mut expected, 1, vec![txn(3, vec![put(2, 2), delete])]);
+        assert_eq!(restored, expected);
+        let id = |n: u64| txn(n, vec![put(1, 1)]).id();
+        let first = crate::Version::new(LogPos::new(0), 0);
+        assert_eq!(
+            restored.outcome(&id(1)),
+            Some(TxnOutcome::Committed {
+                version: first,
+                counters: vec![]
+            })
+        );
+        assert!(matches!(
+            restored.outcome(&id(2)),
+            Some(TxnOutcome::Aborted { .. })
+        ));
+    }
+
+    #[test]
+    fn a_state_with_counters_round_trips() {
+        let mut kv = KvState::new(10);
+        let append = Op::Append {
+            key: crate::CounterKey::try_from(b"k".to_vec()).unwrap(),
+            value: Value::try_from(vec![1]).unwrap(),
+            n: std::num::NonZeroU64::new(7).unwrap(),
+        };
+        let out = apply(&mut kv, 0, vec![txn(1, vec![append])]);
+        assert!(matches!(
+            out.first(),
+            Some(TxnOutcome::Committed { counters, .. }) if *counters == [7]
+        ));
+        for part_bytes in [64, 4096] {
+            round_trip(&kv, part_bytes);
+        }
+        let (parts, manifest) = write(&kv, 9, 4096);
+        let restored = read(&parts, &manifest, 4096).unwrap();
+        assert_eq!(
+            restored.outcome(&txn(1, vec![put(1, 1)]).id()),
+            out.first().cloned()
+        );
     }
 }

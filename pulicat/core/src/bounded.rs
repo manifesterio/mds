@@ -60,6 +60,14 @@ bounded_bytes!(
     Value, 0, 64 * 1024
 );
 
+impl Value {
+    /// A value from a fixed-size array. The length is checked when the code is compiled.
+    pub(crate) fn from_array<const N: usize>(bytes: [u8; N]) -> Self {
+        const { assert!(N <= Self::MAX_LEN) };
+        Self(bytes.to_vec())
+    }
+}
+
 name!(
     /// Names a virtual table; appears in Dynamo partition keys `vt#<id>#ll#<LogletId>`.
     VirtualTableId, 1, 64, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'

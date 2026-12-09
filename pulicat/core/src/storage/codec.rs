@@ -317,4 +317,37 @@ mod tests {
             Err(EncodedEntryError::TooLarge)
         );
     }
+
+    /// An entry with a put, a delete and a check, encoded by the code before Appends existed.
+    const OLD_ENTRY: &str = "00000703010100000000000000000000000000000003000400000001010901020502010400000002010002040000000301";
+
+    #[test]
+    fn an_entry_written_before_appends_still_decodes() {
+        let bytes: Vec<u8> = (0..OLD_ENTRY.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&OLD_ENTRY[i..i + 2], 16).unwrap())
+            .collect();
+        let key = |n: u8| Key::try_from(vec![0, 0, 0, n]).unwrap();
+        let ops = vec![
+            Op::Put {
+                key: key(1),
+                value: Value::try_from(vec![9]).unwrap(),
+                cond: Some(Condition::VersionEq(Version::new(LogPos::new(5), 2))),
+            },
+            Op::Delete {
+                key: key(2),
+                cond: Some(Condition::Exists),
+            },
+            Op::Check {
+                key: key(3),
+                cond: Condition::NotExists,
+            },
+        ];
+        let id = TxnId::new([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let txn = Txn::new(id, ops).unwrap();
+        let entry = DataEntry::new(batch(), vec![txn]).unwrap();
+        let wrapped = EntryV::V1(Entry::Data(entry));
+        assert_eq!(decode_entry(&bytes), Ok(wrapped.clone()));
+        assert_eq!(encode_entry(&wrapped).unwrap(), bytes);
+    }
 }

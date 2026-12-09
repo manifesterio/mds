@@ -4,10 +4,11 @@
 //! replica at the same position: the keys, the position applied so far, and the dedup table.
 //! It reads no clock and sends no message, so replicas and tests drive it the same way.
 use crate::{
-    AbortReason, Condition, DataEntry, Key, LogPos, Op, OpIndex, Scan, Txn, TxnId, TxnOutcome,
-    Value, Version,
+    AbortReason, Condition, CounterKey, DataEntry, Key, LogPos, MAX_SCAN_BYTES, Op, OpIndex, Scan,
+    ScanStart, Txn, TxnId, TxnOutcome, Value, Version, counter_value, parse_counter,
 };
 use rpds::{QueueSync, RedBlackTreeMapSync};
+use std::num::NonZeroU64;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -80,13 +81,31 @@ impl Default for KvState {
     }
 }
 
+/// The counter an Append of `n` to `key` would reach in `map`, or why it cannot.
+fn next_counter(map: &KeyMap, key: &CounterKey, n: NonZeroU64) -> Result<u64, AbortReason> {
+    let old = match map.get(key.as_key()) {
+        None => 0,
+        Some(entry) => parse_counter(&entry.1).ok_or(AbortReason::NotACounter)?,
+    };
+    let next = old
+        .checked_add(n.get())
+        .ok_or(AbortReason::CounterOverflow)?;
+    if map.contains_key(&key.entry_key(next)) {
+        Err(AbortReason::KeyExists)
+    } else {
+        Ok(next)
+    }
+}
+
 /// The first failing condition of `ops` against `map`, if any.
 fn first_failure(map: &KeyMap, ops: &[Op]) -> Option<(usize, AbortReason)> {
     ops.iter().enumerate().find_map(|(i, op)| {
         let (key, cond) = match op {
             Op::Put { key, cond, .. } | Op::Delete { key, cond } => (key, (*cond)?),
             Op::Check { key, cond } => (key, *cond),
-            Op::Append { .. } => unimplemented!("checking an append against the state"),
+            Op::Append { key, n, .. } => {
+                return next_counter(map, key, *n).err().map(|reason| (i, reason));
+            }
         };
         let actual = map.get(key).map(|entry| entry.0);
         let reason = match cond {
@@ -146,8 +165,30 @@ impl KvState {
     /// One page of `scan`: the keys, versions and values, and the last key returned if more
     /// keys under the prefix may follow.
     pub fn scan(&self, scan: &Scan) -> (Vec<(Key, Version, Value)>, Option<Key>) {
-        let _ = (self, scan);
-        unimplemented!("reading one page of a scan")
+        let prefix = scan.prefix().as_bytes();
+        let first = Key::try_from(prefix.to_vec()).ok();
+        let from = match scan.start() {
+            Some(ScanStart::From(key)) => Bound::Included(key),
+            Some(ScanStart::After(key)) => Bound::Excluded(key),
+            None => first.as_ref().map_or(Bound::Unbounded, Bound::Included),
+        };
+        let mut rest = (self.map.range::<Key, _>((from, Bound::Unbounded)))
+            .map(|(key, entry)| (&**key, &**entry))
+            .take_while(|(key, _)| key.as_bytes().starts_with(prefix))
+            .peekable();
+        let (mut items, mut bytes) = (Vec::new(), 0_usize);
+        while let Some(&(key, (version, value))) = rest.peek() {
+            let total =
+                (bytes.saturating_add(key.as_bytes().len())).saturating_add(value.as_bytes().len());
+            if items.len() >= scan.limit().get() || (!items.is_empty() && total > MAX_SCAN_BYTES) {
+                break;
+            }
+            bytes = total;
+            items.push((key.clone(), *version, value.clone()));
+            rest.next();
+        }
+        let cursor = rest.peek().and(items.last()).map(|(key, ..)| key.clone());
+        (items, cursor)
     }
     /// The keys after `after` (all keys if `None`), in order.
     pub(crate) fn entries_after(
@@ -231,6 +272,7 @@ impl KvState {
         let keep = failure.map_or(txn.ops().len(), |(i, _)| {
             if self.keep_partial_writes() { i } else { 0 }
         });
+        let mut counters = Vec::new();
         for op in txn.ops().iter().take(keep) {
             match op {
                 Op::Put { key, value, .. } => {
@@ -241,14 +283,17 @@ impl KvState {
                     self.map.remove_mut(key);
                 }
                 Op::Check { .. } => {}
-                Op::Append { .. } => unimplemented!("applying an append"),
+                Op::Append { key, value, n } => {
+                    if let Ok(next) = next_counter(&self.map, key, *n) {
+                        counters.push(next);
+                        self.restore_key(key.as_key().clone(), version, counter_value(next));
+                        self.restore_key(key.entry_key(next), version, value.clone());
+                    }
+                }
             }
         }
         match failure {
-            None => TxnOutcome::Committed {
-                version,
-                counters: Vec::new(),
-            },
+            None => TxnOutcome::Committed { version, counters },
             Some((i, reason)) => TxnOutcome::Aborted {
                 failed_op: OpIndex::new(u8::try_from(i).unwrap_or(u8::MAX)),
                 reason,
@@ -287,7 +332,7 @@ impl KvState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BatchId, ReplicaId};
+    use crate::{BatchId, ReplicaId, ScanStart};
 
     fn key(k: u8) -> Key {
         Key::try_from(vec![k]).unwrap()
@@ -446,5 +491,343 @@ mod tests {
         };
         assert_eq!(kv.apply_entry(LogPos::new(5), &e), Err(err));
         assert_eq!(kv, KvState::new(8));
+    }
+
+    fn kb(k: &[u8]) -> Key {
+        Key::try_from(k.to_vec()).unwrap()
+    }
+    fn vb(v: &[u8]) -> Value {
+        Value::try_from(v.to_vec()).unwrap()
+    }
+    fn ctr(n: u64) -> Value {
+        vb(format!("{n:020}").as_bytes())
+    }
+    fn entry_of(k: &[u8], n: u64) -> Key {
+        kb(format!("{}/{n:020}", String::from_utf8_lossy(k)).as_bytes())
+    }
+    fn app(k: &[u8], v: &[u8], n: u64) -> Op {
+        Op::Append {
+            key: crate::CounterKey::try_from(k.to_vec()).unwrap(),
+            value: vb(v),
+            n: std::num::NonZeroU64::new(n).unwrap(),
+        }
+    }
+    fn put_raw(k: &[u8], v: &[u8]) -> Op {
+        Op::Put {
+            key: kb(k),
+            value: vb(v),
+            cond: None,
+        }
+    }
+    fn counters(version: Version, counters: Vec<u64>) -> TxnOutcome {
+        TxnOutcome::Committed { version, counters }
+    }
+    fn value_of(kv: &KvState, k: &Key) -> Option<Value> {
+        kv.get(k).map(|(_, v)| v.clone())
+    }
+    fn state_with(ops: Vec<Op>) -> KvState {
+        let mut kv = KvState::new(8);
+        apply(&mut kv, 0, vec![txn(200, ops)]);
+        kv
+    }
+
+    #[test]
+    fn append_starts_a_missing_counter_at_n() {
+        let mut kv = KvState::new(8);
+        let out = apply(&mut kv, 0, vec![txn(1, vec![app(b"k", b"a", 3)])]);
+        assert_eq!(out, vec![counters(v(0, 0), vec![3])]);
+        assert_eq!(kv.get(&kb(b"k")), Some(&(v(0, 0), ctr(3))));
+        assert_eq!(kv.get(&entry_of(b"k", 3)), Some(&(v(0, 0), vb(b"a"))));
+    }
+
+    #[test]
+    fn append_adds_to_an_existing_counter() {
+        let mut kv = state_with(vec![app(b"k", b"a", 3)]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"b", 1)])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![4])]);
+        assert_eq!(value_of(&kv, &kb(b"k")), Some(ctr(4)));
+        assert_eq!(kv.get(&entry_of(b"k", 4)), Some(&(v(1, 0), vb(b"b"))));
+        assert_eq!(value_of(&kv, &entry_of(b"k", 3)), Some(vb(b"a")));
+    }
+
+    #[test]
+    fn append_aborts_on_a_value_that_is_not_a_counter() {
+        for bad in [&b"abc"[..], b"3", b"0000000000000000000a", b""] {
+            let mut kv = state_with(vec![put_raw(b"k", bad)]);
+            let before = kv.clone();
+            let out = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"c", 1)])]);
+            assert_eq!(out, vec![aborted(0, AbortReason::NotACounter)], "{bad:?}");
+            assert_eq!(kv.get(&kb(b"k")), before.get(&kb(b"k")));
+            assert_eq!(kv.iter().count(), before.iter().count());
+        }
+    }
+
+    #[test]
+    fn append_aborts_when_the_counter_would_pass_u64() {
+        let mut kv = state_with(vec![put_raw(b"k", format!("{:020}", u64::MAX).as_bytes())]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"d", 1)])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::CounterOverflow)]);
+        assert_eq!(value_of(&kv, &kb(b"k")), Some(ctr(u64::MAX)));
+        assert_eq!(kv.iter().count(), 1);
+    }
+
+    #[test]
+    fn append_may_reach_u64_max_exactly() {
+        let mut kv = state_with(vec![put_raw(
+            b"k",
+            format!("{:020}", u64::MAX - 2).as_bytes(),
+        )]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"d", 2)])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![u64::MAX])]);
+        let out = apply(&mut kv, 2, vec![txn(2, vec![app(b"k", b"e", u64::MAX)])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::CounterOverflow)]);
+    }
+
+    #[test]
+    fn append_never_overwrites_an_existing_entry() {
+        let mut kv = state_with(vec![put_raw(entry_of(b"k", 1).as_bytes(), b"x")]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"e", 1)])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::KeyExists)]);
+        assert_eq!(value_of(&kv, &entry_of(b"k", 1)), Some(vb(b"x")));
+        assert_eq!(kv.get(&kb(b"k")), None);
+    }
+
+    #[test]
+    fn a_deleted_counter_cannot_reuse_its_entries() {
+        let mut kv = state_with(vec![app(b"k", b"a", 1)]);
+        let delete = Op::Delete {
+            key: kb(b"k"),
+            cond: None,
+        };
+        apply(&mut kv, 1, vec![txn(1, vec![delete])]);
+        assert_eq!(kv.get(&kb(b"k")), None);
+        let out = apply(&mut kv, 2, vec![txn(2, vec![app(b"k", b"z", 1)])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::KeyExists)]);
+        assert_eq!(value_of(&kv, &entry_of(b"k", 1)), Some(vb(b"a")));
+        assert_eq!(kv.get(&kb(b"k")), None);
+    }
+
+    #[test]
+    fn append_continues_from_a_counter_set_by_put() {
+        let mut kv = state_with(vec![put_raw(b"k", ctr(100).as_bytes())]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"y", 1)])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![101])]);
+        assert_eq!(value_of(&kv, &kb(b"k")), Some(ctr(101)));
+        assert_eq!(value_of(&kv, &entry_of(b"k", 101)), Some(vb(b"y")));
+    }
+
+    #[test]
+    fn every_key_a_transaction_writes_carries_its_version() {
+        let mut kv = KvState::new(8);
+        let ops = vec![put_raw(b"j", b"1"), app(b"k", b"f", 2)];
+        let out = apply(
+            &mut kv,
+            0,
+            vec![txn(1, vec![put_raw(b"x", b"x")]), txn(2, ops)],
+        );
+        assert_eq!(out.get(1), Some(&counters(v(0, 1), vec![2])));
+        for k in [kb(b"j"), kb(b"k"), entry_of(b"k", 2)] {
+            assert_eq!(kv.get(&k).map(|(ver, _)| *ver), Some(v(0, 1)));
+        }
+    }
+
+    #[test]
+    fn counters_come_back_in_op_order() {
+        let mut kv = KvState::new(8);
+        let ops = vec![app(b"k", b"g", 1), app(b"m", b"h", 5)];
+        let out = apply(&mut kv, 0, vec![txn(1, ops)]);
+        assert_eq!(out, vec![counters(v(0, 0), vec![1, 5])]);
+        assert_eq!(value_of(&kv, &entry_of(b"k", 1)), Some(vb(b"g")));
+        assert_eq!(value_of(&kv, &entry_of(b"m", 5)), Some(vb(b"h")));
+        let ops = vec![app(b"m", b"i", 1), app(b"k", b"j", 1)];
+        let out = apply(&mut kv, 1, vec![txn(2, ops)]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![6, 2])]);
+    }
+
+    #[test]
+    fn a_failed_check_aborts_a_transaction_with_an_append() {
+        let mut kv = KvState::new(8);
+        let check = Op::Check {
+            key: kb(b"j"),
+            cond: Condition::Exists,
+        };
+        let out = apply(&mut kv, 0, vec![txn(1, vec![check, app(b"k", b"i", 1)])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::KeyMissing)]);
+        assert_eq!(kv.iter().count(), 0);
+    }
+
+    #[test]
+    fn the_first_failing_op_wins_among_appends() {
+        let mut kv = state_with(vec![put_raw(b"m", b"bad")]);
+        let ops = vec![put_raw(b"j", b"1"), app(b"k", b"a", 1), app(b"m", b"b", 1)];
+        let out = apply(&mut kv, 1, vec![txn(1, ops)]);
+        assert_eq!(out, vec![aborted(2, AbortReason::NotACounter)]);
+        assert_eq!(kv.get(&kb(b"j")), None);
+        assert_eq!(kv.get(&kb(b"k")), None);
+    }
+
+    #[test]
+    fn appends_in_one_entry_see_each_other() {
+        let mut kv = KvState::new(8);
+        let out = apply(
+            &mut kv,
+            0,
+            vec![
+                txn(1, vec![app(b"k", b"a", 1)]),
+                txn(2, vec![app(b"k", b"b", 1)]),
+            ],
+        );
+        assert_eq!(
+            out,
+            vec![counters(v(0, 0), vec![1]), counters(v(0, 1), vec![2])]
+        );
+        assert_eq!(value_of(&kv, &kb(b"k")), Some(ctr(2)));
+    }
+
+    #[test]
+    fn a_retried_append_returns_the_same_counters_and_applies_once() {
+        let mut kv = KvState::new(8);
+        let first = apply(&mut kv, 0, vec![txn(1, vec![app(b"k", b"a", 3)])]);
+        let again = apply(&mut kv, 1, vec![txn(1, vec![app(b"k", b"a", 3)])]);
+        assert_eq!(first, vec![counters(v(0, 0), vec![3])]);
+        assert_eq!(again, first);
+        assert_eq!(value_of(&kv, &kb(b"k")), Some(ctr(3)));
+        assert_eq!(kv.iter().count(), 2);
+        assert_eq!(kv.outcome(&TxnId::new([1; 16])), first.first().cloned());
+    }
+
+    fn scan_state() -> KvState {
+        let keys: [&[u8]; 8] = [
+            b"a",
+            b"a/1",
+            b"a/2",
+            b"a/3",
+            b"b",
+            b"b/1",
+            &[0xFF],
+            &[0xFF, 0xFF],
+        ];
+        let mut kv = KvState::new(8);
+        let ops = keys.iter().map(|k| put_raw(k, b"v")).collect();
+        apply(&mut kv, 0, vec![txn(1, ops)]);
+        kv
+    }
+    fn scan_of(prefix: &[u8], start: Option<ScanStart>, limit: u32) -> Scan {
+        let prefix = crate::ScanPrefix::try_from(prefix.to_vec()).unwrap();
+        let limit = crate::ScanLimit::try_from(limit).unwrap();
+        Scan::new(prefix, start, limit).unwrap()
+    }
+    fn page(kv: &KvState, scan: &Scan) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        let (items, cursor) = kv.scan(scan);
+        let keys = items.iter().map(|(k, ..)| k.as_bytes().to_vec());
+        (keys.collect(), cursor.map(|k| k.as_bytes().to_vec()))
+    }
+    fn keys_of(keys: &[&[u8]]) -> Vec<Vec<u8>> {
+        keys.iter().map(|k| k.to_vec()).collect()
+    }
+
+    #[test]
+    fn scan_lists_a_prefix_in_byte_order() {
+        let kv = scan_state();
+        let got = page(&kv, &scan_of(b"a/", None, 10));
+        assert_eq!(got, (keys_of(&[b"a/1", b"a/2", b"a/3"]), None));
+    }
+
+    #[test]
+    fn scan_stops_at_the_limit_and_gives_a_cursor() {
+        let kv = scan_state();
+        let got = page(&kv, &scan_of(b"a/", None, 2));
+        assert_eq!(got, (keys_of(&[b"a/1", b"a/2"]), Some(b"a/2".to_vec())));
+    }
+
+    #[test]
+    fn scan_after_the_cursor_gives_the_rest() {
+        let kv = scan_state();
+        let after = Some(ScanStart::After(kb(b"a/2")));
+        let got = page(&kv, &scan_of(b"a/", after, 2));
+        assert_eq!(got, (keys_of(&[b"a/3"]), None));
+    }
+
+    #[test]
+    fn a_page_that_ends_exactly_at_the_last_key_has_no_cursor() {
+        let kv = scan_state();
+        let got = page(&kv, &scan_of(b"a/", None, 3));
+        assert_eq!(got, (keys_of(&[b"a/1", b"a/2", b"a/3"]), None));
+    }
+
+    #[test]
+    fn scan_includes_a_key_equal_to_the_prefix() {
+        let kv = scan_state();
+        let got = page(&kv, &scan_of(b"a", None, 10));
+        assert_eq!(got, (keys_of(&[b"a", b"a/1", b"a/2", b"a/3"]), None));
+    }
+
+    #[test]
+    fn an_empty_prefix_scans_every_key() {
+        let kv = scan_state();
+        let got = page(&kv, &scan_of(b"", None, 10));
+        let all: Vec<_> = kv.iter().map(|(k, _)| k.as_bytes().to_vec()).collect();
+        assert_eq!(all.len(), 8);
+        assert_eq!(got, (all, None));
+    }
+
+    #[test]
+    fn scan_from_is_inclusive() {
+        let kv = scan_state();
+        let from = Some(ScanStart::From(kb(b"a/2")));
+        let got = page(&kv, &scan_of(b"a/", from, 10));
+        assert_eq!(got, (keys_of(&[b"a/2", b"a/3"]), None));
+    }
+
+    #[test]
+    fn scan_of_an_absent_prefix_is_empty() {
+        let kv = scan_state();
+        assert_eq!(page(&kv, &scan_of(b"c", None, 10)), (vec![], None));
+    }
+
+    #[test]
+    fn scan_handles_0xff_bytes() {
+        let kv = scan_state();
+        let got = page(&kv, &scan_of(&[0xFF], None, 10));
+        assert_eq!(got, (keys_of(&[&[0xFF], &[0xFF, 0xFF]]), None));
+        let got = page(&kv, &scan_of(&[0xFF], None, 1));
+        assert_eq!(got, (keys_of(&[&[0xFF]]), Some(vec![0xFF])));
+    }
+
+    #[test]
+    fn a_page_stops_before_its_bytes_pass_one_mebibyte() {
+        let mut kv = KvState::new(8);
+        let big = vec![0_u8; 64 * 1024];
+        for i in 0..20_u8 {
+            let op = put_raw(&[b'p', i], &big);
+            apply(&mut kv, u64::from(i), vec![txn(i, vec![op])]);
+        }
+        let (items, cursor) = kv.scan(&scan_of(b"p", None, 1000));
+        assert_eq!(items.len(), 15);
+        assert_eq!(cursor, Some(kb(&[b'p', 14])));
+        let after = Some(ScanStart::After(kb(&[b'p', 14])));
+        let (items, cursor) = kv.scan(&scan_of(b"p", after, 1000));
+        assert_eq!(items.len(), 5);
+        assert_eq!(cursor, None);
+    }
+
+    #[test]
+    fn a_page_holds_one_key_even_when_it_alone_is_over_the_byte_cap() {
+        let mut kv = KvState::new(8);
+        let big = vec![0_u8; 64 * 1024];
+        let op = put_raw(b"p", &big);
+        apply(&mut kv, 0, vec![txn(1, vec![op])]);
+        assert!(crate::MAX_SCAN_BYTES > big.len());
+        let (items, cursor) = kv.scan(&scan_of(b"p", None, 1));
+        assert_eq!((items.len(), cursor), (1, None));
+    }
+
+    #[test]
+    fn scan_shows_the_entries_an_append_wrote_with_its_version() {
+        let mut kv = KvState::new(8);
+        apply(&mut kv, 0, vec![txn(1, vec![app(b"k", b"a", 3)])]);
+        let (items, cursor) = kv.scan(&scan_of(b"k/", None, 10));
+        assert_eq!(items, vec![(entry_of(b"k", 3), v(0, 0), vb(b"a"))]);
+        assert_eq!(cursor, None);
     }
 }
