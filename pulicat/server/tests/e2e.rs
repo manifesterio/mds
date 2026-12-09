@@ -14,7 +14,7 @@ use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, StaticCredentials, connect,
     connect_postgres, create_postgres_tables, create_table,
 };
-use pulicat_core::{BucketName, TableName, VirtualTableId};
+use pulicat_core::{BucketName, MAX_ENTRY_BYTES, TableName, VirtualTableId};
 use pulicat_proto::in_process;
 use pulicat_server::config::{BackendConfig, Config, Listen};
 use pulicat_server::pb;
@@ -195,6 +195,16 @@ fn check(key: &str, cond: pb::Condition) -> pb::Op {
         op: Some(pb::op::Op::Check(check)),
     }
 }
+fn append(key: &str, value: &[u8], n: u64) -> pb::Op {
+    let append = pb::Append {
+        key: key.as_bytes().to_vec(),
+        value: value.to_vec(),
+        n,
+    };
+    pb::Op {
+        op: Some(pb::op::Op::Append(append)),
+    }
+}
 fn submit_request(id: u8, ops: Vec<pb::Op>) -> pb::SubmitRequest {
     pb::SubmitRequest {
         txn_id: vec![id; 16],
@@ -244,6 +254,56 @@ impl Node {
             pb::submit_response::Outcome::Aborted(a) => a,
             other @ pb::submit_response::Outcome::Committed(_) => {
                 panic!("expected an abort, got {other:?}")
+            }
+        }
+    }
+
+    async fn committed(&mut self, request: &pb::SubmitRequest) -> pb::Committed {
+        match self.submit(request).await.unwrap() {
+            pb::submit_response::Outcome::Committed(c) => c,
+            other @ pb::submit_response::Outcome::Aborted(_) => {
+                panic!("expected a commit, got {other:?}")
+            }
+        }
+    }
+
+    async fn scan(
+        &mut self,
+        prefix: &str,
+        start: Option<pb::scan_request::Start>,
+        limit: u32,
+        consistency: pb::ReadConsistency,
+    ) -> pb::ScanResponse {
+        let request = pb::ScanRequest {
+            prefix: prefix.as_bytes().to_vec(),
+            start,
+            limit,
+            consistency: Some(consistency),
+        };
+        for _ in 0..50 {
+            match self.kv.scan(request.clone()).await {
+                Ok(response) => return response.into_inner(),
+                Err(status) if status.code() == Code::Unavailable => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(status) => panic!("scan failed: {status}"),
+            }
+        }
+        panic!("the server stayed unavailable");
+    }
+
+    /// Every item under `prefix`, read page by page with the cursor; also the page count.
+    async fn scan_all(&mut self, prefix: &str, limit: u32) -> (Vec<pb::ScanItem>, usize) {
+        let mut items = Vec::new();
+        let mut start = None;
+        let mut pages = 0;
+        loop {
+            let page = self.scan(prefix, start, limit, linearizable()).await;
+            pages += 1;
+            items.extend(page.items);
+            match page.cursor {
+                Some(cursor) => start = Some(pb::scan_request::Start::After(cursor)),
+                None => return (items, pages),
             }
         }
     }
@@ -590,6 +650,175 @@ async fn two_replicas(tables: Tables) {
     say(9, "15-byte txn_id and 64 KiB + 1 value: INVALID_ARGUMENT");
 
     one.running.stop().await;
+    three.running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_and_scans_over_dynamodb() {
+    let Ok(url) = std::env::var("DYNAMO_ENDPOINT") else {
+        println!("skipped appends_and_scans_over_dynamodb: DYNAMO_ENDPOINT is not set");
+        return;
+    };
+    appends_and_scans(dynamo_tables(&url, "aps-dyn").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_and_scans_over_postgres() {
+    let Ok(url) = std::env::var("POSTGRES_URL") else {
+        println!("skipped appends_and_scans_over_postgres: POSTGRES_URL is not set");
+        return;
+    };
+    appends_and_scans(postgres_tables(&url, "aps-pg").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_and_scans_over_s3() {
+    let Ok(url) = std::env::var("S3_ENDPOINT") else {
+        println!("skipped appends_and_scans_over_s3: S3_ENDPOINT is not set");
+        return;
+    };
+    appends_and_scans(s3_tables(&url, "aps-s3").await).await;
+}
+
+fn counter(n: u64) -> Vec<u8> {
+    format!("{n:020}").into_bytes()
+}
+
+fn entry_key(key: &str, n: u64) -> Vec<u8> {
+    let mut bytes = key.as_bytes().to_vec();
+    bytes.push(b'/');
+    bytes.extend(counter(n));
+    bytes
+}
+
+async fn appends_and_scans(tables: Tables) {
+    let mut one = node(&tables).await;
+    let mut two = node(&tables).await;
+
+    // 1. Several appends and a put in one submit; the entries scan back with their counters,
+    // values and the transaction's version.
+    let first = submit_request(
+        1,
+        vec![
+            append("log", b"a", 2),
+            put("plain", b"p", None),
+            append("other", b"x", 5),
+        ],
+    );
+    let c1 = one.committed(&first).await;
+    assert_eq!(c1.counters, [2, 5]);
+    let v1 = c1.version.unwrap();
+    let c2 = one
+        .committed(&submit_request(2, vec![append("log", b"b", 1)]))
+        .await;
+    assert_eq!(c2.counters, [3]);
+    let v2 = c2.version.unwrap();
+    assert_eq!(one.found("log").await.unwrap().value, counter(3));
+    assert_eq!(one.found("other").await.unwrap().value, counter(5));
+    let scanned = one.scan("log/", None, 100, linearizable()).await;
+    let seen: Vec<_> = scanned
+        .items
+        .iter()
+        .map(|i| (i.key.clone(), i.value.clone(), i.version))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (entry_key("log", 2), b"a".to_vec(), Some(v1)),
+            (entry_key("log", 3), b"b".to_vec(), Some(v2)),
+        ]
+    );
+    assert_eq!(scanned.cursor, None);
+    say(1, "appends and a put in one submit scan back");
+
+    // A submit whose appends fill the entry nearly to its size cap.
+    let chunk = 64 * 1024;
+    let target = MAX_ENTRY_BYTES - 2048;
+    let mut sizes = vec![chunk; target / chunk];
+    sizes.push(target % chunk);
+    let ops: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, size)| append(&format!("big{i}"), &vec![i as u8; *size], 1))
+        .collect();
+    let big = one.committed(&submit_request(3, ops)).await;
+    assert_eq!(big.counters, vec![1; sizes.len()]);
+    let (items, _) = two.scan_all("big", 100).await;
+    for (i, size) in sizes.iter().enumerate() {
+        let want = entry_key(&format!("big{i}"), 1);
+        let item = items.iter().find(|item| item.key == want).unwrap();
+        assert_eq!(item.value, vec![i as u8; *size]);
+        assert_eq!(item.version, big.version);
+    }
+    say(1, "a near-limit entry round-trips");
+
+    // 2. An append through one replica is seen by a linearizable scan through the other.
+    let seen = two.scan("log/", None, 100, linearizable()).await;
+    assert!(seen.at >= v2.pos);
+    assert_eq!(seen.items.len(), 2);
+    let v4 = one
+        .committed(&submit_request(4, vec![append("log", b"c", 1)]))
+        .await
+        .version
+        .unwrap();
+    let seen = two.scan("log/", None, 100, linearizable()).await;
+    assert!(seen.at >= v4.pos);
+    assert_eq!(seen.items.len(), 3);
+    let waited = two
+        .scan(
+            "log/",
+            None,
+            100,
+            level(pb::read_consistency::Level::AtLeast(v4.pos)),
+        )
+        .await;
+    assert_eq!(waited.items.len(), 3);
+    say(2, "scan through the other replica sees the append");
+
+    // 3. A retry of the same txn id, through either replica, returns the same counters and
+    // applies once.
+    let retry = submit_request(5, vec![append("log", b"d", 1), put("plain2", b"q", None)]);
+    let again = one.committed(&retry).await;
+    assert_eq!(again.counters, [5]);
+    assert_eq!(one.committed(&retry).await, again);
+    assert_eq!(two.committed(&retry).await, again);
+    assert_eq!(one.committed(&first).await, c1);
+    assert_eq!(two.committed(&first).await, c1);
+    let (items, _) = two.scan_all("log/", 100).await;
+    assert_eq!(items.len(), 4);
+    assert_eq!(two.found("log").await.unwrap().value, counter(5));
+    say(3, "retries on both replicas return the same counters");
+
+    // 6. Fifty entries read with a small page size, kept to compare after the restart.
+    let ops: Vec<_> = (0..50)
+        .map(|i| append(&format!("pg/k{i:02}"), format!("v{i}").as_bytes(), 1))
+        .collect();
+    one.committed(&submit_request(6, ops)).await;
+    let (before_pages, page_count) = one.scan_all("pg/", 7).await;
+    assert_eq!(before_pages.len(), 100);
+    assert_eq!(page_count, 15);
+    assert!(before_pages.windows(2).all(|w| w[0].key < w[1].key));
+    let (before_log, _) = one.scan_all("log/", 100).await;
+
+    // 4. A fresh server on the same tables replays the log to the same pages and counters.
+    one.running.stop().await;
+    two.running.stop().await;
+    let mut three = node(&tables).await;
+    assert_eq!(three.scan_all("pg/", 7).await, (before_pages, page_count));
+    assert_eq!(three.scan_all("log/", 100).await.0, before_log);
+    assert_eq!(three.found("log").await.unwrap().value, counter(5));
+    assert_eq!(three.found("other").await.unwrap().value, counter(5));
+    assert_eq!(three.committed(&first).await, c1);
+    let next = three
+        .committed(&submit_request(7, vec![append("log", b"e", 1)]))
+        .await;
+    assert_eq!(next.counters, [6]);
+    assert_eq!(three.scan_all("log/", 100).await.0.len(), 5);
+    say(
+        4,
+        "restart: same pages, same counters, the sequence continues",
+    );
+
     three.running.stop().await;
 }
 

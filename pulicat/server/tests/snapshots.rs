@@ -332,6 +332,69 @@ impl Node {
         panic!("the server stayed unavailable");
     }
 
+    /// Submits the ops (sending them again while the server says `UNAVAILABLE`).
+    async fn submit_ops(&mut self, n: u32, ops: Vec<pb::Op>) -> pb::Committed {
+        let request = pb::SubmitRequest {
+            txn_id: txn_id(n),
+            ops,
+        };
+        for _ in 0..100 {
+            match self.kv.submit(request.clone()).await {
+                Ok(r) => match r.into_inner().outcome {
+                    Some(pb::submit_response::Outcome::Committed(c)) => return c,
+                    other => panic!("submit {n} did not commit: {other:?}"),
+                },
+                Err(s) if s.code() == Code::Unavailable => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(s) => panic!("submit {n} failed: {s}"),
+            }
+        }
+        panic!("the server stayed unavailable");
+    }
+
+    async fn append(&mut self, n: u32, key: &str, add: u64) -> pb::Committed {
+        let append = pb::Append {
+            key: key.as_bytes().to_vec(),
+            value: value_of(n),
+            n: add,
+        };
+        let op = pb::Op {
+            op: Some(pb::op::Op::Append(append)),
+        };
+        self.submit_ops(n, vec![op]).await
+    }
+
+    /// Every item under `prefix`, two to a page.
+    async fn scan_all(&mut self, prefix: &str) -> Vec<pb::ScanItem> {
+        let mut items = Vec::new();
+        let mut start = None;
+        loop {
+            let request = pb::ScanRequest {
+                prefix: prefix.as_bytes().to_vec(),
+                start,
+                limit: 2,
+                consistency: Some(level(pb::read_consistency::Level::Linearizable(
+                    pb::Linearizable {},
+                ))),
+            };
+            let page = loop {
+                match self.kv.scan(request.clone()).await {
+                    Ok(r) => break r.into_inner(),
+                    Err(s) if s.code() == Code::Unavailable => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(s) => panic!("scan failed: {s}"),
+                }
+            };
+            items.extend(page.items);
+            match page.cursor {
+                Some(cursor) => start = Some(pb::scan_request::Start::After(cursor)),
+                None => return items,
+            }
+        }
+    }
+
     async fn snapshot(&mut self) -> pb::SnapshotResponse {
         let call = self.admin.snapshot(pb::SnapshotRequest {});
         tokio::time::timeout(Duration::from_secs(120), call)
@@ -509,6 +572,82 @@ async fn snapshot_and_trim_over_s3() {
         return;
     };
     Box::pin(scenario(s3_tables(&s3, "snap-s3").await)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_survive_a_snapshot_and_a_trim_over_dynamodb() {
+    let (Ok(url), Ok(s3)) = (
+        std::env::var("DYNAMO_ENDPOINT"),
+        std::env::var("S3_ENDPOINT"),
+    ) else {
+        println!("skipped: DYNAMO_ENDPOINT and S3_ENDPOINT are not both set");
+        return;
+    };
+    Box::pin(appends_after_snapshot(
+        dynamo_tables(&url, &s3, "snap-apd").await,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_survive_a_snapshot_and_a_trim_over_postgres() {
+    let (Ok(url), Ok(s3)) = (std::env::var("POSTGRES_URL"), std::env::var("S3_ENDPOINT")) else {
+        println!("skipped: POSTGRES_URL and S3_ENDPOINT are not both set");
+        return;
+    };
+    Box::pin(appends_after_snapshot(
+        postgres_tables(&url, &s3, "snap-app").await,
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_survive_a_snapshot_and_a_trim_over_s3() {
+    let Ok(s3) = std::env::var("S3_ENDPOINT") else {
+        println!("skipped: S3_ENDPOINT is not set");
+        return;
+    };
+    Box::pin(appends_after_snapshot(s3_tables(&s3, "snap-aps").await)).await;
+}
+
+/// Appends before and after a snapshot; the loglets the snapshot dropped are trimmed, so a new
+/// server can only get the early appends from the snapshot.
+async fn appends_after_snapshot(t: Tables) {
+    let mut a = node(&t, true).await;
+    let early = a.append(1, "log", 2).await;
+    assert_eq!(early.counters, [2]);
+    assert_eq!(a.append(2, "log", 1).await.counters, [3]);
+    let snapshot = a.snapshot().await;
+    assert_eq!(a.append(3, "log", 1).await.counters, [4]);
+    let chain = backend(&t).await.chain().await;
+    assert!(!garbage_loglets(&chain).is_empty());
+    a.trim().await;
+    let before = a.scan_all("log/").await;
+    assert_eq!(before.len(), 3);
+    a.running.stop().await;
+
+    let mut b = node(&t, true).await;
+    assert!(object_exists(&t, snapshot.snapshot_id).await);
+    assert_eq!(b.scan_all("log/").await, before);
+    let counter =
+        b.kv.get(pb::GetRequest {
+            key: b"log".to_vec(),
+            consistency: Some(level(pb::read_consistency::Level::Linearizable(
+                pb::Linearizable {},
+            ))),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        counter.state.unwrap().found.unwrap().value,
+        b"00000000000000000004"
+    );
+    // A retry of a transaction from before the snapshot still returns its counters.
+    assert_eq!(b.append(1, "log", 2).await, early);
+    assert_eq!(b.scan_all("log/").await, before);
+    assert_eq!(b.append(4, "log", 1).await.counters, [5]);
+    b.running.stop().await;
 }
 
 // ----- refusals -----

@@ -532,6 +532,9 @@ fn abort_info(aborted: pb::Aborted) -> AbortInfo {
         Some(Reason::KeyMissing(_)) => AbortKind::KeyMissing,
         Some(Reason::VersionMismatch(m)) => AbortKind::VersionMismatch(version_of(m.actual)),
         Some(Reason::KeyExists(_)) | None => AbortKind::KeyExists,
+        Some(Reason::NotACounter(_) | Reason::CounterOverflow(_)) => {
+            unimplemented!("the simulation does not send appends yet")
+        }
     };
     AbortInfo {
         failed_op: aborted.failed_op,

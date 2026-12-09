@@ -22,9 +22,13 @@ package pulicat.v1;
 // and the response says `aborted`. Status codes are used only when the request was not served:
 //
 //   INVALID_ARGUMENT   The request is malformed or over a limit: a missing field, a txn_id that
-//                      is not 16 bytes, a key over 1 KiB, a value over 64 KiB, no ops or more
-//                      than 100 ops, the same key twice in one transaction, or a transaction
-//                      too large to fit in one log entry. Retrying the same request cannot help.
+//                      is not 16 bytes, a key over 1 KiB, an Append key over 1003 bytes or
+//                      with n = 0, a value over 64 KiB, no ops or more than 100 ops, the same
+//                      key twice in one transaction, an op on a key that starts with an
+//                      Append's key and "/", a transaction too large to fit in one log entry,
+//                      or a Scan with a prefix over 1024 bytes, a start that does not begin
+//                      with the prefix, a limit outside 1..=1000 or no consistency. Retrying
+//                      the same request cannot help.
 //   UNAVAILABLE        The replica could not take the request now: its queues are full, a read
 //                      waited too long, the log was busy or the server is shutting down. Nothing
 //                      was applied by this attempt, but an earlier attempt of the same Submit
@@ -38,6 +42,8 @@ service Kv {
   rpc Get(GetRequest) returns (GetResponse);
   // Reads 1..=100 keys, all at the same log position.
   rpc TransactGet(TransactGetRequest) returns (TransactGetResponse);
+  // Lists the keys under a prefix in byte order, all read at one log position.
+  rpc Scan(ScanRequest) returns (ScanResponse);
 }
 
 // Operator calls. Serve this on a port that ordinary clients cannot reach.
@@ -78,6 +84,7 @@ message Op {
     Put put = 1;
     Delete delete = 2;
     Check check = 3;
+    Append append = 4;
   }
 }
 
@@ -103,6 +110,17 @@ message Check {
   Condition cond = 2;
 }
 
+// Adds n (at least 1) to the counter at key (missing = 0) and stores value at key + "/" + the
+// new counter as 20 zero-padded digits. The counter is kept at key as those 20 digits.
+message Append {
+  // 1..=1003 bytes.
+  bytes key = 1;
+  // 0..=65536 bytes.
+  bytes value = 2;
+  // At least 1.
+  uint64 n = 3;
+}
+
 message SubmitRequest {
   // Required: exactly 16 bytes. See the retry contract above.
   bytes txn_id = 1;
@@ -121,6 +139,8 @@ message Committed {
   // The new version of every key the transaction wrote. `version.pos` can be passed as
   // `at_least` in a later read to see this write.
   Version version = 1;
+  // The new counter of each Append, in op order.
+  repeated uint64 counters = 2;
 }
 
 message Aborted {
@@ -136,8 +156,14 @@ message AbortReason {
     // The key was expected to exist but is absent.
     KeyMissing key_missing = 2;
     VersionMismatch version_mismatch = 3;
+    // An Append's key holds a value that is not 20 digits.
+    NotACounter not_a_counter = 4;
+    // An Append would take the counter past 2^64 - 1.
+    CounterOverflow counter_overflow = 5;
   }
 }
+message NotACounter {}
+message CounterOverflow {}
 message KeyExists {}
 message KeyMissing {}
 message VersionMismatch {
@@ -182,6 +208,37 @@ message TransactGetResponse {
   uint64 at = 1;
   // One per requested key, in request order.
   repeated KeyState states = 2;
+}
+
+message ScanRequest {
+  // 0..=1024 bytes. Empty lists every key.
+  bytes prefix = 1;
+  // Where to start; each must begin with the prefix. Absent starts at the prefix.
+  oneof start {
+    // At this key, inclusive.
+    bytes from = 2;
+    // After this key, exclusive. Pass the previous response's `cursor`.
+    bytes after = 3;
+  }
+  // 1..=1000. A page also stops before its keys plus values pass 1 MiB, but holds at least one.
+  uint32 limit = 4;
+  // Required.
+  ReadConsistency consistency = 5;
+}
+
+message ScanResponse {
+  // The position the page was read at; see GetResponse.at.
+  uint64 at = 1;
+  repeated ScanItem items = 2;
+  // The last key returned, set only when more keys under the prefix may follow. Pass it as
+  // `after` for the next page.
+  optional bytes cursor = 3;
+}
+
+message ScanItem {
+  bytes key = 1;
+  Version version = 2;
+  bytes value = 3;
 }
 
 // A key as read. `found` is unset if the key is absent.

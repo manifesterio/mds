@@ -114,6 +114,19 @@ impl pb::kv_server::Kv for KvService {
         )
         .await
     }
+
+    async fn scan(
+        &self,
+        request: Request<pb::ScanRequest>,
+    ) -> Result<Response<pb::ScanResponse>, Status> {
+        serve(
+            &self.driver,
+            request,
+            convert::scan_request,
+            convert::scan_result,
+        )
+        .await
+    }
 }
 
 #[tonic::async_trait]

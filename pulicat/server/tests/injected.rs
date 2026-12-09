@@ -5,14 +5,14 @@ use pulicat_adapters::DynamoEndpoint;
 use pulicat_core::{
     BucketName, CasStore, Chain, KvState, LogletConfig, Page, PutIfAbsentOutcome,
     PutIfVersionOutcome, ReadError, ReplicaId, SnapshotId, SnapshotLocation, SnapshotStore,
-    SnapshotUpload, StoreKey, StoreValue, StoreVersion, Stored, StoredChain, TableName, TrimError,
-    TrimStore, UploadToken, VirtualTableId, WriteError,
+    SnapshotUpload, StoreKey, StoreRequest, StoreResponse, StoreValue, StoreVersion, Stored,
+    StoredChain, TableName, TrimError, TrimStore, UploadToken, VirtualTableId, WriteError,
 };
 use pulicat_proto::in_process;
 use pulicat_server::config::{BackendConfig, Config};
 use pulicat_server::driver::{AnyStore, BackendClient, Driver, StoreFactory, Stores};
 use pulicat_server::env::{
-    DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds, WallClock,
+    BoxFuture, DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds, WallClock,
 };
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
@@ -201,6 +201,23 @@ fn injected() -> (Injected, Arc<Mem>, Arc<MemSnapshots>) {
     (injected, meta, snapshots)
 }
 
+/// Passes every request to the store and counts it.
+struct Counting {
+    inner: Arc<Mem>,
+    calls: Arc<AtomicU64>,
+}
+
+impl DynStore for Counting {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.execute(req)
+    }
+
+    fn delete_run(&self, from: StoreKey, to: StoreKey) -> BoxFuture<'_, Result<(), TrimError>> {
+        DynStore::delete_run(&*self.inner, from, to)
+    }
+}
+
 struct Served {
     _running: Running,
     kv: KvClient<Channel>,
@@ -360,4 +377,86 @@ async fn replica_ids_come_from_the_injected_source() {
     drop(driver);
     assert_eq!(drawn.load(Ordering::SeqCst), before + 2);
     assert_eq!(ids.next(), ReplicaId::new(u128::from(before + 2) + 100));
+}
+
+fn scan_request(consistency: pb::read_consistency::Level) -> pb::ScanRequest {
+    pb::ScanRequest {
+        prefix: b"log/".to_vec(),
+        start: None,
+        limit: 10,
+        consistency: Some(pb::ReadConsistency {
+            level: Some(consistency),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_stale_scan_sends_no_store_request_and_a_linearizable_scan_no_more_than_a_get() {
+    use pb::read_consistency::Level;
+    let (mut injected, _meta, _snapshots) = injected();
+    let calls = Arc::new(AtomicU64::new(0));
+    let counted = Arc::new(Counting {
+        inner: Arc::new(Mem::default()),
+        calls: Arc::clone(&calls),
+    });
+    injected.loglets = Arc::new(move |config| match config {
+        LogletConfig::Dynamo { .. } => Some(Arc::clone(&counted) as Arc<dyn DynStore>),
+        _ => None,
+    });
+    let (client, kv_channel) = in_process::pair();
+    let (admin, _admin_channel) = in_process::pair();
+    let env = env_of(injected, WallClock::system(), ReplicaIds::random());
+    // A tick every hour: the timer sends no store request of its own during the test.
+    let mut config = config();
+    config.tick = Duration::from_secs(3600);
+    let running = serve_with(env, Connections { client, admin }, config)
+        .await
+        .unwrap();
+    let mut kv = KvClient::new(kv_channel);
+    let append = pb::Append {
+        key: b"log".to_vec(),
+        value: b"v".to_vec(),
+        n: 1,
+    };
+    let request = pb::SubmitRequest {
+        txn_id: vec![9; 16],
+        ops: vec![pb::Op {
+            op: Some(pb::op::Op::Append(append)),
+        }],
+    };
+    submit(&mut kv, request).await;
+    let linearizable = || Level::Linearizable(pb::Linearizable {});
+    let page = kv.scan(scan_request(linearizable())).await.unwrap();
+    assert_eq!(page.into_inner().items.len(), 1);
+
+    let idle = calls.load(Ordering::SeqCst);
+
+    for _ in 0..5 {
+        let stale = scan_request(Level::Stale(pb::Stale {}));
+        assert_eq!(kv.scan(stale).await.unwrap().into_inner().items.len(), 1);
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        idle,
+        "a stale scan sent a request"
+    );
+
+    let before = calls.load(Ordering::SeqCst);
+    let get = pb::GetRequest {
+        key: b"log".to_vec(),
+        consistency: Some(pb::ReadConsistency {
+            level: Some(linearizable()),
+        }),
+    };
+    kv.get(get).await.unwrap();
+    let get_cost = calls.load(Ordering::SeqCst) - before;
+    let before = calls.load(Ordering::SeqCst);
+    kv.scan(scan_request(linearizable())).await.unwrap();
+    let scan_cost = calls.load(Ordering::SeqCst) - before;
+    assert!(get_cost > 0, "the linearizable get sent no request");
+    assert!(
+        scan_cost <= get_cost,
+        "scan sent {scan_cost}, get sent {get_cost}"
+    );
+    running.stop().await;
 }
