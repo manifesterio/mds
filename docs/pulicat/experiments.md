@@ -60,7 +60,7 @@ Next:            what the next checkpoint would do
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
-| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d, C13e | **planned**: C13-0 waiting for approval |
+| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d, C13e | **in progress**: C13-0 approved (D86–D90); C13a waiting for approval |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -323,7 +323,7 @@ Later, not planned in detail yet:
 
 ## E13. Append and prefix Scan (Sonnet, Opus for refactors)
 
-**Status:** C13-0 (this plan), waiting for approval. Branch `exp/E13-append-scan` from main e9f47b3.
+**Status:** C13-0 approved, with decisions D86–D90. C13a (types) waiting for approval. Branch `exp/E13-append-scan` from main e9f47b3.
 
 **Hypothesis:** pulicat can number entries with an `Append` op inside `Submit` (D84) and list keys with a prefix `Scan` read at one log position (D85). Both run in the replica's in-memory state, so no store changes, and S3 still sees no LIST. The existing harnesses (KV sweep, replica world, server simulation, backend runs) can prove them without new machinery.
 
@@ -350,7 +350,7 @@ Later, not planned in detail yet:
 3. **A counter would pass `u64`.** The transaction aborts with a new reason, `CounterOverflow`, at the Append's index, and writes nothing. It is a normal abort, because it depends on the state. `n` is a `NonZeroU64`.
 4. **Scan page limits and the cursor.**
    - `limit` is 1..=1,000 keys. A page also stops before its keys plus values pass 1 MiB, always returning at least one key. With 1 KiB keys and 64 KiB values, every page stays far below gRPC's 4 MiB default.
-   - The cursor is plain, not opaque: the response's `last` key. The next page passes it as `after`. The request starts with either `from` (inclusive) or `after` (exclusive).
+   - The cursor is plain, not opaque: the response's `cursor` key. The next page passes it as `after`. The request starts with either `from` (inclusive) or `after` (exclusive).
    - `from` and `after` must start with `prefix`, or the request is INVALID_ARGUMENT. `prefix` is 0..=1,024 bytes, and an empty prefix scans the whole table.
    - The response carries `at`. A later page that wants to read no older state passes `AtLeast(at)`. Each page is one consistent position; pages are not one snapshot.
 5. **The stored outcome (found by the survey, not in D84).**
@@ -367,7 +367,7 @@ The order is types, core, backend checks, simulation, gRPC. Each logic checkpoin
 | Checkpoint | Content | Tests that gate it |
 |---|---|---|
 | **C13-0** | This plan. | — |
-| **C13a** | Types and signatures only, with bodies `unimplemented!`: <br>• `Op::Append { key: CounterKey, value, n: NonZeroU64 }` (`CounterKey` is 1..=1,003 bytes) <br>• `AbortReason::{NotACounter, CounterOverflow}`, `TxnError::AppendOverlap` <br>• `TxnOutcome::Committed { version, counters }` <br>• `ScanPrefix`, `ScanStart::{From, After}`, `ScanLimit`, `MAX_SCAN_BYTES` <br>• `ReplicaRequest::Scan`, `ReplicaResult::Scanned { at, items, last }` <br>• snapshot format 2 <br>• the draft proto messages (text in this doc only) <br>• the example tables for decisions 1–5 | `make check` green with no behaviour change; the Committed shape change compiles everywhere |
+| **C13a** | Types and signatures only, with bodies `unimplemented!`: <br>• `Op::Append { key: CounterKey, value, n: NonZeroU64 }` (`CounterKey` is 1..=1,003 bytes) <br>• `AbortReason::{NotACounter, CounterOverflow}`, `TxnError::AppendOverlap` <br>• `TxnOutcome::Committed { version, counters }` <br>• `ScanPrefix`, `ScanStart::{From, After}`, `ScanLimit`, `MAX_SCAN_BYTES` <br>• `ReplicaRequest::Scan`, `ReplicaResult::Scanned { at, items, cursor }` <br>• snapshot format 2 <br>• the draft proto messages (text in this doc only) <br>• the example tables for decisions 1–5 | `make check` green with no behaviour change; the Committed shape change compiles everywhere |
 | **C13b** | Core: Append apply, the overlap rule, counters in dedup and snapshots (reading formats 1 and 2), Scan behind the read gate. | Red, then green: <br>• KV unit tests from the agreed tables <br>• retry returns the same counters <br>• snapshot round-trip with counters, and a pinned format-1 snapshot still loads <br>• an old entry without Append still decodes <br>• Scan answers under Stale, Linearizable and AtLeast, at one `at` <br>• pages: limit, 1 MiB cut, `after`, prefix edges (empty prefix, a key equal to the prefix, `0xFF` bytes) |
 | **C13c** | Checks on every backend. A shared Append/Scan suite (in `pulicat/contract`, outside the budget) runs the server's replica driver over MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. | Red, then green, on all four: <br>• entries with Appends round-trip through each log, including a near-limit entry <br>• restart replay and snapshot reload give the same counters and Scan results <br>• a retry after a lost answer returns the same counters <br>• Scan issues no store request beyond the consistency gate's tail read (counted on MemStore); the existing no-LIST rule on S3 still holds <br>• 5 runs per backend; only tests that pass 5 of 5 are gated |
 | **C13d** | Simulation. <br>• Core `make sim`: Append in the KV sweep and the replica world; Scan in the reads; `RefModel` learns counters; new checks that each Scan page equals the reference at its `at`, that Linearizable and AtLeast scans are fresh, and that counters are dense and returned once. <br>• Server sim: append and scan clients; the reference replay checks counters and pages. | <br>• 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (counter advanced by 1 rather than n; an Append that overwrites an existing entry; a Scan page that drops the key at its cut) <br>• `make sim` at 10k seeds and `make sim-server` at 1,000 seeds green <br>• per-seed trace hashes for seeds 0..200 replay identically |
@@ -395,3 +395,92 @@ The order is types, core, backend checks, simulation, gRPC. Each logic checkpoin
 - Opus at high effort does the `Committed` shape change across crates at C13a (a refactor).
 - Haiku does the budget, docs and status-table edits.
 - I write the briefs, review the diffs, and run every claim myself with real exit codes.
+
+### Draft gRPC messages (C13a; built at C13e)
+
+```proto
+service Kv {
+  // ...Submit, Get, TransactGet as today.
+  // Lists keys under a prefix in byte order, all read at one log position.
+  rpc Scan(ScanRequest) returns (ScanResponse);
+}
+
+message Op { oneof op { Put put = 1; Delete delete = 2; Check check = 3; Append append = 4; } }
+
+// Adds n (at least 1) to the counter at key (missing = 0) and stores value at key + "/" +
+// the new counter as 20 zero-padded digits. key is 1..=1003 bytes.
+message Append { bytes key = 1; bytes value = 2; uint64 n = 3; }
+
+message Committed {
+  Version version = 1;
+  // The new counter of each Append, in op order.
+  repeated uint64 counters = 2;
+}
+
+message AbortReason {
+  oneof reason {
+    KeyExists key_exists = 1; KeyMissing key_missing = 2; VersionMismatch version_mismatch = 3;
+    NotACounter not_a_counter = 4; CounterOverflow counter_overflow = 5;
+  }
+}
+
+message ScanRequest {
+  bytes prefix = 1;                            // 0..=1024 bytes
+  oneof start { bytes from = 2; bytes after = 3; }   // must start with prefix; absent = prefix
+  uint32 limit = 4;                            // 1..=1000
+  ReadConsistency consistency = 5;             // required
+}
+
+message ScanResponse {
+  uint64 at = 1;
+  repeated ScanItem items = 2;
+  optional bytes cursor = 3;                   // pass as `after` for the next page; absent = done
+}
+
+message ScanItem { bytes key = 1; Version version = 2; bytes value = 3; }
+```
+
+### Agreed behaviour (approved at C13-0; the tests of C13b–C13e are written from these tables)
+
+Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` means the 20 ASCII digits `00000000000000000003`. `MAX` is `u64::MAX`.
+
+**Append**
+
+| # | State before | Submit | Outcome | State after |
+|---|---|---|---|---|
+| A1 | `k` missing | `Append(k, a, 3)` | `Committed { counters: [3] }` | `k = 3`, `k/3 = a` |
+| A2 | `k = 3` | `Append(k, b, 1)` | `[4]` | `k = 4`, `k/4 = b` |
+| A3 | `k = "abc"` | `Append(k, c, 1)` | `Aborted { 0, NotACounter }` | unchanged |
+| A4 | `k = "3"` or `"0000000000000000000a"` (not 20 digits) | `Append(k, c, 1)` | `Aborted { 0, NotACounter }` | unchanged |
+| A5 | `k = MAX` | `Append(k, d, 1)` | `Aborted { 0, CounterOverflow }` | unchanged |
+| A6 | `k` missing, `k/1 = x` | `Append(k, e, 1)` | `Aborted { 0, KeyExists }` | unchanged |
+| A7 | `k = 4`, then `Delete(k)` commits | `Append(k, z, 1)` (and `k/1` exists) | `Aborted { 0, KeyExists }` | unchanged: entries are write-once |
+| A8 | `k` set by `Put(k, 100)` | `Append(k, y, 1)` | `[101]` | `k = 101`, `k/101 = y` |
+| A9 | `j`, `k` missing | `[Put(j, 1), Append(k, f, 2)]` | `[2]` | `j`, `k`, `k/2` all carry the txn's version |
+| A10 | `k`, `m` missing | `[Append(k, g, 1), Append(m, h, 5)]` | `[1, 5]` (op order) | both written |
+| A11 | `j` missing | `[Check(j, Exists), Append(k, i, 1)]` | `Aborted { 0, KeyMissing }` | unchanged |
+| A12 | two txns in one log entry, each `Append(k, _, 1)`, `k` missing | | `[1]`, then `[2]` | the second sees the first |
+| A13 | after A1 committed | the same `TxnId` again | the same `Committed { version, counters: [3] }` | applied once |
+| A14 | | `[Append(k, ..), Put(k/1, ..)]`, or any op on a key starting `k/` | refused by `Txn::new`: `AppendOverlap` (INVALID_ARGUMENT) | nothing |
+| A15 | | `[Append(k, ..), Append(k, ..)]` | refused: `DuplicateKey` (as today) | nothing |
+| A16 | | `Append` with a 1,004-byte key, or `n = 0` | refused at the edge (INVALID_ARGUMENT) | nothing |
+
+**Scan.** The state holds `a`, `a/1`, `a/2`, `a/3`, `b`, `b/1`, `0xFF`, `0xFF 0xFF`. The cursor is `None` exactly when no key under the prefix follows the last item returned.
+
+| # | Scan | Items | Cursor |
+|---|---|---|---|
+| S1 | `prefix a/`, no start, `limit 10` | `a/1 a/2 a/3` | `None` |
+| S2 | `prefix a/`, `limit 2` | `a/1 a/2` | `a/2` |
+| S3 | `prefix a/`, `After(a/2)`, `limit 2` | `a/3` | `None` |
+| S4 | `prefix a/`, `limit 3` | `a/1 a/2 a/3` | `None` |
+| S5 | `prefix a` | `a a/1 a/2 a/3` (a key equal to the prefix is included) | `None` |
+| S6 | empty prefix | all 8, in byte order | `None` |
+| S7 | `prefix a/`, `From(a/2)` | `a/2 a/3` | `None` |
+| S8 | `prefix a/`, `From(b)` or `After(b)` | refused: start outside the prefix (INVALID_ARGUMENT) | |
+| S9 | `prefix c` | none | `None` |
+| S10 | `prefix 0xFF` | `0xFF`, `0xFF 0xFF` | `None` |
+| S11 | 20 keys `p` + 1 byte, each with a 64 KiB value, `limit 1000` | the first 15 (16 would pass 1 MiB of keys plus values) | the 15th key |
+| S12 | `limit 0` or `limit 1001` | refused (INVALID_ARGUMENT) | |
+| S13 | after a commit at `p` through another replica: `Linearizable`, or `AtLeast(p)` | `at >= p`, and the write is visible | |
+| S14 | `Stale` | `at` is this replica's applied position | |
+| S15 | after A1 | `prefix k/` returns `k/3 = a` with the Append's version | `None` |

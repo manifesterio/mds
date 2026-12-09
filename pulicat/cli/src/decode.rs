@@ -179,6 +179,7 @@ fn op_json(op: &Op) -> Value {
             "key": bytes_json(key.as_bytes()),
             "cond": condition_json(Some(cond)),
         }),
+        Op::Append { .. } => unimplemented!("showing an append"),
     }
 }
 

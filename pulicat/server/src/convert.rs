@@ -187,12 +187,12 @@ pub fn pb_version(v: Version) -> pb::Version {
     }
 }
 
-pub fn submit_response(o: TxnOutcome) -> pb::SubmitResponse {
+pub fn submit_response(o: &TxnOutcome) -> pb::SubmitResponse {
     use pb::abort_reason::Reason;
     use pb::submit_response::Outcome;
     let outcome = match o {
-        TxnOutcome::Committed(version) => Outcome::Committed(pb::Committed {
-            version: Some(pb_version(version)),
+        TxnOutcome::Committed { version, .. } => Outcome::Committed(pb::Committed {
+            version: Some(pb_version(*version)),
         }),
         TxnOutcome::Aborted { failed_op, reason } => {
             let reason = match reason {
@@ -202,6 +202,10 @@ pub fn submit_response(o: TxnOutcome) -> pb::SubmitResponse {
                     Reason::VersionMismatch(pb::VersionMismatch {
                         actual: actual.map(pb_version),
                     })
+                }
+                pulicat_core::AbortReason::NotACounter
+                | pulicat_core::AbortReason::CounterOverflow => {
+                    unimplemented!("the protobuf form of an append's abort reasons")
                 }
             };
             Outcome::Aborted(pb::Aborted {
@@ -244,7 +248,7 @@ fn mismatch(result: &ReplicaResult) -> Status {
 
 pub fn submit_result(r: ReplicaResult) -> Result<pb::SubmitResponse, Status> {
     match r {
-        ReplicaResult::Txn(outcome) => Ok(submit_response(outcome)),
+        ReplicaResult::Txn(outcome) => Ok(submit_response(&outcome)),
         ReplicaResult::Refused(why) => Err(refusal(why)),
         other => Err(mismatch(&other)),
     }

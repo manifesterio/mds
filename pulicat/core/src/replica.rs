@@ -9,8 +9,8 @@
 use crate::{
     BatchId, BoundsError, CallId, DataEntry, EncodedEntry, EntrySize, ExtendResult, Instant, Key,
     KvState, ListLimit, LogPos, LogletConfig, LogletId, MAX_ENTRY_BYTES, MAX_OPS_PER_TXN,
-    MAX_TXNS_PER_ENTRY, Outbox, ReadConsistency, ReplicaId, StateMachine, Txn, TxnId, TxnOutcome,
-    Value, Version, VirtualDest, VirtualLog, VirtualMsg, VirtualRead, VirtualRequest,
+    MAX_TXNS_PER_ENTRY, Outbox, ReadConsistency, ReplicaId, Scan, StateMachine, Txn, TxnId,
+    TxnOutcome, Value, Version, VirtualDest, VirtualLog, VirtualMsg, VirtualRead, VirtualRequest,
     VirtualResult, check_len,
 };
 use std::collections::{BTreeMap, VecDeque};
@@ -59,6 +59,11 @@ pub enum ReplicaRequest {
         keys: ReadKeys,
         consistency: ReadConsistency,
     },
+    /// Read one page of the keys under a prefix, at one applied position.
+    Scan {
+        scan: Scan,
+        consistency: ReadConsistency,
+    },
     /// Admin: extend the log's chain; passed to the nested log unchanged.
     Extend { after: LogletId, new: LogletConfig },
     /// Admin: a copy of the state once the applied position reaches `at_least`.
@@ -94,6 +99,13 @@ pub enum ReplicaResult {
     GotMany {
         at: LogPos,
         found: Vec<Found>,
+    },
+    /// One scan page read at position `at`. `cursor` is the last key returned, given only when
+    /// more keys under the prefix may follow.
+    Scanned {
+        at: LogPos,
+        items: Vec<(Key, Version, Value)>,
+        cursor: Option<Key>,
     },
     Extend(ExtendResult),
     /// Answers [`ReplicaRequest::Capture`] once the applied position is at least `at_least`:
@@ -495,7 +507,10 @@ impl Replica {
             for (idx, id) in ids.iter().enumerate() {
                 let version = Version::new(pos, u16::try_from(idx).unwrap_or(u16::MAX));
                 if let Some(call) = self.batcher.waiters.remove(id) {
-                    let outcome = TxnOutcome::Committed(version);
+                    let outcome = TxnOutcome::Committed {
+                        version,
+                        counters: Vec::new(),
+                    };
                     done(call, ReplicaResult::Txn(outcome), out);
                 }
             }
@@ -753,6 +768,7 @@ impl StateMachine for Replica {
                 ReplicaRequest::TransactGet { keys, consistency } => {
                     self.read(call, keys.0, false, consistency, now, &mut out);
                 }
+                ReplicaRequest::Scan { .. } => unimplemented!("serving a scan"),
                 ReplicaRequest::Capture { at_least } => {
                     let held = HeldRead {
                         call,
@@ -1362,7 +1378,10 @@ mod tests {
     }
 
     fn committed(pos: u64) -> ReplicaResult {
-        ReplicaResult::Txn(TxnOutcome::Committed(Version::new(LogPos::new(pos), 0)))
+        ReplicaResult::Txn(TxnOutcome::Committed {
+            version: Version::new(LogPos::new(pos), 0),
+            counters: vec![],
+        })
     }
 
     #[test]
@@ -1537,7 +1556,10 @@ mod tests {
         let third = Version::new(LogPos::new(1), 1);
         assert_eq!(
             rig.answered(3),
-            Some(&ReplicaResult::Txn(TxnOutcome::Committed(third)))
+            Some(&ReplicaResult::Txn(TxnOutcome::Committed {
+                version: third,
+                counters: vec![]
+            }))
         );
         assert_eq!(rig.r.state().applied(), LogPos::new(2));
         assert_eq!(rig.requests().iter().filter(|r| **r == "list").count(), 1);

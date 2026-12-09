@@ -56,6 +56,9 @@ fn abort_kind(reason: AbortReason) -> AbortKind {
         AbortReason::VersionMismatch { actual } => {
             AbortKind::VersionMismatch(actual.map(|v| (v.pos().get(), u32::from(v.idx()))))
         }
+        AbortReason::NotACounter | AbortReason::CounterOverflow => {
+            unimplemented!("the simulation does not send appends yet")
+        }
     }
 }
 
@@ -101,7 +104,7 @@ impl Replay {
 
 fn commits(outcomes: &[TxnOutcome]) -> impl Iterator<Item = Version> + '_ {
     outcomes.iter().filter_map(|o| match o {
-        TxnOutcome::Committed(v) => Some(*v),
+        TxnOutcome::Committed { version, .. } => Some(*version),
         TxnOutcome::Aborted { .. } => None,
     })
 }
@@ -169,7 +172,7 @@ fn check_submit(event: &Event, replay: &Replay) -> Result<(), Violation> {
                 TxnOutcome::Aborted { failed_op, reason } => {
                     u32::from(failed_op.get()) == info.failed_op && abort_kind(*reason) == info.kind
                 }
-                TxnOutcome::Committed(_) => false,
+                TxnOutcome::Committed { .. } => false,
             });
             if !told {
                 return Err(fail(format!(

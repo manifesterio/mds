@@ -220,7 +220,7 @@ impl RefModel {
                 .get(&id)
                 .and_then(|records| records.last())
                 .filter(|(q, _)| q.get().saturating_add(self.window) > pos.get())
-                .copied();
+                .cloned();
             if let Some((q, outcome)) = repeat {
                 if q == pos {
                     self.stats.dup_same_entry = self.stats.dup_same_entry.saturating_add(1);
@@ -236,8 +236,11 @@ impl RefModel {
             }
             let outcome =
                 self.apply_txn(txn, Version::new(pos, u16::try_from(i).unwrap_or(u16::MAX)));
-            self.history.push((pos, id, outcome));
-            self.by_id.entry(id).or_default().push((pos, outcome));
+            self.history.push((pos, id, outcome.clone()));
+            self.by_id
+                .entry(id)
+                .or_default()
+                .push((pos, outcome.clone()));
             outcomes.push(outcome);
         }
         self.next = LogPos::new(pos.get().saturating_add(1));
@@ -252,6 +255,7 @@ impl RefModel {
             let (key, cond) = match op {
                 Op::Put { key, cond, .. } | Op::Delete { key, cond } => (key, *cond),
                 Op::Check { key, cond } => (key, Some(*cond)),
+                Op::Append { .. } => unimplemented!("the model does not apply appends yet"),
             };
             if matches!(op, Op::Check { .. }) {
                 self.stats.checks = self.stats.checks.saturating_add(1);
@@ -274,6 +278,9 @@ impl RefModel {
                     AbortReason::KeyExists => &mut self.stats.key_exists,
                     AbortReason::KeyMissing => &mut self.stats.key_missing,
                     AbortReason::VersionMismatch { .. } => &mut self.stats.version_mismatch,
+                    AbortReason::NotACounter | AbortReason::CounterOverflow => {
+                        unimplemented!("the model does not apply appends yet")
+                    }
                 };
                 *count = count.saturating_add(1);
                 return TxnOutcome::Aborted {
@@ -292,6 +299,7 @@ impl RefModel {
                     staged.insert(key, None);
                 }
                 Op::Check { .. } => {}
+                Op::Append { .. } => unimplemented!("the model does not apply appends yet"),
             }
         }
         for (key, write) in staged {
@@ -306,7 +314,10 @@ impl RefModel {
         }
         self.stats.commits = self.stats.commits.saturating_add(1);
         self.stats.delete_missing = self.stats.delete_missing.saturating_add(missing_deletes);
-        TxnOutcome::Committed(version)
+        TxnOutcome::Committed {
+            version,
+            counters: Vec::new(),
+        }
     }
     pub fn stats(&self) -> RefStats {
         self.stats
@@ -321,7 +332,11 @@ impl RefModel {
     }
     /// Every outcome the model gave `id` by applying it, oldest first.
     pub fn applied_outcomes(&self, id: &TxnId) -> impl Iterator<Item = TxnOutcome> + '_ {
-        self.by_id.get(id).into_iter().flatten().map(|(_, o)| *o)
+        self.by_id
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|(_, o)| o.clone())
     }
     /// Records still inside the window for the next entry: those applied at `q` with
     /// `q + window >= next`, newest first.
@@ -338,7 +353,9 @@ impl RefModel {
         kv.applied() == self.next
             && kv.iter().eq(self.state.iter())
             && kv.dedup_len() == self.live().count()
-            && self.live().all(|(_, id, o)| kv.outcome(id) == Some(*o))
+            && self
+                .live()
+                .all(|(_, id, o)| kv.outcome(id).as_ref() == Some(o))
     }
 }
 
@@ -451,7 +468,7 @@ pub fn matches_reference(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> 
 pub fn commits_at_most_once(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> ReplicaCheck {
     let mut seen: BTreeMap<TxnId, Vec<Version>> = BTreeMap::new();
     for told in &ledger.txns {
-        if let TxnOutcome::Committed(version) = told.outcome {
+        if let TxnOutcome::Committed { version, .. } = told.outcome {
             let versions = seen.entry(told.txn).or_default();
             let close = versions.iter().any(|v| {
                 *v != version
@@ -556,7 +573,7 @@ impl ReplicaWatch {
                 }
                 Some(_) => {}
                 None => {
-                    self.first.insert(t.txn, t.outcome);
+                    self.first.insert(t.txn, t.outcome.clone());
                 }
             }
         }
@@ -566,7 +583,7 @@ impl ReplicaWatch {
 
     pub fn linearizable(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
         for t in ledger.txns.iter().skip(self.seen.commits) {
-            if let TxnOutcome::Committed(v) = t.outcome {
+            if let TxnOutcome::Committed { version: v, .. } = t.outcome {
                 let high = self.commits.last().map_or(v.pos(), |c| c.1.max(v.pos()));
                 self.commits.push((t.at, high));
             }

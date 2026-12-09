@@ -53,6 +53,9 @@ fn encode<T: serde::Serialize>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).unwrap_or_default()
 }
 
+/// The snapshot format written and read. Format 2 records each commit's Append counters.
+const FORMAT: u8 = 2;
+
 /// The stream of payloads starts with a record of format, applied position, dedup window, key
 /// count and group count. Then come the keys with their versions and values in key order, then
 /// the dedup groups oldest first: a position and the outcome of each transaction applied there.
@@ -78,7 +81,7 @@ pub struct SnapshotWriter {
 impl SnapshotWriter {
     pub fn new(state: KvState, id: SnapshotId, part_bytes: usize) -> Self {
         let (window, keys, groups) = state.shape();
-        let head = (1_u8, state.applied(), window, keys, groups.len() as u64);
+        let head = (FORMAT, state.applied(), window, keys, groups.len() as u64);
         Self {
             state,
             id,
@@ -219,7 +222,7 @@ impl SnapshotReader {
                 else {
                     break;
                 };
-                if format != 1 || covers != self.manifest.covers() {
+                if format != FORMAT || covers != self.manifest.covers() {
                     return Err(SnapshotError::Malformed);
                 }
                 self.kv = KvState::restoring(window, covers);
@@ -614,7 +617,7 @@ mod tests {
         let recorded = restored.outcome(&txn(58, vec![put(1, 1)]).id());
         assert!(recorded.is_some());
         let out = apply(&mut restored, 30, vec![txn(58, vec![put(1, 1)])]);
-        assert_eq!(Some(out[0]), recorded);
+        assert_eq!(out.first(), recorded.as_ref());
     }
 
     #[test]

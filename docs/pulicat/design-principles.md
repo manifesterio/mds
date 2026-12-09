@@ -775,6 +775,26 @@ These are worked through in the design review that follows. Answers will be reco
 - Reason: listing without index keys that clients keep by hand.
 - Not added, by decision: expiring keys, range delete and watch. Deadlines stay in values, deletes are paged, and clients poll.
 
+**D86. A counter is a plain value of 20 ASCII digits.**
+- The counter at an Append's key is stored as exactly 20 zero-padded decimal digits, the same as the suffix of the keys it numbers.
+
+**D87. Put and Delete may touch a counter key, and Append never overwrites.**
+- A counter is plain data: a Put may set it and a Delete resets it to 0.
+- An Append on a value that is not 20 digits aborts with `NotACounter`. An Append whose entry key already exists aborts with `KeyExists`, so entries are write-once.
+- In one transaction, no other op may use a key that starts with an Append's key followed by `/` (`AppendOverlap`, refused before the log). An Append key is at most 1,003 bytes, so its entry keys fit the 1 KiB key limit.
+
+**D88. A counter that would pass `u64` aborts the transaction with `CounterOverflow`.** `n` is at least 1.
+
+**D89. Scan pages.**
+- A page holds 1 to 1,000 keys, and stops before its keys plus values pass 1 MiB; it always returns at least one key if any is left.
+- The request starts at `From(key)` (inclusive) or `After(key)` (exclusive), or at the prefix; the start must lie under the prefix. The cursor is the last key returned, given only when more keys may follow, and is passed back as `After`.
+- Every page is read at one log position `at`. Pages are not one snapshot; a client that must not go back passes `AtLeast(at)`.
+
+**D90. A commit carries its Append counters, in dedup and in snapshots.**
+- `Committed { version, counters }`, one counter per Append in op order, so a retried transaction gets the same counters back.
+- The snapshot format becomes 2; the reader still loads format 1.
+- A binary from before Append cannot decode a log entry that holds one: a cluster finishes its upgrade before the first Append.
+
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
 

@@ -4,8 +4,8 @@
 //! replica at the same position: the keys, the position applied so far, and the dedup table.
 //! It reads no clock and sends no message, so replicas and tests drive it the same way.
 use crate::{
-    AbortReason, Condition, DataEntry, Key, LogPos, Op, OpIndex, Txn, TxnId, TxnOutcome, Value,
-    Version,
+    AbortReason, Condition, DataEntry, Key, LogPos, Op, OpIndex, Scan, Txn, TxnId, TxnOutcome,
+    Value, Version,
 };
 use rpds::{QueueSync, RedBlackTreeMapSync};
 use std::ops::Bound;
@@ -86,6 +86,7 @@ fn first_failure(map: &KeyMap, ops: &[Op]) -> Option<(usize, AbortReason)> {
         let (key, cond) = match op {
             Op::Put { key, cond, .. } | Op::Delete { key, cond } => (key, (*cond)?),
             Op::Check { key, cond } => (key, *cond),
+            Op::Append { .. } => unimplemented!("checking an append against the state"),
         };
         let actual = map.get(key).map(|entry| entry.0);
         let reason = match cond {
@@ -132,7 +133,7 @@ impl KvState {
     }
     /// The recorded outcome of `id`, if it is inside the dedup window.
     pub fn outcome(&self, id: &TxnId) -> Option<TxnOutcome> {
-        self.dedup.get(id).copied()
+        self.dedup.get(id).cloned()
     }
     /// How many outcomes are remembered.
     pub fn dedup_len(&self) -> usize {
@@ -141,6 +142,12 @@ impl KvState {
     /// The dedup window, the number of keys, and a copy of the position groups, oldest first.
     pub(crate) fn shape(&self) -> (u64, u64, Groups) {
         (self.window, self.map.size() as u64, self.recorded.clone())
+    }
+    /// One page of `scan`: the keys, versions and values, and the last key returned if more
+    /// keys under the prefix may follow.
+    pub fn scan(&self, scan: &Scan) -> (Vec<(Key, Version, Value)>, Option<Key>) {
+        let _ = (self, scan);
+        unimplemented!("reading one page of a scan")
     }
     /// The keys after `after` (all keys if `None`), in order.
     pub(crate) fn entries_after(
@@ -200,12 +207,12 @@ impl KvState {
             let known = if self.skip_dedup() {
                 None
             } else {
-                self.dedup.get(&txn.id()).copied()
+                self.dedup.get(&txn.id()).cloned()
             };
             let outcome = known.unwrap_or_else(|| {
                 let version = Version::new(pos, u16::try_from(i).unwrap_or(u16::MAX));
                 let outcome = self.apply_txn(txn, version, start.as_ref());
-                self.dedup.insert_mut(txn.id(), outcome);
+                self.dedup.insert_mut(txn.id(), outcome.clone());
                 fresh.push(txn.id());
                 outcome
             });
@@ -234,10 +241,14 @@ impl KvState {
                     self.map.remove_mut(key);
                 }
                 Op::Check { .. } => {}
+                Op::Append { .. } => unimplemented!("applying an append"),
             }
         }
         match failure {
-            None => TxnOutcome::Committed(version),
+            None => TxnOutcome::Committed {
+                version,
+                counters: Vec::new(),
+            },
             Some((i, reason)) => TxnOutcome::Aborted {
                 failed_op: OpIndex::new(u8::try_from(i).unwrap_or(u8::MAX)),
                 reason,
@@ -303,6 +314,12 @@ mod tests {
     fn v(pos: u64, idx: u16) -> Version {
         Version::new(LogPos::new(pos), idx)
     }
+    fn committed(version: Version) -> TxnOutcome {
+        TxnOutcome::Committed {
+            version,
+            counters: vec![],
+        }
+    }
     fn aborted(i: u8, reason: AbortReason) -> TxnOutcome {
         TxnOutcome::Aborted {
             failed_op: OpIndex::new(i),
@@ -318,13 +335,7 @@ mod tests {
             0,
             vec![txn(1, vec![put(1, 1, None)]), txn(2, vec![put(2, 2, None)])],
         );
-        assert_eq!(
-            out,
-            vec![
-                TxnOutcome::Committed(v(0, 0)),
-                TxnOutcome::Committed(v(0, 1))
-            ]
-        );
+        assert_eq!(out, vec![committed(v(0, 0)), committed(v(0, 1))]);
         assert_eq!(kv.get(&key(2)), Some(&(v(0, 1), val(2))));
         assert_eq!(kv.applied(), LogPos::new(1));
     }
@@ -378,11 +389,8 @@ mod tests {
             ],
         );
         assert_eq!(
-            out.iter().skip(1).copied().collect::<Vec<_>>(),
-            vec![
-                TxnOutcome::Committed(v(0, 1)),
-                aborted(0, AbortReason::KeyExists)
-            ]
+            out.iter().skip(1).cloned().collect::<Vec<_>>(),
+            vec![committed(v(0, 1)), aborted(0, AbortReason::KeyExists)]
         );
     }
 
@@ -395,7 +403,7 @@ mod tests {
         };
         assert_eq!(
             apply(&mut kv, 0, vec![txn(1, vec![del])]),
-            vec![TxnOutcome::Committed(v(0, 0))]
+            vec![committed(v(0, 0))]
         );
     }
 
@@ -415,7 +423,7 @@ mod tests {
         assert_eq!(kv.get(&key(1)), Some(&(v(0, 0), val(1))));
         // Distance 3: the record is gone and the txn applies as new.
         let out = apply(&mut kv, 3, vec![txn(1, vec![put(1, 9, None)])]);
-        assert_eq!(out, vec![TxnOutcome::Committed(v(3, 0))]);
+        assert_eq!(out, vec![committed(v(3, 0))]);
     }
 
     #[test]

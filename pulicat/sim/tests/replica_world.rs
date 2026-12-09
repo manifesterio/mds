@@ -1695,7 +1695,7 @@ impl Cluster {
                 self.ledger.txn_told(TxnTold {
                     replica,
                     txn: *id,
-                    outcome,
+                    outcome: outcome.clone(),
                     at: now,
                 });
                 if immediate {
@@ -1714,7 +1714,7 @@ impl Cluster {
                     }
                 }
                 match outcome {
-                    TxnOutcome::Committed(version) => {
+                    TxnOutcome::Committed { version, .. } => {
                         self.counts.committed += 1;
                         let client = &mut self.clients[c];
                         client.last_commit = client.last_commit.max(Some(version.pos()));
@@ -1727,6 +1727,9 @@ impl Cluster {
                                     client.known.remove(key);
                                 }
                                 Op::Check { .. } => {}
+                                Op::Append { .. } => {
+                                    unimplemented!("the world does not send appends yet")
+                                }
                             }
                         }
                     }
