@@ -2,7 +2,7 @@
 use pulicat_core::{
     BatchId, Condition, DataEntry, Key, LogPos, Op, ReplicaId, Txn, TxnId, Value, Version,
 };
-use pulicat_server_sim::history::{AbortInfo, AbortKind};
+use pulicat_server_sim::history::{AbortInfo, AbortKind, PageItem, ScanAsk, ScanFrom, Sent};
 use pulicat_server_sim::lin::check_linearizable;
 use pulicat_server_sim::reference::check_reference;
 use pulicat_server_sim::{Cond, Event, Outcome, Write};
@@ -288,4 +288,196 @@ fn a_reply_with_the_wrong_position_is_flagged() {
     let history = [put(0, "a", Cond::None, 1, (0, 10), committed(5))];
     flagged(&reference(&history, &log), "reference");
     let _ = Version::new(LogPos::new(0), 0);
+}
+
+// ----- appends and scans in the reference check -----
+
+fn append_txn(n: u8, key: &str, value: &str, by: u64) -> Txn {
+    let op = Op::Append {
+        key: pulicat_core::CounterKey::try_from(key.as_bytes().to_vec()).unwrap(),
+        value: Value::try_from(value.as_bytes().to_vec()).unwrap(),
+        n: std::num::NonZeroU64::new(by).unwrap(),
+    };
+    Txn::new(TxnId::new(id(n)), vec![op]).unwrap()
+}
+
+/// An append of `by` to `key`, sent as transaction `txn`, and what the client was told.
+fn append(client: usize, key: &str, txn: u8, span: (u64, u64), outcome: Outcome) -> Event {
+    let mut event = put(client, "x", Cond::None, txn, span, outcome);
+    event.op = "txn";
+    event.keys.clear();
+    event.write = None;
+    event.sent = vec![Sent::Append {
+        key: key.to_owned(),
+        n: 1,
+    }];
+    event
+}
+
+fn counted(pos: u64, counters: &[u64]) -> Event {
+    let mut event = append(0, "q", 1, (0, 10), committed(pos));
+    event.counters = counters.to_vec();
+    event
+}
+
+#[test]
+fn append_counters_that_match_the_log_pass_the_reference_check() {
+    let log = log(vec![vec![append_txn(1, "q", "a", 3)]]);
+    assert_eq!(reference(&[counted(0, &[3])], &log), Ok(()));
+}
+
+#[test]
+fn an_append_counter_that_differs_from_the_log_is_flagged() {
+    let log = log(vec![vec![append_txn(1, "q", "a", 3)]]);
+    flagged(&reference(&[counted(0, &[4])], &log), "reference");
+    flagged(&reference(&[counted(0, &[])], &log), "reference");
+}
+
+#[test]
+fn an_append_abort_must_be_the_one_the_log_gave() {
+    // `k` holds `abc`, which is not a counter, so the second transaction aborts.
+    let first = log(vec![
+        vec![txn(1, "abc", None)],
+        vec![append_txn(2, "k", "a", 1)],
+    ]);
+    let aborted = |kind| {
+        let outcome = Outcome::Aborted(AbortInfo { failed_op: 0, kind });
+        append(1, "k", 2, (20, 30), outcome)
+    };
+    let sent = put(0, "abc", Cond::None, 1, (0, 10), committed(0));
+    let right = [sent.clone(), aborted(AbortKind::NotACounter)];
+    assert_eq!(reference(&right, &first), Ok(()));
+    let wrong = [sent, aborted(AbortKind::CounterOverflow)];
+    flagged(&reference(&wrong, &first), "reference");
+}
+
+fn page(
+    client: usize,
+    op: &'static str,
+    span: (u64, u64),
+    at: u64,
+    items: &[(&str, u64)],
+    cursor: Option<&str>,
+) -> Event {
+    let items: Vec<PageItem> = items
+        .iter()
+        .map(|(key, pos)| (key.as_bytes().to_vec(), (*pos, 0), b"a".to_vec()))
+        .collect();
+    let outcome = Outcome::Page {
+        at,
+        items,
+        cursor: cursor.map(|c| c.as_bytes().to_vec()),
+    };
+    let mut event = Event::get(client, "", None, span, outcome);
+    event.keys.clear();
+    event.op = op;
+    event.scan = Some(ScanAsk {
+        prefix: b"q/".to_vec(),
+        start: None,
+        limit: 2,
+    });
+    event
+}
+
+fn two_entries() -> Vec<(LogPos, DataEntry)> {
+    log(vec![
+        vec![append_txn(1, "q", "a", 1)],
+        vec![append_txn(2, "q", "a", 1)],
+        vec![append_txn(3, "q", "a", 1)],
+    ])
+}
+
+const E1: &str = "q/00000000000000000001";
+const E2: &str = "q/00000000000000000002";
+
+fn sent_all() -> Vec<Event> {
+    (0..3_u8)
+        .map(|n| {
+            let span = (u64::from(n), u64::from(n) + 1);
+            let mut event = append(0, "q", n + 1, span, committed(u64::from(n)));
+            event.counters = vec![u64::from(n) + 1];
+            event
+        })
+        .collect()
+}
+
+#[test]
+fn a_scan_page_that_matches_the_log_passes() {
+    let mut history = sent_all();
+    history.push(page(
+        1,
+        "scan_linearizable",
+        (50, 60),
+        3,
+        &[(E1, 0), (E2, 1)],
+        Some(E2),
+    ));
+    assert_eq!(reference(&history, &two_entries()), Ok(()));
+    let mut early = sent_all();
+    early.push(page(1, "scan_stale", (50, 60), 1, &[(E1, 0)], None));
+    assert_eq!(reference(&early, &two_entries()), Ok(()));
+}
+
+#[test]
+fn a_scan_page_missing_an_item_is_flagged() {
+    let mut history = sent_all();
+    history.push(page(
+        1,
+        "scan_linearizable",
+        (50, 60),
+        3,
+        &[(E1, 0)],
+        Some(E1),
+    ));
+    flagged(&reference(&history, &two_entries()), "reference");
+}
+
+#[test]
+fn a_scan_page_with_the_wrong_cursor_is_flagged() {
+    let mut history = sent_all();
+    history.push(page(
+        1,
+        "scan_linearizable",
+        (50, 60),
+        3,
+        &[(E1, 0), (E2, 1)],
+        None,
+    ));
+    flagged(&reference(&history, &two_entries()), "reference");
+}
+
+#[test]
+fn a_stale_linearizable_scan_is_flagged() {
+    let mut history = sent_all();
+    history.push(page(1, "scan_linearizable", (50, 60), 1, &[(E1, 0)], None));
+    flagged(&reference(&history, &two_entries()), "reference");
+}
+
+#[test]
+fn an_at_least_scan_below_its_floor_is_flagged() {
+    let mut history = sent_all();
+    let mut scan = page(1, "scan_at_least", (50, 60), 1, &[(E1, 0)], None);
+    scan.floor = Some(2);
+    history.push(scan);
+    flagged(&reference(&history, &two_entries()), "reference");
+}
+
+#[test]
+fn a_scan_that_continues_after_a_cursor_is_checked_from_there() {
+    let mut history = sent_all();
+    let mut next = page(
+        1,
+        "scan_linearizable",
+        (50, 60),
+        3,
+        &[("q/00000000000000000003", 2)],
+        None,
+    );
+    next.scan = Some(ScanAsk {
+        prefix: b"q/".to_vec(),
+        start: Some(ScanFrom::After(E2.as_bytes().to_vec())),
+        limit: 2,
+    });
+    history.push(next);
+    assert_eq!(reference(&history, &two_entries()), Ok(()));
 }

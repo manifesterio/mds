@@ -201,6 +201,62 @@ fn a_store_that_hides_written_slots_is_caught() {
     caught_by("hidden slots", "linearizability", bugs);
 }
 
+#[test]
+fn an_append_counter_recorded_one_too_high_is_caught_by_the_reference_check() {
+    let bugs = Bugs {
+        append_counter_off_by_one: true,
+        ..Bugs::default()
+    };
+    caught_by("append counter off by one", "reference", bugs);
+}
+
+#[test]
+fn a_scan_page_that_loses_an_item_is_caught_by_the_reference_check() {
+    let bugs = Bugs {
+        scan_drops_item: true,
+        ..Bugs::default()
+    };
+    caught_by("scan page missing an item", "reference", bugs);
+}
+
+#[test]
+fn the_client_defects_fire_in_at_most_one_seed_in_twenty() {
+    let n = seeds();
+    for (name, counter, bugs) in [
+        (
+            "append counter off by one",
+            "bug.append_counter_off",
+            Bugs {
+                append_counter_off_by_one: true,
+                ..Bugs::default()
+            },
+        ),
+        (
+            "scan page missing an item",
+            "bug.scan_item_dropped",
+            Bugs {
+                scan_drops_item: true,
+                ..Bugs::default()
+            },
+        ),
+    ] {
+        // The defect is on in a fixed one seed in 32, so only those seeds can fire it.
+        let fired = (0..n)
+            .filter(|seed| {
+                bugs.client_defect(*seed)
+                    && scenario::run(*seed, bugs)
+                        .world
+                        .counters
+                        .all()
+                        .contains_key(counter)
+            })
+            .count() as u64;
+        eprintln!("{name}: fired in {fired} of {n} seeds");
+        assert!(fired >= 1, "{name} never fired in {n} seeds");
+        assert!(fired * 20 <= n, "{name} fired in {fired} of {n} seeds");
+    }
+}
+
 // ----- the snapshot, trim and reload paths -----
 
 #[test]

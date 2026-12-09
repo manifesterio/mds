@@ -788,7 +788,7 @@ These are worked through in the design review that follows. Answers will be reco
 **D89. Scan pages.**
 - A page holds 1 to 1,000 keys, and stops before its keys plus values pass 1 MiB; it always returns at least one key if any is left.
 - The request starts at `From(key)` (inclusive) or `After(key)` (exclusive), or at the prefix; the start must lie under the prefix. The cursor is the last key returned, given only when more keys may follow, and is passed back as `After`.
-- Every page is read at one log position `at`. Pages are not one snapshot; a client that must not go back passes `AtLeast(at)`.
+- Every page is read at one log position `at`. Pages are not one snapshot. `at` is the first position the replica had not applied, so a client whose next page must be no older passes `AtLeast(at - 1)` (when `at > 0`).
 
 **D90. A commit carries its Append counters, in dedup and in snapshots.**
 - `Committed { version, counters }`, one counter per Append in op order, so a retried transaction gets the same counters back.

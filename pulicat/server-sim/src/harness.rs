@@ -1,7 +1,9 @@
 //! A simulated deployment: servers and clients as `turmoil` hosts, the shared stores, a seeded
 //! wall clock and replica ids, a history of what the clients did and a hash of a whole run.
 use crate::counters::Counters;
-use crate::history::{AbortInfo, AbortKind, Cond, Event, Outcome, Write};
+use crate::history::{
+    AbortInfo, AbortKind, Cond, Event, Outcome, PageItem, ScanAsk, ScanFrom, Sent, Write,
+};
 use crate::hooks::{Hooks, Probe};
 use crate::invariants::ChainHistory;
 use crate::net::{Closing, channel, incoming};
@@ -77,6 +79,7 @@ const LOGLET_LINK: LinkNames = [
 
 /// Deliberate defects, in the stores and in the clients, for checking that the checkers see them.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Bugs {
     /// A loglet slot write is acknowledged and dropped.
     pub drop_acked_ppm: u32,
@@ -96,6 +99,31 @@ pub struct Bugs {
     pub loglet_delete_overrun_ppm: u32,
     /// One server's wall clock jumps far ahead while the others keep true time.
     pub lone_clock_jump: bool,
+    /// In one seed in 32, a client records each committed append's first counter one too high.
+    pub append_counter_off_by_one: bool,
+    /// In one seed in 32, a client leaves the first item out of each scan page it records.
+    pub scan_drops_item: bool,
+}
+
+/// The seeds, out of every 32, in which each client defect is on.
+const APPEND_BUG_SEED: u64 = 3;
+const SCAN_BUG_SEED: u64 = 5;
+
+impl Bugs {
+    /// Whether the counter defect is on in `seed`.
+    pub fn counter_off(&self, seed: u64) -> bool {
+        self.append_counter_off_by_one && seed % 32 == APPEND_BUG_SEED
+    }
+
+    /// Whether the scan defect is on in `seed`.
+    pub fn scan_drop(&self, seed: u64) -> bool {
+        self.scan_drops_item && seed % 32 == SCAN_BUG_SEED
+    }
+
+    /// Whether a client defect is on in `seed`.
+    pub fn client_defect(&self, seed: u64) -> bool {
+        self.counter_off(seed) || self.scan_drop(seed)
+    }
 }
 
 /// An admin call waiting for the admin client: the server, the call, and how many times an
@@ -192,6 +220,18 @@ pub struct World {
     admin_wake: Arc<tokio::sync::Notify>,
     links: Arc<Mutex<BTreeMap<u64, ServerLinks>>>,
     history: Arc<Mutex<Vec<Event>>>,
+    /// How each server host last started.
+    starts: Arc<Mutex<BTreeMap<u64, Start>>>,
+    /// The host number of each server name.
+    hosts: Arc<Mutex<BTreeMap<&'static str, u64>>>,
+}
+
+/// How a server host last started: how many times it started before, and whether the chain
+/// already named a snapshot for it to load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Start {
+    pub incarnation: u64,
+    pub snapshot: bool,
 }
 
 impl World {
@@ -245,7 +285,31 @@ impl World {
             admin_wake: Arc::default(),
             links: Arc::default(),
             history: Arc::default(),
+            starts: Arc::default(),
+            hosts: Arc::default(),
         }
+    }
+
+    /// Says that the server called `name` runs on host `host`.
+    pub(crate) fn name_host(&self, name: &'static str, host: u64) {
+        self.hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name, host);
+    }
+
+    /// How the server called `name` last started, if it did.
+    pub fn start_of(&self, name: &str) -> Option<Start> {
+        let host = *self
+            .hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)?;
+        self.starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&host)
+            .copied()
     }
 
     /// What the invariants that watch the stores found.
@@ -345,6 +409,21 @@ impl World {
     /// The environment of one run of a server: replica ids drawn from the seed, the host index
     /// and the number of times the host started before.
     pub fn env(&self, host: u64, incarnation: u64) -> Env {
+        let snapshot = self
+            .meta
+            .peek(&pulicat_core::chain_key())
+            .and_then(|s| pulicat_core::StoredChain::from_stored(&s).ok())
+            .is_some_and(|c| c.chain().snapshot().is_some());
+        self.starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                host,
+                Start {
+                    incarnation,
+                    snapshot,
+                },
+            );
         let rng = Rng::new(sub_seed(sub_seed(sub_seed(self.seed) ^ host) ^ incarnation));
         let rng = Mutex::new(rng);
         let ids = ReplicaIds::from_fn(move || {
@@ -494,6 +573,80 @@ pub struct Client {
     pinned: Option<usize>,
 }
 
+/// One op of a submit that may hold appends.
+#[derive(Clone, Copy, Debug)]
+pub enum Step<'a> {
+    Append {
+        key: &'a str,
+        value: &'a [u8],
+        n: u64,
+    },
+    Put {
+        key: &'a str,
+        value: &'a [u8],
+    },
+    Delete {
+        key: &'a str,
+    },
+    /// Aborts the submit unless the key exists, or, with `exists` false, unless it is absent.
+    Check {
+        key: &'a str,
+        exists: bool,
+    },
+}
+
+impl Step<'_> {
+    fn op(&self) -> pb::Op {
+        let bytes = |key: &str| key.as_bytes().to_vec();
+        let op = match *self {
+            Step::Append { key, value, n } => pb::op::Op::Append(pb::Append {
+                key: bytes(key),
+                value: value.to_vec(),
+                n,
+            }),
+            Step::Put { key, value } => pb::op::Op::Put(pb::Put {
+                key: bytes(key),
+                value: value.to_vec(),
+                cond: None,
+            }),
+            Step::Delete { key } => pb::op::Op::Delete(pb::Delete {
+                key: bytes(key),
+                cond: None,
+            }),
+            Step::Check { key, exists } => {
+                let kind = if exists {
+                    pb::condition::Kind::Exists(pb::Exists {})
+                } else {
+                    pb::condition::Kind::NotExists(pb::NotExists {})
+                };
+                pb::op::Op::Check(pb::Check {
+                    key: bytes(key),
+                    cond: Some(pb::Condition { kind: Some(kind) }),
+                })
+            }
+        };
+        pb::Op { op: Some(op) }
+    }
+
+    fn sent(&self) -> Sent {
+        match *self {
+            Step::Append { key, n, .. } => Sent::Append {
+                key: key.to_owned(),
+                n,
+            },
+            Step::Put { key, .. } => Sent::Put {
+                key: key.to_owned(),
+            },
+            Step::Delete { key } => Sent::Delete {
+                key: key.to_owned(),
+            },
+            Step::Check { key, .. } => Sent::Check {
+                key: key.to_owned(),
+            },
+        }
+    }
+}
+
 /// Waits for `fut` at most [`ADMIN_TIMEOUT`].
 async fn within<F: Future>(fut: F) -> Result<F::Output, tokio::time::error::Elapsed> {
     tokio::time::timeout(ADMIN_TIMEOUT, fut).await
@@ -520,6 +673,8 @@ fn broken(code: Code) -> bool {
 struct Answered<T> {
     result: Option<Result<T, Status>>,
     server: &'static str,
+    /// How many attempts were made.
+    tries: u32,
 }
 
 fn version_of(v: Option<pb::Version>) -> Option<(u64, u32)> {
@@ -532,9 +687,8 @@ fn abort_info(aborted: pb::Aborted) -> AbortInfo {
         Some(Reason::KeyMissing(_)) => AbortKind::KeyMissing,
         Some(Reason::VersionMismatch(m)) => AbortKind::VersionMismatch(version_of(m.actual)),
         Some(Reason::KeyExists(_)) | None => AbortKind::KeyExists,
-        Some(Reason::NotACounter(_) | Reason::CounterOverflow(_)) => {
-            unimplemented!("the simulation does not send appends yet")
-        }
+        Some(Reason::NotACounter(_)) => AbortKind::NotACounter,
+        Some(Reason::CounterOverflow(_)) => AbortKind::CounterOverflow,
     };
     AbortInfo {
         failed_op: aborted.failed_op,
@@ -639,7 +793,9 @@ impl Client {
         Fut: Future<Output = Result<T, Status>>,
     {
         let limit = if patient { PATIENT_ATTEMPTS } else { ATTEMPTS };
+        let mut tries = 0;
         for attempt in 0..limit {
+            tries = attempt + 1;
             if attempt > 0 {
                 self.world.counters.bump("client.retries");
                 tokio::time::sleep(RETRY_PAUSE).await;
@@ -659,6 +815,7 @@ impl Client {
                     return Answered {
                         result: Some(done),
                         server,
+                        tries,
                     };
                 }
             }
@@ -666,6 +823,7 @@ impl Client {
         Answered {
             result: None,
             server: self.server(),
+            tries,
         }
     }
 
@@ -691,6 +849,10 @@ impl Client {
             floor: None,
             txn_ids: Vec::new(),
             server: "",
+            sent: Vec::new(),
+            counters: Vec::new(),
+            scan: None,
+            attempts: 0,
         }
     }
 
@@ -760,6 +922,131 @@ impl Client {
         });
         event.txn_ids = txn_ids;
         event.server = answered.server;
+        self.record(event)
+    }
+
+    /// Submits `steps` as one transaction, retrying with one transaction id while the server
+    /// does not answer. If it never does, the outcome is `Unknown`.
+    pub async fn submit(&mut self, steps: &[Step<'_>]) -> Outcome {
+        let start = now_ms();
+        let ops: Vec<pb::Op> = steps.iter().map(Step::op).collect();
+        let new_id_on_retry = self.world.bugs.retry_new_txn_id;
+        let mut ids_rng = Rng::new(self.rng.next_u64());
+        let mut txn_ids = vec![Self::fresh_txn_id(&mut ids_rng)];
+        let answered = self
+            .attempts(false, |mut kv, attempt| {
+                if attempt > 0 && new_id_on_retry {
+                    txn_ids.push(Self::fresh_txn_id(&mut ids_rng));
+                }
+                let request = pb::SubmitRequest {
+                    txn_id: txn_ids.last().copied().unwrap_or_default().to_vec(),
+                    ops: ops.clone(),
+                };
+                async move { kv.submit(request).await }
+            })
+            .await;
+        let mut counters = Vec::new();
+        let outcome = match answered.result.map(|r| r.map(|r| r.into_inner().outcome)) {
+            Some(Ok(Some(pb::submit_response::Outcome::Committed(c)))) => {
+                let (pos, idx) = version_of(c.version).unwrap_or_default();
+                self.high = self.high.max(pos);
+                counters = c.counters;
+                if self.world.bugs.counter_off(self.world.seed)
+                    && let Some(first) = counters.first_mut()
+                {
+                    *first = first.wrapping_add(1);
+                    self.world.counters.bump("bug.append_counter_off");
+                }
+                Outcome::Committed { pos, idx }
+            }
+            Some(Ok(Some(pb::submit_response::Outcome::Aborted(a)))) => {
+                Outcome::Aborted(abort_info(a))
+            }
+            Some(Ok(None)) => Outcome::Failed("empty".to_owned()),
+            Some(Err(status)) => Outcome::Failed(format!("{:?}", status.code())),
+            None => {
+                self.world.counters.bump("client.unknown_outcomes");
+                Outcome::Unknown
+            }
+        };
+        let mut event = self.event("txn", "", start, outcome);
+        event.sent = steps.iter().map(Step::sent).collect();
+        event.counters = counters;
+        event.txn_ids = txn_ids;
+        event.server = answered.server;
+        event.attempts = answered.tries;
+        self.record(event)
+    }
+
+    /// Reads one page of the keys under a prefix, as asked in `ask`, at the consistency `level`.
+    /// With `patient`, keeps trying until a server answers.
+    pub async fn scan(
+        &mut self,
+        ask: &ScanAsk,
+        level: pb::read_consistency::Level,
+        patient: bool,
+    ) -> Outcome {
+        let start = now_ms();
+        let request = pb::ScanRequest {
+            prefix: ask.prefix.clone(),
+            start: ask.start.as_ref().map(|from| match from {
+                ScanFrom::From(key) => pb::scan_request::Start::From(key.clone()),
+                ScanFrom::After(key) => pb::scan_request::Start::After(key.clone()),
+            }),
+            limit: ask.limit,
+            consistency: Some(pb::ReadConsistency { level: Some(level) }),
+        };
+        let answered = self
+            .attempts(patient, |mut kv, _| {
+                let request = request.clone();
+                async move { kv.scan(request).await }
+            })
+            .await;
+        let outcome = match answered.result {
+            Some(Ok(response)) => {
+                let response = response.into_inner();
+                self.high = self.high.max(response.at.saturating_sub(1));
+                let mut items: Vec<PageItem> = response
+                    .items
+                    .into_iter()
+                    .map(|item| {
+                        let version = version_of(item.version).unwrap_or_default();
+                        (item.key, version, item.value)
+                    })
+                    .collect();
+                if self.world.bugs.scan_drop(self.world.seed) && !items.is_empty() {
+                    items.remove(0);
+                    self.world.counters.bump("bug.scan_item_dropped");
+                }
+                if let Some(started) = self.world.start_of(answered.server) {
+                    if started.incarnation > 0 {
+                        self.world.counters.bump("scans.after_restart");
+                    }
+                    if started.incarnation > 0 && started.snapshot {
+                        self.world.counters.bump("scans.after_snapshot_load");
+                    }
+                }
+                Outcome::Page {
+                    at: response.at,
+                    items,
+                    cursor: response.cursor,
+                }
+            }
+            Some(Err(status)) => Outcome::Failed(format!("{:?}", status.code())),
+            None => Outcome::Failed("gave up".to_owned()),
+        };
+        let op = match level {
+            pb::read_consistency::Level::Stale(_) => "scan_stale",
+            pb::read_consistency::Level::Linearizable(_) => "scan_linearizable",
+            pb::read_consistency::Level::AtLeast(_) => "scan_at_least",
+        };
+        let mut event = self.event(op, "", start, outcome);
+        if let pb::read_consistency::Level::AtLeast(floor) = level {
+            event.floor = Some(floor);
+        }
+        event.scan = Some(ask.clone());
+        event.server = answered.server;
+        event.attempts = answered.tries;
         self.record(event)
     }
 
@@ -1047,6 +1334,7 @@ impl Harness<'_> {
     pub fn server(&mut self, name: &'static str) {
         let host = self.servers.len() as u64;
         self.servers.push(name);
+        self.world.name_host(name, host);
         let world = self.world.clone();
         let starts = Arc::new(AtomicU64::new(0));
         let closing = Arc::new(Closing::default());

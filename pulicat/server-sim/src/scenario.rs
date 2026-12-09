@@ -1,13 +1,14 @@
 //! A whole run from one seed: several servers on one virtual table, a few clients, and a plan of
 //! faults. Everything the seed decides is drawn up front or from per-host streams, so the same
 //! seed does the same thing.
-use crate::harness::{Action, AdminCall, Harness, Timed, trim_grace};
-use crate::history::{AbortKind, Cond, Event, Outcome, Violation};
+use crate::harness::{Action, AdminCall, Client, Harness, Step, Timed, trim_grace};
+use crate::history::{AbortKind, Cond, Event, Outcome, ScanAsk, ScanFrom, Sent, Violation};
 use crate::hooks::CrashPoint;
 use crate::invariants::{check_answered, check_serving, check_snapshot_contents};
 use crate::lin::{LIN_OUT_OF_STEPS, LIN_TOO_LONG, check_linearizable};
 use crate::reference::{check_reference, durable_log, landed};
 use crate::stores::LinkFaults;
+use pulicat_server::pb;
 use pulicat_sim::{Rng, sub_seed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -30,17 +31,198 @@ pub struct Run {
     pub error: Option<String>,
 }
 
+/// The counter keys of the append calls. They and the keys under them (`q0/…`) are kept apart
+/// from the keys of the puts and reads, which are `k0`, `k1`, …, so the linearizability search,
+/// which models single keys, never sees them.
+const COUNTERS: [&str; 3] = ["q0", "q1", "q2"];
+/// The keys the multi-op submits put or check next to an append: also apart from `k…`.
+const SIDES: [&str; 2] = ["m0", "m1"];
+/// The most pages one walk of a scan reads.
+const MAX_PAGES: u64 = 6;
+
+fn pick<'a>(client: &mut Client, from: &[&'a str]) -> &'a str {
+    let at = usize::try_from(client.below(from.len() as u64)).unwrap_or(0);
+    from.get(at).copied().unwrap_or_default()
+}
+
+/// One submit that may hold appends: single and multiple appends, an append next to a put or a
+/// check, a value on a counter key that is not a counter or is near the top, and a delete.
+async fn append_call(client: &mut Client, me: usize, n: u64) {
+    let value = format!("c{me}-{n}");
+    let value = value.as_bytes();
+    let by = [1, 1, 1, 2, 3, 5, 10][usize::try_from(client.below(7)).unwrap_or(0)];
+    let first = pick(client, &COUNTERS);
+    let side = pick(client, &SIDES);
+    match client.below(100) {
+        0..40 => {
+            let steps = [Step::Append {
+                key: first,
+                value,
+                n: by,
+            }];
+            client.submit(&steps).await;
+        }
+        40..55 => {
+            let at = COUNTERS.iter().position(|c| *c == first).unwrap_or(0);
+            let skip = 1 + usize::try_from(client.below(2)).unwrap_or(0);
+            let other = COUNTERS.get((at + skip) % COUNTERS.len()).copied();
+            let other = other.unwrap_or_default();
+            let steps = [
+                Step::Append {
+                    key: first,
+                    value,
+                    n: by,
+                },
+                Step::Append {
+                    key: other,
+                    value,
+                    n: 1 + client.below(5),
+                },
+            ];
+            client.submit(&steps).await;
+        }
+        55..70 => {
+            let steps = [
+                Step::Put { key: side, value },
+                Step::Append {
+                    key: first,
+                    value,
+                    n: by,
+                },
+            ];
+            client.submit(&steps).await;
+        }
+        70..78 => {
+            let steps = [
+                Step::Check {
+                    key: side,
+                    exists: client.below(2) == 0,
+                },
+                Step::Append {
+                    key: first,
+                    value,
+                    n: by,
+                },
+            ];
+            client.submit(&steps).await;
+        }
+        78..86 => {
+            let poison = match client.below(10) {
+                0..3 => "abc".to_owned(),
+                3 => "99999999999999999999".to_owned(),
+                4..8 => format!("{:020}", u64::MAX - client.below(6)),
+                _ => format!("{:020}", 100 + client.below(50)),
+            };
+            let steps = [Step::Put {
+                key: first,
+                value: poison.as_bytes(),
+            }];
+            client.submit(&steps).await;
+        }
+        _ => {
+            client.submit(&[Step::Delete { key: first }]).await;
+        }
+    }
+}
+
+/// The prefix of a scan: over the counter entries, a key itself, the empty prefix, the first
+/// digits of the entries, the side keys, the keys of the puts, and one that holds nothing.
+fn scan_prefix(client: &mut Client) -> Vec<u8> {
+    let counter = pick(client, &COUNTERS);
+    match client.below(100) {
+        0..40 => format!("{counter}/"),
+        40..50 => "q".to_owned(),
+        50..60 => String::new(),
+        60..70 => format!("{counter}/0000000000000000"),
+        70..80 => "z/".to_owned(),
+        80..90 => "m".to_owned(),
+        _ => "k".to_owned(),
+    }
+    .into_bytes()
+}
+
+fn scan_limit(client: &mut Client) -> u32 {
+    match client.below(100) {
+        0..20 => 1,
+        20..60 => 2 + u32::try_from(client.below(4)).unwrap_or(0),
+        60..85 => 6 + u32::try_from(client.below(25)).unwrap_or(0),
+        _ => 1000,
+    }
+}
+
+/// Reads pages of one scan, each from the cursor of the one before, until the keys run out or
+/// `pages` pages were read. Each page is read at the consistency `level` picks: with it left to
+/// the client, a later page sometimes asks for no older state than the page before.
+async fn scan_walk(client: &mut Client, ask: ScanAsk, pages: u64, patient: bool) {
+    let mut ask = ask;
+    let mut floor_from: Option<u64> = None;
+    for _ in 0..pages {
+        let level = match (patient, floor_from, client.below(100)) {
+            (true, ..) | (false, _, 0..40) => {
+                pb::read_consistency::Level::Linearizable(pb::Linearizable {})
+            }
+            (false, Some(at), 40..70) => pb::read_consistency::Level::AtLeast(at),
+            (false, None, 40..70) => {
+                pb::read_consistency::Level::AtLeast(client.below(client.high().saturating_add(1)))
+            }
+            _ => pb::read_consistency::Level::Stale(pb::Stale {}),
+        };
+        let outcome = client.scan(&ask, level, patient).await;
+        let Outcome::Page { at, cursor, .. } = outcome else {
+            return;
+        };
+        let Some(cursor) = cursor else { return };
+        // The page read the entries before `at`, so the entry at `at - 1` is the newest one a
+        // later page must still reflect.
+        floor_from = at.checked_sub(1);
+        ask.start = Some(ScanFrom::After(cursor));
+    }
+}
+
+/// A scan: a prefix, a limit, a start, and often more than one page.
+async fn scan_call(client: &mut Client) {
+    let prefix = scan_prefix(client);
+    let limit = scan_limit(client);
+    // A start is a key, so it cannot be the empty prefix itself.
+    let start = match client.below(100) {
+        0..70 => None,
+        _ if prefix.is_empty() => None,
+        70..85 => Some(ScanFrom::From(prefix.clone())),
+        _ => Some(ScanFrom::After(prefix.clone())),
+    };
+    let pages = if client.below(2) == 0 {
+        1
+    } else {
+        2 + client.below(MAX_PAGES - 1)
+    };
+    let ask = ScanAsk {
+        prefix,
+        start,
+        limit,
+    };
+    scan_walk(client, ask, pages, false).await;
+}
+
 /// The mix of a client's calls.
 async fn workload(
-    mut client: crate::harness::Client,
+    mut client: Client,
     keys: Vec<String>,
     (calls, pace_ms): (u64, u64),
     healed: crate::harness::Signal,
     plan_done: crate::harness::Signal,
 ) {
     let me = client.index();
-    for n in 0..calls {
+    // One call in three is an append or a scan; the others are the puts and reads on the keys.
+    for n in 0..calls + calls / 2 {
         tokio::time::sleep(Duration::from_millis(client.below(pace_ms))).await;
+        if client.below(3) == 0 {
+            if client.below(100) < 55 {
+                append_call(&mut client, me, n).await;
+            } else {
+                scan_call(&mut client).await;
+            }
+            continue;
+        }
         let key = keys
             .get(usize::try_from(client.below(keys.len() as u64)).unwrap_or(0))
             .cloned()
@@ -71,6 +253,12 @@ async fn workload(
     for key in &keys {
         client.get_linearizable_patiently(key).await;
     }
+    let whole = ScanAsk {
+        prefix: Vec::new(),
+        start: None,
+        limit: 4,
+    };
+    scan_walk(&mut client, whole, MAX_PAGES, true).await;
     // Once everything the plan does is over, every server has to answer a read of its own:
     // those that restarted, reloaded or were trimmed past must serve from a snapshot.
     plan_done.wait().await;
@@ -78,6 +266,12 @@ async fn workload(
     for server in 0..SERVERS.len() {
         client.pin(Some(server));
         client.get_linearizable_patiently(&key).await;
+        let entries = ScanAsk {
+            prefix: b"q".to_vec(),
+            start: None,
+            limit: 3,
+        };
+        scan_walk(&mut client, entries, MAX_PAGES, true).await;
     }
     client.pin(None);
 }
@@ -528,7 +722,86 @@ pub const RARE: &[&str] = &[
     "snapshots.lost_answer",
     "snapshots.stall",
     "snapshots.partitioned",
+    "appends.committed",
+    "appends.multi",
+    "appends.retried",
+    "appends.aborted.key_exists",
+    "appends.aborted.key_missing",
+    "appends.aborted.not_a_counter",
+    "appends.aborted.counter_overflow",
+    "scans.stale",
+    "scans.linearizable",
+    "scans.at_least",
+    "scans.continued",
+    "scans.continued_at_least",
+    "scans.empty_page",
+    "scans.during_faults",
+    "scans.after_restart",
+    "scans.after_snapshot_load",
 ];
+
+fn bump(counts: &mut BTreeMap<&'static str, u64>, name: &'static str) {
+    *counts.entry(name).or_default() += 1;
+}
+
+/// Counts how a submit of appends ended.
+fn note_txn(counts: &mut BTreeMap<&'static str, u64>, event: &Event) {
+    let appends = event
+        .sent
+        .iter()
+        .filter(|op| matches!(op, Sent::Append { .. }))
+        .count();
+    match &event.outcome {
+        Outcome::Committed { .. } if appends > 0 => {
+            bump(counts, "appends.committed");
+            if appends > 1 {
+                bump(counts, "appends.multi");
+            }
+            if event.attempts > 1 {
+                bump(counts, "appends.retried");
+            }
+        }
+        Outcome::Aborted(info) => match info.kind {
+            AbortKind::KeyExists => bump(counts, "appends.aborted.key_exists"),
+            AbortKind::KeyMissing => bump(counts, "appends.aborted.key_missing"),
+            AbortKind::NotACounter => bump(counts, "appends.aborted.not_a_counter"),
+            AbortKind::CounterOverflow => bump(counts, "appends.aborted.counter_overflow"),
+            AbortKind::VersionMismatch(_) => {}
+        },
+        _ => {}
+    }
+}
+
+/// Counts the scan pages that were answered, by consistency and kind.
+fn note_scan(counts: &mut BTreeMap<&'static str, u64>, event: &Event, heal_ms: u64) {
+    let Outcome::Page { items, .. } = &event.outcome else {
+        return;
+    };
+    bump(
+        counts,
+        match event.op {
+            "scan_stale" => "scans.stale",
+            "scan_linearizable" => "scans.linearizable",
+            _ => "scans.at_least",
+        },
+    );
+    let continued = event
+        .scan
+        .as_ref()
+        .is_some_and(|ask| matches!(ask.start, Some(ScanFrom::After(_))));
+    if continued {
+        bump(counts, "scans.continued");
+        if event.op == "scan_at_least" {
+            bump(counts, "scans.continued_at_least");
+        }
+    }
+    if items.is_empty() {
+        bump(counts, "scans.empty_page");
+    }
+    if event.end_ms < heal_ms {
+        bump(counts, "scans.during_faults");
+    }
+}
 
 /// How often each thing happened in the run: faults that fired, the client's retries, how calls
 /// ended, which servers committed.
@@ -541,6 +814,17 @@ pub fn coverage(run: &Run) -> BTreeMap<&'static str, u64> {
     let log = durable_log(&run.world.meta, &run.world.loglets).unwrap_or_default();
     let mut servers = BTreeSet::new();
     for event in &run.history {
+        match event.op {
+            "txn" => {
+                note_txn(&mut counts, event);
+                continue;
+            }
+            "scan_stale" | "scan_linearizable" | "scan_at_least" => {
+                note_scan(&mut counts, event, run.heal_ms);
+                continue;
+            }
+            _ => {}
+        }
         let name = match (&event.outcome, event.op) {
             (Outcome::Committed { .. }, _) => {
                 servers.insert(event.server);
@@ -550,6 +834,7 @@ pub fn coverage(run: &Run) -> BTreeMap<&'static str, u64> {
                 AbortKind::KeyExists => "aborts.key_exists",
                 AbortKind::KeyMissing => "aborts.key_missing",
                 AbortKind::VersionMismatch(_) => "aborts.version_mismatch",
+                AbortKind::NotACounter | AbortKind::CounterOverflow => continue,
             },
             (Outcome::Value { .. }, "get_at_least") => "reads.at_least",
             (Outcome::Value { .. }, _) => "reads.linearizable",

@@ -20,6 +20,8 @@ pub mod reference;
 pub mod scenario;
 pub mod stores;
 
-pub use harness::{Action, AdminCall, Bugs, Client, Harness, Signal, Timed, World, trim_grace};
+pub use harness::{
+    Action, AdminCall, Bugs, Client, Harness, Signal, Step, Timed, World, trim_grace,
+};
 pub use history::{Cond, Event, Outcome, Violation, Write};
 pub use stores::{SimSnapshotStore, SimStore};

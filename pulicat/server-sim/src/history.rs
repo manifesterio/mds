@@ -23,6 +23,10 @@ pub enum AbortKind {
     KeyMissing,
     /// The key's version at that point, if it had one.
     VersionMismatch(Option<(u64, u32)>),
+    /// An append found a value that is not a counter.
+    NotACounter,
+    /// An append would take a counter past `u64::MAX`.
+    CounterOverflow,
 }
 
 /// The first op whose condition failed, and why.
@@ -41,6 +45,13 @@ pub enum Outcome {
     Aborted(AbortInfo),
     /// A submit the client gave up on: it may or may not have committed.
     Unknown,
+    /// A scan page: the log position it reflects, the items in the order the server sent them
+    /// (key, version, value) and the cursor.
+    Page {
+        at: u64,
+        items: Vec<PageItem>,
+        cursor: Option<Vec<u8>>,
+    },
     /// A read: the log position it reflects, the version and the value found.
     Value {
         at: u64,
@@ -51,6 +62,35 @@ pub enum Outcome {
     Done,
     /// A call that ended without an answer, with the reason.
     Failed(String),
+}
+
+/// One key of a scan page: key, version `(pos, idx)` and value.
+pub type PageItem = (Vec<u8>, (u64, u32), Vec<u8>);
+
+/// One op of a submit that may hold appends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Append { key: String, n: u64 },
+    Put { key: String },
+    Delete { key: String },
+    Check { key: String },
+}
+
+/// Where a scan starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanFrom {
+    /// At this key, inclusive.
+    From(Vec<u8>),
+    /// After this key, exclusive.
+    After(Vec<u8>),
+}
+
+/// What a scan asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanAsk {
+    pub prefix: Vec<u8>,
+    pub start: Option<ScanFrom>,
+    pub limit: u32,
 }
 
 /// The put a client sent.
@@ -77,6 +117,14 @@ pub struct Event {
     pub txn_ids: Vec<[u8; 16]>,
     /// The server that gave the final answer.
     pub server: &'static str,
+    /// For a submit of the append family: its ops, in order.
+    pub sent: Vec<Sent>,
+    /// For a committed submit: the counter of each append, as the client recorded it.
+    pub counters: Vec<u64>,
+    /// For a scan: what it asked for.
+    pub scan: Option<ScanAsk>,
+    /// How many attempts the call took before it was answered or given up.
+    pub attempts: u32,
 }
 
 impl Event {
@@ -100,6 +148,10 @@ impl Event {
             floor: None,
             txn_ids,
             server: "",
+            sent: Vec::new(),
+            counters: Vec::new(),
+            scan: None,
+            attempts: 0,
         }
     }
 
@@ -126,6 +178,10 @@ impl Event {
             floor,
             txn_ids: Vec::new(),
             server: "",
+            sent: Vec::new(),
+            counters: Vec::new(),
+            scan: None,
+            attempts: 0,
         }
     }
 }

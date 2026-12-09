@@ -8,24 +8,25 @@
     clippy::too_many_arguments
 )]
 use pulicat_core::{
-    BucketName, Bug, CallId, Chain, Condition, DEDUP_WINDOW, DataEntry, Entry, EntryV,
+    BucketName, Bug, CallId, Chain, Condition, CounterKey, DEDUP_WINDOW, DataEntry, Entry, EntryV,
     ExtendResult, GarbageItem, Instant, Key, KeyPrefix, KvState, LogPos, LogletConfig, LogletId,
     LogletLayout, MAX_ENTRY_BYTES, Op, Outbox, Publish, PutIfAbsentOutcome, PutIfVersionOutcome,
     ReadConsistency, ReadKeys, Refusal, Replica, ReplicaBug, ReplicaDest, ReplicaId, ReplicaMsg,
-    ReplicaRequest, ReplicaResult, SnapshotId, SnapshotLocation, SnapshotManifest, SnapshotReader,
-    SnapshotUpload, SnapshotWriter, StateMachine, StoreKey, StoreRequest, StoreResponse,
-    StoredChain, TRIM_BATCH, TableName, TrimError, Txn, TxnId, TxnOutcome, Value, Version,
-    VirtualBug, VirtualDest, VirtualLog, VirtualMsg, WallTime, WriteError, chain_create_request,
-    chain_get_request, chain_key, decode_entry,
+    ReplicaRequest, ReplicaResult, Scan, SnapshotId, SnapshotLocation, SnapshotManifest,
+    SnapshotReader, SnapshotUpload, SnapshotWriter, StateMachine, StoreKey, StoreRequest,
+    StoreResponse, StoredChain, TRIM_BATCH, TableName, TrimError, Txn, TxnError, TxnId, TxnOutcome,
+    Value, Version, VirtualBug, VirtualDest, VirtualLog, VirtualMsg, WallTime, WriteError,
+    chain_create_request, chain_get_request, chain_key, decode_entry,
 };
 use pulicat_sim::{
     ChainHistory, Checker, Event, FaultCounts, MemSnapshotStore, MemStore, ReadTold, RefModel,
     RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, ReplicaViolation, ReplicaWatch, Rng,
-    RunReport, SimConfig, SnapRequest, SnapResponse, SnapshotFaults, Stop, StoreFaults, TxnTold,
-    Violation, VirtualStores, World, answered_once, commits_at_most_once, matches_reference,
-    replicas_converge, run, sub_seed,
+    RunReport, ScanPage, SimConfig, SnapRequest, SnapResponse, SnapshotFaults, Stop, StoreFaults,
+    TxnTold, Violation, VirtualStores, World, answered_once, commits_at_most_once,
+    matches_reference, random_scan, replicas_converge, run, sub_seed,
 };
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 /// A defect of the admin or the janitor to inject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,8 @@ const TIMEOUT: u64 = 250_000_000;
 const STALE_SLACK_MS: u64 = 500;
 /// Keys are one byte, from 1 to this.
 const KEYS: u8 = 12;
+/// Appends count on the keys from 1 to this.
+const COUNTERS: u8 = 4;
 const CLIENT_SHIFT: u32 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,6 +172,10 @@ enum What {
         consistency: ReadConsistency,
         keys: Vec<Key>,
     },
+    Scan {
+        consistency: ReadConsistency,
+        scan: Scan,
+    },
     Extend {
         round: usize,
         /// The loglet the call asks to extend.
@@ -207,6 +214,8 @@ struct PendingRead {
     req: ReplicaRequest,
     consistency: ReadConsistency,
     keys: Vec<Key>,
+    /// The scan this read asks, if it is one.
+    scan: Option<Scan>,
     first: u8,
     attempt: u32,
     sent: u64,
@@ -407,6 +416,8 @@ struct Client {
     reads: Vec<PendingRead>,
     last_commit: Option<LogPos>,
     known: BTreeMap<Key, Version>,
+    /// The prefix and cursor of the last scan page that had a cursor.
+    resume: Option<(pulicat_core::ScanPrefix, Key)>,
 }
 
 impl Client {
@@ -421,6 +432,7 @@ impl Client {
             reads: Vec::new(),
             last_commit: None,
             known: BTreeMap::new(),
+            resume: None,
         }
     }
 }
@@ -467,6 +479,9 @@ struct Counts {
     /// Such answers to a retry sent to a replica other than the first one asked.
     retry_dedup: u64,
     too_large: u64,
+    /// Transactions the generator made that `Txn::new` refused, as they had to be.
+    refused_overlap: u64,
+    refused_duplicate: u64,
     unavailable_txn: u64,
     unavailable_read: u64,
     committed: u64,
@@ -532,6 +547,10 @@ struct Cluster {
     /// The first write that landed in a loglet the chain had already dropped, described.
     unsafe_write: Option<String>,
     admin_bug: Option<AdminBug>,
+    /// Counters go near the top of `u64` and take huge steps in this run.
+    wild: bool,
+    /// Appends carry large values in this run, so a scan page can reach the byte limit.
+    fat: bool,
     configs: [LogletConfig; 2],
     ledger: ReplicaLedger,
     calls: BTreeMap<CallId, CallInfo>,
@@ -561,6 +580,16 @@ fn snapshot_location() -> SnapshotLocation {
 
 fn key_of(k: u8) -> Key {
     Key::try_from(vec![k]).unwrap()
+}
+
+fn counter_text(n: u64) -> Value {
+    Value::try_from(format!("{n:020}").into_bytes()).unwrap()
+}
+
+fn entry_key(k: u8, n: u64) -> Key {
+    let mut bytes = vec![k, b'/'];
+    bytes.extend(format!("{n:020}").bytes());
+    Key::try_from(bytes).unwrap()
 }
 
 fn client_of(call: CallId) -> u8 {
@@ -625,6 +654,9 @@ impl Cluster {
                 Planted::Admin(b) => Some(b),
                 _ => None,
             },
+            wild: seed % 16 == 5,
+            // A snapshot of this much data would not finish in the time a run has.
+            fat: seed % 16 == 9 && !horizon.snapshots,
             configs,
             ledger: ReplicaLedger::new(),
             calls: BTreeMap::new(),
@@ -780,12 +812,126 @@ impl Cluster {
         }
     }
 
+    /// The step of an Append: mostly 1 or a few, sometimes large, and huge in a wild run.
+    fn step(&mut self) -> NonZeroU64 {
+        let pick = self.rng.below(100);
+        let n = if self.wild && pick < 35 {
+            1 << 33
+        } else if pick < 55 || self.wild && pick < 65 {
+            1
+        } else if pick < 90 {
+            self.rng.range(2, 4)
+        } else {
+            self.rng.range(5, 1000)
+        };
+        NonZeroU64::new(n).unwrap_or(NonZeroU64::MIN)
+    }
+
+    /// The value of a Put on `k`: on a counter key often a counter, sometimes close to the top
+    /// of `u64` or not a counter at all.
+    fn put_value(&mut self, k: u8) -> Option<Value> {
+        if k > COUNTERS {
+            let len = usize::try_from(1 + self.rng.below(8)).unwrap_or(1);
+            let byte = u8::try_from(self.rng.below(256)).unwrap_or(0);
+            return Value::try_from(vec![byte; len]).ok();
+        }
+        let top = if self.wild {
+            u64::MAX - self.rng.below(6)
+        } else {
+            self.rng.range(1, 40)
+        };
+        let junk: [&[u8]; 5] = [
+            b"99999999999999999999",
+            b"0000000000000000000a",
+            b"3",
+            b"",
+            b"abc",
+        ];
+        match self.rng.below(100) {
+            0..=44 => Some(counter_text(self.rng.range(1, 40))),
+            45..=69 => Some(counter_text(top)),
+            70..=79 if self.wild => Some(counter_text((1 << 33) * self.rng.range(1, 3))),
+            _ => {
+                let at = usize::try_from(self.rng.below(junk.len() as u64)).unwrap_or(0);
+                Value::try_from(junk.get(at).copied().unwrap_or(b"").to_vec()).ok()
+            }
+        }
+    }
+
+    /// An Append on a counter key: `k` if it is one, else a counter key not in `used`.
+    fn append_op(&mut self, k: u8, used: &mut Vec<u8>) -> Option<Op> {
+        let k = if k <= COUNTERS {
+            k
+        } else {
+            let free: Vec<u8> = (1..=COUNTERS).filter(|c| !used.contains(c)).collect();
+            let at = usize::try_from(self.rng.below(free.len() as u64)).ok()?;
+            let k = *free.get(at)?;
+            used.push(k);
+            k
+        };
+        let len = if self.fat && self.rng.chance(500_000) {
+            60_000
+        } else {
+            1
+        };
+        Some(Op::Append {
+            key: CounterKey::try_from(vec![k]).ok()?,
+            value: Value::try_from(vec![k; len]).ok()?,
+            n: self.step(),
+        })
+    }
+
+    /// A transaction `Txn::new` must refuse, counted. It is sent nowhere.
+    fn refused_probe(&mut self, id: TxnId) {
+        let k = u8::try_from(1 + self.rng.below(u64::from(COUNTERS))).unwrap_or(1);
+        let mut used = vec![k];
+        let (Some(first), Some(second)) =
+            (self.append_op(k, &mut used), self.append_op(k, &mut used))
+        else {
+            return;
+        };
+        if self.rng.chance(500_000) {
+            let under = if self.rng.chance(500_000) {
+                entry_key(k, self.rng.range(1, 6))
+            } else {
+                Key::try_from(vec![k, b'/', b'x']).unwrap()
+            };
+            let other = if self.rng.chance(500_000) {
+                Op::Put {
+                    key: under,
+                    value: counter_text(1),
+                    cond: None,
+                }
+            } else {
+                Op::Check {
+                    key: under,
+                    cond: Condition::Exists,
+                }
+            };
+            assert_eq!(
+                Txn::new(id, vec![first, other]),
+                Err(TxnError::AppendOverlap)
+            );
+            self.counts.refused_overlap += 1;
+        } else {
+            assert_eq!(
+                Txn::new(id, vec![first, second]),
+                Err(TxnError::DuplicateKey)
+            );
+            self.counts.refused_duplicate += 1;
+        }
+    }
+
     fn gen_txn(&mut self, c: usize) -> Option<Txn> {
         let mut raw = [0u8; 16];
         raw[0] = u8::try_from(c).ok()?;
         raw[1..9].copy_from_slice(&self.clients[c].seq.to_le_bytes());
         self.clients[c].seq += 1;
         let id = TxnId::new(raw);
+        if self.rng.chance(15_000) {
+            self.refused_probe(id);
+            return None;
+        }
         let mut keys: Vec<u8> = (1..=KEYS).collect();
         let shape = self.rng.below(1000);
         let ops = match shape {
@@ -801,6 +947,7 @@ impl Cluster {
             chosen.push(keys.remove(at));
         }
         let mut list = Vec::new();
+        let mut used = chosen.clone();
         for k in chosen {
             let key = key_of(k);
             let cond = self.cond(c, &key);
@@ -814,23 +961,49 @@ impl Cluster {
                 }
             } else {
                 match self.rng.below(100) {
-                    0..=54 => {
-                        let len = usize::try_from(1 + self.rng.below(8)).unwrap_or(1);
-                        let byte = u8::try_from(self.rng.below(256)).unwrap_or(0);
-                        Op::Put {
-                            key,
-                            value: Value::try_from(vec![byte; len]).ok()?,
-                            cond,
-                        }
-                    }
-                    55..=69 => Op::Delete { key, cond },
-                    _ => Op::Check {
+                    0..=29 => Op::Put {
+                        value: self.put_value(k)?,
+                        key,
+                        cond,
+                    },
+                    30..=39 => Op::Delete { key, cond },
+                    40..=54 => Op::Check {
                         key,
                         cond: cond.unwrap_or(Condition::Exists),
+                    },
+                    _ => match self.append_op(k, &mut used) {
+                        Some(op) => op,
+                        None => Op::Delete { key, cond },
                     },
                 }
             };
             list.push(op);
+        }
+        if shape > 4 && self.rng.chance(50_000) {
+            // An entry key that may be taken before an Append reaches it.
+            let k = u8::try_from(1 + self.rng.below(u64::from(COUNTERS))).unwrap_or(1);
+            let n = if self.wild && self.rng.chance(500_000) {
+                (1 << 33) * self.rng.range(1, 3)
+            } else {
+                self.rng.range(1, 12)
+            };
+            let taken = list
+                .iter()
+                .any(|op| matches!(op, Op::Append { key, .. } if *key.as_key() == key_of(k)));
+            if !taken {
+                list.push(if self.rng.chance(700_000) {
+                    Op::Put {
+                        key: entry_key(k, n),
+                        value: counter_text(1),
+                        cond: None,
+                    }
+                } else {
+                    Op::Check {
+                        key: entry_key(k, n),
+                        cond: Condition::NotExists,
+                    }
+                });
+            }
         }
         Txn::new(id, list).ok()
     }
@@ -884,6 +1057,37 @@ impl Cluster {
             (30..=64, _) | (_, None) => ReadConsistency::Linearizable,
             (_, Some(pos)) => ReadConsistency::AtLeast(pos),
         };
+        if self.rng.chance(350_000) {
+            let alphabet: Vec<u8> = (1..=KEYS).collect();
+            let resume = self.clients[c].resume.clone();
+            let scan = random_scan(
+                &mut self.rng,
+                &alphabet,
+                resume.as_ref().map(|(p, k)| (p, k)),
+            );
+            let req = ReplicaRequest::Scan {
+                scan: scan.clone(),
+                consistency,
+            };
+            let replica = self.pick_replica();
+            let what = What::Scan {
+                consistency,
+                scan: scan.clone(),
+            };
+            let call = self.issue(c, replica, req.clone(), what, replica, 0, now, out);
+            self.counts.reads_issued += 1;
+            self.clients[c].reads.push(PendingRead {
+                call,
+                req,
+                consistency,
+                keys: Vec::new(),
+                scan: Some(scan),
+                first: replica,
+                attempt: 0,
+                sent: now.get(),
+            });
+            return;
+        }
         let count = if self.rng.chance(500_000) {
             1
         } else {
@@ -918,6 +1122,7 @@ impl Cluster {
             req,
             consistency,
             keys,
+            scan: None,
             first: replica,
             attempt: 0,
             sent: now.get(),
@@ -976,18 +1181,22 @@ impl Cluster {
             .collect();
         for i in late {
             let r = &self.clients[c].reads[i];
-            let (old, req, consistency, keys, first, attempt) = (
+            let (old, req, consistency, keys, first, attempt, scan) = (
                 r.call,
                 r.req.clone(),
                 r.consistency,
                 r.keys.clone(),
                 r.first,
                 r.attempt,
+                r.scan.clone(),
             );
             let previous = self.calls.get(&old).map_or(first, |info| info.replica);
             let replica = self.pick_other(previous);
             self.supersede(old);
-            let what = What::Read { consistency, keys };
+            let what = match scan {
+                Some(scan) => What::Scan { consistency, scan },
+                None => What::Read { consistency, keys },
+            };
             let call = self.issue(c, replica, req, what, first, attempt + 1, now, &mut out);
             self.counts.read_retargets += 1;
             let r = &mut self.clients[c].reads[i];
@@ -1727,8 +1936,8 @@ impl Cluster {
                                     client.known.remove(key);
                                 }
                                 Op::Check { .. } => {}
-                                Op::Append { .. } => {
-                                    unimplemented!("the world does not send appends yet")
+                                Op::Append { key, .. } => {
+                                    client.known.insert(key.as_key().clone(), version);
                                 }
                             }
                         }
@@ -1787,7 +1996,35 @@ impl Cluster {
                     found,
                 });
             }
-            (What::Read { .. }, ReplicaResult::Refused(_)) => {
+            (What::Scan { consistency, scan }, ReplicaResult::Scanned { at, items, cursor }) => {
+                match consistency {
+                    ReadConsistency::Stale => self.counts.stale += 1,
+                    ReadConsistency::Linearizable => self.counts.linearizable += 1,
+                    ReadConsistency::AtLeast(_) => {
+                        self.counts.at_least += 1;
+                        self.counts.at_least_waited += u64::from(!immediate);
+                    }
+                }
+                let client = &mut self.clients[c];
+                client.reads.retain(|r| r.call != call);
+                client.resume = cursor.clone().map(|k| (scan.prefix().clone(), k));
+                let told = ReadTold {
+                    replica,
+                    consistency: *consistency,
+                    started: info.sent,
+                    told: now,
+                    at,
+                    keys: Vec::new(),
+                    found: Vec::new(),
+                };
+                let page = ScanPage {
+                    scan: scan.clone(),
+                    items,
+                    cursor,
+                };
+                self.ledger.scan_told(told, page);
+            }
+            (What::Read { .. } | What::Scan { .. }, ReplicaResult::Refused(_)) => {
                 self.counts.unavailable_read += 1;
                 self.clients[c].reads.retain(|r| r.call != call);
             }
@@ -2574,7 +2811,7 @@ fn run_seed(seed: u64, bug: Planted) -> Outcome {
         late,
         counts: world.counts,
         short_pages: world.stores.short_pages(),
-        model: checker.watch.model().stats(),
+        model: checker.watch.stats(),
         entries: checker.log.len() as u64,
         txns_in_entries: checker.log.iter().map(|(_, e)| e.txns().len() as u64).sum(),
         multi: checker
@@ -2717,6 +2954,8 @@ fn correct_replicas_hold_and_complete() {
         counts.dedup_immediate += c.dedup_immediate;
         counts.retry_dedup += c.retry_dedup;
         counts.too_large += c.too_large;
+        counts.refused_overlap += c.refused_overlap;
+        counts.refused_duplicate += c.refused_duplicate;
         counts.unavailable_txn += c.unavailable_txn;
         counts.unavailable_read += c.unavailable_read;
         counts.committed += c.committed;
@@ -2785,6 +3024,35 @@ fn correct_replicas_hold_and_complete() {
         ("crash then replay", replay_seeds),
     ] {
         assert!(v > 0, "no coverage: {name}");
+    }
+    if n >= 200 {
+        let rare = [
+            ("appends", model.appends),
+            ("multi append", model.multi_append),
+            ("same entry appends", model.same_entry_appends),
+            ("append retry", model.append_retry),
+            ("not a counter", model.not_a_counter),
+            ("digits above max", model.digits_above_max),
+            ("counter overflow", model.counter_overflow),
+            ("counter at max", model.counter_at_max),
+            ("entry exists", model.entry_exists),
+            ("entry exists, no counter", model.entry_exists_no_counter),
+            ("refused overlap", counts.refused_overlap),
+            ("refused duplicate", counts.refused_duplicate),
+            ("stale scans", model.scans_stale),
+            ("linearizable scans", model.scans_linearizable),
+            ("at-least scans", model.scans_at_least),
+            ("scan empty prefix", model.scan_empty_prefix),
+            ("scan from", model.scan_from),
+            ("scan after", model.scan_after),
+            ("scan cursor", model.scan_cursor),
+            ("scan limit exact", model.scan_limit_exact),
+            ("scan byte cut", model.scan_byte_cut),
+            ("scan empty", model.scan_empty),
+        ];
+        for (name, v) in rare {
+            assert!(v > 0, "no coverage: {name}");
+        }
     }
 }
 

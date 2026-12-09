@@ -1,12 +1,14 @@
 //! Random logs applied with `KvState` and with the naive `RefModel`, compared after every entry.
+#![allow(clippy::too_many_lines)]
 use pulicat_core::{
-    BatchId, Condition, DataEntry, Instant, Key, KvBug, KvState, LogPos, NotNext, Op, ReplicaId,
-    Txn, TxnId, Value, Version,
+    BatchId, Condition, CounterKey, DataEntry, Instant, Key, KvBug, KvState, LogPos, NotNext, Op,
+    ReadConsistency, ReplicaId, Scan, ScanLimit, ScanPrefix, Txn, TxnError, TxnId, Value, Version,
 };
 use pulicat_sim::{
-    RefModel, RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, Rng, TxnTold,
-    commits_at_most_once, matches_reference,
+    ReadTold, RefModel, RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, ReplicaWatch, Rng,
+    ScanPage, TxnTold, commits_at_most_once, matches_reference, random_scan,
 };
+use std::num::NonZeroU64;
 
 /// Seeds per sweep: the `SIM_SEEDS` environment variable, or 100.
 fn seed_count() -> u64 {
@@ -25,12 +27,35 @@ struct Fail {
 struct Run {
     stats: RefStats,
     not_next: u64,
+    refused_overlap: u64,
+    refused_duplicate: u64,
 }
 
 struct Gen {
     rng: Rng,
     keys: u64,
-    ids: Vec<TxnId>,
+    /// Every transaction made so far, so a retry can send one again.
+    sent: Vec<Txn>,
+    fresh: u64,
+    /// Counters go huge and near the top of `u64` in these seeds.
+    wild: bool,
+    /// Appends carry large values in these seeds, so scan pages reach the byte limit.
+    fat: bool,
+    /// The step of the large Appends of a wild seed.
+    big_n: u64,
+    refused_overlap: u64,
+    refused_duplicate: u64,
+    /// A transaction that had to be refused was accepted.
+    accepted_bad: bool,
+}
+
+/// One in 32 seeds is wild, and one in 32 is fat: a bug that fires only there fires in about 3%.
+fn is_wild(seed: u64) -> bool {
+    seed % 32 == 5
+}
+
+fn is_fat(seed: u64) -> bool {
+    seed % 32 == 21
 }
 
 impl Gen {
@@ -38,21 +63,107 @@ impl Gen {
         Key::try_from(vec![u8::try_from(k).unwrap_or(0)]).unwrap()
     }
 
-    fn txn_id(&mut self) -> TxnId {
-        let recent = self.rng.chance(500_000);
-        if !self.ids.is_empty() && self.rng.chance(150_000) {
-            let len = self.ids.len() as u64;
-            let span = if recent { len.min(8) } else { len };
-            let back = usize::try_from(self.rng.below(span)).unwrap();
-            return self.ids[self.ids.len() - 1 - back];
-        }
+    fn text(counter: u64) -> Value {
+        Value::try_from(format!("{counter:020}").into_bytes()).unwrap()
+    }
+
+    fn entry_key(k: u64, counter: u64) -> Key {
+        let mut bytes = vec![u8::try_from(k).unwrap_or(0), b'/'];
+        bytes.extend(format!("{counter:020}").bytes());
+        Key::try_from(bytes).unwrap()
+    }
+
+    fn fresh_id(&mut self) -> TxnId {
         let mut raw = [0; 16];
-        raw[..8].copy_from_slice(&(self.ids.len() as u64).to_le_bytes());
+        raw[..8].copy_from_slice(&self.fresh.to_le_bytes());
         raw[8] = 1;
         // Fresh ids are numbered by how many fresh ids exist, so they never collide.
-        let id = TxnId::new(raw);
-        self.ids.push(id);
-        id
+        self.fresh += 1;
+        TxnId::new(raw)
+    }
+
+    /// The value of a Put: often a counter, sometimes near the top of `u64` or not a counter.
+    fn put_value(&mut self) -> Value {
+        let top = if self.wild {
+            u64::MAX - self.rng.below(6)
+        } else {
+            self.rng.range(1, 40)
+        };
+        let big = self.big_n.saturating_mul(self.rng.range(1, 3));
+        match self.rng.below(100) {
+            0..=24 => Value::try_from(vec![u8::try_from(self.rng.below(256)).unwrap()]).unwrap(),
+            25..=59 => Self::text(self.rng.range(1, 40)),
+            60..=79 => Self::text(if self.wild && self.rng.chance(500_000) {
+                big
+            } else {
+                top
+            }),
+            80..=84 => Value::try_from(b"99999999999999999999".to_vec()).unwrap(),
+            85..=89 => Value::try_from(b"0000000000000000000a".to_vec()).unwrap(),
+            90..=94 => Value::try_from(b"3".to_vec()).unwrap(),
+            _ => Value::try_from(Vec::new()).unwrap(),
+        }
+    }
+
+    fn step(&mut self) -> u64 {
+        let pick = self.rng.below(100);
+        if self.wild && pick < 35 {
+            self.big_n
+        } else if pick < 55 || self.wild && pick < 65 {
+            1
+        } else if pick < 90 {
+            self.rng.range(2, 4)
+        } else {
+            self.rng.range(5, 1000)
+        }
+    }
+
+    fn append(&mut self, k: u64) -> Op {
+        let len = if self.fat { 60_000 } else { 1 };
+        Op::Append {
+            key: CounterKey::try_from(vec![u8::try_from(k).unwrap_or(0)]).unwrap(),
+            value: Value::try_from(vec![u8::try_from(k).unwrap_or(0); len]).unwrap(),
+            n: NonZeroU64::new(self.step()).unwrap(),
+        }
+    }
+
+    /// A transaction that `Txn::new` must refuse: it is counted, and sent nowhere.
+    fn refused(&mut self) {
+        let k = self.rng.below(self.keys);
+        let key = Self::key(k);
+        let (ops, want) = if self.rng.chance(500_000) {
+            let under = if self.rng.chance(500_000) {
+                Self::entry_key(k, self.rng.range(1, 6))
+            } else {
+                Key::try_from([key.as_bytes(), b"/x"].concat()).unwrap()
+            };
+            let other = if self.rng.chance(500_000) {
+                Op::Put {
+                    key: under,
+                    value: Self::text(1),
+                    cond: None,
+                }
+            } else {
+                Op::Check {
+                    key: under,
+                    cond: Condition::Exists,
+                }
+            };
+            (vec![self.append(k), other], TxnError::AppendOverlap)
+        } else {
+            (vec![self.append(k), self.append(k)], TxnError::DuplicateKey)
+        };
+        let id = self.fresh_id();
+        match Txn::new(id, ops) {
+            Err(e) if e == want => {
+                if want == TxnError::AppendOverlap {
+                    self.refused_overlap += 1;
+                } else {
+                    self.refused_duplicate += 1;
+                }
+            }
+            _ => self.accepted_bad = true,
+        }
     }
 
     fn cond(
@@ -81,7 +192,25 @@ impl Gen {
     }
 
     fn txn(&mut self, model: &RefModel, pos: u64) -> Txn {
-        let id = self.txn_id();
+        if self.rng.chance(20_000) {
+            self.refused();
+        }
+        let mut id = None;
+        if !self.sent.is_empty() && self.rng.chance(150_000) {
+            let len = self.sent.len() as u64;
+            let span = if self.rng.chance(500_000) {
+                len.min(8)
+            } else {
+                len
+            };
+            let back = usize::try_from(self.rng.below(span)).unwrap();
+            let old = self.sent[self.sent.len() - 1 - back].clone();
+            if self.rng.chance(600_000) {
+                return old;
+            }
+            id = Some(old.id());
+        }
+        let id = id.unwrap_or_else(|| self.fresh_id());
         let mut chosen: Vec<u64> = Vec::new();
         let want = self.rng.range(1, self.keys.min(4));
         while (chosen.len() as u64) < want {
@@ -90,29 +219,58 @@ impl Gen {
                 chosen.push(k);
             }
         }
-        let ops = chosen
+        let mut ops: Vec<Op> = chosen
             .into_iter()
             .map(|k| {
                 let key = Self::key(k);
-                match self.rng.below(3) {
-                    0 => Op::Put {
+                match self.rng.below(100) {
+                    0..=19 => Op::Put {
                         cond: self.cond(model, pos, &key, true),
-                        value: Value::try_from(vec![u8::try_from(self.rng.below(256)).unwrap()])
-                            .unwrap(),
+                        value: self.put_value(),
                         key,
                     },
-                    1 => Op::Delete {
+                    20..=34 => Op::Delete {
                         cond: self.cond(model, pos, &key, true),
                         key,
                     },
-                    _ => Op::Check {
+                    35..=49 => Op::Check {
                         cond: self.cond(model, pos, &key, false).unwrap(),
                         key,
                     },
+                    _ => self.append(k),
                 }
             })
             .collect();
-        Txn::new(id, ops).unwrap()
+        if self.rng.chance(60_000) {
+            // An entry key that may be taken before an Append reaches it.
+            let k = self.rng.below(self.keys);
+            let counter = if self.wild && self.rng.chance(500_000) {
+                self.big_n.saturating_mul(self.rng.range(1, 3))
+            } else {
+                self.rng.range(1, 8)
+            };
+            let key = Self::entry_key(k, counter);
+            let clear = ops
+                .iter()
+                .all(|op| !matches!(op, Op::Append { key: a, .. } if a.as_key() == &Self::key(k)));
+            if clear {
+                ops.push(if self.rng.chance(700_000) {
+                    Op::Put {
+                        key,
+                        value: Self::text(1),
+                        cond: None,
+                    }
+                } else {
+                    Op::Check {
+                        key,
+                        cond: Condition::NotExists,
+                    }
+                });
+            }
+        }
+        let txn = Txn::new(id, ops).unwrap();
+        self.sent.push(txn.clone());
+        txn
     }
 
     fn entry(&mut self, model: &RefModel, pos: u64) -> DataEntry {
@@ -120,6 +278,62 @@ impl Gen {
         let txns = (0..n).map(|_| self.txn(model, pos)).collect();
         DataEntry::new(BatchId::new(ReplicaId::new(1), pos), txns).unwrap()
     }
+}
+
+/// Sometimes sets the limit to the number of rows the scan lists, so the page ends exactly at
+/// the last key.
+fn exact_limit(rng: &mut Rng, model: &RefModel, scan: Scan) -> Scan {
+    if !rng.chance(250_000) {
+        return scan;
+    }
+    let all = ScanLimit::try_from(1000).unwrap();
+    let wide = Scan::new(scan.prefix().clone(), scan.start().cloned(), all).unwrap();
+    let rows = u32::try_from(model.scan(&wide).0.len()).unwrap_or(0);
+    match ScanLimit::try_from(rows) {
+        Ok(limit) => Scan::new(scan.prefix().clone(), scan.start().cloned(), limit).unwrap(),
+        Err(_) => scan,
+    }
+}
+
+/// Scans the table a few times, as a stale read: each page must equal the model's, and is
+/// recorded for the checks over the whole run.
+fn scan_step(
+    rng: &mut Rng,
+    alphabet: &[u8],
+    resume: &mut Option<(ScanPrefix, Key)>,
+    (kv, model): (&KvState, &RefModel),
+    ledger: &mut ReplicaLedger,
+    pos: u64,
+) -> Result<(), Fail> {
+    for _ in 0..rng.range(1, 3) {
+        let scan = random_scan(rng, alphabet, resume.as_ref().map(|(p, c)| (p, c)));
+        let scan = exact_limit(rng, model, scan);
+        let (items, cursor) = kv.scan(&scan);
+        if (items.clone(), cursor.clone()) != model.scan(&scan) {
+            return Err(Fail {
+                pos,
+                what: "scan differs",
+            });
+        }
+        *resume = cursor.clone().map(|c| (scan.prefix().clone(), c));
+        let now = Instant::new(pos);
+        let told = ReadTold {
+            replica: ReplicaId::new(1),
+            consistency: ReadConsistency::Stale,
+            started: now,
+            told: now,
+            at: kv.applied(),
+            keys: Vec::new(),
+            found: Vec::new(),
+        };
+        let page = ScanPage {
+            scan,
+            items,
+            cursor,
+        };
+        ledger.scan_told(told, page);
+    }
+    Ok(())
 }
 
 fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
@@ -132,11 +346,21 @@ fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
         kv = kv.with_bug(bug);
     }
     let mut model = RefModel::new(window);
+    let big_n = (1 << 33) + rng.below(1 << 20);
     let mut g = Gen {
         rng,
         keys,
-        ids: Vec::new(),
+        sent: Vec::new(),
+        fresh: 0,
+        wild: is_wild(seed),
+        fat: is_fat(seed),
+        big_n,
+        refused_overlap: 0,
+        refused_duplicate: 0,
+        accepted_bad: false,
     };
+    let alphabet: Vec<u8> = (0..keys).map(|k| u8::try_from(k).unwrap_or(0)).collect();
+    let mut resume: Option<(ScanPrefix, Key)> = None;
     let replica = ReplicaId::new(1);
     let (mut log, mut ledger, mut not_next) = (Vec::new(), ReplicaLedger::new(), 0);
     for pos in 0..entries {
@@ -184,6 +408,22 @@ fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
             });
         }
         log.push((at, entry));
+        if g.accepted_bad {
+            return Err(Fail {
+                pos,
+                what: "a refused txn was accepted",
+            });
+        }
+        if g.rng.chance(250_000) {
+            scan_step(
+                &mut g.rng,
+                &alphabet,
+                &mut resume,
+                (&kv, &model),
+                &mut ledger,
+                pos,
+            )?;
+        }
     }
     let mut snapshot = ReplicaSnapshot::new(&log, window);
     snapshot.add_view(ReplicaView {
@@ -198,9 +438,23 @@ fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
         pos: entries,
         what: "commits_at_most_once",
     })?;
+    let mut watch = ReplicaWatch::new(window);
+    let view = ReplicaView {
+        replica,
+        state: &kv,
+    };
+    watch
+        .against_model(&log, &[view], &ledger)
+        .and_then(|()| watch.stale(&ledger))
+        .map_err(|_| Fail {
+            pos: entries,
+            what: "against_model",
+        })?;
     Ok(Run {
-        stats: model.stats(),
+        stats: watch.stats(),
         not_next,
+        refused_overlap: g.refused_overlap,
+        refused_duplicate: g.refused_duplicate,
     })
 }
 
@@ -209,12 +463,15 @@ fn kv_matches_reference() {
     let n = seed_count();
     let mut total = RefStats::default();
     let mut not_next = 0;
+    let (mut overlap, mut duplicate) = (0, 0);
     let mut mismatches = 0;
     for seed in 0..n {
         match run_seed(seed, None) {
             Ok(run) => {
                 total.add(&run.stats);
                 not_next += run.not_next;
+                overlap += run.refused_overlap;
+                duplicate += run.refused_duplicate;
             }
             Err(f) => {
                 mismatches += 1;
@@ -223,7 +480,9 @@ fn kv_matches_reference() {
         }
     }
     eprintln!("kv sweep: {n} seeds, {mismatches} mismatches");
-    eprintln!("coverage: {total:?} not_next={not_next}");
+    eprintln!(
+        "coverage: {total:?} not_next={not_next} refused_overlap={overlap} refused_duplicate={duplicate}"
+    );
     assert_eq!(mismatches, 0);
     let counts = [
         total.commits,
@@ -238,6 +497,33 @@ fn kv_matches_reference() {
         not_next,
     ];
     assert!(counts.iter().all(|c| *c > 0), "a case was never reached");
+    if n >= 200 {
+        let rare = [
+            ("appends", total.appends),
+            ("multi append", total.multi_append),
+            ("same entry appends", total.same_entry_appends),
+            ("append retry", total.append_retry),
+            ("not a counter", total.not_a_counter),
+            ("digits above max", total.digits_above_max),
+            ("counter overflow", total.counter_overflow),
+            ("counter at max", total.counter_at_max),
+            ("entry exists", total.entry_exists),
+            ("entry exists, no counter", total.entry_exists_no_counter),
+            ("refused overlap", overlap),
+            ("refused duplicate", duplicate),
+            ("scans", total.scans_stale),
+            ("scan empty prefix", total.scan_empty_prefix),
+            ("scan from", total.scan_from),
+            ("scan after", total.scan_after),
+            ("scan cursor", total.scan_cursor),
+            ("scan limit exact", total.scan_limit_exact),
+            ("scan byte cut", total.scan_byte_cut),
+            ("scan empty", total.scan_empty),
+        ];
+        for (name, v) in rare {
+            assert!(v > 0, "no coverage: {name}");
+        }
+    }
 }
 
 fn planted_sweep(name: &str, bug: KvBug) {
@@ -269,4 +555,19 @@ fn partial_writes_are_caught() {
 #[test]
 fn skipped_dedup_is_caught() {
     planted_sweep("skip-dedup", KvBug::SkipDedup);
+}
+
+#[test]
+fn append_step_of_one_is_caught() {
+    planted_sweep("append-steps-one", KvBug::AppendStepsOne);
+}
+
+#[test]
+fn append_overwriting_an_entry_is_caught() {
+    planted_sweep("append-overwrites", KvBug::AppendOverwrites);
+}
+
+#[test]
+fn scan_dropping_the_cut_item_is_caught() {
+    planted_sweep("scan-drops-cut", KvBug::ScanDropsCut);
 }

@@ -60,7 +60,7 @@ Next:            what the next checkpoint would do
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
-| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d, C13e | **in progress**: C13-0 to C13c approved; core and gRPC Append and Scan built red-green, tested on every backend; simulation (C13d) next |
+| E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d | **done**: C13-0 to C13d (decisions D86–D90) |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -323,7 +323,7 @@ Later, not planned in detail yet:
 
 ## E13. Append and prefix Scan (Sonnet, Opus for refactors)
 
-**Status:** C13-0 to C13c approved (decisions D86–D90). The gRPC API moved ahead of the backend tests (the user's call), so C13c is the gRPC API plus the backend tests and C13d, the simulation, is last. Branch `exp/E13-append-scan` from main e9f47b3.
+**Status:** all checkpoints C13-0 to C13d are approved and done (decisions D86–D90). The gRPC API moved ahead of the backend tests (the user's call), so C13c is the gRPC API plus the backend tests and C13d, the simulation, came last. Branch `exp/E13-append-scan` from main e9f47b3.
 
 **Hypothesis:** pulicat can number entries with an `Append` op inside `Submit` (D84) and list keys with a prefix `Scan` read at one log position (D85). Both run in the replica's in-memory state, so no store changes, and S3 still sees no LIST. The existing harnesses (KV sweep, replica world, server simulation, backend runs) can prove them without new machinery.
 
@@ -352,7 +352,7 @@ Later, not planned in detail yet:
    - `limit` is 1..=1,000 keys. A page also stops before its keys plus values pass 1 MiB, always returning at least one key. With 1 KiB keys and 64 KiB values, every page stays far below gRPC's 4 MiB default.
    - The cursor is plain, not opaque: the response's `cursor` key. The next page passes it as `after`. The request starts with either `from` (inclusive) or `after` (exclusive).
    - `from` and `after` must start with `prefix`, or the request is INVALID_ARGUMENT. `prefix` is 0..=1,024 bytes, and an empty prefix scans the whole table.
-   - The response carries `at`. A later page that wants to read no older state passes `AtLeast(at)`. Each page is one consistent position; pages are not one snapshot.
+   - The response carries `at`. `at` is the first position not applied, so a later page that must read no older state passes `AtLeast(at - 1)` (corrected during C13d; `AtLeast(at)` would wait for a new entry). Each page is one consistent position; pages are not one snapshot.
 5. **The stored outcome (found by the survey, not in D84).**
    - `Committed` becomes `Committed { version, counters }`, with one counter per Append in op order.
    - The snapshot format byte goes to `2`, and the reader keeps format `1`, whose outcomes have no counters.
@@ -485,3 +485,11 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 | S13 | after a commit at `p` through another replica: `Linearizable`, or `AtLeast(p)` | `at >= p`, and the write is visible | |
 | S14 | `Stale` | `at` is this replica's applied position | |
 | S15 | after A1 | `prefix k/` returns `k/3 = a` with the Append's version | `None` |
+
+**C13d result:**
+- Core sim: a reference model checks Append counters and Scan pages. Append and Scan join the replica-world mix, with coverage counters.
+- Planted bugs: three rare ones (append steps by one, append overwrites an entry, scan drops the page cut) are caught.
+- Server sim: Append and Scan join the workload (about one third of ops), checked against the reference. Two planted bugs (counter off by one, scan drops an item) are caught.
+- Verified on the build machine: `make check` exit 0 (114 s); `make sim` exit 0 (1,224 s, about twice the 545 s before E13); `make sim-server` exit 0 (328 s). Lines: core 3,926 of 3,950, pulicat 8,204 of 8,300.
+- `tools/playground.sh` gained `append`, `scan`, `scanall` and `counters` (a narrated demo), tried against the gRPC server on DynamoDB.
+- Known gap, not fixed: the three older planted KV bugs fire in every seed rather than rarely. The scan planted bug is only in the KV sweep, not in the replica world.

@@ -200,6 +200,12 @@ fn operation(e: &Event) -> String {
         }
         "get_at_least" => format!("get {key} at_least @{}", e.floor.unwrap_or(0)),
         "get_linearizable" => format!("get {key} linearizable"),
+        "txn" => format!("submit {:?} counters {:?}", e.sent, e.counters),
+        "scan_stale" | "scan_linearizable" | "scan_at_least" => format!(
+            "{} {:?}",
+            e.op.replace('_', " "),
+            e.scan.as_ref().map(|s| (text(&s.prefix), s.limit))
+        ),
         "extend" => "admin Extend".to_owned(),
         "snapshot" => "admin Snapshot".to_owned(),
         "trim" => "admin Trim".to_owned(),
@@ -217,6 +223,10 @@ fn outcome(o: &Outcome) -> String {
                 pulicat_server_sim::history::AbortKind::VersionMismatch(v) => {
                     format!("version mismatch, key is at {}", version(*v))
                 }
+                pulicat_server_sim::history::AbortKind::NotACounter => "not a counter".to_owned(),
+                pulicat_server_sim::history::AbortKind::CounterOverflow => {
+                    "counter overflow".to_owned()
+                }
             };
             format!("aborted: {why}")
         }
@@ -229,6 +239,15 @@ fn outcome(o: &Outcome) -> String {
             Some(value) => format!("read {} {} (log at @{at})", text(value), version(*v)),
             None => format!("read nothing (log at @{at})"),
         },
+        Outcome::Page { at, items, cursor } => format!(
+            "page of {} keys{} (log at @{at})",
+            items.len(),
+            if cursor.is_some() {
+                ", more follow"
+            } else {
+                ""
+            }
+        ),
         Outcome::Done => "done".to_owned(),
         Outcome::Failed(why) => format!("error {why}"),
     }

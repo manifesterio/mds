@@ -311,6 +311,84 @@ cmd_demo() {
   step "11. down"; cmd_down
 }
 
+cmd_append() {
+  local key="${1:?usage: append <counter> <value> [n]}" value="${2:?usage: append <counter> <value> [n]}" n="${3:-1}"
+  local body out
+  body="{\"txn_id\":\"$(new_txn_id)\",\"ops\":[{\"append\":{\"key\":\"$(b64 "$key")\",\"value\":\"$(b64 "$value")\",\"n\":\"$n\"}}]}"
+  out="$(grpc "$KV_ADDR" pulicat.v1.Kv/Submit "$body")" || return 1
+  echo "$out"
+  jq -r 'if .committed then "committed version=\(.committed.version | tojson) counters=\(.committed.counters // [] | tojson)"
+         else "aborted op=\(.aborted.failedOp // 0) reason=\(.aborted.reason | keys[0])" end' <<<"$out"
+}
+
+# Prints one Scan response: the position, the cursor, then one line per item.
+show_page() {
+  jq -r '"at=\(.at // "0") cursor=\(if .cursor then (.cursor | @base64d) else "(none)" end)",
+    ((.items // [])[] | "  \(.key | @base64d) -> \"\(.value // "" | @base64d)\" version=\(.version | tojson)")'
+}
+
+# Runs one Scan. Args: prefix, start JSON fragment (or empty), limit, consistency JSON.
+scan_call() {
+  local body="{\"prefix\":\"$(b64 "$1")\"${2:+,$2},\"limit\":$3,\"consistency\":$4}"
+  grpc "$KV_ADDR" pulicat.v1.Kv/Scan "$body"
+}
+
+cmd_scan() {
+  local prefix="${1:?usage: scan <prefix> [from <key> | after <key>] [limit <n>] [stale|linear|atleast N]}"; shift
+  local start="" limit=100
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      from) start="\"from\":\"$(b64 "${2:?from needs a key}")\""; shift 2 ;;
+      after) start="\"after\":\"$(b64 "${2:?after needs a key}")\""; shift 2 ;;
+      limit) limit="${2:?limit needs a number}"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  local cons; cons="$(consistency_json "$@")" || return 1
+  scan_call "$prefix" "$start" "$limit" "$cons" | show_page
+}
+
+cmd_scanall() {
+  local prefix="${1:?usage: scanall <prefix> [limit <n>]}"; shift
+  local limit=100
+  [[ "${1:-}" == limit ]] && limit="${2:?limit needs a number}"
+  local start="" cons='{"linearizable":{}}' page=0 out at cursor
+  while :; do
+    page=$((page + 1))
+    printf -- '-- page %d\n' "$page"
+    out="$(scan_call "$prefix" "$start" "$limit" "$cons")" || return 1
+    show_page <<<"$out"
+    cursor="$(jq -r '.cursor // empty' <<<"$out")"
+    [[ -n "$cursor" ]] || break
+    at="$(jq -r '.at // "0"' <<<"$out")"
+    start="\"after\":\"$cursor\""
+    if [[ "$at" -gt 0 ]]; then cons="{\"at_least\":\"$((at - 1))\"}"; else cons='{"linearizable":{}}'; fi
+  done
+}
+
+# Narrated Append and Scan demo; assumes the server is already up.
+cmd_counters() {
+  step() { printf '\n\n########## %s\n' "$*"; }
+  local c="orders-$(date +%s)" i
+  step "1. three appends to counter $c, one at a time: entries $c/...01, 02, 03"
+  for i in 1 2 3; do cmd_append "$c" "order-$i" | tail -1; done
+  step "2. one append with n=4: the counter jumps 3 -> 7 and only entry 7 is written"
+  cmd_append "$c" "order-7" 4 | tail -1
+  step "3. the counter itself is a plain key holding 20 digits"
+  cmd_get "$c" linear
+  step "4. scan $c/ with limit 3: a cursor shows more keys follow"
+  cmd_scan "$c/" limit 3
+  step "5. scanall $c/ with limit 3: follows the cursor page by page"
+  cmd_scanall "$c/" limit 3
+  step "6. scan after the second entry: starts just past $c/00000000000000000002"
+  cmd_scan "$c/" after "$c/00000000000000000002"
+  step "7. abort: append to a key whose value is not a counter (expect not_a_counter)"
+  cmd_put notcounter hello >/dev/null 2>&1
+  cmd_append notcounter x | tail -1
+  step "8. error: append with n=0 (expect INVALID_ARGUMENT about append.n)"
+  cmd_append "$c" x 0 || true
+}
+
 cmd_help() {
   cat <<HELP
 usage: tools/playground.sh <subcommand> [args]
@@ -323,6 +401,13 @@ usage: tools/playground.sh <subcommand> [args]
   get <key> [mode]        e.g. get a   |   get a stale   |   get a atleast 12   (mode: stale, linear, atleast N)
   mget <k1> <k2>...       e.g. mget a b c   (TransactGet)
   fill <n>                put key-1..key-n with value-1..value-n
+  append <counter> <value> [n]
+                          one Append: counter += n (default 1), value stored at <counter>/<20-digit counter>
+  scan <prefix> [from <key> | after <key>] [limit <n>] [mode]
+                          one Scan page, e.g. scan orders/ limit 3   |   scan orders/ after orders/00000000000000000002
+  scanall <prefix> [limit <n>]
+                          follow the cursor page by page until it ends
+  counters                narrated Append and Scan demo (server must be up)
   snapshot                Admin Snapshot; saves the object location
   trim                    Admin Trim; shows deleted items and what is still waiting
   chain                   decoded chain: sealed loglets, snapshot manifest, garbage list
@@ -347,6 +432,10 @@ case "$sub" in
   get) cmd_get "$@" ;;
   mget) cmd_mget "$@" ;;
   fill) cmd_fill "$@" ;;
+  append) cmd_append "$@" ;;
+  scan) cmd_scan "$@" ;;
+  scanall) cmd_scanall "$@" ;;
+  counters) cmd_counters ;;
   snapshot) cmd_snapshot ;;
   trim) cmd_trim ;;
   chain) cmd_chain ;;

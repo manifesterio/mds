@@ -44,6 +44,12 @@ pub enum KvBug {
     KeepPartialWrites,
     /// Never look a transaction id up, so a repeat is applied again.
     SkipDedup,
+    /// An Append of a very large `n` advances its counter by 1.
+    AppendStepsOne,
+    /// An Append onto an entry key that exists overwrites it, when the counter is very large.
+    AppendOverwrites,
+    /// A scan page cut by the byte limit drops its last item but keeps the cursor on it.
+    ScanDropsCut,
 }
 
 /// The state after applying every entry below [`KvState::applied`], in log order.
@@ -82,7 +88,12 @@ impl Default for KvState {
 }
 
 /// The counter an Append of `n` to `key` would reach in `map`, or why it cannot.
-fn next_counter(map: &KeyMap, key: &CounterKey, n: NonZeroU64) -> Result<u64, AbortReason> {
+fn next_counter(
+    map: &KeyMap,
+    key: &CounterKey,
+    n: NonZeroU64,
+    skips_entry_check: impl Fn(u64) -> bool,
+) -> Result<u64, AbortReason> {
     let old = match map.get(key.as_key()) {
         None => 0,
         Some(entry) => parse_counter(&entry.1).ok_or(AbortReason::NotACounter)?,
@@ -90,7 +101,7 @@ fn next_counter(map: &KeyMap, key: &CounterKey, n: NonZeroU64) -> Result<u64, Ab
     let next = old
         .checked_add(n.get())
         .ok_or(AbortReason::CounterOverflow)?;
-    if map.contains_key(&key.entry_key(next)) {
+    if map.contains_key(&key.entry_key(next)) && !skips_entry_check(next) {
         Err(AbortReason::KeyExists)
     } else {
         Ok(next)
@@ -98,13 +109,19 @@ fn next_counter(map: &KeyMap, key: &CounterKey, n: NonZeroU64) -> Result<u64, Ab
 }
 
 /// The first failing condition of `ops` against `map`, if any.
-fn first_failure(map: &KeyMap, ops: &[Op]) -> Option<(usize, AbortReason)> {
+fn first_failure(
+    map: &KeyMap,
+    ops: &[Op],
+    skips_entry_check: impl Fn(u64) -> bool,
+) -> Option<(usize, AbortReason)> {
     ops.iter().enumerate().find_map(|(i, op)| {
         let (key, cond) = match op {
             Op::Put { key, cond, .. } | Op::Delete { key, cond } => (key, (*cond)?),
             Op::Check { key, cond } => (key, *cond),
             Op::Append { key, n, .. } => {
-                return next_counter(map, key, *n).err().map(|reason| (i, reason));
+                return next_counter(map, key, *n, &skips_entry_check)
+                    .err()
+                    .map(|reason| (i, reason));
             }
         };
         let actual = map.get(key).map(|entry| entry.0);
@@ -188,6 +205,10 @@ impl KvState {
             rest.next();
         }
         let cursor = rest.peek().and(items.last()).map(|(key, ..)| key.clone());
+        let by_bytes = items.len() < scan.limit().get() && cursor.is_some();
+        if by_bytes && self.drops_cut_item() {
+            items.pop();
+        }
         (items, cursor)
     }
     /// The keys after `after` (all keys if `None`), in order.
@@ -268,7 +289,9 @@ impl KvState {
 
     /// Checks `txn` against `start` (or the current map) and writes it if every condition holds.
     fn apply_txn(&mut self, txn: &Txn, version: Version, start: Option<&KeyMap>) -> TxnOutcome {
-        let failure = first_failure(start.unwrap_or(&self.map), txn.ops());
+        let failure = first_failure(start.unwrap_or(&self.map), txn.ops(), |c| {
+            self.skips_entry_check(c)
+        });
         let keep = failure.map_or(txn.ops().len(), |(i, _)| {
             if self.keep_partial_writes() { i } else { 0 }
         });
@@ -284,7 +307,10 @@ impl KvState {
                 }
                 Op::Check { .. } => {}
                 Op::Append { key, value, n } => {
-                    if let Ok(next) = next_counter(&self.map, key, *n) {
+                    let step = self.append_step(*n);
+                    if let Ok(next) =
+                        next_counter(&self.map, key, step, |c| self.skips_entry_check(c))
+                    {
                         counters.push(next);
                         self.restore_key(key.as_key().clone(), version, counter_value(next));
                         self.restore_key(key.entry_key(next), version, value.clone());
@@ -313,6 +339,19 @@ impl KvState {
     fn skip_dedup(&self) -> bool {
         self.bug == Some(KvBug::SkipDedup)
     }
+    fn append_step(&self, n: NonZeroU64) -> NonZeroU64 {
+        if self.bug == Some(KvBug::AppendStepsOne) && n.get() > 1000 {
+            NonZeroU64::MIN
+        } else {
+            n
+        }
+    }
+    fn skips_entry_check(&self, counter: u64) -> bool {
+        self.bug == Some(KvBug::AppendOverwrites) && counter > u64::from(u32::MAX)
+    }
+    fn drops_cut_item(&self) -> bool {
+        self.bug == Some(KvBug::ScanDropsCut)
+    }
 }
 
 #[cfg(not(feature = "planted-bugs"))]
@@ -325,6 +364,15 @@ impl KvState {
         false
     }
     const fn skip_dedup(&self) -> bool {
+        false
+    }
+    const fn append_step(&self, n: NonZeroU64) -> NonZeroU64 {
+        n
+    }
+    const fn skips_entry_check(&self, _counter: u64) -> bool {
+        false
+    }
+    const fn drops_cut_item(&self) -> bool {
         false
     }
 }
