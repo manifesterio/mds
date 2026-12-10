@@ -3,7 +3,9 @@
 The order of work for the Kafka broker. Decisions are in [decisions.md](decisions.md), the layout in
 [design.md](design.md), code conventions in [conventions.md](conventions.md). Experiments run as in
 [experiments.md](../pulicat/experiments.md#how-we-work): checkpoints, red then green, evidence for
-every claim, and a stop at every checkpoint and every deviation.
+every claim, and a stop at every checkpoint and every deviation. Before every commit, including a
+docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
+compatibility.md.
 
 ## Where things stand (2026-12-10)
 
@@ -25,9 +27,10 @@ every claim, and a stop at every checkpoint and every deviation.
 | **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka |
 | **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation |
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself |
-| E16 | Fetch and ListOffsets | Planned after E15 |
-| E17 | Consumer groups ([groups.md](groups.md)) | Planned after E16 |
-| E18 | Retention, DeleteRecords and the background jobs | Planned after E17 |
+| **E16** | Fetch and ListOffsets | 7 conformance cases on the allow-list; F1–F5 and R3 in the simulation |
+| **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation |
+| **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation |
+| E19 | Compaction (K28): 2048-style merging, graduation, a bounded index | Planned after E18 |
 
 E12 and E13 do not depend on each other and may run in either order. Broker slices start when both
 are done.
@@ -366,6 +369,252 @@ load drop to one, then return; R1 holds throughout, and R2 holds after they retu
 **Line budget:** `kafka` goes from 2,600 to 4,600, about 2,000 lines added: segment format and
 writer 450, produce handler and validation 450, producer state 350, commit and aborts 300, S3
 store 150, backpressure 150, InitProducerId 100, other 50.
+
+**Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
+tests run on the Air.
+
+## E16. Fetch and ListOffsets
+
+**Goal:** consumers read what E15 wrote. Fetch v4–17 (K37) is answered from each partition's high
+watermark and recent entries, read Stale, cached and polled (K27, K43), with the bytes from S3
+through a per-broker cache of segments (K42). ListOffsets v0–9 reads Linearizable (K27).
+
+**Hypothesis:** the entries keyed by end offset, a Stale poller and a cache of immutable segments
+serve every Fetch and ListOffsets rule of Kafka 3.9.1 that the conformance suite checks, with
+latency of one flush plus one poll, and with no read that could show an offset that was never
+committed.
+
+**Scope:**
+- In:
+  - Fetch v4–17: entries scanned from `d/{t}/{p}/l/{X+1}`; each batch's base offset written into
+    its header, outside the CRC; a fetch at an offset inside a batch returns the whole batch;
+    KIP-74 (only the first non-empty partition may pass `max_bytes`); `max_wait` and
+    `min_bytes`; OFFSET_OUT_OF_RANGE outside [log start, high watermark]; topic IDs from v13.
+  - Fetch sessions (KIP-227) are not kept: the answer always carries session 0, so clients send
+    full fetches. `read_committed` reads like `read_uncommitted`, since there are no transactions.
+  - The read path: the segment LRU (K42), range GETs for files above level 0, and the high
+    watermark poller (K43).
+  - ListOffsets v0–9: EARLIEST from `d/{t}/{p}/s` (0 while it is missing; E18 writes it), LATEST
+    from `d/{t}/{p}/l`; by timestamp, scan entries from `s` for the first with `max_ts_ms ≥ T`,
+    then read that range from S3 for the exact offset; MAX_TIMESTAMP and the v8–9 special values
+    as Kafka 3.9.1 answers them.
+  - Fetch backpressure (K44).
+- Out: DeleteRecords and retention (E18); consumer groups (E17).
+
+**Tables and keys:** reads only, from `cluster`: `d/{t}/{p}/l` and its entries, `d/{t}/{p}/s`,
+`t/{num}`, `ti/{topic_id}`. S3: GETs of `wal/{run}/{seq}`.
+
+**Allow-list tests it turns on:**
+- Conformance, 7 cases: fetch (4) and list_offsets (3), plus any produce case that E15 moved here
+  because it needs Fetch.
+- kafka-cli: none (its console consumers use `--group`; E17).
+- franz-go, librdkafka and kafka-java: each suite runs against `manifester` at C16e, and every
+  test that passes joins its allow-list.
+
+**Simulation:** E15's simulation gains consumers that fetch by assigned partition and list offsets,
+and faults: a slow or failed GET, a replica behind the others, cache eviction, and a broker crash.
+
+| # | invariant |
+|---|---|
+| F1 | Every acknowledged record can be fetched at its offset, byte for byte. |
+| F2 | A fetch never returns an offset at or past the high watermark, never skips or reorders, and every returned batch has the right base offset and a valid CRC. |
+| F3 | ListOffsets LATEST never falls, and covers every produce acknowledged before the call. |
+| F4 | The cache never serves bytes of another object. |
+| F5 | A waiting fetch answers within `max_wait` plus one poll, and gets new data within one poll plus one flush. |
+| R3 | A broker's in-flight fetch bytes never pass their limit by more than one response. |
+
+Each invariant is shown by a planted bug that its checker catches.
+
+**Kill or pivot signals:**
+- The `kafka` system passes 7,540 lines (130% of 5,800).
+- A fetch case passes on Kafka 3.9.1 but cannot pass here without changing a K-decision.
+- Consumer latency on the Air passes one flush plus one poll by more than 100 ms at the median.
+- Any K- or D-decision would have to change.
+
+**Checkpoints:** each ends with `make check` and `make check-all` on the Air.
+- **C16-0: types.** The read path, the segment cache, the poller, the Fetch and ListOffsets
+  handlers' signatures, and the answer when S3 fails (the Kafka 3.9.1 error per partition).
+  Proposed, then wait for approval.
+- **C16a: Fetch.** The entry scan, GETs, base offsets, KIP-74, `max_wait`. Red, then green: the
+  fetch cases.
+- **C16b: the poller and the cache.** K42, K43.
+- **C16c: ListOffsets.** Red, then green: the list_offsets cases.
+- **C16d: fetch backpressure.** K44, with a measurement on the Air (latency, GETs a second, and
+  in-flight bytes under load).
+- **C16e: simulation and gates.** The simulation with F1–F5, R3 and their planted bugs; the
+  external suites; the allow-lists grown; the docs updated.
+
+**Line budget:** `kafka` goes from 4,600 to 5,800, about 1,200 lines added: fetch handler 400, read
+path and cache 350, ListOffsets 200, poller 150, backpressure 50, other 50.
+
+**Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
+tests run on the Air.
+
+## E17. Consumer groups
+
+**Goal:** serve the classic group protocol exactly as [groups.md](groups.md) describes it:
+JoinGroup, SyncGroup, Heartbeat, LeaveGroup, OffsetCommit, OffsetFetch, OffsetDelete,
+DescribeGroups, ListGroups and DeleteGroups, on the `groups` virtual table, with FindCoordinator's
+owner from E14.
+
+**Hypothesis:** a group owner that runs the protocol in memory (K32), fenced by `ge/{n}`, matches
+Kafka 3.9.1's classic coordinator in every state, timer and error of groups.md, survives owner
+failover with no rebalance, and writes to pulicat only when a rebalance completes, a group turns
+Empty, a static member is replaced, or offsets change.
+
+**Scope:**
+- In:
+  - The `groups` virtual table: its own pulicat server and port (K6, K19), and the broker's client
+    for it.
+  - The table layer: NEW-GROUP, LOAD, the `ge/{n}` fence, the writes of groups.md 2.4 with their
+    bounds of 99 ops and about 300 KiB, and retries with the same `txn_id` when the outcome is
+    unknown (2.5).
+  - The group state machine (K45): states, transitions T1–T31, the timers IJ, DJ, DS, SESS, NEW and
+    PEND, static members, and the deterministic picks (D7).
+  - The requests of groups.md section 3, with their checks in Kafka's order, and OffsetCommit and
+    OffsetFetch v1–9 (v0 answers UNSUPPORTED_VERSION, K36).
+  - Loading and unloading on ownership changes (2.6).
+  - Group retention every 10 minutes (K35) and the job that clears a deleted group's keys (`gd/`).
+- Out: KIP-848 groups, share groups and transactions (TxnOffsetCommit).
+
+**Tables and keys:** `groups`: `groups`, `gn/{name}`, `g/{n}`, `ge/{n}`, `gm/{n}/{gen}/{member}`,
+`go/{n}/{t}/{p}` (with `expire_ms`) and `gd/{n}`. From `cluster` it reads `b/` (owners) and `t/`
+(topics).
+
+**Allow-list tests it turns on:**
+- Conformance, 27 cases: join_group (4), sync_group (3), heartbeat (2), leave_group (2),
+  rebalance (3), offset_commit (3), offset_fetch (2), offset_delete (2), describe_groups (2),
+  list_groups (1), delete_groups (3).
+- kafka-cli, 7 tests: console_roundtrip_keyed, console_consumer_partitioned_keys,
+  console_consumer_group_resumes, groups_list_describe, groups_delete, groups_delete_offsets,
+  groups_reset_offsets.
+- franz-go, librdkafka and kafka-java: each suite runs against `manifester` at C17e, and every
+  test that passes joins its allow-list.
+- Waiting for E18: api_versions::ranges_equal_the_apis_table and kafka-cli broker_api_versions,
+  which need DeleteRecords, the last API, to be advertised.
+
+**Simulation:** E16's simulation gains a second pulicat server for `groups` and consumers built on
+the conformance suite's client, with a range assignor and cooperative-sticky's two rounds. Faults:
+the owner crashing, or ownership moving when a broker joins; a `Submit` with no answer; pulicat
+unavailable; a consumer crashing; a static member restarting; network delay.
+- Invariants: I1–I19 of groups.md, each shown by a planted bug that its checker catches.
+- Scenarios: the walk-throughs (a)–(j) of groups.md, each run as a simulation scenario, and the
+  three cases that still fail on nisshi: concurrent rebalances, a member past
+  `max.poll.interval.ms`, and an offset commit during a rebalance.
+
+**Kill or pivot signals:**
+- The `kafka` system passes 10,530 lines (130% of 8,100).
+- A group case passes on Kafka 3.9.1 but cannot pass here without changing a K-decision.
+- A behaviour of Kafka 3.9.1's coordinator that groups.md does not describe, which the
+  conformance suite or an external suite depends on.
+- Any K- or D-decision would have to change.
+
+**Checkpoints:** each ends with `make check` and `make check-all` on the Air.
+- **C17-0: types.** The `groups` table wiring, its keys and prost values, the state machine's
+  events, actions and timers, the handlers' signatures, and the simulation's consumers. Proposed,
+  then wait for approval.
+- **C17a: the table layer and the fence.** NEW-GROUP, LOAD, `ge/`, the write bounds and retries.
+  Red, then green: unit tests from groups.md 2.4–2.6.
+- **C17b: the state machine.** T1–T31 and the timers as table-driven tests from groups.md 2.2–2.3,
+  red, then green; then JoinGroup, SyncGroup, Heartbeat, LeaveGroup and static members. Red, then
+  green: join_group, sync_group, heartbeat, leave_group and rebalance.
+- **C17c: offsets and the rest.** OffsetCommit, OffsetFetch, OffsetDelete, DescribeGroups,
+  ListGroups, DeleteGroups, group retention and the `gd/` job. Red, then green: the remaining
+  group cases and the seven kafka-cli tests.
+- **C17d: the simulation.** I1–I19 with their planted bugs, and the scenarios.
+- **C17e: gates.** The external suites; the allow-lists grown; the docs updated.
+
+**Line budget:** `kafka` goes from 5,800 to 8,100, about 2,300 lines added: state machine and timers
+900, request handlers 600, table layer and fence 350, offsets 250, retention and the `gd/` job 200.
+
+**Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
+tests run on the Air.
+
+## E18. Retention, DeleteRecords and the background jobs
+
+**Goal:** the log stays bounded by retention, and S3 keeps no object that nothing points at. Every
+job runs on its rendezvous owner (K30), gives way to produce and fetch (K46), and runs on intervals
+that are broker settings (K47). DeleteRecords, the last API, is served, so every Serve row of
+compatibility.md is advertised. Compaction is E19.
+
+**Hypothesis:** stateless jobs placed by rendezvous hashing, with every write version-checked and
+no LIST of S3, delete exactly what Kafka 3.9.1's retention and DeleteRecords delete, and leave no
+object behind after crashes, ownership changes and failed DELETEs.
+
+**Scope:**
+- In:
+  - DeleteRecords v0–2: `TransactGet[d/{t}/{p}/l, d/{t}/{p}/s]` (Linearizable), then
+    `Submit[Put d/{t}/{p}/s = o @v]`; low watermark o; OFFSET_OUT_OF_RANGE past the high
+    watermark.
+  - Retention (K31), every 5 min per partition by its owner: whole ranges by `retention.ms` and
+    by `retention.bytes` (a full scan each pass); producer state not written for a day
+    (`producer.id.expiration.ms`).
+  - The topic-delete job (K22): clear `d/{num}/`, then `td/{num}`.
+  - Liveness and GC (K29): the file's owner looks up its files' parts every 5 min and queues dead
+    files in `gc/{run}/{due}/{seq}`; GC deletes the object 10 min after it died, then its keys.
+    **Until E19, liveness also covers level-0 files**; from E19, compaction marks its inputs dead.
+  - The orphan sweep (K29), 1 h after a fence: S3 DELETE of every reserved number with no `w/`
+    record, then the run's `r/` and `f/` once `w/{run}/` and `gc/{run}/` are empty.
+  - Job backpressure (K46) and the job settings (K47).
+  - Advertising every Serve row: the advertised table equals compatibility.md again.
+- Out: compaction, `cp/`, graduation and the level-0 minimum age (E19).
+
+**Owners (K30):** a broker computes every owner from its cached `b/`: the live broker with the
+highest hash(job ID, node ID). The job ID is the partition (topic number, partition) for retention,
+the topic number for topic delete, and the run number for a fenced run's files and its sweep. A
+live run checks and collects its own files. There are no claim keys; two owners at once during a
+membership change are harmless, because every job write is version-checked or put if absent.
+
+**Tables and keys:** `cluster`: `d/{t}/{p}/s`, entries deleted under `d/{t}/{p}/l/`, producer
+states, `w/{run}/{seq}` (`dead_ms`, `parts`), `gc/{run}/{due}/{seq}`, `r/{run}`, `f/{run}`,
+`td/{num}` and `d/{num}/`. S3: DELETE of `wal/{run}/{seq}`.
+
+**Allow-list tests it turns on:**
+- Conformance, 4 cases: delete_records (3) and api_versions::ranges_equal_the_apis_table.
+- kafka-cli, 2 tests: delete_records and broker_api_versions.
+- franz-go, librdkafka and kafka-java: each suite runs against `manifester` at C18e, and every
+  test that passes joins its allow-list.
+
+**Simulation:** E17's simulation gains the jobs with short settings (K47) and topics with a short
+`retention.ms`, and faults: a crash between an S3 DELETE and its `Submit`, ownership moving
+mid-job, a failed DELETE, and a fenced run with numbers it reserved but never committed.
+
+| # | invariant |
+|---|---|
+| G1 | An object is deleted only after its `gc/` entry is due, and no entry points at it then. |
+| G2 | No leaks: once the jobs have run with no new writes, every object is referenced by an entry, queued in `gc/`, or still being written by a live run. |
+| G3 | The log start never moves back, and retention removes only whole ranges that have expired, stopping at the first that has not. |
+| G4 | After DeleteRecords answers o, a fetch below o answers OFFSET_OUT_OF_RANGE and ListOffsets EARLIEST answers at least o. |
+| G7 | A topic delete completes: no `d/{num}/` key and no `td/{num}` remain. |
+| R4 | No new job batch starts while the produce or fetch gate is closed. |
+
+Each invariant is shown by a planted bug that its checker catches. (G5, G6 and G8 come with
+compaction in E19.)
+
+**Kill or pivot signals:**
+- The `kafka` system passes 11,960 lines (130% of 9,200).
+- A retention or DeleteRecords case passes on Kafka 3.9.1 but cannot pass here without changing a
+  K-decision.
+- A leak (G2) that cannot be closed without listing S3.
+- Any K- or D-decision would have to change.
+
+**Checkpoints:** each ends with `make check` and `make check-all` on the Air.
+- **C18-0: types.** The job runner and owners, the job settings, retention, the GC queue, the
+  sweep, the DeleteRecords handler, and the simulation's additions. Proposed, then wait for
+  approval.
+- **C18a: DeleteRecords and retention, and every API advertised.** Red, then green: the
+  delete_records cases, api_versions::ranges_equal_the_apis_table, and kafka-cli delete_records
+  and broker_api_versions.
+- **C18b: the topic-delete job.**
+- **C18c: liveness, GC and the orphan sweep.**
+- **C18d: job backpressure and settings.** K46 and K47, with a measurement on the Air (jobs under
+  produce load, and objects left after a quiet period).
+- **C18e: simulation and gates.** The simulation with G1–G4, G7, R4 and their planted bugs; the
+  external suites; the allow-lists grown; the docs updated.
+
+**Line budget:** `kafka` goes from 8,100 to 9,200, about 1,100 lines added: liveness, GC and sweep
+350, retention 250, job runner, backpressure and settings 200, DeleteRecords 100, topic delete 100,
+other 100.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.

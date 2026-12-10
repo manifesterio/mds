@@ -364,3 +364,48 @@ until a range reaches 64 MiB.**
 - Reason: WarpStream found that rejecting after reading costs the memory the rejection means to
   save. TCP carries the pressure to clients with no Kafka error. Limits from memory adapt to the
   machine and need no tuning.
+
+**K42. Each broker keeps an LRU of whole level-0 segments for Fetch.**
+- A level-0 segment is read whole, once per broker, and kept in an LRU sized from the broker's
+  memory. The broker that wrote a segment puts it in its own LRU. Files above level 0 are read by
+  range GET of the partition's byte range. Objects never change, so a cached object is never stale.
+- Reason: a segment holds many partitions, and every broker that leads some of them reads it,
+  which is at most about brokers × segments GETs a second (1,600 at 20 brokers). A cluster-wide
+  cache would cut that to one GET per segment, but it needs an inter-broker protocol. It can come
+  later without a format change.
+
+**K43. Waiting fetches poll high watermarks every 50 ms.**
+- One poller per broker reads the counters `d/{t}/{p}/l` of the partitions that waiting fetches
+  need, Stale, in `TransactGet`s of up to 100 keys, every 50 ms, and wakes the fetches whose
+  partitions moved. The interval is fixed; there is no adaptive polling.
+- Reason: consumer latency is the flush (up to 250 ms) plus up to 50 ms, and the reads are served
+  from a replica's memory.
+
+**K44. Fetch has its own backpressure, gated like produce.**
+- The broker counts in-flight fetch bytes (responses being built and sent), with a limit derived
+  from its memory. Over it, connections wait before reading their next request, as in K41.
+  Responses already being built finish.
+- Reason: WarpStream gives fetch its own limits, and the same read gate keeps one mechanism.
+
+**K45. The group state machine is sans-io, in `mds-kafka-broker-core`.**
+- It takes events (a request, a timer that fired, the result of a write) and returns actions
+  (answers, the `Submit` to make, timers to set or cancel). The server drives it with tokio and
+  pulicat's client; the machine holds no clock and does no I/O.
+- Reason: the transitions T1–T31 of groups.md become table-driven tests, red then green, and the
+  simulation drives the same code. Pulicat's state machines are built the same way.
+
+**K46. Background jobs give way to produce and fetch.**
+- No new merge, GC batch, retention page or sweep batch starts while the produce gate (K41) or
+  the fetch gate (K44) is closed, and compaction's in-flight bytes are capped by a limit derived
+  from the broker's memory. Work already running finishes.
+- Reason: WarpStream gives each role its own backpressure. Foreground traffic comes first, and the
+  jobs catch up when load drops.
+
+**K47. Job intervals and delays are broker settings.**
+- The retention interval (5 min), the liveness interval (5 min), the group retention interval (10
+  min), the GC delay (10 min), the orphan sweep delay (1 h after a fence) and the level-0 minimum
+  age (5 min) are settings of `manifester serve`, with these defaults. They are process settings,
+  not Kafka broker-resource configs (K17). Operators may tune them, and the simulation sets them
+  short.
+- Reason: the conventions forbid a parameter that only tests use. These are real operating knobs,
+  and they let the simulation reach days of behaviour in seconds.
