@@ -154,10 +154,8 @@ starts, in [experiments.md](../pulicat/experiments.md).
 
 Not blocking E12; each is asked at the checkpoint that needs it.
 
-- The controller crates (`mds-kafka-controller-*`): with brokers calling pulicat directly (K5),
-  remove them, or keep the name for the library brokers use to talk to pulicat? (Before E14.)
-- Where pulicat's servers run: inside each broker process, or as their own processes? It decides
-  whether brokers read from a local replica. (Before E14.)
+- Settled on 2026-12-09: the controller crates go (K18), and pulicat runs as its own role (K19).
+- Settled on 2026-12-09: index growth is bounded by file compaction (K28).
 - Line budgets for the test-harness crates. (C12-0.)
 
 ## Environment and references

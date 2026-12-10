@@ -27,8 +27,8 @@ as with Kafka.
 | Fetch | 1 | 0–17 | Serve 0–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
 | ListOffsets | 2 | 0–9 | Serve 0–9 |  |
 | Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers and spreads partitions across them by hash (K7). |
-| OffsetCommit | 8 | 0–9 | Serve 0–9 |  |
-| OffsetFetch | 9 | 0–9 | Serve 0–9 |  |
+| OffsetCommit | 8 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
+| OffsetFetch | 9 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
 | FindCoordinator | 10 | 0–6 | Serve 0–6 | key_type 0 (group) answers a broker. key_type 1 (transaction) answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). |
 | JoinGroup | 11 | 0–9 | Serve 0–9 | Classic group protocol only. |
 | Heartbeat | 12 | 0–4 | Serve 0–4 |  |
@@ -194,6 +194,10 @@ A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
   `validate_only` works. Explicit replica assignments are accepted and ignored.
 - **Topic configs fall into three classes (K13).** See Table 3. Compression settings do not
   recompress: batches are stored as the producer sent them, and `compression.type` has no effect.
+- **Group limits (K34).** A group ID is at most 1,000 bytes (INVALID_GROUP_ID); 3.9.1 has no
+  limit. One member's subscription and assignment are at most 64 KiB together; past that, the
+  leader's SyncGroup answers UNKNOWN_SERVER_ERROR, which 3.9.1 answers when a group's record passes
+  its log's message size (about 1 MiB for the whole group).
 - **No ACLs, no SASL, no delegation tokens, no quotas.** Every client is anonymous and unlimited.
   The APIs for them are not advertised.
 - **No replicas and no leaders.** The cluster has no controller election and no partition
