@@ -322,3 +322,45 @@ until a range reaches 64 MiB.**
 - Both answer UNSUPPORTED_VERSION: OffsetCommit for every partition of the request, OffsetFetch
   for every requested partition.
 - Reason: v0 is ZooKeeper-only in 3.9.1, and no supported client sends it.
+
+**K37. Produce v3–11 and Fetch v4–17: record batches of magic 2 only.**
+- Produce v0–2 and Fetch v0–3 carry message sets of magic 0 and 1, which Kafka 3.9.1 converts to
+  and from magic 2. They are not advertised, as in Kafka 4.0 (KIP-896), and compatibility.md lists
+  this as a difference.
+- Reason: every client since Kafka 0.11 (Java, librdkafka, franz-go) uses Produce v3+ and Fetch
+  v4+. Converters would cost several hundred lines and the compression codecs.
+
+**K38. A produced batch is checked by its header and CRC; records are read only when a topic needs them.**
+- Always checked: magic 2, the CRC, the batch length and record count, the producer fields and
+  base sequence, and `max.message.bytes`. Records are read, and decompressed if needed, only when
+  the topic sets a `message.timestamp.*` bound. `LogAppendTime` rewrites the header's timestamps
+  and CRC without reading records.
+- Reason: Kafka 3.9.1 reads every record of every batch, and that CPU would be the broker's main
+  cost. The CRC already catches corruption in transit. Only a faulty producer can send bad inner
+  records with a valid CRC, and those are stored as sent (a difference in compatibility.md).
+
+**K39. A segment object holds each partition's batches as sent, then a prost footer.**
+- Layout: the batches of each partition, contiguous and exactly as the producers sent them; a
+  footer (prost) that lists each part (topic number, partition, byte start, byte length, record
+  count, max timestamp) and its producer batches (producer ID, epoch, first and last sequence);
+  the footer's length (u32, big-endian); and one magic-and-version byte.
+- Reason: rule 6, the object describes itself, so compaction and recovery read the footer, not
+  pulicat. Prost matches the values (K21). The version byte lets the format change while old
+  objects live out their retention.
+
+**K40. A broker flushes its segment at 250 ms or 8 MiB.**
+- Whichever comes first. It flushes earlier when the next batch would take the commit past 100
+  ops (2 + topics + partitions + idempotent producer-partitions) or its log entry past 350 KiB.
+- Reason: K3's 250 ms; 8 MiB keeps PUTs efficient and memory bounded.
+
+**K41. Backpressure stops reading from sockets, WarpStream-style.**
+- The broker measures its unflushed bytes and unflushed segments, with limits derived from its
+  memory. Over a limit, every connection waits before reading its next request header, and accept
+  pauses for new connections. Requests already read are served. Rejecting a produce for overload
+  is the last resort, and nothing is throttled while resources are under-used. Background jobs
+  get their own limits (E18).
+- Each connection reads requests ahead and answers them in order, as the protocol requires, so a
+  producer that pipelines (up to 5 in flight) is not held to one request per segment.
+- Reason: WarpStream found that rejecting after reading costs the memory the rejection means to
+  save. TCP carries the pressure to clients with no Kafka error. Limits from memory adapt to the
+  machine and need no tuning.
