@@ -739,7 +739,13 @@ async fn appends_and_scans(tables: Tables) {
     let ops: Vec<_> = sizes
         .iter()
         .enumerate()
-        .map(|(i, size)| append(&format!("big{i}"), &vec![i as u8; *size], 1))
+        .map(|(i, size)| {
+            append(
+                &format!("big{i}"),
+                &vec![u8::try_from(i).unwrap(); *size],
+                1,
+            )
+        })
         .collect();
     let big = one.committed(&submit_request(3, ops)).await;
     assert_eq!(big.counters, vec![1; sizes.len()]);
@@ -747,7 +753,7 @@ async fn appends_and_scans(tables: Tables) {
     for (i, size) in sizes.iter().enumerate() {
         let want = entry_key(&format!("big{i}"), 1);
         let item = items.iter().find(|item| item.key == want).unwrap();
-        assert_eq!(item.value, vec![i as u8; *size]);
+        assert_eq!(item.value, vec![u8::try_from(i).unwrap(); *size]);
         assert_eq!(item.version, big.version);
     }
     say(1, "a near-limit entry round-trips");

@@ -407,12 +407,12 @@ mod tests {
         }
     }
 
-    fn linearizable() -> Option<pb::ReadConsistency> {
-        Some(pb::ReadConsistency {
+    fn linearizable() -> pb::ReadConsistency {
+        pb::ReadConsistency {
             level: Some(pb::read_consistency::Level::Linearizable(
                 pb::Linearizable {},
             )),
-        })
+        }
     }
 
     fn scan_of(
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn a_scan_converts_to_core() {
         let after = Some(pb::scan_request::Start::After(b"a/2".to_vec()));
-        let request = scan_request(scan_of(b"a/", after, 1000, linearizable())).unwrap();
+        let request = scan_request(scan_of(b"a/", after, 1000, Some(linearizable()))).unwrap();
         let ReplicaRequest::Scan { scan, consistency } = request else {
             panic!("{request:?}");
         };
@@ -465,7 +465,7 @@ mod tests {
 
     #[test]
     fn a_scan_with_a_prefix_over_1024_bytes_is_refused() {
-        let error = scan_request(scan_of(&[1; 1025], None, 10, linearizable())).unwrap_err();
+        let error = scan_request(scan_of(&[1; 1025], None, 10, Some(linearizable()))).unwrap_err();
         assert!(invalid(error));
     }
 
@@ -475,7 +475,8 @@ mod tests {
             pb::scan_request::Start::From(b"b".to_vec()),
             pb::scan_request::Start::After(b"b".to_vec()),
         ] {
-            let error = scan_request(scan_of(b"a/", Some(start), 10, linearizable())).unwrap_err();
+            let error =
+                scan_request(scan_of(b"a/", Some(start), 10, Some(linearizable()))).unwrap_err();
             assert!(invalid(error));
         }
     }
@@ -483,7 +484,7 @@ mod tests {
     #[test]
     fn a_scan_limit_of_zero_or_over_1000_is_refused() {
         for limit in [0, 1001] {
-            let error = scan_request(scan_of(b"a", None, limit, linearizable())).unwrap_err();
+            let error = scan_request(scan_of(b"a", None, limit, Some(linearizable()))).unwrap_err();
             assert!(invalid(error), "limit {limit}");
         }
     }

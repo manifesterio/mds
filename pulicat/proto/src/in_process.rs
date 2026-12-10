@@ -99,8 +99,8 @@ mod tests {
     use crate::v1::kv_client::KvClient;
     use crate::v1::kv_server::{Kv, KvServer};
     use crate::v1::{
-        GetRequest, GetResponse, SubmitRequest, SubmitResponse, TransactGetRequest,
-        TransactGetResponse,
+        GetRequest, GetResponse, ScanRequest, ScanResponse, SubmitRequest, SubmitResponse,
+        TransactGetRequest, TransactGetResponse,
     };
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -130,6 +130,10 @@ mod tests {
             _: Request<TransactGetRequest>,
         ) -> Result<Response<TransactGetResponse>, Status> {
             Err(Status::unimplemented("transact_get"))
+        }
+
+        async fn scan(&self, _: Request<ScanRequest>) -> Result<Response<ScanResponse>, Status> {
+            Err(Status::unimplemented("scan"))
         }
     }
 
