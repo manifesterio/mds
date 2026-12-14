@@ -8,9 +8,9 @@
 use crate::pb;
 use pulicat_core::{
     BoundsError, BucketName, Condition, CounterKey, ExtendResult, Found, Key, KeyPrefix, LogPos,
-    LogletConfig, LogletId, NameError, Op, ReadConsistency, ReadKeys, Refusal, ReplicaRequest,
-    ReplicaResult, Scan, ScanLimit, ScanPrefix, ScanStart, StartOutsidePrefix, TableName, Txn,
-    TxnError, TxnId, TxnOutcome, Value, Version,
+    LogletConfig, LogletId, NameError, Op, PutIf, ReadConsistency, ReadKeys, Refusal,
+    ReplicaRequest, ReplicaResult, Scan, ScanLimit, ScanPrefix, ScanStart, StartOutsidePrefix,
+    TableName, Txn, TxnError, TxnId, TxnOutcome, Value, Version,
 };
 use std::num::NonZeroU64;
 use tonic::Status;
@@ -138,7 +138,26 @@ fn op(o: pb::Op) -> Result<Op, ConvertError> {
             key: CounterKey::try_from(a.key)?,
             value: Value::try_from(a.value)?,
             n: NonZeroU64::new(a.n).ok_or(ConvertError::OutOfRange("append.n"))?,
+            also: a
+                .also
+                .into_iter()
+                .map(also_counter)
+                .collect::<Result<_, _>>()?,
+            put_if: a.put_if.into_iter().map(put_if).collect::<Result<_, _>>()?,
         },
+    })
+}
+
+fn also_counter(a: pb::AlsoCounter) -> Result<(CounterKey, NonZeroU64), ConvertError> {
+    let n = NonZeroU64::new(a.n).ok_or(ConvertError::OutOfRange("also.n"))?;
+    Ok((CounterKey::try_from(a.key)?, n))
+}
+
+fn put_if(p: pb::PutIf) -> Result<PutIf, ConvertError> {
+    Ok(PutIf {
+        key: Key::try_from(p.key)?,
+        cond: condition(p.cond.ok_or(ConvertError::Missing("put_if.cond"))?)?,
+        value: Value::try_from(p.value)?,
     })
 }
 
@@ -396,6 +415,7 @@ mod tests {
                 key,
                 value: b"v".to_vec(),
                 n,
+                ..Default::default()
             })),
         }
     }
@@ -439,6 +459,109 @@ mod tests {
     fn an_append_with_a_key_over_1003_bytes_is_refused() {
         let error = txn(submit_of(append_op(vec![7; 1004], 1))).unwrap_err();
         assert!(invalid(error));
+    }
+
+    fn also(key: &[u8], n: u64) -> pb::AlsoCounter {
+        pb::AlsoCounter {
+            key: key.to_vec(),
+            n,
+        }
+    }
+
+    fn put_if(key: &[u8], cond: Option<pb::Condition>, value: &[u8]) -> pb::PutIf {
+        pb::PutIf {
+            key: key.to_vec(),
+            cond,
+            value: value.to_vec(),
+        }
+    }
+
+    fn append_with(also: Vec<pb::AlsoCounter>, put_if: Vec<pb::PutIf>) -> pb::Op {
+        pb::Op {
+            op: Some(pb::op::Op::Append(pb::Append {
+                key: b"i".to_vec(),
+                value: b"v".to_vec(),
+                n: 1,
+                also,
+                put_if,
+            })),
+        }
+    }
+
+    fn not_exists() -> pb::Condition {
+        pb::Condition {
+            kind: Some(pb::condition::Kind::NotExists(pb::NotExists {})),
+        }
+    }
+
+    #[test]
+    fn an_append_with_extra_counters_and_puts_converts_field_for_field() {
+        let version_eq = pb::Condition {
+            kind: Some(pb::condition::Kind::VersionEq(pb::Version {
+                pos: 7,
+                idx: 2,
+            })),
+        };
+        let op = append_with(
+            vec![also(b"x", 50), also(b"y", 30)],
+            vec![put_if(b"s", Some(version_eq), b"new")],
+        );
+        let txn = txn(submit_of(op)).unwrap();
+        let Op::Append { also, put_if, .. } = &txn.ops()[0] else {
+            panic!("not an append");
+        };
+        let counter = |key: &[u8], n: u64| {
+            (
+                CounterKey::try_from(key.to_vec()).unwrap(),
+                NonZeroU64::new(n).unwrap(),
+            )
+        };
+        assert_eq!(*also, [counter(b"x", 50), counter(b"y", 30)]);
+        assert_eq!(
+            *put_if,
+            [PutIf {
+                key: Key::try_from(b"s".to_vec()).unwrap(),
+                cond: Condition::VersionEq(Version::new(LogPos::new(7), 2)),
+                value: Value::try_from(b"new".to_vec()).unwrap(),
+            }]
+        );
+    }
+
+    #[test]
+    fn bad_extra_counters_and_puts_are_refused() {
+        let bad = [
+            append_with(vec![also(b"", 1)], vec![]),
+            append_with(vec![also(&[7; 1004], 1)], vec![]),
+            append_with(vec![also(b"x", 0)], vec![]),
+            append_with(vec![], vec![put_if(b"s", None, b"v")]),
+            append_with(vec![], vec![put_if(b"", Some(not_exists()), b"v")]),
+            append_with(vec![], vec![put_if(&[7; 1025], Some(not_exists()), b"v")]),
+            append_with(
+                vec![],
+                vec![put_if(b"s", Some(not_exists()), &vec![0; 65537])],
+            ),
+        ];
+        for op in bad {
+            assert!(invalid(txn(submit_of(op)).unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn a_counter_named_twice_or_a_put_if_key_touched_again_is_refused() {
+        let twice = append_with(vec![also(b"i", 1)], vec![]);
+        assert!(invalid(txn(submit_of(twice)).unwrap_err()));
+        let twice = append_with(vec![also(b"x", 1), also(b"x", 1)], vec![]);
+        assert!(invalid(txn(submit_of(twice)).unwrap_err()));
+        let touched = pb::SubmitRequest {
+            txn_id: vec![1; 16],
+            ops: vec![
+                append_with(vec![], vec![put_if(b"s", Some(not_exists()), b"v")]),
+                append_op(b"s".to_vec(), 1),
+            ],
+        };
+        assert!(invalid(txn(touched).unwrap_err()));
+        let under = append_with(vec![], vec![put_if(b"i/k", Some(not_exists()), b"v")]);
+        assert!(invalid(txn(submit_of(under)).unwrap_err()));
     }
 
     #[test]

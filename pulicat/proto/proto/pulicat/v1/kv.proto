@@ -24,8 +24,10 @@ package pulicat.v1;
 //   INVALID_ARGUMENT   The request is malformed or over a limit: a missing field, a txn_id that
 //                      is not 16 bytes, a key over 1 KiB, an Append key over 1003 bytes or
 //                      with n = 0, a value over 64 KiB, no ops or more than 100 ops, the same
-//                      key twice in one transaction, an op on a key that starts with an
-//                      Append's key and "/", a transaction too large to fit in one log entry,
+//                      key twice in one transaction (counters in `also` included), an op on
+//                      a key that starts with an Append's key and "/", an `also` key over
+//                      1003 bytes or with n = 0, a `put_if` without a cond, a `put_if` key
+//                      that another op touches, a transaction too large to fit in one log entry,
 //                      or a Scan with a prefix over 1024 bytes, a start that does not begin
 //                      with the prefix, a limit outside 1..=1000 or no consistency. Retrying
 //                      the same request cannot help.
@@ -112,6 +114,12 @@ message Check {
 
 // Adds n (at least 1) to the counter at key (missing = 0) and stores value at key + "/" + the
 // new counter as 20 zero-padded digits. The counter is kept at key as those 20 digits.
+// Each `also` item adds its n to another counter (missing = 0) and stores no entry for it.
+// Each `put_if` item writes its value only if its condition holds. If any condition fails or any
+// counter cannot be added to, the whole transaction aborts at this op and writes nothing. A
+// counter named twice in the transaction, an `also` or `put_if` key under a counter and "/", or
+// a `put_if` key that another op touches is INVALID_ARGUMENT. There is no cap on the number of
+// items, only the size of one log entry.
 message Append {
   // 1..=1003 bytes.
   bytes key = 1;
@@ -119,6 +127,23 @@ message Append {
   bytes value = 2;
   // At least 1.
   uint64 n = 3;
+  repeated AlsoCounter also = 4;
+  repeated PutIf put_if = 5;
+}
+
+// key is 1..=1003 bytes; n is at least 1.
+message AlsoCounter {
+  bytes key = 1;
+  uint64 n = 2;
+}
+
+// cond is required.
+message PutIf {
+  // 1..=1024 bytes.
+  bytes key = 1;
+  Condition cond = 2;
+  // 0..=65536 bytes.
+  bytes value = 3;
 }
 
 message SubmitRequest {
@@ -139,7 +164,8 @@ message Committed {
   // The new version of every key the transaction wrote. `version.pos` can be passed as
   // `at_least` in a later read to see this write.
   Version version = 1;
-  // The new counter of each Append, in op order.
+  // For each Append, in op order: its own new counter, then the new counter of each of its
+  // `also` items, in order.
   repeated uint64 counters = 2;
 }
 

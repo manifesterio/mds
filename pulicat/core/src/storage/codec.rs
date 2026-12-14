@@ -119,6 +119,7 @@ pub(crate) fn seal_marker() -> StoreValue {
 mod tests {
     use super::*;
     use crate::*;
+    use std::num::NonZeroU64;
 
     fn dynamo() -> LogletConfig {
         LogletConfig::Dynamo {
@@ -318,6 +319,36 @@ mod tests {
         );
     }
 
+    fn append_of_size(extra: usize) -> DataEntry {
+        let also = (0..extra)
+            .map(|n| {
+                let mut bytes = vec![1; 900];
+                bytes.extend(n.to_be_bytes());
+                (CounterKey::try_from(bytes).unwrap(), NonZeroU64::MIN)
+            })
+            .collect();
+        let op = Op::Append {
+            key: CounterKey::try_from(vec![0]).unwrap(),
+            value: Value::try_from(vec![9]).unwrap(),
+            n: NonZeroU64::MIN,
+            also,
+            put_if: vec![],
+        };
+        let txn = Txn::new(TxnId::new([1; 16]), vec![op]).unwrap();
+        DataEntry::new(BatchId::new(ReplicaId::new(1), 0), vec![txn]).unwrap()
+    }
+
+    #[test]
+    fn an_append_with_many_extras_is_refused_past_the_size_limit() {
+        // Each extra counter takes about 920 bytes, so 380 fit and 400 do not.
+        let ok = EncodedEntry::new(append_of_size(380)).unwrap();
+        assert!(ok.bytes().as_bytes().len() <= MAX_ENTRY_BYTES);
+        assert_eq!(
+            EncodedEntry::new(append_of_size(400)),
+            Err(EncodedEntryError::TooLarge)
+        );
+    }
+
     /// An entry with a put, a delete and a check, encoded by the code before Appends existed.
     const OLD_ENTRY: &str = "00000703010100000000000000000000000000000003000400000001010901020502010400000002010002040000000301";
 
@@ -349,5 +380,46 @@ mod tests {
         let wrapped = EntryV::V1(Entry::Data(entry));
         assert_eq!(decode_entry(&bytes), Ok(wrapped.clone()));
         assert_eq!(encode_entry(&wrapped).unwrap(), bytes);
+    }
+
+    fn append_entry(also: Vec<(CounterKey, NonZeroU64)>, put_if: Vec<PutIf>) -> EntryV {
+        let op = Op::Append {
+            key: CounterKey::try_from(vec![0, 0, 0, 1]).unwrap(),
+            value: Value::try_from(vec![9]).unwrap(),
+            n: NonZeroU64::new(3).unwrap(),
+            also,
+            put_if,
+        };
+        let id = TxnId::new([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let txn = Txn::new(id, vec![op]).unwrap();
+        EntryV::V1(Entry::Data(DataEntry::new(batch(), vec![txn]).unwrap()))
+    }
+
+    /// An entry with one Append of 3, encoded by the code before an Append could carry extra
+    /// counters or conditional puts.
+    const PLAIN_APPEND_ENTRY: &str =
+        "00000703010100000000000000000000000000000001030400000001010903";
+
+    #[test]
+    fn a_plain_append_keeps_its_bytes() {
+        let bytes: Vec<u8> = (0..PLAIN_APPEND_ENTRY.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&PLAIN_APPEND_ENTRY[i..i + 2], 16).unwrap())
+            .collect();
+        let entry = append_entry(vec![], vec![]);
+        assert_eq!(decode_entry(&bytes), Ok(entry.clone()));
+        assert_eq!(encode_entry(&entry).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_append_with_also_and_put_if_round_trips() {
+        let also = vec![(CounterKey::try_from(vec![2]).unwrap(), NonZeroU64::MIN)];
+        let put_if = vec![PutIf {
+            key: Key::try_from(vec![3]).unwrap(),
+            cond: Condition::NotExists,
+            value: Value::try_from(vec![4]).unwrap(),
+        }];
+        let entry = append_entry(also, put_if);
+        assert_eq!(decode_entry(&encode_entry(&entry).unwrap()), Ok(entry));
     }
 }

@@ -179,7 +179,7 @@ fn op_json(op: &Op) -> Value {
             "key": bytes_json(key.as_bytes()),
             "cond": condition_json(Some(cond)),
         }),
-        Op::Append { key, value, n } => json!({
+        Op::Append { key, value, n, .. } => json!({
             "kind": "append",
             "key": bytes_json(key.as_key().as_bytes()),
             "value": bytes_json(value.as_bytes()),

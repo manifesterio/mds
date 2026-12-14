@@ -798,12 +798,15 @@ These are worked through in the design review that follows. Answers will be reco
 - A binary from before Append cannot decode a log entry that holds one: a cluster finishes its upgrade before the first Append.
 
 **D91. `Append` gains extra counters and conditional puts.**
-- Signature: `Append { key, value, n, also: [(counter key, n)], put_if: [(key, version or absent, value)] }`.
+- Signature: `Append { key, value, n, also: [(counter key, n)], put_if: [(key, condition, value)] }`.
 - It adds `n` to the counter at `key` and stores `value` at `key` + `/` + the new counter (as D84), together with the new value of each `also` counter. It adds each `also` amount to its counter (a missing counter counts as 0) and stores no entry for it.
-- Each `put_if` key is written only if its version matches, or if it is absent when absent is expected. Any mismatch, `NotACounter` or `CounterOverflow` aborts the whole transaction.
+- Each `put_if` key is written only if its condition holds. The condition is the same as a Put's: `Exists`, `NotExists` or `VersionEq`. Any mismatch, `NotACounter` or `CounterOverflow` aborts the whole transaction.
 - The response returns the new counter of `key` and of every `also` counter, in order. This extends D90's `Committed.counters`.
-- It counts as one op toward D20's 100-op limit. Its size is bounded by the ~350 KB log entry and the 64 KiB value.
+- It counts as one op toward D20's 100-op limit. Its size is bounded by the ~350 KB log entry and the 64 KiB value. There is no cap on the number of `also` or `put_if` items.
 - D87's `AppendOverlap` extends to both lists: no other op in the transaction may touch a key under an `also` counter's prefix (the counter followed by `/`), and none may touch a `put_if` key.
+- A key named twice among the op keys and the `also` counters of a transaction is `DuplicateKey`. A `put_if` key that anything else in the transaction touches (another op, a counter, or a second `put_if` item) is `AppendOverlap`.
+- The checks run in this order: the Append's own counter, the `also` counters in order, the `put_if` conditions in order. The first failure is the abort reason, at the Append's op index.
+- A plain Append (both lists empty) keeps its bytes in the log. An Append with either list is stored as a new variant, so a binary from before this change cannot decode it: a cluster finishes its upgrade before the first such Append.
 - Example: `Append(key="i", n=1, value=<file record>, also=[d/17/0/l +50, d/17/1/l +30, d/17/2/l +20], put_if=[d/17/0/p/48000 @v7 -> state, ...])` returns `[9001, 1250, 830, 470]`. The record lands at `i/9001`, and the three partition counters become 1250, 830 and 470.
 - Reason: with any-broker, same-zone routing, every level-0 file holds every partition. Today's commit costs 2 ops per partition (an Append that writes an entry row, and a producer-state Put). At the 1 GB/s benchmark (6 brokers, 288 partitions) a file needs 3 + 288 + 288 = 579 ops, 6 `Submit`s and about 53K pulicat ops a second, and it cannot be one `Submit`, which breaks K4. With this op a file is one `Submit` of about 4 ops plus the Append, with one record row instead of 288 entry rows, and counters and producer states changed in place.
 - Considered and kept as the fallback: raise D20's op cap (the real bound is the 350 KB entry) and keep per-partition Puts. Rejected for now because it keeps one entry row per partition per file.

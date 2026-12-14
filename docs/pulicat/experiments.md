@@ -61,7 +61,7 @@ Next:            what the next checkpoint would do
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
 | E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d | **done**: C13-0 to C13d (decisions D86–D90) |
-| E13b | Append with extra counters and conditional puts (D91) | Sonnet, Opus | C13b-0, C13b-a, C13b-b | planned: runs before Kafka's E15 |
+| E13b | Append with extra counters and conditional puts (D91) | Sonnet, Opus | C13b-0, C13b-a, C13b-b | C13b-0 approved; C13b-a in review; runs before Kafka's E15 |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -497,7 +497,7 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 
 ## E13b. Append with extra counters and conditional puts (Sonnet, Opus for refactors)
 
-**Status:** planned. It runs after E13 and before Kafka's E15. Decision D91.
+**Status:** C13b-0 is approved (2026-12-14). C13b-a (core, the gRPC fields and the backend tests) is in review. It runs after E13 and before Kafka's E15. Decision D91. Branch `exp/E13b-append-counters` from main 68c566a.
 
 **Goal:** one `Append` op that numbers one entry and also moves other counters and writes version-checked values, so that a Kafka level-0 file commits in one `Submit` whatever the number of partitions it holds.
 
@@ -518,15 +518,51 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 | X7 | | `[Append(i, .., also=[c +1]), Put(c/5, ..)]`, or an op on a `put_if` key | refused by `Txn::new`: `AppendOverlap` |
 | X8 | | a counter named in both `key` and `also`, or twice in `also` | refused: `DuplicateKey` |
 | X9 | after X1 | the same `TxnId` again | the same `counters` |
-| X10 | | an Append with 100 `also` counters and 100 `put_if` keys, or an entry over ~350 KB | refused at the edge (INVALID_ARGUMENT) |
+| X10 | | an Append whose log entry would pass the ~350 KB limit | refused (INVALID_ARGUMENT). There is no cap on the number of `also` or `put_if` items; a commit with 288 `also` counters and 288 `put_if` items of 900 bytes fits |
+
+**Rules the tests pin (C13b-0):**
+- `counters` holds, for each Append in op order, its own new counter and then one new counter per `also` item, in the order given.
+- Every key an op touches counts for the duplicate and overlap rules: the op's key, each `also` counter and each `put_if` key. A key named twice among the op keys and the `also` counters of one transaction is `DuplicateKey`. A touched key that starts with any Append counter (`key` or an `also` counter) followed by `/` is `AppendOverlap`. A `put_if` key that anything else in the transaction touches (another op, a counter, or a second `put_if` item) is also `AppendOverlap`.
+- An Append's checks run in this order: its own counter, the `also` counters in order, the `put_if` conditions in order. The first failure is the abort reason, reported at the Append's op index.
+- An aborted transaction writes nothing: no counter moves and no `put_if` value is written.
+- Every key the Append writes (its counter, its entry, each `also` counter, each `put_if` key) carries the transaction's version.
+- A plain Append (both lists empty) keeps the bytes it has in the log today. An Append with either list is a new variant on the wire, so a binary from before this change cannot decode it.
+- A `put_if` item carries the same condition as a Put: `Exists`, `NotExists` or `VersionEq`.
+
+### gRPC messages (drafted at C13b-0; built at C13b-a)
+
+```proto
+// Adds n to the counter at key and stores value at key + "/" + the new counter, as before.
+// It also adds each `also` amount to its counter (missing = 0, no entry stored), and writes
+// each `put_if` value if its condition holds. Everything commits or aborts together.
+message Append {
+  bytes key = 1; bytes value = 2; uint64 n = 3;
+  repeated AlsoCounter also = 4;
+  repeated PutIf put_if = 5;
+}
+
+// key is 1..=1003 bytes; n is at least 1.
+message AlsoCounter { bytes key = 1; uint64 n = 2; }
+
+// cond is required.
+message PutIf { bytes key = 1; Condition cond = 2; bytes value = 3; }
+
+message Committed {
+  Version version = 1;
+  // For each Append in op order: its new counter, then the new counter of each `also` item.
+  repeated uint64 counters = 2;
+}
+```
 
 **Checkpoints:**
 
 | Checkpoint | Content | Tests that gate it |
 |---|---|---|
 | **C13b-0** | Types and signatures only, bodies `unimplemented!`: the extended `Op::Append`, `AbortReason` and `TxnError` changes, the `Committed` shape, the draft proto messages, and the example tables above. | `make check` green with no behaviour change |
-| **C13b-a** | Core and contract checks: apply, the overlap rule, counters in dedup and snapshots, entry size bound; the shared suite on MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. | Red, then green: the tables X1–X10; a retry returns the same counters; a snapshot round-trip; an old entry without `also` still decodes; 5 runs per backend |
-| **C13b-b** | gRPC edge and simulation: `Append.also` and `Append.put_if` in `kv.proto`, conversions and status codes, the CLI `decode entry`; the KV sweep, the replica world and the server simulation gain the new fields, and `RefModel` learns them. | Red, then green: conversion tests; 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (an `also` counter that skips its add, a `put_if` that ignores the version, an abort that leaves one counter moved); `make sim` and `make sim-server` green; `make check` and `make check-all` |
+| **C13b-a** | Core and contract checks: apply, the overlap rule, counters in dedup and snapshots, entry size bound; the shared suite on MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. The `also` and `put_if` fields in `kv.proto` and their conversions are built here, not at C13b-b, so that the backend tests run through gRPC. | Red, then green: the tables X1–X10; a retry returns the same counters; a snapshot round-trip; an old entry without `also` still decodes; 5 runs per backend ; conversion tests. |
+| **C13b-b** | The CLI and simulation: the CLI `decode entry`; the KV sweep, the replica world and the server simulation gain the new fields, and `RefModel` learns them. | Red, then green: 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (an `also` counter that skips its add, a `put_if` that ignores the version, an abort that leaves one counter moved); `make sim` and `make sim-server` green; `make check` and `make check-all` |
+
+**C13b-0 result (approved 2026-12-14):** `Op::Append` gained `also: Vec<(CounterKey, NonZeroU64)>` and `put_if: Vec<PutIf>`, with `PutIf { key, cond, value }`. `Committed` did not change shape. Budgets were raised to pulicat-core 4,100 and pulicat 8,530. The replica-world trace hashes changed because the `Debug` text of an Append now prints the two lists; behaviour is the same and the new hashes are accepted.
 
 **Budget:** pulicat-core +150 and server, proto and cli +80 (about 400 with tests), then raise the budgets at C13b-0 and report the real counts at each checkpoint.
 

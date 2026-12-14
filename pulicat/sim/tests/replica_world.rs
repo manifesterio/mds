@@ -878,6 +878,8 @@ impl Cluster {
             key: CounterKey::try_from(vec![k]).ok()?,
             value: Value::try_from(vec![k; len]).ok()?,
             n: self.step(),
+            also: vec![],
+            put_if: vec![],
         })
     }
 

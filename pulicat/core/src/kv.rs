@@ -101,10 +101,22 @@ fn next_counter(
     let next = old
         .checked_add(n.get())
         .ok_or(AbortReason::CounterOverflow)?;
-    if map.contains_key(&key.entry_key(next)) && !skips_entry_check(next) {
+    if !skips_entry_check(next) && map.contains_key(&key.entry_key(next)) {
         Err(AbortReason::KeyExists)
     } else {
         Ok(next)
+    }
+}
+
+/// The reason `cond` fails for `key` in `map`, if it does.
+fn condition_failure(map: &KeyMap, key: &Key, cond: Condition) -> Option<AbortReason> {
+    let actual = map.get(key).map(|entry| entry.0);
+    match cond {
+        Condition::Exists => actual.is_none().then_some(AbortReason::KeyMissing),
+        Condition::NotExists => actual.is_some().then_some(AbortReason::KeyExists),
+        Condition::VersionEq(v) => {
+            (actual != Some(v)).then_some(AbortReason::VersionMismatch { actual })
+        }
     }
 }
 
@@ -118,21 +130,28 @@ fn first_failure(
         let (key, cond) = match op {
             Op::Put { key, cond, .. } | Op::Delete { key, cond } => (key, (*cond)?),
             Op::Check { key, cond } => (key, *cond),
-            Op::Append { key, n, .. } => {
-                return next_counter(map, key, *n, &skips_entry_check)
+            Op::Append {
+                key,
+                n,
+                also,
+                put_if,
+                ..
+            } => {
+                let failure = next_counter(map, key, *n, &skips_entry_check)
                     .err()
-                    .map(|reason| (i, reason));
+                    .or_else(|| {
+                        also.iter()
+                            .find_map(|(c, m)| next_counter(map, c, *m, |_| true).err())
+                    })
+                    .or_else(|| {
+                        put_if
+                            .iter()
+                            .find_map(|p| condition_failure(map, &p.key, p.cond))
+                    });
+                return failure.map(|reason| (i, reason));
             }
         };
-        let actual = map.get(key).map(|entry| entry.0);
-        let reason = match cond {
-            Condition::Exists => actual.is_none().then_some(AbortReason::KeyMissing),
-            Condition::NotExists => actual.is_some().then_some(AbortReason::KeyExists),
-            Condition::VersionEq(v) => {
-                (actual != Some(v)).then_some(AbortReason::VersionMismatch { actual })
-            }
-        };
-        reason.map(|r| (i, r))
+        condition_failure(map, key, cond).map(|reason| (i, reason))
     })
 }
 
@@ -306,7 +325,13 @@ impl KvState {
                     self.map.remove_mut(key);
                 }
                 Op::Check { .. } => {}
-                Op::Append { key, value, n } => {
+                Op::Append {
+                    key,
+                    value,
+                    n,
+                    also,
+                    put_if,
+                } => {
                     let step = self.append_step(*n);
                     if let Ok(next) =
                         next_counter(&self.map, key, step, |c| self.skips_entry_check(c))
@@ -314,6 +339,15 @@ impl KvState {
                         counters.push(next);
                         self.restore_key(key.as_key().clone(), version, counter_value(next));
                         self.restore_key(key.entry_key(next), version, value.clone());
+                    }
+                    for (extra, m) in also {
+                        if let Ok(next) = next_counter(&self.map, extra, *m, |_| true) {
+                            counters.push(next);
+                            self.restore_key(extra.as_key().clone(), version, counter_value(next));
+                        }
+                    }
+                    for p in put_if {
+                        self.restore_key(p.key.clone(), version, p.value.clone());
                     }
                 }
             }
@@ -558,6 +592,8 @@ mod tests {
             key: crate::CounterKey::try_from(k.to_vec()).unwrap(),
             value: vb(v),
             n: std::num::NonZeroU64::new(n).unwrap(),
+            also: vec![],
+            put_if: vec![],
         }
     }
     fn put_raw(k: &[u8], v: &[u8]) -> Op {
@@ -877,5 +913,242 @@ mod tests {
         let (items, cursor) = kv.scan(&scan_of(b"k/", None, 10));
         assert_eq!(items, vec![(entry_of(b"k", 3), v(0, 0), vb(b"a"))]);
         assert_eq!(cursor, None);
+    }
+
+    fn app_with(
+        k: &[u8],
+        val: &[u8],
+        n: u64,
+        also: &[(&[u8], u64)],
+        put_if: Vec<crate::PutIf>,
+    ) -> Op {
+        Op::Append {
+            key: crate::CounterKey::try_from(k.to_vec()).unwrap(),
+            value: vb(val),
+            n: NonZeroU64::new(n).unwrap(),
+            also: also
+                .iter()
+                .map(|(c, m)| {
+                    (
+                        crate::CounterKey::try_from(c.to_vec()).unwrap(),
+                        NonZeroU64::new(*m).unwrap(),
+                    )
+                })
+                .collect(),
+            put_if,
+        }
+    }
+    fn put_if(k: &[u8], cond: Condition, val: &[u8]) -> crate::PutIf {
+        crate::PutIf {
+            key: kb(k),
+            cond,
+            value: vb(val),
+        }
+    }
+    fn counter_put(k: &[u8], n: u64) -> Op {
+        put_raw(k, ctr(n).as_bytes())
+    }
+    fn with_extras(put_if: Vec<crate::PutIf>) -> Op {
+        app_with(b"i", b"rec", 1, &[(b"x", 50), (b"y", 30)], put_if)
+    }
+    fn base_ops() -> Vec<Op> {
+        vec![counter_put(b"i", 9000), counter_put(b"x", 1200)]
+    }
+    fn assert_untouched(kv: &KvState) {
+        assert_eq!(value_of(kv, &kb(b"i")), Some(ctr(9000)));
+        assert_eq!(value_of(kv, &kb(b"x")), Some(ctr(1200)));
+        assert_eq!(kv.get(&kb(b"y")), None);
+        assert_eq!(kv.get(&entry_of(b"i", 9001)), None);
+    }
+
+    #[test]
+    fn append_moves_its_extra_counters_and_stores_no_entry_for_them() {
+        let mut kv = state_with(base_ops());
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![])])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![9001, 1250, 30])]);
+        assert_eq!(value_of(&kv, &kb(b"i")), Some(ctr(9001)));
+        assert_eq!(value_of(&kv, &entry_of(b"i", 9001)), Some(vb(b"rec")));
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(1250)));
+        assert_eq!(value_of(&kv, &kb(b"y")), Some(ctr(30)));
+        assert!(
+            kv.iter()
+                .all(|(k, _)| !k.as_bytes().starts_with(b"x/") && !k.as_bytes().starts_with(b"y/"))
+        );
+        for k in [kb(b"i"), entry_of(b"i", 9001), kb(b"x"), kb(b"y")] {
+            assert_eq!(kv.get(&k).map(|(ver, _)| *ver), Some(v(1, 0)), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn append_writes_a_conditional_put_when_its_condition_holds() {
+        let mut ops = base_ops();
+        ops.push(put_raw(b"s", b"old"));
+        let mut kv = state_with(ops);
+        let cond = put_if(b"s", Condition::VersionEq(v(0, 0)), b"new");
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![cond])])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![9001, 1250, 30])]);
+        assert_eq!(kv.get(&kb(b"s")), Some(&(v(1, 0), vb(b"new"))));
+    }
+
+    fn stale_version_state() -> KvState {
+        let mut ops = base_ops();
+        ops.push(put_raw(b"s", b"old"));
+        let mut kv = state_with(ops);
+        apply(&mut kv, 1, vec![txn(2, vec![put_raw(b"s", b"newer")])]);
+        kv
+    }
+
+    #[test]
+    fn append_aborts_everything_when_a_conditional_put_has_a_stale_version() {
+        let mut kv = stale_version_state();
+        let stale = put_if(b"s", Condition::VersionEq(v(0, 0)), b"new");
+        let out = apply(&mut kv, 2, vec![txn(3, vec![with_extras(vec![stale])])]);
+        let reason = AbortReason::VersionMismatch {
+            actual: Some(v(1, 0)),
+        };
+        assert_eq!(out, vec![aborted(0, reason)]);
+        assert_untouched(&kv);
+        assert_eq!(kv.get(&kb(b"s")), Some(&(v(1, 0), vb(b"newer"))));
+    }
+
+    #[test]
+    fn append_after_another_op_reports_its_own_index_and_undoes_that_op() {
+        let mut kv = stale_version_state();
+        let stale = put_if(b"s", Condition::VersionEq(v(0, 0)), b"new");
+        let ops = vec![put_raw(b"j", b"1"), with_extras(vec![stale])];
+        let out = apply(&mut kv, 2, vec![txn(3, ops)]);
+        let reason = AbortReason::VersionMismatch {
+            actual: Some(v(1, 0)),
+        };
+        assert_eq!(out, vec![aborted(1, reason)]);
+        assert_untouched(&kv);
+        assert_eq!(kv.get(&kb(b"j")), None);
+        assert_eq!(kv.get(&kb(b"s")), Some(&(v(1, 0), vb(b"newer"))));
+    }
+
+    #[test]
+    fn append_aborts_when_an_extra_counter_is_not_a_counter() {
+        let mut ops = base_ops();
+        ops.push(put_raw(b"y", b"abc"));
+        let mut kv = state_with(ops);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![])])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::NotACounter)]);
+        assert_eq!(value_of(&kv, &kb(b"i")), Some(ctr(9000)));
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(1200)));
+        assert_eq!(value_of(&kv, &kb(b"y")), Some(vb(b"abc")));
+        assert_eq!(kv.get(&entry_of(b"i", 9001)), None);
+    }
+
+    #[test]
+    fn append_aborts_when_an_extra_counter_would_pass_u64() {
+        let mut kv = state_with(vec![counter_put(b"i", 9000), counter_put(b"x", u64::MAX)]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![])])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::CounterOverflow)]);
+        assert_eq!(value_of(&kv, &kb(b"i")), Some(ctr(9000)));
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(u64::MAX)));
+        assert_eq!(kv.get(&kb(b"y")), None);
+        assert_eq!(kv.get(&entry_of(b"i", 9001)), None);
+    }
+
+    #[test]
+    fn append_may_move_an_extra_counter_to_u64_max_exactly() {
+        let mut kv = state_with(vec![
+            counter_put(b"i", 9000),
+            counter_put(b"x", u64::MAX - 50),
+        ]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![])])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![9001, u64::MAX, 30])]);
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(u64::MAX)));
+    }
+
+    #[test]
+    fn append_conditional_put_not_exists_aborts_when_the_key_exists() {
+        let mut ops = base_ops();
+        ops.push(put_raw(b"s", b"old"));
+        let mut kv = state_with(ops);
+        let cond = put_if(b"s", Condition::NotExists, b"v");
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![cond])])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::KeyExists)]);
+        assert_eq!(kv.get(&kb(b"s")), Some(&(v(0, 0), vb(b"old"))));
+        assert_eq!(value_of(&kv, &kb(b"i")), Some(ctr(9000)));
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(1200)));
+        assert_eq!(kv.get(&kb(b"y")), None);
+    }
+
+    #[test]
+    fn append_conditional_put_not_exists_writes_when_the_key_is_missing() {
+        let mut kv = state_with(base_ops());
+        let cond = put_if(b"s", Condition::NotExists, b"v");
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![cond])])]);
+        assert_eq!(out, vec![counters(v(1, 0), vec![9001, 1250, 30])]);
+        assert_eq!(kv.get(&kb(b"s")), Some(&(v(1, 0), vb(b"v"))));
+    }
+
+    #[test]
+    fn append_conditional_put_exists_aborts_when_the_key_is_missing() {
+        let mut kv = state_with(base_ops());
+        let cond = put_if(b"s", Condition::Exists, b"v");
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![cond])])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::KeyMissing)]);
+        assert_untouched(&kv);
+        assert_eq!(kv.get(&kb(b"s")), None);
+    }
+
+    #[test]
+    fn a_retried_append_with_extras_returns_the_first_counters_and_changes_nothing() {
+        let mut kv = state_with(base_ops());
+        let first = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![])])]);
+        assert_eq!(first, vec![counters(v(1, 0), vec![9001, 1250, 30])]);
+        let out = apply(&mut kv, 2, vec![txn(1, vec![with_extras(vec![])])]);
+        assert_eq!(out, first);
+        assert_eq!(value_of(&kv, &kb(b"i")), Some(ctr(9001)));
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(1250)));
+        assert_eq!(value_of(&kv, &kb(b"y")), Some(ctr(30)));
+        assert_eq!(kv.get(&entry_of(b"i", 9002)), None);
+    }
+
+    #[test]
+    fn append_checks_its_own_counter_before_the_extras_and_the_conditional_puts() {
+        let failing = || put_if(b"s", Condition::Exists, b"v");
+        let mut kv = state_with(vec![put_raw(b"i", b"abc"), counter_put(b"x", u64::MAX)]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![failing()])])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::NotACounter)]);
+
+        let mut kv = state_with(vec![counter_put(b"i", 9000), counter_put(b"x", u64::MAX)]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![with_extras(vec![failing()])])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::CounterOverflow)]);
+    }
+
+    #[test]
+    fn append_checks_its_extra_counters_in_the_order_given() {
+        let mut kv = state_with(vec![put_raw(b"x", b"abc"), counter_put(b"y", u64::MAX)]);
+        let op = app_with(b"i", b"rec", 1, &[(b"x", 1), (b"y", 1)], vec![]);
+        let out = apply(&mut kv, 1, vec![txn(1, vec![op])]);
+        assert_eq!(out, vec![aborted(0, AbortReason::NotACounter)]);
+    }
+
+    #[test]
+    fn extra_counters_count_on_across_transactions_in_one_entry() {
+        let mut kv = KvState::new(8);
+        let a = app_with(b"i", b"a", 1, &[(b"x", 5)], vec![]);
+        let b = app_with(b"j", b"b", 1, &[(b"x", 5)], vec![]);
+        let out = apply(&mut kv, 0, vec![txn(1, vec![a]), txn(2, vec![b])]);
+        assert_eq!(
+            out,
+            vec![
+                counters(v(0, 0), vec![1, 5]),
+                counters(v(0, 1), vec![1, 10])
+            ]
+        );
+        assert_eq!(value_of(&kv, &kb(b"x")), Some(ctr(10)));
+    }
+
+    #[test]
+    fn two_appends_with_extras_in_one_transaction_report_each_own_then_its_extras() {
+        let mut kv = KvState::new(8);
+        let first = app_with(b"i", b"a", 2, &[(b"x", 7)], vec![]);
+        let second = app_with(b"j", b"b", 3, &[(b"y", 9)], vec![]);
+        let out = apply(&mut kv, 0, vec![txn(1, vec![first, second])]);
+        assert_eq!(out, vec![counters(v(0, 0), vec![2, 7, 3, 9])]);
     }
 }

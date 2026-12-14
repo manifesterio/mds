@@ -1079,7 +1079,7 @@ impl ReplicaWatch {
     fn appends_hold(&self, txn: &Txn, version: Version, counters: &[u64]) -> ReplicaCheck {
         let bad = || violation(ReplicaViolationKind::BadCounter, None, Some(version.pos()));
         let appends = txn.ops().iter().filter_map(|op| match op {
-            Op::Append { key, value, n } => Some((key.as_key(), value, n.get())),
+            Op::Append { key, value, n, .. } => Some((key.as_key(), value, n.get())),
             _ => None,
         });
         if appends.clone().count() != counters.len() {

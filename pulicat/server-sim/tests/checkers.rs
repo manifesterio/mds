@@ -297,6 +297,8 @@ fn append_txn(n: u8, key: &str, value: &str, by: u64) -> Txn {
         key: pulicat_core::CounterKey::try_from(key.as_bytes().to_vec()).unwrap(),
         value: Value::try_from(value.as_bytes().to_vec()).unwrap(),
         n: std::num::NonZeroU64::new(by).unwrap(),
+        also: vec![],
+        put_if: vec![],
     };
     Txn::new(TxnId::new(id(n)), vec![op]).unwrap()
 }

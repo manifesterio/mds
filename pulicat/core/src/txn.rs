@@ -77,7 +77,8 @@ pub enum Condition {
 /// let key = Key::try_from(vec![1]).unwrap();
 /// let _ = Op::Check { key, cond: None };
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(from = "OwnedOpWire")]
 pub enum Op {
     Put {
         key: Key,
@@ -93,12 +94,82 @@ pub enum Op {
         cond: Condition,
     },
     /// Adds `n` to the counter at `key` (0 if missing) and stores `value` under the new
-    /// counter's entry key.
+    /// counter's entry key. Each `(counter key, n)` in `also` adds its `n` to that counter
+    /// (0 if missing) and stores no entry. Each item of `put_if` writes its value only if its
+    /// condition holds.
     Append {
         key: CounterKey,
         value: Value,
         n: NonZeroU64,
+        also: Vec<(CounterKey, NonZeroU64)>,
+        put_if: Vec<PutIf>,
     },
+}
+
+/// A put that an Append makes only if `cond` holds.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PutIf {
+    pub key: Key,
+    pub cond: Condition,
+    pub value: Value,
+}
+
+/// The stored form of an [`Op`]. An Append with no `also` and no `put_if` is stored as
+/// `Append`, and one with either as `AppendWith`.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum OpWire<K, C, V, A, P> {
+    Put(K, V, Option<Condition>),
+    Delete(K, Option<Condition>),
+    Check(K, Condition),
+    Append(C, V, NonZeroU64),
+    AppendWith(C, V, NonZeroU64, A, P),
+}
+
+type OwnedOpWire = OpWire<Key, CounterKey, Value, Vec<(CounterKey, NonZeroU64)>, Vec<PutIf>>;
+
+impl serde::Serialize for Op {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Put { key, value, cond } => OpWire::Put(key, value, *cond),
+            Self::Delete { key, cond } => OpWire::Delete(key, *cond),
+            Self::Check { key, cond } => OpWire::Check(key, *cond),
+            Self::Append {
+                key,
+                value,
+                n,
+                also,
+                put_if,
+            } if also.is_empty() && put_if.is_empty() => OpWire::Append(key, value, *n),
+            Self::Append {
+                key,
+                value,
+                n,
+                also,
+                put_if,
+            } => OpWire::AppendWith(key, value, *n, also, put_if),
+        };
+        serde::Serialize::serialize(&wire, s)
+    }
+}
+
+impl From<OwnedOpWire> for Op {
+    fn from(wire: OwnedOpWire) -> Self {
+        match wire {
+            OpWire::Put(key, value, cond) => Self::Put { key, value, cond },
+            OpWire::Delete(key, cond) => Self::Delete { key, cond },
+            OpWire::Check(key, cond) => Self::Check { key, cond },
+            OpWire::Append(key, value, n) => {
+                OpWire::AppendWith(key, value, n, vec![], vec![]).into()
+            }
+            OpWire::AppendWith(key, value, n, also, put_if) => Self::Append {
+                key,
+                value,
+                n,
+                also,
+                put_if,
+            },
+        }
+    }
 }
 
 impl Op {
@@ -108,6 +179,22 @@ impl Op {
             Self::Append { key, .. } => key.as_key(),
         }
     }
+    /// The op's key, then the counter keys of an Append's `also` list.
+    fn named_keys(&self) -> impl Iterator<Item = &Key> {
+        let extra: &[(CounterKey, NonZeroU64)] = match self {
+            Self::Append { also, .. } => also,
+            _ => &[],
+        };
+        std::iter::once(self.key()).chain(extra.iter().map(|(c, _)| c.as_key()))
+    }
+    /// The keys of an Append's conditional puts.
+    fn put_if_keys(&self) -> impl Iterator<Item = &Key> {
+        let items: &[PutIf] = match self {
+            Self::Append { put_if, .. } => put_if,
+            _ => &[],
+        };
+        items.iter().map(|p| &p.key)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +202,8 @@ pub enum TxnError {
     NoOps,
     TooManyOps,
     DuplicateKey,
-    /// An op's key starts with an Append's key followed by `/`.
+    /// A key an op touches starts with an Append's counter followed by `/`, or a conditional
+    /// put's key is touched by anything else in the transaction.
     AppendOverlap,
 }
 
@@ -152,17 +240,30 @@ impl Txn {
             return Err(TxnError::TooManyOps);
         }
         let mut seen = BTreeSet::new();
-        if !ops.iter().all(|op| seen.insert(op.key())) {
+        if !ops
+            .iter()
+            .flat_map(Op::named_keys)
+            .all(|key| seen.insert(key))
+        {
             return Err(TxnError::DuplicateKey);
         }
-        let under = |key: &Key, parent: &Key| {
-            let rest = key.as_bytes().strip_prefix(parent.as_bytes());
-            rest.is_some_and(|rest| rest.first() == Some(&b'/'))
+        let counters: BTreeSet<&[u8]> = (ops.iter())
+            .filter(|op| matches!(op, Op::Append { .. }))
+            .flat_map(Op::named_keys)
+            .map(Key::as_bytes)
+            .collect();
+        let under_counter = |key: &Key| {
+            let bytes = key.as_bytes();
+            let slashes = bytes.iter().enumerate().filter(|(_, b)| **b == b'/');
+            let mut parents = slashes.filter_map(|(i, _)| bytes.get(..i));
+            parents.any(|parent| counters.contains(parent))
         };
-        let overlap = ops.iter().any(|op| match op {
-            Op::Append { key, .. } => ops.iter().any(|other| under(other.key(), key.as_key())),
-            _ => false,
-        });
+        let mut puts = BTreeSet::new();
+        let overlap = ops
+            .iter()
+            .flat_map(Op::put_if_keys)
+            .any(|key| seen.contains(key) || !puts.insert(key))
+            || seen.iter().chain(puts.iter()).any(|key| under_counter(key));
         if overlap {
             return Err(TxnError::AppendOverlap);
         }
@@ -341,6 +442,8 @@ mod tests {
             key: CounterKey::try_from(k.to_vec()).unwrap(),
             value: Value::try_from(vec![]).unwrap(),
             n: NonZeroU64::MIN,
+            also: vec![],
+            put_if: vec![],
         }
     }
     fn put_at(k: &[u8]) -> Op {
@@ -450,5 +553,124 @@ mod tests {
         assert_eq!(ScanLimit::try_from(1).map(ScanLimit::get), Ok(1));
         assert_eq!(ScanLimit::try_from(1000).map(ScanLimit::get), Ok(1000));
         assert!(ScanLimit::try_from(1001).is_err());
+    }
+
+    fn append_with(k: &[u8], also: &[&[u8]], put_if: &[&[u8]]) -> Op {
+        Op::Append {
+            key: CounterKey::try_from(k.to_vec()).unwrap(),
+            value: Value::try_from(vec![]).unwrap(),
+            n: NonZeroU64::MIN,
+            also: also
+                .iter()
+                .map(|c| (CounterKey::try_from(c.to_vec()).unwrap(), NonZeroU64::MIN))
+                .collect(),
+            put_if: put_if
+                .iter()
+                .map(|k| PutIf {
+                    key: bytes_key(k),
+                    cond: Condition::NotExists,
+                    value: Value::try_from(vec![]).unwrap(),
+                })
+                .collect(),
+        }
+    }
+    fn delete_at(k: &[u8]) -> Op {
+        Op::Delete {
+            key: bytes_key(k),
+            cond: None,
+        }
+    }
+    fn check_at(k: &[u8]) -> Op {
+        Op::Check {
+            key: bytes_key(k),
+            cond: Condition::Exists,
+        }
+    }
+
+    #[test]
+    fn an_op_under_an_extra_counter_is_refused() {
+        let ops = vec![append_with(b"i", &[b"c"], &[]), put_at(b"c/5")];
+        assert_eq!(Txn::new(id(), ops), Err(TxnError::AppendOverlap));
+        let ops = vec![put_at(b"c/x"), append_with(b"i", &[b"c"], &[])];
+        assert_eq!(Txn::new(id(), ops), Err(TxnError::AppendOverlap));
+    }
+
+    #[test]
+    fn keys_beside_an_extra_counter_are_not_overlap() {
+        for other in [&b"cx"[..], b"c0", b"c-", b"b/1"] {
+            let ops = vec![append_with(b"i", &[b"c"], &[]), put_at(other)];
+            assert!(Txn::new(id(), ops).is_ok(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn another_op_on_a_conditional_put_key_is_refused() {
+        for other in [put_at(b"s"), delete_at(b"s"), check_at(b"s")] {
+            let ops = vec![append_with(b"i", &[], &[b"s"]), other];
+            assert_eq!(Txn::new(id(), ops), Err(TxnError::AppendOverlap));
+        }
+    }
+
+    #[test]
+    fn a_conditional_put_key_under_a_counter_is_refused() {
+        let overlapping = [
+            append_with(b"i", &[], &[b"i/7"]),
+            append_with(b"i", &[b"c"], &[b"c/7"]),
+        ];
+        for op in overlapping {
+            assert_eq!(Txn::new(id(), vec![op]), Err(TxnError::AppendOverlap));
+        }
+    }
+
+    #[test]
+    fn an_extra_counter_under_another_counter_is_refused() {
+        let op = append_with(b"i", &[b"c", b"c/7"], &[]);
+        assert_eq!(Txn::new(id(), vec![op]), Err(TxnError::AppendOverlap));
+    }
+
+    #[test]
+    fn a_conditional_put_key_that_is_a_counter_or_repeats_is_refused() {
+        let overlapping = [
+            append_with(b"i", &[], &[b"i"]),
+            append_with(b"i", &[b"c"], &[b"c"]),
+            append_with(b"i", &[], &[b"s", b"s"]),
+        ];
+        for op in overlapping {
+            assert_eq!(Txn::new(id(), vec![op]), Err(TxnError::AppendOverlap));
+        }
+    }
+
+    #[test]
+    fn a_repeated_counter_in_one_append_is_a_duplicate() {
+        for op in [
+            append_with(b"i", &[b"i"], &[]),
+            append_with(b"i", &[b"c", b"c"], &[]),
+        ] {
+            assert_eq!(Txn::new(id(), vec![op]), Err(TxnError::DuplicateKey));
+        }
+    }
+
+    #[test]
+    fn an_extra_counter_equal_to_another_ops_key_is_a_duplicate() {
+        let cases = [
+            vec![append_with(b"i", &[b"c"], &[]), put_at(b"c")],
+            vec![append_with(b"i", &[b"c"], &[]), append(b"c")],
+            vec![
+                append_with(b"i", &[b"c"], &[]),
+                append_with(b"j", &[b"c"], &[]),
+            ],
+            vec![append_with(b"i", &[], &[]), append_with(b"j", &[b"i"], &[])],
+        ];
+        for ops in cases {
+            assert_eq!(Txn::new(id(), ops), Err(TxnError::DuplicateKey));
+        }
+    }
+
+    #[test]
+    fn one_append_may_carry_many_extra_counters_and_conditional_puts() {
+        let counters: Vec<Vec<u8>> = (0..300).map(|n| format!("c{n}").into_bytes()).collect();
+        let also: Vec<&[u8]> = counters.iter().map(Vec::as_slice).collect();
+        let op = append_with(b"i", &also, &[b"s1", b"s2", b"s3", b"s4", b"s5"]);
+        assert!(Txn::new(id(), vec![op]).is_ok());
     }
 }

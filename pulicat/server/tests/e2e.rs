@@ -200,6 +200,7 @@ fn append(key: &str, value: &[u8], n: u64) -> pb::Op {
         key: key.as_bytes().to_vec(),
         value: value.to_vec(),
         n,
+        ..Default::default()
     };
     pb::Op {
         op: Some(pb::op::Op::Append(append)),
@@ -826,6 +827,204 @@ async fn appends_and_scans(tables: Tables) {
     );
 
     three.running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_with_extra_counters_over_dynamodb() {
+    let Ok(url) = std::env::var("DYNAMO_ENDPOINT") else {
+        println!("skipped appends_with_extra_counters_over_dynamodb: DYNAMO_ENDPOINT is not set");
+        return;
+    };
+    appends_with_extra_counters(dynamo_tables(&url, "apx-dyn").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_with_extra_counters_over_postgres() {
+    let Ok(url) = std::env::var("POSTGRES_URL") else {
+        println!("skipped appends_with_extra_counters_over_postgres: POSTGRES_URL is not set");
+        return;
+    };
+    appends_with_extra_counters(postgres_tables(&url, "apx-pg").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_with_extra_counters_over_s3() {
+    let Ok(url) = std::env::var("S3_ENDPOINT") else {
+        println!("skipped appends_with_extra_counters_over_s3: S3_ENDPOINT is not set");
+        return;
+    };
+    appends_with_extra_counters(s3_tables(&url, "apx-s3").await).await;
+}
+
+/// An append with `also` counters and `put_if` writes, built from `key`, `value` and `n`.
+fn append_with(
+    key: &str,
+    value: &[u8],
+    n: u64,
+    also: &[(&str, u64)],
+    put_if: Vec<pb::PutIf>,
+) -> pb::Op {
+    let also = also
+        .iter()
+        .map(|(key, n)| pb::AlsoCounter {
+            key: key.as_bytes().to_vec(),
+            n: *n,
+        })
+        .collect();
+    let append = pb::Append {
+        key: key.as_bytes().to_vec(),
+        value: value.to_vec(),
+        n,
+        also,
+        put_if,
+    };
+    pb::Op {
+        op: Some(pb::op::Op::Append(append)),
+    }
+}
+
+fn put_if(key: &str, cond: pb::Condition, value: &[u8]) -> pb::PutIf {
+    pb::PutIf {
+        key: key.as_bytes().to_vec(),
+        cond: Some(cond),
+        value: value.to_vec(),
+    }
+}
+
+async fn appends_with_extra_counters(tables: Tables) {
+    let mut node = node(&tables).await;
+    let seed = node
+        .commit(&submit_request(
+            1,
+            vec![
+                put("i", &counter(9000), None),
+                put("x", &counter(1200), None),
+                put("s", b"old", None),
+            ],
+        ))
+        .await;
+    let old_s = node.found("s").await.unwrap().version.unwrap();
+    assert_eq!(node.found("i").await.unwrap().version, Some(seed));
+
+    // Extra counters move and store no entry; the append's own entry is stored.
+    let first = node
+        .committed(&submit_request(
+            2,
+            vec![append_with("i", b"rec", 1, &[("x", 50), ("y", 30)], vec![])],
+        ))
+        .await;
+    assert_eq!(first.counters, [9001, 1250, 30]);
+    let v1 = first.version.unwrap();
+    let scanned = node.scan("i/", None, 100, linearizable()).await;
+    assert_eq!(scanned.items.len(), 1);
+    assert_eq!(scanned.items[0].key, entry_key("i", 9001));
+    assert_eq!(scanned.items[0].value, b"rec");
+    for prefix in ["x/", "y/"] {
+        assert!(
+            node.scan(prefix, None, 100, linearizable())
+                .await
+                .items
+                .is_empty()
+        );
+    }
+    for (key, n) in [("x", 1250), ("y", 30)] {
+        let found = node.found(key).await.unwrap();
+        assert_eq!((found.value, found.version), (counter(n), Some(v1)));
+    }
+    say(1, "extra counters move and store no entry");
+
+    // A put_if whose version matches writes its value.
+    let guarded = submit_request(
+        3,
+        vec![append_with(
+            "i",
+            b"r2",
+            1,
+            &[("x", 1)],
+            vec![put_if("s", version(&old_s), b"new")],
+        )],
+    );
+    let second = node.committed(&guarded).await;
+    assert_eq!(second.counters, [9002, 1251]);
+    assert_eq!(node.found("s").await.unwrap().value, b"new");
+    say(2, "a put_if with the current version commits");
+
+    // A stale version aborts at the append's op index and moves nothing.
+    let stale = submit_request(
+        4,
+        vec![
+            put("pre", b"p", None),
+            append_with(
+                "i",
+                b"r3",
+                1,
+                &[("x", 5), ("y", 5)],
+                vec![put_if("s", version(&old_s), b"newer")],
+            ),
+        ],
+    );
+    let aborted = node.abort(&stale).await;
+    assert_eq!(aborted.failed_op, 1);
+    assert!(matches!(
+        reason(&aborted),
+        pb::abort_reason::Reason::VersionMismatch(_)
+    ));
+    let unchanged = |i: u64, x: u64, y: u64| [(i, "i"), (x, "x"), (y, "y")];
+    for (n, key) in unchanged(9002, 1251, 30) {
+        assert_eq!(node.found(key).await.unwrap().value, counter(n));
+    }
+    assert_eq!(node.found("s").await.unwrap().value, b"new");
+    assert!(node.found("pre").await.is_none());
+    assert_eq!(node.scan_all("i/", 100).await.0.len(), 2);
+    say(3, "a stale put_if aborts and writes nothing");
+
+    // A put_if expecting absence on an existing key aborts with key exists.
+    let exists = submit_request(
+        5,
+        vec![append_with(
+            "i",
+            b"r4",
+            1,
+            &[],
+            vec![put_if("s", not_exists(), b"z")],
+        )],
+    );
+    let aborted = node.abort(&exists).await;
+    assert_eq!(aborted.failed_op, 0);
+    assert!(matches!(
+        reason(&aborted),
+        pb::abort_reason::Reason::KeyExists(_)
+    ));
+    assert_eq!(node.found("i").await.unwrap().value, counter(9002));
+    say(4, "a put_if expecting absence aborts on an existing key");
+
+    // A retry returns the same answer and moves nothing.
+    assert_eq!(node.committed(&guarded).await, second);
+    assert_eq!(node.found("i").await.unwrap().value, counter(9002));
+    assert_eq!(node.found("x").await.unwrap().value, counter(1251));
+    assert_eq!(node.scan_all("i/", 100).await.0.len(), 2);
+    say(5, "a retry returns the same version and counters");
+
+    // A large append that fits one entry commits; one that cannot is refused.
+    let big = |id: u8, items: usize| {
+        let names: Vec<String> = (0..items).map(|k| format!("ac{k:010}")).collect();
+        let also: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 1)).collect();
+        let guarded = (0..items)
+            .map(|k| put_if(&format!("pk{k:04}"), not_exists(), &[7; 900]))
+            .collect();
+        submit_request(id, vec![append_with("big", b"b", 1, &also, guarded)])
+    };
+    let large = node.committed(&big(6, 288)).await;
+    assert_eq!(large.counters.len(), 289);
+    assert_eq!(large.counters[0], 1);
+    let status = node.submit(&big(7, 420)).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    say(
+        6,
+        "a near-limit append commits; an over-size one is refused",
+    );
+
+    node.running.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

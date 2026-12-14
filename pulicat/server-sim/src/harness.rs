@@ -603,6 +603,7 @@ impl Step<'_> {
                 key: bytes(key),
                 value: value.to_vec(),
                 n,
+                ..Default::default()
             }),
             Step::Put { key, value } => pb::op::Op::Put(pb::Put {
                 key: bytes(key),

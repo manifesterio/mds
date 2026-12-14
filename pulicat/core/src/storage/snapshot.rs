@@ -826,6 +826,8 @@ mod tests {
             key: crate::CounterKey::try_from(b"k".to_vec()).unwrap(),
             value: Value::try_from(vec![1]).unwrap(),
             n: std::num::NonZeroU64::new(7).unwrap(),
+            also: vec![],
+            put_if: vec![],
         };
         let out = apply(&mut kv, 0, vec![txn(1, vec![append])]);
         assert!(matches!(
@@ -841,5 +843,38 @@ mod tests {
             restored.outcome(&txn(1, vec![put(1, 1)]).id()),
             out.first().cloned()
         );
+    }
+
+    #[test]
+    fn an_append_with_extras_round_trips_and_answers_a_retry() {
+        let counter = |k: &[u8], n: u64| {
+            (
+                crate::CounterKey::try_from(k.to_vec()).unwrap(),
+                std::num::NonZeroU64::new(n).unwrap(),
+            )
+        };
+        let append = Op::Append {
+            key: counter(b"i", 1).0,
+            value: Value::try_from(vec![1]).unwrap(),
+            n: std::num::NonZeroU64::MIN,
+            also: vec![counter(b"x", 50), counter(b"y", 30)],
+            put_if: vec![crate::PutIf {
+                key: Key::try_from(b"s".to_vec()).unwrap(),
+                cond: crate::Condition::NotExists,
+                value: Value::try_from(vec![2]).unwrap(),
+            }],
+        };
+        let mut kv = KvState::new(10);
+        let out = apply(&mut kv, 0, vec![txn(1, vec![append.clone()])]);
+        assert!(matches!(
+            out.first(),
+            Some(TxnOutcome::Committed { counters, .. }) if *counters == [1, 50, 30]
+        ));
+        let (parts, manifest) = write(&kv, 9, 64);
+        let mut restored = read(&parts, &manifest, 64).unwrap();
+        assert!(restored.iter().eq(kv.iter()));
+        let retry = apply(&mut restored, 1, vec![txn(1, vec![append])]);
+        assert_eq!(retry, out);
+        assert!(restored.iter().eq(kv.iter()));
     }
 }

@@ -358,11 +358,48 @@ impl Node {
             key: key.as_bytes().to_vec(),
             value: value_of(n),
             n: add,
+            ..Default::default()
         };
         let op = pb::Op {
             op: Some(pb::op::Op::Append(append)),
         };
         self.submit_ops(n, vec![op]).await
+    }
+
+    /// An append to `key` with extra counters `x` and `y` and a put of `v` to `s{n}` if it is absent.
+    async fn append_with_extras(&mut self, n: u32, key: &str, extra: u64) -> pb::Committed {
+        let extra_counter = |key: &str| pb::AlsoCounter {
+            key: key.as_bytes().to_vec(),
+            n: extra,
+        };
+        let append = pb::Append {
+            key: key.as_bytes().to_vec(),
+            value: value_of(n),
+            n: 1,
+            also: vec![extra_counter("x"), extra_counter("y")],
+            put_if: vec![pb::PutIf {
+                key: format!("s{n}").into_bytes(),
+                cond: Some(pb::Condition {
+                    kind: Some(pb::condition::Kind::NotExists(pb::NotExists {})),
+                }),
+                value: b"v".to_vec(),
+            }],
+        };
+        let op = pb::Op {
+            op: Some(pb::op::Op::Append(append)),
+        };
+        self.submit_ops(n, vec![op]).await
+    }
+
+    async fn value_of_key(&mut self, key: &str) -> Option<Vec<u8>> {
+        let request = pb::GetRequest {
+            key: key.as_bytes().to_vec(),
+            consistency: Some(level(pb::read_consistency::Level::Linearizable(
+                pb::Linearizable {},
+            ))),
+        };
+        let response = self.kv.get(request).await.unwrap().into_inner();
+        response.state.unwrap().found.map(|f| f.value)
     }
 
     /// Every item under `prefix`, two to a page.
@@ -617,11 +654,15 @@ async fn appends_after_snapshot(t: Tables) {
     let early = a.append(1, "log", 2).await;
     assert_eq!(early.counters, [2]);
     assert_eq!(a.append(2, "log", 1).await.counters, [3]);
+    let extras = a.append_with_extras(10, "wide", 50).await;
+    assert_eq!(extras.counters, [1, 50, 50]);
     let snapshot = a.snapshot().await;
     assert_eq!(a.append(3, "log", 1).await.counters, [4]);
     let chain = backend(&t).await.chain().await;
     assert!(!garbage_loglets(&chain).is_empty());
     a.trim().await;
+    let later = a.append_with_extras(11, "wide", 1).await;
+    assert_eq!(later.counters, [2, 51, 51]);
     let before = a.scan_all("log/").await;
     assert_eq!(before.len(), 3);
     a.running.stop().await;
@@ -645,6 +686,17 @@ async fn appends_after_snapshot(t: Tables) {
     );
     // A retry of a transaction from before the snapshot still returns its counters.
     assert_eq!(b.append(1, "log", 2).await, early);
+    assert_eq!(b.append_with_extras(10, "wide", 50).await, extras);
+    assert_eq!(b.append_with_extras(11, "wide", 1).await, later);
+    for (key, want) in [("x", 51), ("y", 51), ("wide", 2)] {
+        assert_eq!(
+            b.value_of_key(key).await.unwrap(),
+            format!("{want:020}").into_bytes()
+        );
+    }
+    assert_eq!(b.value_of_key("s10").await.unwrap(), b"v");
+    assert_eq!(b.value_of_key("s11").await.unwrap(), b"v");
+    assert_eq!(b.scan_all("wide/").await.len(), 2);
     assert_eq!(b.scan_all("log/").await, before);
     assert_eq!(b.append(4, "log", 1).await.counters, [5]);
     b.running.stop().await;

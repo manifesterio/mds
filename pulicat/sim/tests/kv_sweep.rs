@@ -124,6 +124,8 @@ impl Gen {
             key: CounterKey::try_from(vec![u8::try_from(k).unwrap_or(0)]).unwrap(),
             value: Value::try_from(vec![u8::try_from(k).unwrap_or(0); len]).unwrap(),
             n: NonZeroU64::new(self.step()).unwrap(),
+            also: vec![],
+            put_if: vec![],
         }
     }
 

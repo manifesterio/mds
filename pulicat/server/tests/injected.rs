@@ -417,6 +417,7 @@ async fn a_stale_scan_sends_no_store_request_and_a_linearizable_scan_no_more_tha
         key: b"log".to_vec(),
         value: b"v".to_vec(),
         n: 1,
+        ..Default::default()
     };
     let request = pb::SubmitRequest {
         txn_id: vec![9; 16],
