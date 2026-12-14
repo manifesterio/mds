@@ -61,6 +61,7 @@ Next:            what the next checkpoint would do
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
 | E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d | **done**: C13-0 to C13d (decisions D86–D90) |
+| E13b | Append with extra counters and conditional puts (D91) | Sonnet, Opus | C13b-0, C13b-a, C13b-b | planned: runs before Kafka's E15 |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -493,3 +494,42 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 - Verified on the build machine: `make check` exit 0 (114 s); `make sim` exit 0 (1,224 s, about twice the 545 s before E13); `make sim-server` exit 0 (328 s). Lines: core 3,926 of 3,950, pulicat 8,204 of 8,300.
 - `tools/playground.sh` gained `append`, `scan`, `scanall` and `counters` (a narrated demo), tried against the gRPC server on DynamoDB.
 - Known gap, not fixed: the three older planted KV bugs fire in every seed rather than rarely. The scan planted bug is only in the KV sweep, not in the replica world.
+
+## E13b. Append with extra counters and conditional puts (Sonnet, Opus for refactors)
+
+**Status:** planned. It runs after E13 and before Kafka's E15. Decision D91.
+
+**Goal:** one `Append` op that numbers one entry and also moves other counters and writes version-checked values, so that a Kafka level-0 file commits in one `Submit` whatever the number of partitions it holds.
+
+**Hypothesis:** `Append { key, value, n, also, put_if }` (D91) runs in the replica's in-memory state like E13's Append. It needs no store change, S3 still sees no LIST, and the existing harnesses (KV sweep, replica world, server simulation, backend runs) can prove it. A level-0 file of 288 partitions then costs about 4 ops plus the Append, against 579 ops today.
+
+**Scope:** pulicat only. No Kafka code and no Kafka names in pulicat. The backends and the store contract do not change.
+
+**Agreed behaviour to write at C13b-0 (examples):**
+
+| # | State before | Submit | Outcome |
+|---|---|---|---|
+| X1 | `i` = 9000; `d/17/0/l` = 1200; `d/17/1/l` missing | `Append(i, rec, 1, also=[d/17/0/l +50, d/17/1/l +30])` | `Committed { counters: [9001, 1250, 30] }`; `i/9001 = rec`; no entry under `d/17/0/l/` or `d/17/1/l/` |
+| X2 | as X1, `d/17/0/p/48000` at version v7 | the same, with `put_if=[d/17/0/p/48000 @v7 -> s]` | committed; the key holds `s` |
+| X3 | as X2, the key is at version v8 | the same | `Aborted`, `VersionMismatch` at the Append's index; no counter moves |
+| X4 | `d/17/1/l` = "abc" | X1 | `Aborted`, `NotACounter`; nothing changes |
+| X5 | `d/17/0/l` = `MAX` | X1 | `Aborted`, `CounterOverflow`; nothing changes |
+| X6 | a `put_if` key expects absent, and it exists | X2 | `Aborted`, `KeyExists` |
+| X7 | | `[Append(i, .., also=[c +1]), Put(c/5, ..)]`, or an op on a `put_if` key | refused by `Txn::new`: `AppendOverlap` |
+| X8 | | a counter named in both `key` and `also`, or twice in `also` | refused: `DuplicateKey` |
+| X9 | after X1 | the same `TxnId` again | the same `counters` |
+| X10 | | an Append with 100 `also` counters and 100 `put_if` keys, or an entry over ~350 KB | refused at the edge (INVALID_ARGUMENT) |
+
+**Checkpoints:**
+
+| Checkpoint | Content | Tests that gate it |
+|---|---|---|
+| **C13b-0** | Types and signatures only, bodies `unimplemented!`: the extended `Op::Append`, `AbortReason` and `TxnError` changes, the `Committed` shape, the draft proto messages, and the example tables above. | `make check` green with no behaviour change |
+| **C13b-a** | Core and contract checks: apply, the overlap rule, counters in dedup and snapshots, entry size bound; the shared suite on MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. | Red, then green: the tables X1–X10; a retry returns the same counters; a snapshot round-trip; an old entry without `also` still decodes; 5 runs per backend |
+| **C13b-b** | gRPC edge and simulation: `Append.also` and `Append.put_if` in `kv.proto`, conversions and status codes, the CLI `decode entry`; the KV sweep, the replica world and the server simulation gain the new fields, and `RefModel` learns them. | Red, then green: conversion tests; 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (an `also` counter that skips its add, a `put_if` that ignores the version, an abort that leaves one counter moved); `make sim` and `make sim-server` green; `make check` and `make check-all` |
+
+**Budget:** pulicat-core +150 and server, proto and cli +80 (about 400 with tests), then raise the budgets at C13b-0 and report the real counts at each checkpoint.
+
+**Kill signals:** stop and ask if core goes past +250; if `make sim` takes more than 25 min; or if any D-decision other than D84, D87 and D90 needs to change.
+
+**Roles:** as E13. Sonnet writes C13b-a and C13b-b, Opus at high effort changes the `Committed` and `Op::Append` shapes across crates at C13b-0, Haiku does the budget, docs and status-table edits. Every build and test runs on the Air.

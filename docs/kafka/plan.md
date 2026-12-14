@@ -7,7 +7,7 @@ every claim, and a stop at every checkpoint and every deviation. Before every co
 docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
 compatibility.md.
 
-## Where things stand (2026-12-10)
+## Where things stand (2026-12-14)
 
 - Pulicat is done through E13 on `main` (5894a00): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, and Append and prefix Scan.
@@ -16,6 +16,9 @@ compatibility.md.
   commit-path model with planted bugs, and `make check` and `make compat-*`.
 - The tables are designed (K18–K36): the `cluster` and `groups` tables in
   [design.md](design.md), and the classic group protocol in [groups.md](groups.md).
+- Compaction is designed (K48–K53, D91): one Append per level-0 file, one split copy into lane
+  files, windows, one index object per sealed lane-window, and a central planner. Measured in a
+  simulator, not yet built.
 - The Kafka crates are still a skeleton of 274 lines: placeholders, a controller with a
   `RegisterBroker` stub, and `manifester serve --roles=...`.
 
@@ -25,15 +28,16 @@ compatibility.md.
 |---|---|---|
 | **E12** | Compatibility gates and the vendored protocol code | Every check that broker code must pass, proven against Apache Kafka 3.9.1 |
 | **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka |
+| **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 |
 | **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation |
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself |
 | **E16** | Fetch and ListOffsets | 7 conformance cases on the allow-list; F1–F5 and R3 in the simulation |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation |
 | **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation |
-| E19 | Compaction (K28): 2048-style merging, graduation, a bounded index | Planned after E18 |
+| **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation |
 
-E12 and E13 do not depend on each other and may run in either order. Broker slices start when both
-are done.
+E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
+done before E15. Broker slices start when E12 and E13 are done.
 
 ## E12. Compatibility gates and the protocol code
 
@@ -159,7 +163,8 @@ grow", and an agent can write broker code against them without supervision of ev
 
 Built in pulicat, free of Kafka, as D84 and D85 say: types first, then the core, the contract
 checks on every backend, the simulation and the gRPC API. Its detailed plan is written when it
-starts, in [experiments.md](../pulicat/experiments.md).
+starts, in [experiments.md](../pulicat/experiments.md). E13b (D91) extends the Append with extra
+counters and conditional puts before E15 needs it.
 
 ## E14. Topics and metadata
 
@@ -187,7 +192,9 @@ partitions.
     a duplicate node ID (B1–B6, K23, K24).
   - The catalog: `cluster`, `topics`, `t/`, `tn/`, `ti/`, `td/` (T1–T7), with a cache in the
     broker that is read again (Linearizable) on a miss.
-  - Metadata leaders and FindCoordinator's group owner by rendezvous over the live brokers (K30).
+  - Metadata answers a live broker in the client's own zone for every partition (K53, changed by
+    E19; it was rendezvous leaders). FindCoordinator's group owner stays by rendezvous over the live
+    brokers (K30), see the open question on groups.
   - Configs: the three classes and the 36 topic configs of Table 3 (K13); broker resources are
     answered without a call (K17).
   - ApiVersions advertises only the APIs built so far. The advertised table grows with each slice,
@@ -229,7 +236,7 @@ second process with the same node ID, and message delay and loss.
 | T4 | Partition counts only grow. |
 | T5 | A deleted topic stays deleted: after DeleteTopics answers NONE, no broker serves its ID; a recreate gets a new number and ID. |
 | B1 | At most one unfenced run per node ID; a fenced run's heartbeats abort and it stops answering. |
-| B2 | Once the live brokers have not changed for 11 s, every broker names the same live leader for every partition and the same group owner. |
+| B2 | Once the live brokers have not changed for 11 s, every broker names the same group owner, and Metadata answers each client a live broker of its own zone for every partition (changed by E19). |
 
 Each invariant is shown by a planted bug that its checker catches.
 
@@ -250,7 +257,7 @@ Each invariant is shown by a planted bug that its checker catches.
   DescribeCluster, the Metadata broker list and FindCoordinator. Red, then green: describe_cluster
   and find_coordinator.
 - **C14c: the catalog.** CreateTopics, DeleteTopics, CreatePartitions, Metadata topics,
-  auto-creation and rendezvous leaders. Red, then green: create_topics, delete_topics,
+  auto-creation and same-zone Metadata (changed by E19). Red, then green: create_topics, delete_topics,
   create_partitions and metadata, and the kafka-cli topics tests.
 - **C14d: configs.** DescribeConfigs, AlterConfigs and IncrementalAlterConfigs. Red, then green:
   the config cases and the kafka-cli config tests.
@@ -269,7 +276,8 @@ other mechanical work. Builds and tests run on the Air.
 
 **Goal:** serve Produce and InitProducerId. A broker batches produce requests from any partition
 for up to 250 ms or 8 MiB, writes them as one segment object `wal/{run}/{seq}` to S3, commits it in
-one `Submit` (K4), and only then answers the producers. Idempotent producers are deduplicated in
+one `Submit` (K4), and only then answers the producers. (Changed by E19: the `Submit` is one
+multi-counter Append per file, K48.) Idempotent producers are deduplicated in
 the same `Submit` (K26).
 
 **Hypothesis:** the segment commit of design.md assigns dense offsets and deduplicates idempotent
@@ -286,7 +294,9 @@ pulicat slows down or brokers are lost.
     with the advertised table.
   - The segment writer: one open segment per broker; the flush rule (K40); segment numbers
     reserved 64 at a time in `r/{run}`; the S3 PUT; the commit `Submit` and its abort handling
-    (design.md, "The segment commit").
+    (design.md, "The segment commit"). Changed by E19: the commit is one Append on `i` with every
+    partition's counter in `also` and the producer states in `put_if` (K48, D91), so there is no
+    entry row per partition and no limit of about 49 partitions per segment.
   - The segment object format (K39).
   - acks 0, 1 and all: all three wait for the commit; acks 0 sends no answer.
   - Validation (K38) and the produce-time topic configs: `max.message.bytes`,
@@ -299,8 +309,8 @@ pulicat slows down or brokers are lost.
   the orphan sweep (E18). Segments written in E15 stay in S3 until E18's jobs exist.
 
 **Tables and keys:** `cluster` only: `pid`; `r/{run}` (`reserved`); `w/{run}/{seq}` at level 0;
-`d/{t}/{p}/l` and its entries `d/{t}/{p}/l/{end}`; `d/{t}/{p}/p/{pid}`; and the commit's checks of
-`f/{run}` and `t/{num}`. S3: `wal/{run}/{seq}`.
+`i` and `i/{seq}` and `d/{t}/{p}/l` (changed by E19: no entries under `d/{t}/{p}/l/` at commit);
+`d/{t}/{p}/p/{pid}`; and the commit's checks of `f/{run}` and `t/{num}`. S3: `wal/{run}/{seq}`.
 
 **Backpressure (K41), from WarpStream's agents:**
 - The signals are the broker's unflushed bytes and unflushed segments. Limits are derived from the
@@ -328,10 +338,10 @@ that retry across brokers.
 
 | # | invariant |
 |---|---|
-| O1 | Offsets are dense: each partition's entries cover 0 to the high watermark with no gap or overlap. |
+| O1 | Offsets are dense: each partition's file records (and, after E19, entries) cover 0 to the high watermark with no gap or overlap. |
 | O2 | No idempotent batch is stored twice. |
 | O3 | Every acknowledged batch is in the committed log, at the offset it was answered with. |
-| O4 | No entry points at an object that is missing or does not hold the batch. |
+| O4 | No file record or entry points at an object that is missing or does not hold the batch. |
 | O5 | The high watermark never falls. |
 | O6 | A fenced run's commits all abort. |
 | P1 | Producer IDs are unique. |
@@ -357,7 +367,8 @@ load drop to one, then return; R1 holds throughout, and R2 holds after they retu
   additions. Confirm which conformance cases need only Produce. Proposed, then wait for approval.
 - **C15a: producer IDs and the contract.** InitProducerId and `pid` blocks; the Produce 3–11 and
   Fetch 4–17 rows with the advertised table. Red, then green: the init_producer_id cases.
-- **C15b: the segment writer.** Buffering, flush, reservation, PUT, commit, aborts and acks. Red,
+- **C15b: the segment writer.** Buffering, flush, reservation, PUT, the multi-counter commit
+  (E13b), aborts and acks. Red,
   then green: the produce cases for acks, per-partition errors and a future CreateTime.
 - **C15c: idempotent producers.** Red, then green: the five idempotent cases.
 - **C15d: validation, configs and backpressure.** K38, the produce-time configs, the read gate, the
@@ -377,7 +388,8 @@ tests run on the Air.
 
 **Goal:** consumers read what E15 wrote. Fetch v4–17 (K37) is answered from each partition's high
 watermark and recent entries, read Stale, cached and polled (K27, K43), with the bytes from S3
-through a per-broker cache of segments (K42). ListOffsets v0–9 reads Linearizable (K27).
+through a per-broker cache of segments (K42). Changed by E19: data not yet split is found in the
+`i/` records a broker follows and keeps in memory (K49); entries exist only after a split. ListOffsets v0–9 reads Linearizable (K27).
 
 **Hypothesis:** the entries keyed by end offset, a Stale poller and a cache of immutable segments
 serve every Fetch and ListOffsets rule of Kafka 3.9.1 that the conformance suite checks, with
@@ -386,14 +398,16 @@ committed.
 
 **Scope:**
 - In:
-  - Fetch v4–17: entries scanned from `d/{t}/{p}/l/{X+1}`; each batch's base offset written into
+  - Fetch v4–17: entries scanned from `d/{t}/{p}/l/{X+1}` (changed by E19: when none is found, the
+    `i/` records give the file and byte range, K49); each batch's base offset written into
     its header, outside the CRC; a fetch at an offset inside a batch returns the whole batch;
     KIP-74 (only the first non-empty partition may pass `max_bytes`); `max_wait` and
     `min_bytes`; OFFSET_OUT_OF_RANGE outside [log start, high watermark]; topic IDs from v13.
   - Fetch sessions (KIP-227) are not kept: the answer always carries session 0, so clients send
     full fetches. `read_committed` reads like `read_uncommitted`, since there are no transactions.
-  - The read path: the segment LRU (K42), range GETs for files above level 0, and the high
-    watermark poller (K43).
+  - The read path: the segment LRU (K42), range GETs for files above level 0, the high
+    watermark poller (K43), and the follower of `i/` (a Scan from the last sequence seen; on a cache
+    miss, a Scan from the planner's watermark, K49).
   - ListOffsets v0–9: EARLIEST from `d/{t}/{p}/s` (0 while it is missing; E18 writes it), LATEST
     from `d/{t}/{p}/l`; by timestamp, scan entries from `s` for the first with `max_ts_ms ≥ T`,
     then read that range from S3 for the exact offset; MAX_TIMESTAMP and the v8–9 special values
@@ -401,8 +415,8 @@ committed.
   - Fetch backpressure (K44).
 - Out: DeleteRecords and retention (E18); consumer groups (E17).
 
-**Tables and keys:** reads only, from `cluster`: `d/{t}/{p}/l` and its entries, `d/{t}/{p}/s`,
-`t/{num}`, `ti/{topic_id}`. S3: GETs of `wal/{run}/{seq}`.
+**Tables and keys:** reads only, from `cluster`: `d/{t}/{p}/l` and its entries, `i/` (changed by
+E19), `d/{t}/{p}/s`, `t/{num}`, `ti/{topic_id}`. S3: GETs of `wal/{run}/{seq}`.
 
 **Allow-list tests it turns on:**
 - Conformance, 7 cases: fetch (4) and list_offsets (3), plus any produce case that E15 moved here
@@ -548,15 +562,23 @@ object behind after crashes, ownership changes and failed DELETEs.
     watermark.
   - Retention (K31), every 5 min per partition by its owner: whole ranges by `retention.ms` and
     by `retention.bytes` (a full scan each pass); producer state not written for a day
-    (`producer.id.expiration.ms`).
+    (`producer.id.expiration.ms`). Changed by E19: retention removes whole windows and runs on the
+    central planner (K52).
   - The topic-delete job (K22): clear `d/{num}/`, then `td/{num}`.
   - Liveness and GC (K29): the file's owner looks up its files' parts every 5 min and queues dead
     files in `gc/{run}/{due}/{seq}`; GC deletes the object 10 min after it died, then its keys.
     **Until E19, liveness also covers level-0 files**; from E19, compaction marks its inputs dead.
+    Changed by E19: the liveness lookups are dropped; a job's commit marks its inputs dead and
+    queues them in `gc/` (K51).
   - The orphan sweep (K29), 1 h after a fence: S3 DELETE of every reserved number with no `w/`
     record, then the run's `r/` and `f/` once `w/{run}/` and `gc/{run}/` are empty.
   - Job backpressure (K46) and the job settings (K47).
   - Advertising every Serve row: the advertised table equals compatibility.md again.
+  - A local compose file (works with `docker compose` and `podman compose`) that starts, on a
+    laptop, the `manifester` broker role, the pulicat server role on a DynamoDB Local backend, and
+    SeaweedFS 4.56 as the S3 endpoint (never MinIO); and an OpenMessaging Benchmark smoke run (Kafka
+    driver, Kafka 3.9.1 client) against it. E18 is the first experiment where every API such a run
+    needs exists: topic create and delete, produce, fetch and consumer groups.
 - Out: compaction, `cp/`, graduation and the level-0 minimum age (E19).
 
 **Owners (K30):** a broker computes every owner from its cached `b/`: the live broker with the
@@ -610,11 +632,109 @@ compaction in E19.)
 - **C18d: job backpressure and settings.** K46 and K47, with a measurement on the Air (jobs under
   produce load, and objects left after a quiet period).
 - **C18e: simulation and gates.** The simulation with G1–G4, G7, R4 and their planted bugs; the
-  external suites; the allow-lists grown; the docs updated.
+  external suites; the allow-lists grown; the docs updated; the compose file and the OpenMessaging
+  Benchmark smoke run, with its results kept in the checkpoint report.
 
 **Line budget:** `kafka` goes from 8,100 to 9,200, about 1,100 lines added: liveness, GC and sweep
 350, retention 250, job runner, backpressure and settings 200, DeleteRecords 100, topic delete 100,
 other 100.
+
+**Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
+tests run on the Air.
+
+## E19. Compaction: one split copy, windows, one index object per sealed lane-window
+
+**Goal:** the index stays bounded and old data stays cheap to read. A worker splits the small
+files of the ingest sequence into lane files once, fast partitions are never copied again, a sealed
+lane-window gets one immutable index object, and the central planner places every job (K48–K52). It
+is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13) is a different, later
+feature. Compaction uses at most 25% of each broker's NIC in each direction (K46).
+
+**Hypothesis:** with the commit of design.md ("The segment commit"), a planner with leases, a split
+every 4 s into lanes, windows of 5 minutes and 1 hour, and a swap of rows at the seal, a cluster
+copies each byte about once, keeps about 0.8 million rows at 7 days at the benchmark (6 brokers,
+288 partitions, 1 GB/s), reads no object it has deleted, and never lists S3, under worker crashes,
+lease expiry, two planners and a restarted broker.
+
+**Scope:**
+- In:
+  - The planner (K51): plan, leases and epochs, reassigning expired leases, the rate measure that
+    makes a partition fast or slow, the complete-sequence watermark.
+  - The split (K50): reading level-0 files once, lane files by multipart upload, entries in several
+    `Submit`s, the last advancing the watermark and queuing the level-0 files in `gc/`.
+  - Windows, tier merges of slow lanes on the K schedule, and the closeout.
+  - Sealing and the index object, and the newest-first swap of rows (K52).
+  - Retention by whole windows, and GC with the read grace and the reservation TTL (K51).
+  - The read path through window records and index objects (K49).
+  - The compaction cap of 25% of the NIC in each direction, and the copy throttle.
+- Out: Kafka log compaction (`cleanup.policy=compact`). Failure-free assumptions are not allowed:
+  every job is run in the simulation with its faults. Any cross-zone byte, and any S3 LIST, is out.
+
+**Planner and jobs:** the planner is one job on the live broker with the highest hash("planner",
+node_id) (K30's rendezvous). Two planners during a membership change are harmless, because every
+job write is version-checked and starts with a check of the job's lease epoch. A job reserves its
+output names and upload ids in `jb/` before it writes any object, so a crash leaves names GC can
+delete.
+
+**Tables and keys (new keys are marked, K20's short style):**
+- `cluster`: `i` and `i/{seq}` (new in E15 by the commit; read here); `pl/wm` (new), the
+  complete-sequence watermark; `la/{t}/{p}` (new), a partition's lane class and lane; `jb/{job}`
+  (new), a job with its lease epoch, inputs and reserved output names and upload ids;
+  `lw/{lane}/{window}` (new), a lane-window record; window records at `d/{t}/{p}/l/{end}` (same key
+  as an entry, a different value); `gc/{due}/{object}` (changed from `gc/{run}/{due}/{seq}`);
+  `cp/` removed.
+- S3: `ln/{lane}/{window}/{n}` (new), a lane file; `ix/{lane}/{window}` (new), an index object;
+  `wal/{run}/{seq}` as before.
+
+**Simulation:** E18's simulation gains the planner, workers and lane files, with short settings
+(K47) and a fake S3 that records every request. Faults: a worker crash mid-split; a crash
+mid-swap between `Submit`s; a lease that expires and a late commit of the old epoch; two planners
+during a membership change; GC racing a reader; a restarted broker's cache miss.
+
+| # | invariant |
+|---|---|
+| C1 | After every `Submit`, each partition's entries, window records and `i/` records tile [log start, high watermark) with no gap and no overlap. |
+| C2 | A merge takes consecutive runs of one lane, level and window, below the watermark, and no file mixes windows. |
+| C3 | The copies of any byte are at most the copy budget, and the budget is at most 4. |
+| C4 | An index object is written only for a sealed lane-window and never changes. |
+| G5 | An object is deleted only after the commit that replaced it and the read grace. |
+| G6 | S3 is never listed, and uncommitted outputs and multipart uploads are removed by recorded name and upload id. |
+| G8 | No byte crosses zones. |
+| R5 | Compaction stays under 25% of each broker's NIC in each direction. |
+
+Each invariant is shown by a planted bug that its checker catches (for example: a swap that
+deletes the oldest entry first, a merge across a window, an index object rewritten, a delete before
+the grace, a LIST in GC, a split read from another zone, a copy throttle that ignores the cap).
+
+**Kill or pivot signals:**
+- Rows in pulicat at 7 days above 2 million at the benchmark.
+- Copies per byte above 1.2.
+- Compaction above the 25% cap.
+- Any LIST needed.
+- Any cross-zone byte.
+- The `kafka` system passes 13,520 lines (130% of 10,400).
+- Any K- or D-decision other than K28 and the ones amended here would have to change.
+
+**Checkpoints:** each ends with `make check` and `make check-all` on the Air.
+- **C19-0: types.** The new keys and their prost values, the planner's and a job's state types,
+  the split, merge and seal functions' signatures, the index object format, and the simulation's
+  additions. Proposed, then wait for approval.
+- **C19a: the planner and the split.** Leases and epochs, the rate measure, the watermark, the
+  split with its entries and the `gc/` queue. Red, then green: unit tests from design.md's C1 and
+  R2.
+- **C19b: windows, sealing, index objects and the swap.** Red, then green: C2 of design.md and the
+  newest-first swap under a concurrent Scan.
+- **C19c: slow lanes and the closeout.** The K schedule, merges and the closeout. Red, then green.
+- **C19d: retention by window and GC.** The read grace, the reservation TTL, aborting multipart
+  uploads, and the removal of the liveness lookups. Red, then green: R1, R2 and R5.
+- **C19e: simulation, benchmark and gates.** The simulation with C1–C4, G5, G6, G8, R5 and their
+  planted bugs; a benchmark-load measurement on SeaweedFS on the Air; and, with E18's compose
+  setup, a sustained OpenMessaging Benchmark run with compaction on, reporting rows in pulicat,
+  copies per byte and compaction bandwidth from it; the external suites; the docs updated.
+
+**Line budget:** `kafka` goes from 9,200 to about 10,400, about 1,200 lines added: planner 300,
+split 300, merges and closeout 200, sealing, index and swap 200, read path 100, simulation
+additions 100.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
@@ -626,6 +746,17 @@ Not blocking E12; each is asked at the checkpoint that needs it.
 - Settled on 2026-12-09: the controller crates go (K18), and pulicat runs as its own role (K19).
 - Settled on 2026-12-09: index growth is bounded by file compaction (K28).
 - Line budgets for the test-harness crates. (C12-0.)
+- Amended on 2026-12-14 by E19: index growth is bounded by the split and the windows, not by file
+  compaction (K50 to K52, replacing K28).
+- Settled on 2026-12-14: a group's coordinator stays placed by rendezvous and may be in another
+  zone; group traffic is small metadata and may cross zones, data never does (K30).
+- Settled on 2026-12-14: a cluster has at least 3 brokers, one per zone. If a client's zone has no
+  live broker, the broker it is connected to logs an error and answers itself for every partition
+  (K53).
+- **Duplicates after the split.** K26 answers a retried batch from its file record in `i/`; how to
+  answer one whose `i/` record is already gone is decided at C15-0 or C19-0.
+- **Producer state size.** The bytes of one producer-partition state, and the number of producers
+  per file, against the 350 KB log entry that holds every `put_if` of a file commit (K48).
 
 ## Environment and references
 

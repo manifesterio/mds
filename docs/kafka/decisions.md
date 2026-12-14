@@ -28,8 +28,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   `Submit`s.
 - Reason: a broker that dies between two `Submit`s leaves a segment half committed, and a client
   acknowledged between them sees partial results.
-- Consequence: everything a segment commit touches lives in one virtual table, and a segment
-  carries at most about 49 partitions (two ops per partition, 100 ops per `Submit`). 33 is enough.
+- Consequence: everything a segment commit touches lives in one virtual table.
+- Amended on 2026-12-14 by K48: the commit is one multi-counter Append (D91), so its op count no
+  longer grows with the partitions in a file. The earlier limit of about 49 partitions per segment
+  is gone.
 
 **K5. Brokers call pulicat directly.**
 - There is no separate control-plane service. Brokers are pulicat's only clients.
@@ -54,6 +56,9 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Reason: load spreading and cache locality, with no leases, ownership or reassignment. The
   idempotent producer's state lives in pulicat, so correctness does not depend on which broker
   a batch reaches.
+- Amended on 2026-12-14 by K53: Metadata no longer spreads partitions by hash. It answers, for
+  every partition, one live broker in the client's own zone, so every broker receives every
+  partition.
 
 **K8. Pulicat gains Append and prefix Scan, and nothing else.**
 - Recorded for pulicat as D84 and D85. Pulicat does not gain expiring keys, range delete or watch.
@@ -193,8 +198,9 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   job then clears the topic's data, and deletes `td/{num}` last.
 - Each segment commit carries `Check t/{num} exists` for each distinct topic in it.
 - Reason: a broker with a stale cache must not write data for a deleted topic, because nothing
-  would ever clean it up. The cost is one op per topic per segment: a segment whose partitions
-  all belong to different topics holds at most 32 partitions.
+  would ever clean it up. The cost is one op per topic per segment.
+- Amended on 2026-12-14 by K48: the check costs one op per topic, and the number of partitions in a
+  file is no longer bounded by it.
 
 **K23. Brokers heartbeat every 2 s and are dead after 9 s.**
 - Kafka 3.9.1's defaults (`broker.heartbeat.interval.ms` 2000, `broker.session.timeout.ms` 9000).
@@ -227,6 +233,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - The locator holds while the segment is not yet compacted, so a segment waits 5 minutes before
   compaction (K28): longer than librdkafka's `message.timeout.ms` and Java's
   `delivery.timeout.ms`, the windows in which a producer retries.
+- Amended on 2026-12-14 by K48: the locator points at the ingest sequence of the file record
+  (`i/{seq}`), not at an entry. The producer state is written by the file's Append as a `put_if`.
+  The 5-minute wait before compaction goes: a level-0 file is split after about 4 s, and its
+  records and files stay for the 10-minute read grace (K50), longer than the retry windows above.
 
 **K27. Fetch reads are Stale, cached and polled.**
 - A broker caches each partition's high watermark and recent entries, and refreshes them with one
@@ -235,25 +245,15 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Reason: a Linearizable read costs a read of the store's tail: about 2,000 DynamoDB reads a
   second for 1,000 consumers fetching twice a second. A consumer may see an acknowledged record
   one poll later.
+- Amended on 2026-12-14 by K49: for data not yet split, the broker also follows `i/` and keeps the
+  file records of the last few seconds in memory.
 
-**K28. Segments are compacted like an LSM tree: 2048-style per run, into multi-partition files,
-until a range reaches 64 MiB.**
-- Data is only ever appended, so compaction only moves ranges and drops expired ones; it never
-  merges keys. This is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13) is
-  a different, later feature.
-- Each run keeps at most one file per level. When a second file arrives at a level, the two merge
-  into one at the next level, like tiles in 2048; they are adjacent in time, so a partition's
-  ranges from both are contiguous and become one entry. A segment (level 0) waits 5 minutes before
-  its first merge (K26).
-- Outputs hold many partitions: one PUT per merge, and the same number of entries as one file per
-  partition. A partition whose merged range reaches 64 MiB graduates: it is written to a file per
-  topic, so a file's ranges expire together, and is never merged again.
-- A fenced run's files are compacted by its owner (K30), into the owner's own run.
-- A merge too big for one `Submit` writes a progress record first, so a new owner can finish it.
-- Reason: without compaction the index gains one entry per partition per segment (about 1.6
-  billion over 7 days at 20 brokers); with it, about 2 to 5 million at 20 brokers writing 10 MB/s
-  each. Graduation caps the size of ranges, not of files: a 1 GiB file cap would leave each capped
-  file with a small range of every partition, about 118 million entries in the same example.
+**K28. Replaced on 2026-12-14 by K50 to K52.**
+- It said: segments are compacted like an LSM tree, 2048-style per run, into multi-partition files,
+  until a range reaches 64 MiB, with graduation to one file per topic.
+- Why it went: with every broker receiving every partition (K53), every level-0 file holds every
+  partition, and per-run merging copies every byte about 3 times (measured 3.0 in the simulator for
+  the closest tiered design) and leaves 5 to 10 million rows. K50 to K52 copy each byte once.
 
 **K29. A file is found dead by its owner's lookups, and deleted after a delay.**
 - Every 5 minutes, a file's owner looks up its compacted files' parts by their exact entry keys
@@ -267,6 +267,10 @@ until a range reaches 64 MiB.**
   compaction only delete or repoint entries, with no reference counts to keep. An owner keeps no
   state, so a dead owner only delays the next check. The queue is in pulicat because we never
   LIST: a lost in-memory queue would leak files.
+- Amended on 2026-12-14 by K51: the 5-minute liveness lookups are gone. Every object is deleted by
+  recorded name, 10 minutes (the read grace) after the commit that replaced it; a reserved output
+  that never committed is deleted after a 15-minute reservation TTL, and a multipart upload is
+  aborted by its recorded upload id. The orphan sweep for fenced runs stays.
 
 **K30. Every job and leader is placed by rendezvous hashing over the live brokers.**
 - A live run owns its own files. Everything else goes to the live broker with the highest
@@ -275,6 +279,11 @@ until a range reaches 64 MiB.**
 - Reason: a broker joining or leaving moves only what it owned or now wins, so caches and
   producer-state locality survive membership changes. Two brokers acting at once during a change is
   harmless, because every write is version-checked or put if absent. This refines K7's "by hash".
+- Amended on 2026-12-14 by K51 and K53: Metadata no longer names a broker by hash, so the rendezvous
+  stays only for the central planner (one job, K51), a fenced run's sweep, topic delete and groups
+  (FindCoordinator). Retention moves to the planner. Decided on 2026-12-14: a group's coordinator
+  may be in another zone. Group traffic (heartbeats, joins, offset commits) is small metadata and
+  may cross zones; data never does.
 
 **K31. Retention runs every 5 minutes per partition and removes whole ranges.**
 - The partition's owner moves `s` past the longest prefix of whole ranges whose newest timestamp
@@ -284,6 +293,9 @@ until a range reaches 64 MiB.**
 - Reason: Kafka 3.9.1's defaults (`log.retention.check.interval.ms`) and its rule of stopping at
   the first segment not yet expired. A full scan keeps the job stateless; compaction keeps a
   partition's entries few.
+- Amended on 2026-12-14 by K52: retention removes whole windows. The central planner moves each
+  partition's log start past expired window records and queues the window's files and index object
+  for GC. Slow lanes can hold data up to 1 hour past retention.
 
 **K32. A group lives in its owner's memory; each completed generation is written.**
 - The owner (K30) runs JoinGroup, SyncGroup, Heartbeat and LeaveGroup in memory, as Kafka 3.9.1's
@@ -352,6 +364,10 @@ until a range reaches 64 MiB.**
 - Whichever comes first. It flushes earlier when the next batch would take the commit past 100
   ops (2 + topics + partitions + idempotent producer-partitions) or its log entry past 350 KiB.
 - Reason: K3's 250 ms; 8 MiB keeps PUTs efficient and memory bounded.
+- Amended on 2026-12-14 by K48: the ops are 3 + topics (the Put, the fence check, the Append and one
+  check per topic), so the 100-op bound rarely applies. The bounds that matter are the file record's
+  64 KiB value (about 3,200 partitions) and the 350 KiB entry, which also holds the producer states;
+  past them the broker writes more than one file in a flush.
 
 **K41. Backpressure stops reading from sockets, WarpStream-style.**
 - The broker measures its unflushed bytes and unflushed segments, with limits derived from its
@@ -373,6 +389,9 @@ until a range reaches 64 MiB.**
   which is at most about brokers × segments GETs a second (1,600 at 20 brokers). A cluster-wide
   cache would cut that to one GET per segment, but it needs an inter-broker protocol. It can come
   later without a format change.
+- Amended on 2026-12-14 by K49: a fetch of data not yet split finds its file and byte range in the
+  `i/` records, and reads the byte range from the cached file or by range GET. After the split, a
+  fetch reads a lane file range of about 14 MB at the benchmark; ranges are range GETs.
 
 **K43. Waiting fetches poll high watermarks every 50 ms.**
 - One poller per broker reads the counters `d/{t}/{p}/l` of the partitions that waiting fetches
@@ -398,14 +417,134 @@ until a range reaches 64 MiB.**
 - No new merge, GC batch, retention page or sweep batch starts while the produce gate (K41) or
   the fetch gate (K44) is closed, and compaction's in-flight bytes are capped by a limit derived
   from the broker's memory. Work already running finishes.
+- Amended on 2026-12-14 by K50: compaction also uses at most 25% of each broker's NIC in each
+  direction, so produce and fetch always have the other 75%. The copy throttle is at least the
+  ingest rate, so compaction keeps up.
 - Reason: WarpStream gives each role its own backpressure. Foreground traffic comes first, and the
   jobs catch up when load drops.
 
 **K47. Job intervals and delays are broker settings.**
 - The retention interval (5 min), the liveness interval (5 min), the group retention interval (10
   min), the GC delay (10 min), the orphan sweep delay (1 h after a fence) and the level-0 minimum
-  age (5 min) are settings of `manifester serve`, with these defaults. They are process settings,
+  age (5 min) are settings of `manifester serve`, with these defaults.
+  (Amended on 2026-12-14 by K50 and K51: the liveness interval and the level-0 minimum age go; the
+  split, window, lane and reservation settings of design.md's knobs table join them.) They are process settings,
   not Kafka broker-resource configs (K17). Operators may tune them, and the simulation sets them
   short.
 - Reason: the conventions forbid a parameter that only tests use. These are real operating knobs,
   and they let the simulation reach days of behaviour in seconds.
+
+**K48. A level-0 file commits with one Append that moves every partition's counter.**
+- A broker flushes a file `wal/{run}/{seq}` every 250 ms or 8 MiB (K40), holding a slice of every
+  partition it received. Its one `Submit`: `Put w/{run}/{seq}` if absent, `Check f/{run}` absent,
+  `Check t/{num}` per topic, and one Append (D91) on the counter `i`, the cluster's gapless ingest
+  sequence. The Append's `also` lists every partition's offset counter `d/{t}/{p}/l` with its record
+  count; its value is the file record (file name, and per partition: topic, partition, byte start,
+  byte length, record count); its `put_if` lists each idempotent producer-partition state
+  `d/{t}/{p}/p/{pid}` at the version the broker read.
+- A partition's base offset is its new counter minus its count. Raft order makes a partition's
+  offsets increase with the ingest sequence. Producers get their base offsets as before.
+- No entry row per partition is written at commit. A file record is about 20 bytes per partition
+  (about 6 KB at 288 partitions). The 64 KiB value cap allows about 3,200 partitions per file;
+  beyond that the broker writes more than one file in a flush.
+- A `put_if` mismatch aborts the Submit. The broker reads the producer states again, checks the
+  sequences again, and commits again, as today.
+- Reason: at the 1 GB/s benchmark (6 brokers, 288 partitions) the old commit needed 579 ops and 6
+  `Submit`s per file, which breaks K4. One Append keeps K4 whatever the partition count (D91).
+- K26's locators point at the ingest sequence of the file record instead of an entry.
+
+**K49. Recent data is read from the `i/` records, kept in memory.**
+- Brokers follow `i/` with a Scan from the last sequence they saw and keep the file records of data
+  not yet split (the last few seconds) in memory. A fetch of fresh data finds its file and byte
+  range there, with no pulicat read.
+- On a cache miss (for example a restarted broker), the broker Scans `i/` from the planner's
+  complete-sequence watermark (K51), which covers only data not yet split. There is no warm-up
+  step: the fetch waits for that Scan.
+- A fetch at offset X of partition p: Scan `d/{t}/{p}/l/` from X+1 as today. If the entry or
+  window record found contains X (its base is at most X), read through it. Otherwise X lies in data
+  not yet split, and the `i/` records give the file: splits of later sequences may commit first, so
+  an entry found past X is not enough.
+- Reason: with no entry row per partition at commit (K48), the file record is the only locator for
+  the last few seconds. The split's entries take over after that.
+
+**K50. Compaction copies each byte once: split into lane files, in windows.**
+- This replaces K28. It is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13)
+  stays a different, later feature.
+- **Split.** Every 4 s (maxDelay 4 s, or maxBytes 4 GiB, or maxFiles 1,024) the planner (K51) gives
+  one worker the committed level-0 files of a consecutive range of the ingest sequence. The worker
+  GETs each file once, regroups the bytes by partition, and writes one lane file per lane per window
+  it touches (multipart, 64 MiB parts, out of order allowed). A lane is a fixed group of
+  partitions: fast partitions are jump-hashed into 16 fast lanes, slow partitions into 8 slow lanes.
+  A partition's bytes from one split sit together in its lane file (about 14 MB at the benchmark;
+  S3's best GET size is 8 to 16 MiB). Fast partitions are never copied again.
+- **Fast and slow.** A partition is fast when its rate times the split interval is at least the
+  slice target S* = 8 MiB (a rate of 2.1 MB/s or more at 4 s). The planner measures the rate from
+  the commits.
+- **Windows.** Every lane file belongs to one commit-time window: 5 minutes for fast lanes and 1
+  hour for slow lanes. Splits cut at window boundaries. No merge ever crosses a window.
+- **Slow partitions.** A slow lane merges consecutive runs of one lane, level and window, below the
+  complete-sequence watermark, on a K schedule that reaches S*: n = ceil(log2(S*/slice)), split
+  into at most copyBudget - 1 parts of at most 6 each, K = 2^part. The copy budget is 3 (the split
+  is copy 1) and the hard ceiling 4; maxJobInputs 64; maxFileBytes 2 GiB. When the window closes, a
+  closeout merges the leftovers. Slow partitions carry under 1% of the bytes at the benchmark, so
+  cluster write amplification stays about 1.0.
+- **Split commit.** The worker puts one entry per partition, `d/{t}/{p}/l/{end}`, pointing at the
+  lane file range. That is more than 100 ops, so it takes several `Submit`s: entries first, then
+  the last `Submit` advances the complete-sequence watermark and marks the level-0 files dead into
+  `gc/`. Readers stay correct throughout: a partition without its new entry yet still resolves
+  through the `i/` records, and level-0 files are deleted only after the 10-minute grace.
+- **Bandwidth.** Compaction uses at most 25% of each broker's NIC in each direction (K46). Its copy
+  throttle is at least the ingest rate.
+- Reason: every byte is copied once (measured 1.0 copies per byte, 23% of the 25% cap, 70 GETs per
+  GB for data older than 16 s, in the simulator at the benchmark). The alternative, an adaptive
+  tiered design (level-0 split every 0.26 s, lanes by share, K schedules [8,8], one-command job
+  commits, all ranges in pulicat), was rejected: 3.0 copies per byte and about 10.8M rows, or with
+  automatic K schedules 2.0 copies and about 351M rows; its 200 MiB/s copy throttle saturates at 1
+  GB/s ingest; and its one-command commits exceed pulicat's 100-op limit.
+
+**K51. One central planner places the jobs; objects are deleted by recorded name.**
+- The planner is a single job on the live broker with the highest hash("planner", node_id) (K30's
+  rendezvous, used for this one job). Two planners during a membership change are harmless, because
+  every job write is version-checked.
+- It plans splits, merges, sealing, retention and GC. Each job gets a lease with an epoch. The
+  planner reassigns a job whose lease expires, and a late commit of the old epoch aborts. Workers
+  are the brokers.
+- **GC.** There are no liveness lookups. A job's commit marks its inputs dead and queues them in
+  `gc/`; an object is deleted 10 minutes after it died (the read grace). A reserved output that
+  never committed is deleted after a 15-minute reservation TTL, by its recorded name. A multipart
+  upload is aborted by its recorded upload id. S3 is never listed. The orphan sweep for fenced runs
+  stays.
+- Reason: one planner sees the whole picture (rates, lanes, windows), which per-partition owners
+  could not; the lease and the version checks keep it stateless.
+
+**K52. A lane-window is sealed and indexed once; retention removes whole windows.**
+- A lane-window is sealed when its window has closed, all its level-0 data is split, and no merge
+  is pending or running. Nothing in it can change any more.
+- The planner writes one immutable index object to S3 per sealed lane-window: every partition's
+  ranges in every file of that lane-window, about 40 bytes per range, about 54 KB at the benchmark.
+  Then it swaps pulicat's rows: for each partition, it overwrites its last entry key in that window
+  with a window record (index object and position), then deletes the window's other entries
+  **newest first** (deleting oldest first would send a Scan from X to the wrong range). The
+  window's file rows collapse into one lane-window record that names the index object, so GC can
+  delete the files by name. Brokers GET an index object once and cache it forever.
+- **Retention (amends K31).** Whole windows expire. The planner moves each partition's log start
+  past expired window records and queues the window's files and index object for GC.
+- **Rows at 7 days.** About (P + L) x T/W: about 0.61M window records at the benchmark plus about
+  0.16M rows of splits in flight (measured about 0.77M), against about 10M for the tiered design
+  and about 5M for the earlier per-run design.
+- Reason: ranges are written once, to S3, after nothing can change them; pulicat keeps one row per
+  partition per window.
+
+**K53. Metadata answers a broker in the client's own zone, and every broker takes every partition.**
+- Zero traffic between availability zones: producers and consumers talk only to a broker in their
+  own zone. Metadata answers, for every partition, one live broker in the client's zone, and a
+  client sticks to that broker. So every broker receives every partition. There is no partition
+  ownership and no per-partition routing, not even hashing within a zone.
+- A cluster has at least 3 brokers, one per zone. If the client's zone has no live broker, the
+  broker the client is connected to logs an error and answers itself for every partition, so the
+  client keeps working through it until a broker in its zone is back. Only then does data cross
+  zones. Decided on 2026-12-14.
+- Kafka's own names that contain the old word (NOT_LEADER_OR_FOLLOWER, the Metadata response's
+  leader field) are used as Kafka defines them. The field names the broker the client should use.
+- Reason: brokers are stateless like app servers (K3, K7), and a cross-zone byte costs money and
+  breaks the rule.

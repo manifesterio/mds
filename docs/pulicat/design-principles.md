@@ -769,6 +769,7 @@ These are worked through in the design review that follows. Answers will be reco
 - It is one op of a `Submit`, so it commits atomically with the other ops and their conditions.
 - Reason: a sequence and the entries it numbers commit in one transaction, with no read followed by a version-checked put, and no retries when several clients write one sequence.
 - To settle at the types checkpoint of its experiment: how the counter is encoded, whether `Put` and `Delete` may touch a counter key, and what happens when a counter would pass `u64`.
+- Amended on 2026-12-14 by D91: the op also takes extra counters (`also`) and conditional puts (`put_if`).
 
 **D85. A prefix Scan read.**
 - `Scan { prefix, from, limit, consistency }` returns the keys under `prefix`, at or after `from`, in ascending byte order, with their values and versions, all read at one log position, and a cursor for the next page. Page limits are set at the types checkpoint.
@@ -782,6 +783,7 @@ These are worked through in the design review that follows. Answers will be reco
 - A counter is plain data: a Put may set it and a Delete resets it to 0.
 - An Append on a value that is not 20 digits aborts with `NotACounter`. An Append whose entry key already exists aborts with `KeyExists`, so entries are write-once.
 - In one transaction, no other op may use a key that starts with an Append's key followed by `/` (`AppendOverlap`, refused before the log). An Append key is at most 1,003 bytes, so its entry keys fit the 1 KiB key limit.
+- Amended on 2026-12-14 by D91: the same rule covers the prefix of every `also` counter and every `put_if` key.
 
 **D88. A counter that would pass `u64` aborts the transaction with `CounterOverflow`.** `n` is at least 1.
 
@@ -794,6 +796,18 @@ These are worked through in the design review that follows. Answers will be reco
 - `Committed { version, counters }`, one counter per Append in op order, so a retried transaction gets the same counters back.
 - The snapshot format becomes 2; the reader still loads format 1.
 - A binary from before Append cannot decode a log entry that holds one: a cluster finishes its upgrade before the first Append.
+
+**D91. `Append` gains extra counters and conditional puts.**
+- Signature: `Append { key, value, n, also: [(counter key, n)], put_if: [(key, version or absent, value)] }`.
+- It adds `n` to the counter at `key` and stores `value` at `key` + `/` + the new counter (as D84), together with the new value of each `also` counter. It adds each `also` amount to its counter (a missing counter counts as 0) and stores no entry for it.
+- Each `put_if` key is written only if its version matches, or if it is absent when absent is expected. Any mismatch, `NotACounter` or `CounterOverflow` aborts the whole transaction.
+- The response returns the new counter of `key` and of every `also` counter, in order. This extends D90's `Committed.counters`.
+- It counts as one op toward D20's 100-op limit. Its size is bounded by the ~350 KB log entry and the 64 KiB value.
+- D87's `AppendOverlap` extends to both lists: no other op in the transaction may touch a key under an `also` counter's prefix (the counter followed by `/`), and none may touch a `put_if` key.
+- Example: `Append(key="i", n=1, value=<file record>, also=[d/17/0/l +50, d/17/1/l +30, d/17/2/l +20], put_if=[d/17/0/p/48000 @v7 -> state, ...])` returns `[9001, 1250, 830, 470]`. The record lands at `i/9001`, and the three partition counters become 1250, 830 and 470.
+- Reason: with any-broker, same-zone routing, every level-0 file holds every partition. Today's commit costs 2 ops per partition (an Append that writes an entry row, and a producer-state Put). At the 1 GB/s benchmark (6 brokers, 288 partitions) a file needs 3 + 288 + 288 = 579 ops, 6 `Submit`s and about 53K pulicat ops a second, and it cannot be one `Submit`, which breaks K4. With this op a file is one `Submit` of about 4 ops plus the Append, with one record row instead of 288 entry rows, and counters and producer states changed in place.
+- Considered and kept as the fallback: raise D20's op cap (the real bound is the 350 KB entry) and keep per-partition Puts. Rejected for now because it keeps one entry row per partition per file.
+- Amended on 2026-12-14 by D91: D84's signature gains `also` and `put_if`, and D87's overlap rule covers them.
 
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
