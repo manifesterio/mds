@@ -103,11 +103,15 @@ pub struct Bugs {
     pub append_counter_off_by_one: bool,
     /// In one seed in 32, a client leaves the first item out of each scan page it records.
     pub scan_drops_item: bool,
+    /// In one seed in 32, a client records the first `also` counter of each committed append one
+    /// too high.
+    pub also_counter_off_by_one: bool,
 }
 
 /// The seeds, out of every 32, in which each client defect is on.
 const APPEND_BUG_SEED: u64 = 3;
 const SCAN_BUG_SEED: u64 = 5;
+const ALSO_BUG_SEED: u64 = 7;
 
 impl Bugs {
     /// Whether the counter defect is on in `seed`.
@@ -120,9 +124,14 @@ impl Bugs {
         self.scan_drops_item && seed % 32 == SCAN_BUG_SEED
     }
 
+    /// Whether the `also` counter defect is on in `seed`.
+    pub fn also_off(&self, seed: u64) -> bool {
+        self.also_counter_off_by_one && seed % 32 == ALSO_BUG_SEED
+    }
+
     /// Whether a client defect is on in `seed`.
     pub fn client_defect(&self, seed: u64) -> bool {
-        self.counter_off(seed) || self.scan_drop(seed)
+        self.counter_off(seed) || self.scan_drop(seed) || self.also_off(seed)
     }
 }
 
@@ -573,13 +582,37 @@ pub struct Client {
     pinned: Option<usize>,
 }
 
+/// What a `put_if` of an append requires of its key.
+#[derive(Clone, Copy, Debug)]
+pub enum Guard {
+    NotExists,
+    Exists,
+    /// The key has the version `(pos, idx)`.
+    Version(u64, u32),
+}
+
+impl Guard {
+    fn condition(self) -> pb::Condition {
+        let kind = match self {
+            Guard::NotExists => pb::condition::Kind::NotExists(pb::NotExists {}),
+            Guard::Exists => pb::condition::Kind::Exists(pb::Exists {}),
+            Guard::Version(pos, idx) => pb::condition::Kind::VersionEq(pb::Version { pos, idx }),
+        };
+        pb::Condition { kind: Some(kind) }
+    }
+}
+
 /// One op of a submit that may hold appends.
 #[derive(Clone, Copy, Debug)]
 pub enum Step<'a> {
+    /// Adds `n` to the counter `key` and stores `value` under it; each `also` counter gets its
+    /// amount; each `put_if` key gets `value` if its guard holds.
     Append {
         key: &'a str,
         value: &'a [u8],
         n: u64,
+        also: &'a [(&'a str, u64)],
+        put_if: &'a [(&'a str, Guard)],
     },
     Put {
         key: &'a str,
@@ -599,11 +632,31 @@ impl Step<'_> {
     fn op(&self) -> pb::Op {
         let bytes = |key: &str| key.as_bytes().to_vec();
         let op = match *self {
-            Step::Append { key, value, n } => pb::op::Op::Append(pb::Append {
+            Step::Append {
+                key,
+                value,
+                n,
+                also,
+                put_if,
+            } => pb::op::Op::Append(pb::Append {
                 key: bytes(key),
                 value: value.to_vec(),
                 n,
-                ..Default::default()
+                also: also
+                    .iter()
+                    .map(|(key, n)| pb::AlsoCounter {
+                        key: bytes(key),
+                        n: *n,
+                    })
+                    .collect(),
+                put_if: put_if
+                    .iter()
+                    .map(|(key, guard)| pb::PutIf {
+                        key: bytes(key),
+                        cond: Some(guard.condition()),
+                        value: value.to_vec(),
+                    })
+                    .collect(),
             }),
             Step::Put { key, value } => pb::op::Op::Put(pb::Put {
                 key: bytes(key),
@@ -631,9 +684,17 @@ impl Step<'_> {
 
     fn sent(&self) -> Sent {
         match *self {
-            Step::Append { key, n, .. } => Sent::Append {
+            Step::Append {
+                key,
+                n,
+                also,
+                put_if,
+                ..
+            } => Sent::Append {
                 key: key.to_owned(),
                 n,
+                also: also.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect(),
+                put_if: put_if.iter().map(|(k, _)| (*k).to_owned()).collect(),
             },
             Step::Put { key, .. } => Sent::Put {
                 key: key.to_owned(),
@@ -646,6 +707,20 @@ impl Step<'_> {
             },
         }
     }
+}
+
+/// Where, in the counters of a commit of `steps`, the first `also` counter is.
+fn first_also_index(steps: &[Step<'_>]) -> Option<usize> {
+    let mut before = 0;
+    for step in steps {
+        if let Step::Append { also, .. } = step {
+            if !also.is_empty() {
+                return Some(before + 1);
+            }
+            before += 1 + also.len();
+        }
+    }
+    None
 }
 
 /// Waits for `fut` at most [`ADMIN_TIMEOUT`].
@@ -957,6 +1032,13 @@ impl Client {
                 {
                     *first = first.wrapping_add(1);
                     self.world.counters.bump("bug.append_counter_off");
+                }
+                if self.world.bugs.also_off(self.world.seed)
+                    && let Some(at) = first_also_index(steps)
+                    && let Some(counter) = counters.get_mut(at)
+                {
+                    *counter = counter.wrapping_add(1);
+                    self.world.counters.bump("bug.also_counter_off");
                 }
                 Outcome::Committed { pos, idx }
             }

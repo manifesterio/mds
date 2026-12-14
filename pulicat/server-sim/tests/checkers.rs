@@ -1,6 +1,7 @@
 //! The checkers on hand-written histories: each broken one is flagged, each correct one passes.
 use pulicat_core::{
-    BatchId, Condition, DataEntry, Key, LogPos, Op, ReplicaId, Txn, TxnId, Value, Version,
+    BatchId, Condition, CounterKey, DataEntry, Key, LogPos, Op, PutIf, ReplicaId, Txn, TxnId,
+    Value, Version,
 };
 use pulicat_server_sim::history::{AbortInfo, AbortKind, PageItem, ScanAsk, ScanFrom, Sent};
 use pulicat_server_sim::lin::check_linearizable;
@@ -303,6 +304,22 @@ fn append_txn(n: u8, key: &str, value: &str, by: u64) -> Txn {
     Txn::new(TxnId::new(id(n)), vec![op]).unwrap()
 }
 
+/// An append of 1 to `q` that also adds `also` and writes `put_if`, as transaction `n`.
+fn append_with(n: u8, also: &[(&str, u64)], put_if: Vec<PutIf>) -> Txn {
+    let counter = |key: &str| CounterKey::try_from(key.as_bytes().to_vec()).unwrap();
+    let op = Op::Append {
+        key: counter("q"),
+        value: Value::try_from(b"a".to_vec()).unwrap(),
+        n: std::num::NonZeroU64::new(1).unwrap(),
+        also: also
+            .iter()
+            .map(|(key, by)| (counter(key), std::num::NonZeroU64::new(*by).unwrap()))
+            .collect(),
+        put_if,
+    };
+    Txn::new(TxnId::new(id(n)), vec![op]).unwrap()
+}
+
 /// An append of `by` to `key`, sent as transaction `txn`, and what the client was told.
 fn append(client: usize, key: &str, txn: u8, span: (u64, u64), outcome: Outcome) -> Event {
     let mut event = put(client, "x", Cond::None, txn, span, outcome);
@@ -312,6 +329,8 @@ fn append(client: usize, key: &str, txn: u8, span: (u64, u64), outcome: Outcome)
     event.sent = vec![Sent::Append {
         key: key.to_owned(),
         n: 1,
+        also: Vec::new(),
+        put_if: Vec::new(),
     }];
     event
 }
@@ -351,6 +370,48 @@ fn an_append_abort_must_be_the_one_the_log_gave() {
     assert_eq!(reference(&right, &first), Ok(()));
     let wrong = [sent, aborted(AbortKind::CounterOverflow)];
     flagged(&reference(&wrong, &first), "reference");
+}
+
+#[test]
+fn the_counters_of_an_append_with_also_items_are_all_checked() {
+    let log = log(vec![vec![append_with(1, &[("x", 2), ("y", 5)], vec![])]]);
+    assert_eq!(reference(&[counted(0, &[1, 2, 5])], &log), Ok(()));
+    for wrong in [&[1, 3, 5][..], &[1, 2, 6], &[1, 2], &[1, 5, 2]] {
+        flagged(&reference(&[counted(0, wrong)], &log), "reference");
+    }
+}
+
+#[test]
+fn an_abort_by_an_also_counter_or_a_put_if_must_be_the_one_the_log_gave() {
+    let key = |s: &str| Key::try_from(s.as_bytes().to_vec()).unwrap();
+    let held = put(0, "k", Cond::None, 1, (0, 10), committed(0));
+    let aborted = |kind| {
+        let outcome = Outcome::Aborted(AbortInfo { failed_op: 0, kind });
+        append(1, "q", 2, (20, 30), outcome)
+    };
+    // `k` holds `abc`, which is not a counter, so adding to it as an `also` counter aborts.
+    let also = log(vec![
+        vec![txn(1, "abc", None)],
+        vec![append_with(2, &[("k", 1)], vec![])],
+    ]);
+    let right = [held.clone(), aborted(AbortKind::NotACounter)];
+    assert_eq!(reference(&right, &also), Ok(()));
+    let wrong = [held.clone(), aborted(AbortKind::KeyExists)];
+    flagged(&reference(&wrong, &also), "reference");
+    // `k` exists, so a `put_if` that needs it absent aborts.
+    let guard = PutIf {
+        key: key("k"),
+        cond: Condition::NotExists,
+        value: Value::try_from(b"p".to_vec()).unwrap(),
+    };
+    let put_if = log(vec![
+        vec![txn(1, "v", None)],
+        vec![append_with(2, &[], vec![guard])],
+    ]);
+    let right = [held.clone(), aborted(AbortKind::KeyExists)];
+    assert_eq!(reference(&right, &put_if), Ok(()));
+    let wrong = [held, aborted(AbortKind::KeyMissing)];
+    flagged(&reference(&wrong, &put_if), "reference");
 }
 
 fn page(

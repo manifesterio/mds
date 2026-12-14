@@ -167,11 +167,14 @@ pub fn random_scan(rng: &mut Rng, alphabet: &[u8], resume: Option<(&ScanPrefix, 
     }
 }
 
-/// The counter an Append of `n` to `key` reaches, or why it aborts, reading keys with `held`.
+/// The counter an add of `n` to `key` reaches, or why it aborts, reading keys with `held`. An
+/// Append's own counter also needs its entry key to be free (`check_entry`); an `also` counter
+/// has no entry.
 fn append_counter(
     held: &impl Fn(&Key) -> Option<(Version, Value)>,
     key: &Key,
     n: u64,
+    check_entry: bool,
 ) -> Result<u64, AbortReason> {
     let old = match held(key) {
         None => 0,
@@ -179,8 +182,78 @@ fn append_counter(
     };
     let next = old.checked_add(n).ok_or(AbortReason::CounterOverflow)?;
     match held(&entry_key_of(key, next)) {
-        Some(_) => Err(AbortReason::KeyExists),
-        None => Ok(next),
+        Some(_) if check_entry => Err(AbortReason::KeyExists),
+        _ => Ok(next),
+    }
+}
+
+/// What kind of op part made a transaction abort.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause {
+    /// A Put, Delete or Check.
+    Op,
+    /// An Append's own counter.
+    Own,
+    /// One of an Append's `also` counters.
+    Also,
+    /// A condition of an Append's `put_if`.
+    PutIf,
+}
+
+/// Keys written by the ops so far, held aside until the transaction commits.
+type Staged = BTreeMap<Key, Option<(Version, Value)>>;
+
+/// The counters an Append `op` reaches, reading keys with `held`: its own, then one per `also`
+/// item; or why it aborts. Checks run in that order, then each `put_if` condition.
+fn plan_append(
+    held: &impl Fn(&Key) -> Option<(Version, Value)>,
+    op: &Op,
+) -> Result<Vec<u64>, (AbortReason, Cause)> {
+    let Op::Append {
+        key,
+        n,
+        also,
+        put_if,
+        ..
+    } = op
+    else {
+        return Ok(Vec::new());
+    };
+    let own = append_counter(held, key.as_key(), n.get(), true).map_err(|r| (r, Cause::Own))?;
+    let mut counters = vec![own];
+    for (extra, m) in also {
+        let next = append_counter(held, extra.as_key(), m.get(), false);
+        counters.push(next.map_err(|r| (r, Cause::Also))?);
+    }
+    let failed = put_if
+        .iter()
+        .find_map(|p| condition_fails(p.cond, held(&p.key).map(|(v, _)| v)));
+    failed.map_or(Ok(counters), |r| Err((r, Cause::PutIf)))
+}
+
+/// Holds aside the writes of the Append `op`, which reached `counters`.
+fn stage_append(staged: &mut Staged, version: Version, op: &Op, counters: &[u64]) {
+    let Op::Append {
+        key,
+        value,
+        also,
+        put_if,
+        ..
+    } = op
+    else {
+        return;
+    };
+    let own = counters.first().copied().unwrap_or(0);
+    staged.insert(key.as_key().clone(), Some((version, counter_text(own))));
+    staged.insert(
+        entry_key_of(key.as_key(), own),
+        Some((version, value.clone())),
+    );
+    for ((extra, _), next) in also.iter().zip(counters.iter().skip(1)) {
+        staged.insert(extra.as_key().clone(), Some((version, counter_text(*next))));
+    }
+    for p in put_if {
+        staged.insert(p.key.clone(), Some((version, p.value.clone())));
     }
 }
 
@@ -367,6 +440,12 @@ pub struct RefStats {
     pub entry_exists: u64,
     /// Of those, with no counter present.
     pub entry_exists_no_counter: u64,
+    /// Committed `Append` ops with `also` counters, and with `put_if` writes.
+    pub also_commits: u64,
+    pub put_if_commits: u64,
+    /// Transactions aborted by an `also` counter, and by a `put_if` condition.
+    pub also_aborts: u64,
+    pub put_if_aborts: u64,
     /// Scans answered, by the consistency asked.
     pub scans_stale: u64,
     pub scans_linearizable: u64,
@@ -415,6 +494,10 @@ impl RefStats {
             &mut self.entry_exists_no_counter,
             other.entry_exists_no_counter,
         );
+        f(&mut self.also_commits, other.also_commits);
+        f(&mut self.put_if_commits, other.put_if_commits);
+        f(&mut self.also_aborts, other.also_aborts);
+        f(&mut self.put_if_aborts, other.put_if_aborts);
         f(&mut self.scans_stale, other.scans_stale);
         f(&mut self.scans_linearizable, other.scans_linearizable);
         f(&mut self.scans_at_least, other.scans_at_least);
@@ -552,6 +635,36 @@ impl RefModel {
             }
         }
     }
+    /// Counts an abort by its reason, and what caused it. `counter` is the value at an Append's
+    /// own counter key, if there is one.
+    fn note_abort(&mut self, reason: AbortReason, cause: Cause, counter: Option<&Value>) {
+        let stats = &mut self.stats;
+        let one = |c: &mut u64| *c = c.saturating_add(1);
+        match cause {
+            Cause::Also => one(&mut stats.also_aborts),
+            Cause::PutIf => one(&mut stats.put_if_aborts),
+            Cause::Own | Cause::Op => {}
+        }
+        let digits = |v: &Value| {
+            v.as_bytes().len() == COUNTER_DIGITS && v.as_bytes().iter().all(u8::is_ascii_digit)
+        };
+        if cause == Cause::Own {
+            if reason == AbortReason::NotACounter && counter.is_some_and(digits) {
+                one(&mut stats.digits_above_max);
+            }
+            if reason == AbortReason::KeyExists && counter.is_none() {
+                one(&mut stats.entry_exists_no_counter);
+            }
+        }
+        one(match reason {
+            AbortReason::KeyExists if cause == Cause::Own => &mut stats.entry_exists,
+            AbortReason::KeyExists => &mut stats.key_exists,
+            AbortReason::KeyMissing => &mut stats.key_missing,
+            AbortReason::VersionMismatch { .. } => &mut stats.version_mismatch,
+            AbortReason::NotACounter => &mut stats.not_a_counter,
+            AbortReason::CounterOverflow => &mut stats.counter_overflow,
+        });
+    }
     /// Runs the ops in order, holding their writes aside; they reach the state only if no op
     /// failed. A key written earlier in the transaction is read from the writes held aside.
     /// `appended` holds the counters that Appends of the same entry already used.
@@ -561,57 +674,33 @@ impl RefModel {
         version: Version,
         appended: &mut BTreeSet<Key>,
     ) -> TxnOutcome {
-        let mut staged: BTreeMap<Key, Option<(Version, Value)>> = BTreeMap::new();
+        let mut staged = Staged::new();
         let mut counters = Vec::new();
         let mut missing_deletes = 0_u64;
         let mut at_max = 0_u64;
+        let (mut appends, mut with_also, mut with_put_if) = (0_u64, 0_u64, 0_u64);
         for (i, op) in txn.ops().iter().enumerate() {
-            let mut new_counter = None;
+            let (mut new_counters, mut counter) = (Vec::new(), None);
             let held = |key: &Key| match staged.get(key) {
                 Some(held) => held.clone(),
                 None => self.state.get(key).cloned(),
             };
             let failed = match op {
-                Op::Put { key, cond, .. } | Op::Delete { key, cond } => {
-                    cond.and_then(|c| condition_fails(c, held(key).map(|(v, _)| v)))
-                }
+                Op::Put { key, cond, .. } | Op::Delete { key, cond } => cond
+                    .and_then(|c| condition_fails(c, held(key).map(|(v, _)| v)))
+                    .map(|reason| (reason, Cause::Op)),
                 Op::Check { key, cond } => {
                     self.stats.checks = self.stats.checks.saturating_add(1);
                     condition_fails(*cond, held(key).map(|(v, _)| v))
+                        .map(|reason| (reason, Cause::Op))
                 }
-                Op::Append { key, n, .. } => {
-                    let counter = held(key.as_key());
-                    let reason = match append_counter(&held, key.as_key(), n.get()) {
-                        Ok(next) => {
-                            new_counter = Some(next);
-                            None
-                        }
-                        Err(reason) => Some(reason),
-                    };
-                    if let (Some(AbortReason::NotACounter), Some((_, value))) = (reason, &counter)
-                        && value.as_bytes().len() == COUNTER_DIGITS
-                        && value.as_bytes().iter().all(u8::is_ascii_digit)
-                    {
-                        self.stats.digits_above_max = self.stats.digits_above_max.saturating_add(1);
-                    }
-                    if reason == Some(AbortReason::KeyExists) && counter.is_none() {
-                        self.stats.entry_exists_no_counter =
-                            self.stats.entry_exists_no_counter.saturating_add(1);
-                    }
-                    reason
+                Op::Append { key, .. } => {
+                    counter = held(key.as_key()).map(|(_, v)| v);
+                    plan_append(&held, op).map(|next| new_counters = next).err()
                 }
             };
-            if let Some(reason) = failed {
-                let is_append = matches!(op, Op::Append { .. });
-                let count = match reason {
-                    AbortReason::KeyExists if is_append => &mut self.stats.entry_exists,
-                    AbortReason::KeyExists => &mut self.stats.key_exists,
-                    AbortReason::KeyMissing => &mut self.stats.key_missing,
-                    AbortReason::VersionMismatch { .. } => &mut self.stats.version_mismatch,
-                    AbortReason::NotACounter => &mut self.stats.not_a_counter,
-                    AbortReason::CounterOverflow => &mut self.stats.counter_overflow,
-                };
-                *count = count.saturating_add(1);
+            if let Some((reason, cause)) = failed {
+                self.note_abort(reason, cause, counter.as_ref());
                 return TxnOutcome::Aborted {
                     failed_op: OpIndex::new(u8::try_from(i).unwrap_or(u8::MAX)),
                     reason,
@@ -628,13 +717,14 @@ impl RefModel {
                     staged.insert(key.clone(), None);
                 }
                 Op::Check { .. } => {}
-                Op::Append { key, value, .. } => {
-                    let counter = new_counter.unwrap_or(0);
-                    counters.push(counter);
-                    at_max = at_max.saturating_add(u64::from(counter == u64::MAX));
-                    let entry = entry_key_of(key.as_key(), counter);
-                    staged.insert(key.as_key().clone(), Some((version, counter_text(counter))));
-                    staged.insert(entry, Some((version, value.clone())));
+                Op::Append { also, put_if, .. } => {
+                    stage_append(&mut staged, version, op, &new_counters);
+                    counters.extend(&new_counters);
+                    let own = new_counters.first().copied().unwrap_or(0);
+                    at_max = at_max.saturating_add(u64::from(own == u64::MAX));
+                    appends = appends.saturating_add(1);
+                    with_also = with_also.saturating_add(u64::from(!also.is_empty()));
+                    with_put_if = with_put_if.saturating_add(u64::from(!put_if.is_empty()));
                 }
             }
         }
@@ -647,12 +737,13 @@ impl RefModel {
             }
         }
         let stats = &mut self.stats;
-        let appends = u64::try_from(counters.len()).unwrap_or(u64::MAX);
         stats.commits = stats.commits.saturating_add(1);
         stats.delete_missing = stats.delete_missing.saturating_add(missing_deletes);
         stats.appends = stats.appends.saturating_add(appends);
         stats.multi_append = stats.multi_append.saturating_add(u64::from(appends >= 2));
         stats.counter_at_max = stats.counter_at_max.saturating_add(at_max);
+        stats.also_commits = stats.also_commits.saturating_add(with_also);
+        stats.put_if_commits = stats.put_if_commits.saturating_add(with_put_if);
         TxnOutcome::Committed { version, counters }
     }
     pub fn stats(&self) -> RefStats {
@@ -1079,25 +1170,43 @@ impl ReplicaWatch {
     fn appends_hold(&self, txn: &Txn, version: Version, counters: &[u64]) -> ReplicaCheck {
         let bad = || violation(ReplicaViolationKind::BadCounter, None, Some(version.pos()));
         let appends = txn.ops().iter().filter_map(|op| match op {
-            Op::Append { key, value, n, .. } => Some((key.as_key(), value, n.get())),
+            Op::Append {
+                key,
+                value,
+                n,
+                also,
+                put_if,
+            } => Some((key.as_key(), value, n.get(), also, put_if)),
             _ => None,
         });
-        if appends.clone().count() != counters.len() {
+        let wanted: usize = appends.clone().map(|a| a.3.len().saturating_add(1)).sum();
+        if wanted != counters.len() {
             return Err(bad());
         }
-        for ((key, value, n), counter) in appends.zip(counters) {
+        let after = |k: &Key| self.key_around(k, version, true);
+        let mut returned = counters.iter();
+        let moved = |key: &Key, n: u64, counter: u64| {
             let old = match self.key_around(key, version, false) {
                 None => Some(0),
                 Some((_, v)) => read_counter(&v),
             };
-            let entry = entry_key_of(key, *counter);
-            let counter_ok =
-                old.is_some_and(|old| old < *counter && old.checked_add(n) == Some(*counter));
-            let after = |k: &Key| self.key_around(k, version, true);
-            let counter_kept = after(key) == Some((version, counter_text(*counter)));
+            old.is_some_and(|old| old < counter && old.checked_add(n) == Some(counter))
+                && after(key) == Some((version, counter_text(counter)))
+        };
+        for (key, value, n, also, put_if) in appends {
+            let counter = *returned.next().ok_or_else(bad)?;
+            let entry = entry_key_of(key, counter);
             let entry_new = self.key_around(&entry, version, false).is_none();
             let entry_kept = after(&entry) == Some((version, value.clone()));
-            if !(counter_ok && counter_kept && entry_new && entry_kept) {
+            let also_ok = also.iter().all(|(extra, m)| {
+                returned
+                    .next()
+                    .is_some_and(|c| moved(extra.as_key(), m.get(), *c))
+            });
+            let put_if_ok = put_if
+                .iter()
+                .all(|p| after(&p.key) == Some((version, p.value.clone())));
+            if !(moved(key, n, counter) && entry_new && entry_kept && also_ok && put_if_ok) {
                 return Err(bad());
             }
         }
@@ -1126,11 +1235,16 @@ impl ReplicaWatch {
                     Some(version.pos()),
                 ));
             };
-            let keys = txn.ops().iter().filter_map(|op| match op {
-                Op::Append { key, .. } => Some(key.as_key()),
-                _ => None,
-            });
-            for (key, counter) in keys.zip(counters) {
+            // Only an Append's own counters never repeat: a Put can set an `also` counter back.
+            let mut rest = counters.iter();
+            let mut own = Vec::new();
+            for op in txn.ops() {
+                if let Op::Append { key, also, .. } = op {
+                    own.extend(rest.next().map(|c| (key.as_key(), c)));
+                    rest.by_ref().take(also.len()).for_each(drop);
+                }
+            }
+            for (key, counter) in own {
                 let earlier = self.returned.insert((key.clone(), *counter), *version);
                 if earlier.is_some_and(|v| v != *version) {
                     return Err(violation(

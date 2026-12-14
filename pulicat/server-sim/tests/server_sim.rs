@@ -211,6 +211,15 @@ fn an_append_counter_recorded_one_too_high_is_caught_by_the_reference_check() {
 }
 
 #[test]
+fn an_also_counter_recorded_one_too_high_is_caught_by_the_reference_check() {
+    let bugs = Bugs {
+        also_counter_off_by_one: true,
+        ..Bugs::default()
+    };
+    caught_by("also counter off by one", "reference", bugs);
+}
+
+#[test]
 fn a_scan_page_that_loses_an_item_is_caught_by_the_reference_check() {
     let bugs = Bugs {
         scan_drops_item: true,
@@ -228,6 +237,14 @@ fn the_client_defects_fire_in_at_most_one_seed_in_twenty() {
             "bug.append_counter_off",
             Bugs {
                 append_counter_off_by_one: true,
+                ..Bugs::default()
+            },
+        ),
+        (
+            "also counter off by one",
+            "bug.also_counter_off",
+            Bugs {
+                also_counter_off_by_one: true,
                 ..Bugs::default()
             },
         ),

@@ -2,7 +2,8 @@
 #![allow(clippy::too_many_lines)]
 use pulicat_core::{
     BatchId, Condition, CounterKey, DataEntry, Instant, Key, KvBug, KvState, LogPos, NotNext, Op,
-    ReadConsistency, ReplicaId, Scan, ScanLimit, ScanPrefix, Txn, TxnError, TxnId, Value, Version,
+    PutIf, ReadConsistency, ReplicaId, Scan, ScanLimit, ScanPrefix, Txn, TxnError, TxnId, Value,
+    Version,
 };
 use pulicat_sim::{
     ReadTold, RefModel, RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, ReplicaWatch, Rng,
@@ -30,6 +31,9 @@ struct Run {
     refused_overlap: u64,
     refused_duplicate: u64,
 }
+
+/// Keys beyond the scanned ones, which `also` and `put_if` reach as often as the others.
+const SIDE_KEYS: u64 = 3;
 
 struct Gen {
     rng: Rng,
@@ -119,21 +123,121 @@ impl Gen {
     }
 
     fn append(&mut self, k: u64) -> Op {
+        self.append_with(k, &[], &[])
+    }
+
+    /// An Append on key `k` that also adds to the counters `also`, and writes the keys of
+    /// `put_if` if their conditions hold.
+    fn append_with(&mut self, k: u64, also: &[u64], put_if: &[(Key, Condition)]) -> Op {
         let len = if self.fat { 60_000 } else { 1 };
+        let counter = |k: u64| CounterKey::try_from(vec![u8::try_from(k).unwrap_or(0)]).unwrap();
+        let also = also
+            .iter()
+            .map(|c| (counter(*c), NonZeroU64::new(self.step()).unwrap()))
+            .collect();
+        let put_if = put_if
+            .iter()
+            .map(|(key, cond)| PutIf {
+                key: key.clone(),
+                cond: *cond,
+                value: self.put_value(),
+            })
+            .collect();
         Op::Append {
-            key: CounterKey::try_from(vec![u8::try_from(k).unwrap_or(0)]).unwrap(),
+            key: counter(k),
             value: Value::try_from(vec![u8::try_from(k).unwrap_or(0); len]).unwrap(),
             n: NonZeroU64::new(self.step()).unwrap(),
-            also: vec![],
-            put_if: vec![],
+            also,
+            put_if,
         }
+    }
+
+    fn take(&mut self, free: &mut Vec<u64>) -> Option<u64> {
+        let last = u64::try_from(free.len()).ok()?.checked_sub(1)?;
+        Some(free.swap_remove(usize::try_from(self.rng.below(last + 1)).ok()?))
+    }
+
+    /// The condition of a `put_if` on `key`; in a wild seed a stale version is often one that
+    /// the log never reaches.
+    fn put_cond(&mut self, model: &RefModel, pos: u64, key: &Key) -> Condition {
+        match self.cond(model, pos, key, false) {
+            Some(Condition::VersionEq(_)) if self.wild && self.rng.chance(400_000) => {
+                Condition::VersionEq(Version::new(LogPos::new(self.big_n), 0))
+            }
+            Some(cond) => cond,
+            None => Condition::Exists,
+        }
+    }
+
+    /// An Append on `k` that in a fair share of cases adds to other counters and writes other
+    /// keys on a condition, all taken from `free`.
+    fn rich_append(&mut self, model: &RefModel, pos: u64, k: u64, free: &mut Vec<u64>) -> Op {
+        let (mut also, mut put_if) = (Vec::new(), Vec::new());
+        if self.rng.chance(350_000) {
+            let kind = self.rng.below(3);
+            for _ in 0..if kind == 1 { 0 } else { self.rng.range(1, 3) } {
+                also.extend(self.take(free));
+            }
+            for _ in 0..if kind == 0 { 0 } else { self.rng.range(1, 2) } {
+                if let Some(j) = self.take(free) {
+                    let key = Self::key(j);
+                    put_if.push((key.clone(), self.put_cond(model, pos, &key)));
+                }
+            }
+        }
+        self.append_with(k, &also, &put_if)
     }
 
     /// A transaction that `Txn::new` must refuse: it is counted, and sent nowhere.
     fn refused(&mut self) {
         let k = self.rng.below(self.keys);
         let key = Self::key(k);
-        let (ops, want) = if self.rng.chance(500_000) {
+        let j = (k + 1) % self.keys;
+        let put = |key: Key| Op::Put {
+            key,
+            value: Self::text(1),
+            cond: None,
+        };
+        let (ops, want) = if self.rng.chance(400_000) {
+            match self.rng.below(7) {
+                0 => (vec![self.append_with(k, &[k], &[])], TxnError::DuplicateKey),
+                1 => (
+                    vec![self.append_with(k, &[j, j], &[])],
+                    TxnError::DuplicateKey,
+                ),
+                2 => (
+                    vec![self.append_with(k, &[j], &[]), put(Self::key(j))],
+                    TxnError::DuplicateKey,
+                ),
+                3 => {
+                    let ops = vec![
+                        self.append_with(k, &[], &[(Self::key(j), Condition::Exists)]),
+                        put(Self::key(j)),
+                    ];
+                    (ops, TxnError::AppendOverlap)
+                }
+                4 => {
+                    let both = [
+                        (Self::key(j), Condition::Exists),
+                        (Self::key(j), Condition::Exists),
+                    ];
+                    (
+                        vec![self.append_with(k, &[], &both)],
+                        TxnError::AppendOverlap,
+                    )
+                }
+                5 => {
+                    let under = Key::try_from([key.as_bytes(), b"/x"].concat()).unwrap();
+                    let at = [(under, Condition::NotExists)];
+                    (vec![self.append_with(k, &[], &at)], TxnError::AppendOverlap)
+                }
+                _ => {
+                    let under = Self::entry_key(j, 1);
+                    let ops = vec![self.append_with(k, &[j], &[]), put(under)];
+                    (ops, TxnError::AppendOverlap)
+                }
+            }
+        } else if self.rng.chance(500_000) {
             let under = if self.rng.chance(500_000) {
                 Self::entry_key(k, self.rng.range(1, 6))
             } else {
@@ -216,11 +320,14 @@ impl Gen {
         let mut chosen: Vec<u64> = Vec::new();
         let want = self.rng.range(1, self.keys.min(4));
         while (chosen.len() as u64) < want {
-            let k = self.rng.below(self.keys);
+            let k = self.rng.below(self.keys + SIDE_KEYS);
             if !chosen.contains(&k) {
                 chosen.push(k);
             }
         }
+        let mut free: Vec<u64> = (0..self.keys + SIDE_KEYS)
+            .filter(|k| !chosen.contains(k))
+            .collect();
         let mut ops: Vec<Op> = chosen
             .into_iter()
             .map(|k| {
@@ -239,7 +346,7 @@ impl Gen {
                         cond: self.cond(model, pos, &key, false).unwrap(),
                         key,
                     },
-                    _ => self.append(k),
+                    _ => self.rich_append(model, pos, k, &mut free),
                 }
             })
             .collect();
@@ -252,9 +359,13 @@ impl Gen {
                 self.rng.range(1, 8)
             };
             let key = Self::entry_key(k, counter);
-            let clear = ops
-                .iter()
-                .all(|op| !matches!(op, Op::Append { key: a, .. } if a.as_key() == &Self::key(k)));
+            let clear = ops.iter().all(|op| match op {
+                Op::Append { key: a, also, .. } => {
+                    a.as_key() != &Self::key(k)
+                        && also.iter().all(|(c, _)| c.as_key() != &Self::key(k))
+                }
+                _ => true,
+            });
             if clear {
                 ops.push(if self.rng.chance(700_000) {
                     Op::Put {
@@ -496,6 +607,8 @@ fn kv_matches_reference() {
         total.reapplied_after_expiry,
         total.delete_missing,
         total.checks,
+        total.also_commits,
+        total.put_if_commits,
         not_next,
     ];
     assert!(counts.iter().all(|c| *c > 0), "a case was never reached");
@@ -511,6 +624,8 @@ fn kv_matches_reference() {
             ("counter at max", total.counter_at_max),
             ("entry exists", total.entry_exists),
             ("entry exists, no counter", total.entry_exists_no_counter),
+            ("abort by an also counter", total.also_aborts),
+            ("abort by a put_if condition", total.put_if_aborts),
             ("refused overlap", overlap),
             ("refused duplicate", duplicate),
             ("scans", total.scans_stale),
@@ -572,4 +687,19 @@ fn append_overwriting_an_entry_is_caught() {
 #[test]
 fn scan_dropping_the_cut_item_is_caught() {
     planted_sweep("scan-drops-cut", KvBug::ScanDropsCut);
+}
+
+#[test]
+fn also_counter_skipping_its_add_is_caught() {
+    planted_sweep("also-skips-add", KvBug::AlsoSkipsAdd);
+}
+
+#[test]
+fn put_if_ignoring_a_stale_version_is_caught() {
+    planted_sweep("put-if-ignores-version", KvBug::PutIfIgnoresVersion);
+}
+
+#[test]
+fn abort_moving_an_also_counter_is_caught() {
+    planted_sweep("abort-moves-also", KvBug::AbortMovesAlso);
 }

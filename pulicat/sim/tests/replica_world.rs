@@ -10,13 +10,13 @@
 use pulicat_core::{
     BucketName, Bug, CallId, Chain, Condition, CounterKey, DEDUP_WINDOW, DataEntry, Entry, EntryV,
     ExtendResult, GarbageItem, Instant, Key, KeyPrefix, KvState, LogPos, LogletConfig, LogletId,
-    LogletLayout, MAX_ENTRY_BYTES, Op, Outbox, Publish, PutIfAbsentOutcome, PutIfVersionOutcome,
-    ReadConsistency, ReadKeys, Refusal, Replica, ReplicaBug, ReplicaDest, ReplicaId, ReplicaMsg,
-    ReplicaRequest, ReplicaResult, Scan, SnapshotId, SnapshotLocation, SnapshotManifest,
-    SnapshotReader, SnapshotUpload, SnapshotWriter, StateMachine, StoreKey, StoreRequest,
-    StoreResponse, StoredChain, TRIM_BATCH, TableName, TrimError, Txn, TxnError, TxnId, TxnOutcome,
-    Value, Version, VirtualBug, VirtualDest, VirtualLog, VirtualMsg, WallTime, WriteError,
-    chain_create_request, chain_get_request, chain_key, decode_entry,
+    LogletLayout, MAX_ENTRY_BYTES, Op, Outbox, Publish, PutIf, PutIfAbsentOutcome,
+    PutIfVersionOutcome, ReadConsistency, ReadKeys, Refusal, Replica, ReplicaBug, ReplicaDest,
+    ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, Scan, SnapshotId, SnapshotLocation,
+    SnapshotManifest, SnapshotReader, SnapshotUpload, SnapshotWriter, StateMachine, StoreKey,
+    StoreRequest, StoreResponse, StoredChain, TRIM_BATCH, TableName, TrimError, Txn, TxnError,
+    TxnId, TxnOutcome, Value, Version, VirtualBug, VirtualDest, VirtualLog, VirtualMsg, WallTime,
+    WriteError, chain_create_request, chain_get_request, chain_key, decode_entry,
 };
 use pulicat_sim::{
     ChainHistory, Checker, Event, FaultCounts, MemSnapshotStore, MemStore, ReadTold, RefModel,
@@ -883,6 +883,68 @@ impl Cluster {
         })
     }
 
+    /// `op`, an Append, with its `also` counters and `put_if` writes set.
+    fn with_extras(&mut self, op: Op, also: &[u8], put_if: &[(u8, Condition)]) -> Option<Op> {
+        let Op::Append { key, value, n, .. } = op else {
+            return None;
+        };
+        let mut extra = Vec::new();
+        for k in also {
+            extra.push((CounterKey::try_from(vec![*k]).ok()?, self.step()));
+        }
+        let mut writes = Vec::new();
+        for (k, cond) in put_if {
+            let value = self.put_value(*k)?;
+            writes.push(PutIf {
+                key: key_of(*k),
+                cond: *cond,
+                value,
+            });
+        }
+        Some(Op::Append {
+            key,
+            value,
+            n,
+            also: extra,
+            put_if: writes,
+        })
+    }
+
+    /// A key from `1..=top` not in `used`, now taken.
+    fn free_key(&mut self, used: &mut Vec<u8>, top: u8) -> Option<u8> {
+        let free: Vec<u8> = (1..=top).filter(|k| !used.contains(k)).collect();
+        let at = usize::try_from(self.rng.below(free.len() as u64)).ok()?;
+        let k = *free.get(at)?;
+        used.push(k);
+        Some(k)
+    }
+
+    /// An Append that in a fair share of cases also adds to other counters and writes other
+    /// keys on a condition, using keys not in `used`.
+    fn rich_op(&mut self, c: usize, op: Op, used: &mut Vec<u8>) -> Op {
+        if !self.rng.chance(350_000) {
+            return op;
+        }
+        let kind = self.rng.below(3);
+        let (mut also, mut put_if) = (Vec::new(), Vec::new());
+        for _ in 0..if kind == 1 { 0 } else { self.rng.range(1, 3) } {
+            also.extend(self.free_key(used, COUNTERS));
+        }
+        for _ in 0..if kind == 0 { 0 } else { self.rng.range(1, 2) } {
+            if let Some(k) = self.free_key(used, KEYS) {
+                let cond = self
+                    .cond(c, &key_of(k))
+                    .unwrap_or(if self.rng.chance(500_000) {
+                        Condition::Exists
+                    } else {
+                        Condition::NotExists
+                    });
+                put_if.push((k, cond));
+            }
+        }
+        self.with_extras(op.clone(), &also, &put_if).unwrap_or(op)
+    }
+
     /// A transaction `Txn::new` must refuse, counted. It is sent nowhere.
     fn refused_probe(&mut self, id: TxnId) {
         let k = u8::try_from(1 + self.rng.below(u64::from(COUNTERS))).unwrap_or(1);
@@ -892,6 +954,36 @@ impl Cluster {
         else {
             return;
         };
+        if self.rng.chance(400_000) {
+            let j = k % COUNTERS + 1;
+            let exists = (j, Condition::Exists);
+            let put = |key: Key| Op::Put {
+                key,
+                value: counter_text(1),
+                cond: None,
+            };
+            let (dup, over) = (TxnError::DuplicateKey, TxnError::AppendOverlap);
+            let (also, put_if, other, want): (&[u8], &[(u8, Condition)], _, _) =
+                match self.rng.below(6) {
+                    0 => (&[k], &[], None, dup),
+                    1 => (&[j, j], &[], None, dup),
+                    2 => (&[j], &[], Some(put(key_of(j))), dup),
+                    3 => (&[], &[exists], Some(put(key_of(j))), over),
+                    4 => (&[], &[exists, exists], None, over),
+                    _ => (&[j], &[], Some(put(entry_key(j, 1))), over),
+                };
+            let Some(op) = self.with_extras(first, also, put_if) else {
+                return;
+            };
+            let ops = std::iter::once(op).chain(other).collect();
+            assert_eq!(Txn::new(id, ops), Err(want));
+            if want == over {
+                self.counts.refused_overlap += 1;
+            } else {
+                self.counts.refused_duplicate += 1;
+            }
+            return;
+        }
         if self.rng.chance(500_000) {
             let under = if self.rng.chance(500_000) {
                 entry_key(k, self.rng.range(1, 6))
@@ -974,7 +1066,7 @@ impl Cluster {
                         cond: cond.unwrap_or(Condition::Exists),
                     },
                     _ => match self.append_op(k, &mut used) {
-                        Some(op) => op,
+                        Some(op) => self.rich_op(c, op, &mut used),
                         None => Op::Delete { key, cond },
                     },
                 }
@@ -989,9 +1081,12 @@ impl Cluster {
             } else {
                 self.rng.range(1, 12)
             };
-            let taken = list
-                .iter()
-                .any(|op| matches!(op, Op::Append { key, .. } if *key.as_key() == key_of(k)));
+            let taken = list.iter().any(|op| match op {
+                Op::Append { key, also, .. } => {
+                    *key.as_key() == key_of(k) || also.iter().any(|(c, _)| *c.as_key() == key_of(k))
+                }
+                _ => false,
+            });
             if !taken {
                 list.push(if self.rng.chance(700_000) {
                     Op::Put {
@@ -1938,8 +2033,15 @@ impl Cluster {
                                     client.known.remove(key);
                                 }
                                 Op::Check { .. } => {}
-                                Op::Append { key, .. } => {
-                                    client.known.insert(key.as_key().clone(), version);
+                                Op::Append {
+                                    key, also, put_if, ..
+                                } => {
+                                    let mut keys = vec![key.as_key().clone()];
+                                    keys.extend(also.iter().map(|(c, _)| c.as_key().clone()));
+                                    keys.extend(put_if.iter().map(|p| p.key.clone()));
+                                    for k in keys {
+                                        client.known.insert(k, version);
+                                    }
                                 }
                             }
                         }
@@ -3018,6 +3120,8 @@ fn correct_replicas_hold_and_complete() {
         ("key missing", model.key_missing),
         ("version mismatch", model.version_mismatch),
         ("committed", counts.committed),
+        ("append with also", model.also_commits),
+        ("append with put_if", model.put_if_commits),
         ("linearizable", counts.linearizable),
         ("at least waited", counts.at_least_waited),
         ("stale", counts.stale),
@@ -3039,6 +3143,8 @@ fn correct_replicas_hold_and_complete() {
             ("counter at max", model.counter_at_max),
             ("entry exists", model.entry_exists),
             ("entry exists, no counter", model.entry_exists_no_counter),
+            ("abort by an also counter", model.also_aborts),
+            ("abort by a put_if condition", model.put_if_aborts),
             ("refused overlap", counts.refused_overlap),
             ("refused duplicate", counts.refused_duplicate),
             ("stale scans", model.scans_stale),

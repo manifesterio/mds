@@ -50,6 +50,12 @@ pub enum KvBug {
     AppendOverwrites,
     /// A scan page cut by the byte limit drops its last item but keeps the cursor on it.
     ScanDropsCut,
+    /// An `also` counter with a very large amount keeps its old value.
+    AlsoSkipsAdd,
+    /// A `put_if` of a `VersionEq` with a very high position is written whatever the version is.
+    PutIfIgnoresVersion,
+    /// An abort moves the first `also` counter that has a very large amount.
+    AbortMovesAlso,
 }
 
 /// The state after applying every entry below [`KvState::applied`], in log order.
@@ -125,6 +131,7 @@ fn first_failure(
     map: &KeyMap,
     ops: &[Op],
     skips_entry_check: impl Fn(u64) -> bool,
+    ignores: impl Fn(Condition) -> bool,
 ) -> Option<(usize, AbortReason)> {
     ops.iter().enumerate().find_map(|(i, op)| {
         let (key, cond) = match op {
@@ -144,8 +151,7 @@ fn first_failure(
                             .find_map(|(c, m)| next_counter(map, c, *m, |_| true).err())
                     })
                     .or_else(|| {
-                        put_if
-                            .iter()
+                        (put_if.iter().filter(|p| !ignores(p.cond)))
                             .find_map(|p| condition_failure(map, &p.key, p.cond))
                     });
                 return failure.map(|reason| (i, reason));
@@ -308,9 +314,12 @@ impl KvState {
 
     /// Checks `txn` against `start` (or the current map) and writes it if every condition holds.
     fn apply_txn(&mut self, txn: &Txn, version: Version, start: Option<&KeyMap>) -> TxnOutcome {
-        let failure = first_failure(start.unwrap_or(&self.map), txn.ops(), |c| {
-            self.skips_entry_check(c)
-        });
+        let failure = first_failure(
+            start.unwrap_or(&self.map),
+            txn.ops(),
+            |c| self.skips_entry_check(c),
+            |cond| self.ignores_version(cond),
+        );
         let keep = failure.map_or(txn.ops().len(), |(i, _)| {
             if self.keep_partial_writes() { i } else { 0 }
         });
@@ -343,7 +352,10 @@ impl KvState {
                     for (extra, m) in also {
                         if let Ok(next) = next_counter(&self.map, extra, *m, |_| true) {
                             counters.push(next);
-                            self.restore_key(extra.as_key().clone(), version, counter_value(next));
+                            if !self.skips_add(*m) {
+                                let value = counter_value(next);
+                                self.restore_key(extra.as_key().clone(), version, value);
+                            }
                         }
                     }
                     for p in put_if {
@@ -354,10 +366,13 @@ impl KvState {
         }
         match failure {
             None => TxnOutcome::Committed { version, counters },
-            Some((i, reason)) => TxnOutcome::Aborted {
-                failed_op: OpIndex::new(u8::try_from(i).unwrap_or(u8::MAX)),
-                reason,
-            },
+            Some((i, reason)) => {
+                self.moves_also(txn, version);
+                TxnOutcome::Aborted {
+                    failed_op: OpIndex::new(u8::try_from(i).unwrap_or(u8::MAX)),
+                    reason,
+                }
+            }
         }
     }
 }
@@ -386,6 +401,27 @@ impl KvState {
     fn drops_cut_item(&self) -> bool {
         self.bug == Some(KvBug::ScanDropsCut)
     }
+    fn skips_add(&self, m: NonZeroU64) -> bool {
+        self.bug == Some(KvBug::AlsoSkipsAdd) && m.get() > 1000
+    }
+    fn ignores_version(&self, cond: Condition) -> bool {
+        let far = |v: Version| v.pos().get() > u64::from(u32::MAX);
+        self.bug == Some(KvBug::PutIfIgnoresVersion)
+            && matches!(cond, Condition::VersionEq(v) if far(v))
+    }
+    fn moves_also(&mut self, txn: &Txn, version: Version) {
+        let big = txn.ops().iter().find_map(|op| match op {
+            Op::Append { also, .. } if self.bug == Some(KvBug::AbortMovesAlso) => {
+                also.iter().find(|(_, m)| m.get() > 1000)
+            }
+            _ => None,
+        });
+        if let Some((c, m)) = big
+            && let Ok(next) = next_counter(&self.map, c, *m, |_| true)
+        {
+            self.restore_key(c.as_key().clone(), version, counter_value(next));
+        }
+    }
 }
 
 #[cfg(not(feature = "planted-bugs"))]
@@ -409,6 +445,13 @@ impl KvState {
     const fn drops_cut_item(&self) -> bool {
         false
     }
+    const fn skips_add(&self, _m: NonZeroU64) -> bool {
+        false
+    }
+    const fn ignores_version(&self, _cond: Condition) -> bool {
+        false
+    }
+    const fn moves_also(&self, _txn: &Txn, _version: Version) {}
 }
 
 #[cfg(test)]

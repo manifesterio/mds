@@ -179,12 +179,39 @@ fn op_json(op: &Op) -> Value {
             "key": bytes_json(key.as_bytes()),
             "cond": condition_json(Some(cond)),
         }),
-        Op::Append { key, value, n, .. } => json!({
-            "kind": "append",
-            "key": bytes_json(key.as_key().as_bytes()),
-            "value": bytes_json(value.as_bytes()),
-            "n": n.get(),
-        }),
+        Op::Append {
+            key,
+            value,
+            n,
+            also,
+            put_if,
+        } => {
+            let mut op = json!({
+                "kind": "append",
+                "key": bytes_json(key.as_key().as_bytes()),
+                "value": bytes_json(value.as_bytes()),
+                "n": n.get(),
+            });
+            if !also.is_empty() {
+                op["also"] = also
+                    .iter()
+                    .map(|(k, n)| json!({ "key": bytes_json(k.as_key().as_bytes()), "n": n.get() }))
+                    .collect();
+            }
+            if !put_if.is_empty() {
+                op["put_if"] = put_if
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "key": bytes_json(p.key.as_bytes()),
+                            "cond": condition_json(Some(&p.cond)),
+                            "value": bytes_json(p.value.as_bytes()),
+                        })
+                    })
+                    .collect();
+            }
+            op
+        }
     }
 }
 
@@ -384,6 +411,53 @@ mod tests {
         EntryV::V1(Entry::Data(
             DataEntry::new(BatchId::new(ReplicaId::new(7), 3), vec![txn]).unwrap(),
         ))
+    }
+
+    #[test]
+    fn append_shows_its_extra_counters_and_conditional_puts() {
+        use pulicat_core::{CounterKey, PutIf};
+        use std::num::NonZeroU64;
+        let key = |s: &str| Key::try_from(s.as_bytes().to_vec()).unwrap();
+        let counter = |s: &str| CounterKey::try_from(s.as_bytes().to_vec()).unwrap();
+        let val = |s: &str| StoreVal::try_from(s.as_bytes().to_vec()).unwrap();
+        let n = |v: u64| NonZeroU64::new(v).unwrap();
+        let entry = |op: Op| {
+            let txn = Txn::new(TxnId::new(*b"0123456789abcdef"), vec![op]).unwrap();
+            let data = DataEntry::new(BatchId::new(ReplicaId::new(7), 3), vec![txn]).unwrap();
+            line_json(
+                Kind::Entry,
+                &hex(&encode_entry(&EntryV::V1(Entry::Data(data))).unwrap()),
+            )
+            .unwrap()
+        };
+        let plain = entry(Op::Append {
+            key: counter("c"),
+            value: val("v"),
+            n: n(2),
+            also: vec![],
+            put_if: vec![],
+        });
+        assert_eq!(
+            plain["data"]["txns"][0]["ops"][0],
+            json!({"kind":"append","key":"c","value":"v","n":2})
+        );
+        let full = entry(Op::Append {
+            key: counter("c"),
+            value: val("v"),
+            n: n(2),
+            also: vec![(counter("a1"), n(3)), (counter("a2"), n(5))],
+            put_if: vec![PutIf {
+                key: key("p"),
+                cond: Condition::VersionEq(Version::new(LogPos::new(5), 2)),
+                value: val("pv"),
+            }],
+        });
+        assert_eq!(
+            full["data"]["txns"][0]["ops"][0],
+            json!({"kind":"append","key":"c","value":"v","n":2,
+                "also":[{"key":"a1","n":3},{"key":"a2","n":5}],
+                "put_if":[{"key":"p","cond":{"version_eq":{"pos":5,"idx":2}},"value":"pv"}]})
+        );
     }
 
     #[test]

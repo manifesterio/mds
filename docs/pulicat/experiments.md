@@ -61,7 +61,7 @@ Next:            what the next checkpoint would do
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
 | E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
 | E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d | **done**: C13-0 to C13d (decisions D86–D90) |
-| E13b | Append with extra counters and conditional puts (D91) | Sonnet, Opus | C13b-0, C13b-a, C13b-b | C13b-0 approved; C13b-a in review; runs before Kafka's E15 |
+| E13b | Append with extra counters and conditional puts (D91) | Sonnet, Opus | C13b-0, C13b-a, C13b-b | **done**: C13b-0 to C13b-b (decision D91); runs before Kafka's E15 |
 
 Later, not planned in detail yet:
 - At the end: sim cleanups. `Contents` should answer questions itself instead of exposing `entries` and `layout`. Look at the width of the core directory.
@@ -497,7 +497,7 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 
 ## E13b. Append with extra counters and conditional puts (Sonnet, Opus for refactors)
 
-**Status:** C13b-0 is approved (2026-12-14). C13b-a (core, the gRPC fields and the backend tests) is in review. It runs after E13 and before Kafka's E15. Decision D91. Branch `exp/E13b-append-counters` from main 68c566a.
+**Status:** all checkpoints C13b-0 to C13b-b are approved and done (2026-12-14). It runs after E13 and before Kafka's E15. Decision D91. Branch `exp/E13b-append-counters` from main 68c566a.
 
 **Goal:** one `Append` op that numbers one entry and also moves other counters and writes version-checked values, so that a Kafka level-0 file commits in one `Submit` whatever the number of partitions it holds.
 
@@ -563,6 +563,21 @@ message Committed {
 | **C13b-b** | The CLI and simulation: the CLI `decode entry`; the KV sweep, the replica world and the server simulation gain the new fields, and `RefModel` learns them. | Red, then green: 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (an `also` counter that skips its add, a `put_if` that ignores the version, an abort that leaves one counter moved); `make sim` and `make sim-server` green; `make check` and `make check-all` |
 
 **C13b-0 result (approved 2026-12-14):** `Op::Append` gained `also: Vec<(CounterKey, NonZeroU64)>` and `put_if: Vec<PutIf>`, with `PutIf { key, cond, value }`. `Committed` did not change shape. Budgets were raised to pulicat-core 4,100 and pulicat 8,530. The replica-world trace hashes changed because the `Debug` text of an Append now prints the two lists; behaviour is the same and the new hashes are accepted.
+
+**C13b-a result (approved 2026-12-14):**
+- Core: `Txn::new` refuses duplicate counters and overlaps, and apply checks the own counter, the `also` counters and the `put_if` conditions in order before writing anything. 24 new core tests, 22 of them seen red first.
+- gRPC: `Append.also` and `Append.put_if` in `kv.proto`, with conversions and conversion tests.
+- Backends: the e2e test and the snapshot-and-trim test for the new fields pass 5 of 5 on DynamoDB Local, Postgres 17 and SeaweedFS.
+- Size: an Append with 288 `also` counters and 288 `put_if` items of 900 bytes commits. One too large for a log entry is refused with INVALID_ARGUMENT.
+- Verified on the build machine: `make check`, `make check-all` with the three backends, `make sim` and `make sim-server` all exit 0. Lines: core 4,046 of 4,100, pulicat 8,341 of 8,530.
+
+**C13b-b result (approved 2026-12-14):**
+- Core simulation: the KV sweep and the replica world generate Appends with `also` and `put_if`, including aborting and refused transactions. The reference model computes both lists with its own code.
+- Planted bugs in the core: an `also` counter that skips its add, a `put_if` that ignores a stale version, and an abort that moves a counter. Each was caught in 0 of 100 seeds before the simulation knew the fields. Each now fires only in the wild seeds (1 in 32) and is caught first at seed 5.
+- Server simulation: the workload sends `also` and `put_if`, checked against the reference. One planted bug (an `also` counter recorded one too high) fires in 23 of 1,000 seeds and is caught at seed 7.
+- CLI: `decode entry` prints `also` and `put_if`. A plain Append prints as before.
+- The core and the reference never disagreed apart from the planted bugs.
+- Verified on the build machine: `make check`, `make check-all` with the three backends, `make sim` (995 s) and `make sim-server` (291 s) all exit 0. Lines: core 4,086 of 4,100, pulicat 8,408 of 8,530.
 
 **Budget:** pulicat-core +150 and server, proto and cli +80 (about 400 with tests), then raise the budgets at C13b-0 and report the real counts at each checkpoint.
 

@@ -70,10 +70,23 @@ pub type PageItem = (Vec<u8>, (u64, u32), Vec<u8>);
 /// One op of a submit that may hold appends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sent {
-    Append { key: String, n: u64 },
-    Put { key: String },
-    Delete { key: String },
-    Check { key: String },
+    Append {
+        key: String,
+        n: u64,
+        /// The `also` counters and their amounts.
+        also: Vec<(String, u64)>,
+        /// The keys of the `put_if` items.
+        put_if: Vec<String>,
+    },
+    Put {
+        key: String,
+    },
+    Delete {
+        key: String,
+    },
+    Check {
+        key: String,
+    },
 }
 
 /// Where a scan starts.

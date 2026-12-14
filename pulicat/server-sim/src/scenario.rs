@@ -1,7 +1,7 @@
 //! A whole run from one seed: several servers on one virtual table, a few clients, and a plan of
 //! faults. Everything the seed decides is drawn up front or from per-host streams, so the same
 //! seed does the same thing.
-use crate::harness::{Action, AdminCall, Client, Harness, Step, Timed, trim_grace};
+use crate::harness::{Action, AdminCall, Client, Guard, Harness, Step, Timed, trim_grace};
 use crate::history::{AbortKind, Cond, Event, Outcome, ScanAsk, ScanFrom, Sent, Violation};
 use crate::hooks::CrashPoint;
 use crate::invariants::{check_answered, check_serving, check_snapshot_contents};
@@ -36,7 +36,7 @@ pub struct Run {
 /// which models single keys, never sees them.
 const COUNTERS: [&str; 3] = ["q0", "q1", "q2"];
 /// The keys the multi-op submits put or check next to an append: also apart from `k…`.
-const SIDES: [&str; 2] = ["m0", "m1"];
+const SIDES: [&str; 3] = ["m0", "m1", "m2"];
 /// The most pages one walk of a scan reads.
 const MAX_PAGES: u64 = 6;
 
@@ -45,8 +45,60 @@ fn pick<'a>(client: &mut Client, from: &[&'a str]) -> &'a str {
     from.get(at).copied().unwrap_or_default()
 }
 
+/// The keys an append's `also` counters are drawn from: the counters of the appends, which the
+/// entries sit under, and two that no append of its own uses.
+const ALSO: [&str; 5] = ["q0", "q1", "q2", "a0", "a1"];
+
+/// A key of `from` that is not in `taken`, if one is left.
+fn pick_free<'a>(client: &mut Client, from: &[&'a str], taken: &[&str]) -> Option<&'a str> {
+    let free: Vec<&str> = from
+        .iter()
+        .copied()
+        .filter(|k| !taken.contains(k))
+        .collect();
+    (!free.is_empty()).then(|| pick(client, &free))
+}
+
+/// The `also` counters with their amounts, and the `put_if` keys with their guards.
+type Extras = (Vec<(&'static str, u64)>, Vec<(&'static str, Guard)>);
+
+/// The `also` counters and the `put_if` items for an append: often none, else a few, each key
+/// named once and none in `taken`, so the submit is valid. A guard is one the key's state may
+/// or may not meet.
+fn extras(client: &mut Client, taken: &[&'static str]) -> Extras {
+    let mut used = taken.to_vec();
+    let mut also = Vec::new();
+    let wanted = [0, 0, 0, 0, 0, 0, 1, 1, 2, 3][usize::try_from(client.below(10)).unwrap_or(0)];
+    for _ in 0..wanted {
+        let Some(key) = pick_free(client, &ALSO, &used) else {
+            break;
+        };
+        used.push(key);
+        also.push((
+            key,
+            [1, 2, 5][usize::try_from(client.below(3)).unwrap_or(0)],
+        ));
+    }
+    let mut put_if = Vec::new();
+    let wanted = [0, 0, 0, 0, 0, 0, 1, 1, 2, 3][usize::try_from(client.below(10)).unwrap_or(0)];
+    for _ in 0..wanted {
+        let Some(key) = pick_free(client, &SIDES, &used) else {
+            break;
+        };
+        used.push(key);
+        let guard = match client.below(10) {
+            0..4 => Guard::NotExists,
+            4..8 => Guard::Exists,
+            _ => Guard::Version(client.below(8), u32::try_from(client.below(3)).unwrap_or(0)),
+        };
+        put_if.push((key, guard));
+    }
+    (also, put_if)
+}
+
 /// One submit that may hold appends: single and multiple appends, an append next to a put or a
-/// check, a value on a counter key that is not a counter or is near the top, and a delete.
+/// check, a value on a counter key that is not a counter or is near the top, and a delete. An
+/// append often carries `also` counters and `put_if` items.
 async fn append_call(client: &mut Client, me: usize, n: u64) {
     let value = format!("c{me}-{n}");
     let value = value.as_bytes();
@@ -55,10 +107,13 @@ async fn append_call(client: &mut Client, me: usize, n: u64) {
     let side = pick(client, &SIDES);
     match client.below(100) {
         0..40 => {
+            let (also, put_if) = extras(client, &[first]);
             let steps = [Step::Append {
                 key: first,
                 value,
                 n: by,
+                also: &also,
+                put_if: &put_if,
             }];
             client.submit(&steps).await;
         }
@@ -67,32 +122,41 @@ async fn append_call(client: &mut Client, me: usize, n: u64) {
             let skip = 1 + usize::try_from(client.below(2)).unwrap_or(0);
             let other = COUNTERS.get((at + skip) % COUNTERS.len()).copied();
             let other = other.unwrap_or_default();
+            let (also, put_if) = extras(client, &[first, other]);
             let steps = [
                 Step::Append {
                     key: first,
                     value,
                     n: by,
+                    also: &also,
+                    put_if: &put_if,
                 },
                 Step::Append {
                     key: other,
                     value,
                     n: 1 + client.below(5),
+                    also: &[],
+                    put_if: &[],
                 },
             ];
             client.submit(&steps).await;
         }
         55..70 => {
+            let (also, put_if) = extras(client, &[first, side]);
             let steps = [
                 Step::Put { key: side, value },
                 Step::Append {
                     key: first,
                     value,
                     n: by,
+                    also: &also,
+                    put_if: &put_if,
                 },
             ];
             client.submit(&steps).await;
         }
         70..78 => {
+            let (also, put_if) = extras(client, &[first, side]);
             let steps = [
                 Step::Check {
                     key: side,
@@ -102,25 +166,33 @@ async fn append_call(client: &mut Client, me: usize, n: u64) {
                     key: first,
                     value,
                     n: by,
+                    also: &also,
+                    put_if: &put_if,
                 },
             ];
             client.submit(&steps).await;
         }
         78..86 => {
-            let poison = match client.below(10) {
-                0..3 => "abc".to_owned(),
-                3 => "99999999999999999999".to_owned(),
-                4..8 => format!("{:020}", u64::MAX - client.below(6)),
-                _ => format!("{:020}", 100 + client.below(50)),
+            let (key, poison) = match client.below(10) {
+                0..2 => (pick(client, &["a0", "a1"]), "abc".to_owned()),
+                2..4 => (first, "abc".to_owned()),
+                4 => (first, "99999999999999999999".to_owned()),
+                5..9 => (first, format!("{:020}", u64::MAX - client.below(6))),
+                _ => (first, format!("{:020}", 100 + client.below(50))),
             };
             let steps = [Step::Put {
-                key: first,
+                key,
                 value: poison.as_bytes(),
             }];
             client.submit(&steps).await;
         }
         _ => {
-            client.submit(&[Step::Delete { key: first }]).await;
+            let key = if client.below(4) == 0 {
+                pick(client, &["a0", "a1"])
+            } else {
+                first
+            };
+            client.submit(&[Step::Delete { key }]).await;
         }
     }
 }
@@ -670,6 +742,9 @@ pub const COMMON: &[&str] = &[
     "aborts.key_exists",
     "aborts.key_missing",
     "aborts.version_mismatch",
+    "appends.also_committed",
+    "appends.put_if_committed",
+    "appends.aborted.put_if",
     "reads.linearizable",
     "reads.at_least",
     "servers.committed",
@@ -723,6 +798,7 @@ pub const RARE: &[&str] = &[
     "snapshots.stall",
     "snapshots.partitioned",
     "appends.committed",
+    "appends.aborted.also",
     "appends.multi",
     "appends.retried",
     "appends.aborted.key_exists",
@@ -851,6 +927,10 @@ pub fn coverage(run: &Run) -> BTreeMap<&'static str, u64> {
     if let Ok(stats) = check_reference(&run.history, &log) {
         *counts.entry("log.duplicates_skipped").or_default() +=
             stats.dup_same_entry + stats.dup_earlier_entry;
+        *counts.entry("appends.also_committed").or_default() += stats.also_commits;
+        *counts.entry("appends.put_if_committed").or_default() += stats.put_if_commits;
+        *counts.entry("appends.aborted.also").or_default() += stats.also_aborts;
+        *counts.entry("appends.aborted.put_if").or_default() += stats.put_if_aborts;
     }
     counts
 }
