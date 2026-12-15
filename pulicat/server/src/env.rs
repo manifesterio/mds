@@ -66,7 +66,7 @@ pub struct ReplicaIds(Arc<dyn Fn() -> ReplicaId + Send + Sync>);
 
 impl ReplicaIds {
     pub fn random() -> Self {
-        Self::from_fn(crate::driver::random_replica_id)
+        Self::from_fn(random_replica_id)
     }
 
     pub fn from_fn(f: impl Fn() -> ReplicaId + Send + Sync + 'static) -> Self {
@@ -76,6 +76,17 @@ impl ReplicaIds {
     pub fn next(&self) -> ReplicaId {
         (self.0)()
     }
+}
+
+/// A random id for this run of the process. Uses the `getrandom` crate (operating-system
+/// randomness, 16 bytes).
+///
+/// # Panics
+/// If the operating system cannot provide random bytes.
+pub fn random_replica_id() -> ReplicaId {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system provides random bytes");
+    ReplicaId::new(u128::from_le_bytes(bytes))
 }
 
 /// How the parts of a snapshot are built while the previous one uploads.

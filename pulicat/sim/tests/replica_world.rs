@@ -19,10 +19,10 @@ use pulicat_core::{
     WriteError, chain_create_request, chain_get_request, chain_key, decode_entry,
 };
 use pulicat_sim::{
-    ChainHistory, Checker, Event, FaultCounts, MemSnapshotStore, MemStore, ReadTold, RefModel,
-    RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, ReplicaViolation, ReplicaWatch, Rng,
-    RunReport, ScanPage, SimConfig, SnapRequest, SnapResponse, SnapshotFaults, Stop, StoreFaults,
-    TxnTold, Violation, VirtualStores, World, answered_once, commits_at_most_once,
+    ChainHistory, Checker, Event, FaultCounts, MemSnapshotStore, MemStore, ReadTold, RefCase as C,
+    RefModel, RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, ReplicaViolation,
+    ReplicaWatch, Rng, RunReport, ScanPage, SimConfig, SnapRequest, SnapResponse, SnapshotFaults,
+    Stop, StoreFaults, TxnIds, TxnTold, Violation, VirtualStores, World, commits_at_most_once,
     matches_reference, random_scan, replicas_converge, run, sub_seed,
 };
 use std::collections::BTreeMap;
@@ -2537,7 +2537,7 @@ impl Invariants {
         Self {
             history: ChainHistory::new(),
             log: Vec::new(),
-            watch: ReplicaWatch::new(DEDUP_WINDOW),
+            watch: ReplicaWatch::new(DEDUP_WINDOW, TxnIds::Unique),
             last: None,
             events: 0,
             largest: 0,
@@ -2703,7 +2703,7 @@ impl Checker<Cluster> for Invariants {
         if let Some(what) = world.unsafe_delete.as_ref().or(world.unsafe_write.as_ref()) {
             return Err(Violation(what.clone()));
         }
-        answered_once(&world.ledger).map_err(violated)?;
+        world.ledger.answered_once().map_err(violated)?;
         self.events += 1;
         let writes = world.stores.writes();
         let applied: Vec<_> = world
@@ -2724,14 +2724,9 @@ impl Checker<Cluster> for Invariants {
             return Ok(());
         }
         let views = Self::views(world);
-        let ledger = &world.ledger;
         self.watch
-            .against_model(&self.log, &views, ledger)
+            .check(&self.log, &views, &world.ledger)
             .map_err(violated)?;
-        self.watch.outcomes(ledger).map_err(violated)?;
-        self.watch.linearizable(ledger).map_err(violated)?;
-        self.watch.at_least(ledger).map_err(violated)?;
-        self.watch.stale(ledger).map_err(violated)?;
         if periodic {
             self.full(world).map_err(violated)?;
         } else if applied_moved {
@@ -3008,10 +3003,6 @@ fn faulty_runs_are_deterministic_odd_seeds() {
     deterministic_seeds(1);
 }
 
-fn add_model(total: &mut RefStats, s: &RefStats) {
-    total.add(s);
-}
-
 #[test]
 fn correct_replicas_hold_and_complete() {
     let n = seed_count();
@@ -3074,7 +3065,7 @@ fn correct_replicas_hold_and_complete() {
         counts.busy_retries += c.busy_retries;
         counts.paged_on += c.paged_on;
         short_pages += o.short_pages;
-        add_model(&mut model, &o.model);
+        model.add(&o.model);
         entries += o.entries;
         txns += o.txns_in_entries;
         multi += o.multi;
@@ -3097,6 +3088,7 @@ fn correct_replicas_hold_and_complete() {
     );
     assert!(short_pages > 0 && counts.paged_on > 0);
     eprintln!("reference model {model:?}");
+    let c = |case: C| (case.label(), model.get(case));
     eprintln!(
         "entries {entries}, txns in entries {txns} (avg {:.2} per entry), entries with 2+ txns {multi}",
         txns as f64 / entries.max(1) as f64
@@ -3116,12 +3108,12 @@ fn correct_replicas_hold_and_complete() {
         ("retargets", counts.retargets),
         ("dedup immediate", counts.dedup_immediate),
         ("retry dedup", counts.retry_dedup),
-        ("key exists", model.key_exists),
-        ("key missing", model.key_missing),
-        ("version mismatch", model.version_mismatch),
+        c(C::KeyExists),
+        c(C::KeyMissing),
+        c(C::VersionMismatch),
         ("committed", counts.committed),
-        ("append with also", model.also_commits),
-        ("append with put_if", model.put_if_commits),
+        c(C::AlsoCommits),
+        c(C::PutIfCommits),
         ("linearizable", counts.linearizable),
         ("at least waited", counts.at_least_waited),
         ("stale", counts.stale),
@@ -3133,30 +3125,30 @@ fn correct_replicas_hold_and_complete() {
     }
     if n >= 200 {
         let rare = [
-            ("appends", model.appends),
-            ("multi append", model.multi_append),
-            ("same entry appends", model.same_entry_appends),
-            ("append retry", model.append_retry),
-            ("not a counter", model.not_a_counter),
-            ("digits above max", model.digits_above_max),
-            ("counter overflow", model.counter_overflow),
-            ("counter at max", model.counter_at_max),
-            ("entry exists", model.entry_exists),
-            ("entry exists, no counter", model.entry_exists_no_counter),
-            ("abort by an also counter", model.also_aborts),
-            ("abort by a put_if condition", model.put_if_aborts),
+            c(C::Appends),
+            c(C::MultiAppend),
+            c(C::SameEntryAppends),
+            c(C::AppendRetry),
+            c(C::NotACounter),
+            c(C::DigitsAboveMax),
+            c(C::CounterOverflow),
+            c(C::CounterAtMax),
+            c(C::EntryExists),
+            c(C::EntryExistsNoCounter),
+            c(C::AlsoAborts),
+            c(C::PutIfAborts),
             ("refused overlap", counts.refused_overlap),
             ("refused duplicate", counts.refused_duplicate),
-            ("stale scans", model.scans_stale),
-            ("linearizable scans", model.scans_linearizable),
-            ("at-least scans", model.scans_at_least),
-            ("scan empty prefix", model.scan_empty_prefix),
-            ("scan from", model.scan_from),
-            ("scan after", model.scan_after),
-            ("scan cursor", model.scan_cursor),
-            ("scan limit exact", model.scan_limit_exact),
-            ("scan byte cut", model.scan_byte_cut),
-            ("scan empty", model.scan_empty),
+            c(C::ScansStale),
+            c(C::ScansLinearizable),
+            c(C::ScansAtLeast),
+            c(C::ScanEmptyPrefix),
+            c(C::ScanFrom),
+            c(C::ScanAfter),
+            c(C::ScanCursor),
+            c(C::ScanLimitExact),
+            c(C::ScanByteCut),
+            c(C::ScanEmpty),
         ];
         for (name, v) in rare {
             assert!(v > 0, "no coverage: {name}");

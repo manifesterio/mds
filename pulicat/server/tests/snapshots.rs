@@ -17,14 +17,14 @@ use pulicat_core::{
     chain_get_request,
 };
 use pulicat_server::config::{BackendConfig, Config, Listen};
-use pulicat_server::driver::{
-    AnyStore, BackendClient, Driver, StoreFactory, Stores, random_replica_id,
-};
+use pulicat_server::driver::Driver;
+use pulicat_server::env::random_replica_id;
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
 use pulicat_server::run::{Connections, Running, serve};
 use pulicat_server::snapshots::Snapshots;
+use pulicat_server::stores::{AnyStore, BackendClient, StoreFactory, Stores};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

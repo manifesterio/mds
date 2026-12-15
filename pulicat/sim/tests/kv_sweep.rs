@@ -6,8 +6,9 @@ use pulicat_core::{
     Version,
 };
 use pulicat_sim::{
-    ReadTold, RefModel, RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView, ReplicaWatch, Rng,
-    ScanPage, TxnTold, commits_at_most_once, matches_reference, random_scan,
+    ReadTold, RefCase as C, RefModel, RefStats, ReplicaLedger, ReplicaSnapshot, ReplicaView,
+    ReplicaWatch, Rng, ScanPage, TxnIds, TxnTold, commits_at_most_once, matches_reference,
+    random_scan,
 };
 use std::num::NonZeroU64;
 
@@ -500,7 +501,7 @@ fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
             pos,
             what: "right position refused",
         })?;
-        if got != model.apply(at, &entry) {
+        if got != model.apply(at, &entry).outcomes {
             return Err(Fail {
                 pos,
                 what: "outcomes differ",
@@ -551,18 +552,15 @@ fn run_seed(seed: u64, bug: Option<KvBug>) -> Result<Run, Fail> {
         pos: entries,
         what: "commits_at_most_once",
     })?;
-    let mut watch = ReplicaWatch::new(window);
+    let mut watch = ReplicaWatch::new(window, TxnIds::ReusedAfterWindow);
     let view = ReplicaView {
         replica,
         state: &kv,
     };
-    watch
-        .against_model(&log, &[view], &ledger)
-        .and_then(|()| watch.stale(&ledger))
-        .map_err(|_| Fail {
-            pos: entries,
-            what: "against_model",
-        })?;
+    watch.check(&log, &[view], &ledger).map_err(|_| Fail {
+        pos: entries,
+        what: "watch",
+    })?;
     Ok(Run {
         stats: watch.stats(),
         not_next,
@@ -598,44 +596,46 @@ fn kv_matches_reference() {
     );
     assert_eq!(mismatches, 0);
     let counts = [
-        total.commits,
-        total.key_exists,
-        total.key_missing,
-        total.version_mismatch,
-        total.dup_same_entry,
-        total.dup_earlier_entry,
-        total.reapplied_after_expiry,
-        total.delete_missing,
-        total.checks,
-        total.also_commits,
-        total.put_if_commits,
+        total.get(C::Commits),
+        total.get(C::KeyExists),
+        total.get(C::KeyMissing),
+        total.get(C::VersionMismatch),
+        total.get(C::DupSameEntry),
+        total.get(C::DupEarlierEntry),
+        total.get(C::ReappliedAfterExpiry),
+        total.get(C::DeleteMissing),
+        total.get(C::Checks),
+        total.get(C::AlsoCommits),
+        total.get(C::PutIfCommits),
         not_next,
     ];
     assert!(counts.iter().all(|c| *c > 0), "a case was never reached");
     if n >= 200 {
+        let c = |case: C| (case.label(), total.get(case));
         let rare = [
-            ("appends", total.appends),
-            ("multi append", total.multi_append),
-            ("same entry appends", total.same_entry_appends),
-            ("append retry", total.append_retry),
-            ("not a counter", total.not_a_counter),
-            ("digits above max", total.digits_above_max),
-            ("counter overflow", total.counter_overflow),
-            ("counter at max", total.counter_at_max),
-            ("entry exists", total.entry_exists),
-            ("entry exists, no counter", total.entry_exists_no_counter),
-            ("abort by an also counter", total.also_aborts),
-            ("abort by a put_if condition", total.put_if_aborts),
+            c(C::Appends),
+            c(C::MultiAppend),
+            c(C::SameEntryAppends),
+            c(C::AppendRetry),
+            c(C::NotACounter),
+            c(C::DigitsAboveMax),
+            c(C::CounterOverflow),
+            c(C::CounterAtMax),
+            c(C::EntryExists),
+            c(C::EntryExistsNoCounter),
+            c(C::AlsoAborts),
+            c(C::PutIfAborts),
             ("refused overlap", overlap),
             ("refused duplicate", duplicate),
-            ("scans", total.scans_stale),
-            ("scan empty prefix", total.scan_empty_prefix),
-            ("scan from", total.scan_from),
-            ("scan after", total.scan_after),
-            ("scan cursor", total.scan_cursor),
-            ("scan limit exact", total.scan_limit_exact),
-            ("scan byte cut", total.scan_byte_cut),
-            ("scan empty", total.scan_empty),
+            // The sweep reads only at stale consistency, so these are all its scans.
+            ("scans", total.get(C::ScansStale)),
+            c(C::ScanEmptyPrefix),
+            c(C::ScanFrom),
+            c(C::ScanAfter),
+            c(C::ScanCursor),
+            c(C::ScanLimitExact),
+            c(C::ScanByteCut),
+            c(C::ScanEmpty),
         ];
         for (name, v) in rare {
             assert!(v > 0, "no coverage: {name}");

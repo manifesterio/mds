@@ -3,9 +3,9 @@
 //! slowest, simplest way, so it can be trusted more than the code it checks.
 use crate::Rng;
 use pulicat_core::{
-    AbortReason, CallId, Condition, DEDUP_WINDOW, DataEntry, Instant, Key, KvState, LogPos, Op,
-    OpIndex, ReadConsistency, ReplicaId, Scan, ScanLimit, ScanPrefix, ScanStart, Txn, TxnId,
-    TxnOutcome, Value, Version,
+    AbortReason, CallId, Condition, DataEntry, Instant, Key, KvState, LogPos, Op, OpIndex,
+    ReadConsistency, ReplicaId, Scan, ScanLimit, ScanPrefix, ScanStart, Txn, TxnId, TxnOutcome,
+    Value, Version,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -354,16 +354,50 @@ impl ReplicaLedger {
             ));
         }
     }
-    pub fn txns(&self) -> &[TxnTold] {
-        &self.txns
-    }
-    pub fn reads(&self) -> &[ReadTold] {
-        &self.reads
-    }
     /// How many answers have been recorded; it changes whenever the ledger does.
     pub fn records(&self) -> usize {
         self.txns.len().saturating_add(self.reads.len())
     }
+    /// The end of what has been recorded so far.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            txns: self.txns.len(),
+            reads: self.reads.len(),
+        }
+    }
+    /// The answers recorded after `mark`, in the order they were told.
+    pub fn since(&self, mark: Mark) -> Told<'_> {
+        let reads = (self.reads.iter().enumerate().skip(mark.reads))
+            .map(|(i, read)| (read, self.pages.get(&i)))
+            .collect();
+        Told {
+            txns: self.txns.get(mark.txns..).unwrap_or_default(),
+            reads,
+        }
+    }
+    /// A replica answers each call it accepts exactly once, whatever the kind of request. A call
+    /// that reaches a replica while still waiting there (a duplicate) draws no answer, and a call
+    /// is answered later only if it was waiting. A copy that arrives after the answer is a new
+    /// call to the replica and may be answered again.
+    pub fn answered_once(&self) -> ReplicaCheck {
+        self.resent.map_or(Ok(()), Err)
+    }
+}
+
+/// A point in a ledger: how many transaction answers and read answers it held then. The
+/// default is the start, before any answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    txns: usize,
+    reads: usize,
+}
+
+/// The answers a ledger recorded after a mark, in the order they were told.
+#[derive(Clone, Debug)]
+pub struct Told<'a> {
+    pub txns: &'a [TxnTold],
+    /// Each read, with the page it returned if it was a scan.
+    pub reads: Vec<(&'a ReadTold, Option<&'a ScanPage>)>,
 }
 
 /// A replica's applied state at one moment.
@@ -402,141 +436,236 @@ impl<'a> ReplicaSnapshot<'a> {
     }
 }
 
+/// A path the reference model can take, counted in `RefStats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefCase {
+    Commits,
+    KeyExists,
+    KeyMissing,
+    VersionMismatch,
+    /// A transaction answered from a record made earlier in the same entry.
+    DupSameEntry,
+    /// A transaction answered from a record made in an earlier entry.
+    DupEarlierEntry,
+    /// An id applied again because its earlier record had left the window.
+    ReappliedAfterExpiry,
+    /// A committed `Delete` of a key that was absent.
+    DeleteMissing,
+    /// `Check` ops evaluated.
+    Checks,
+    /// `Append` ops committed.
+    Appends,
+    /// Committed transactions with two or more `Append` ops.
+    MultiAppend,
+    /// An `Append` committed to a counter another committed `Append` of the same entry used.
+    SameEntryAppends,
+    /// A transaction with an `Append` answered from an earlier record.
+    AppendRetry,
+    /// An `Append` that found a value that is not a counter.
+    NotACounter,
+    /// Of those, a value of 20 digits that is above `u64::MAX`.
+    DigitsAboveMax,
+    /// An `Append` that would pass `u64::MAX`.
+    CounterOverflow,
+    /// An `Append` that reached `u64::MAX` exactly.
+    CounterAtMax,
+    /// An `Append` whose entry key exists.
+    EntryExists,
+    /// Of those, with no counter present.
+    EntryExistsNoCounter,
+    /// Committed `Append` ops with `also` counters.
+    AlsoCommits,
+    /// Committed `Append` ops with `put_if` writes.
+    PutIfCommits,
+    /// Transactions aborted by an `also` counter.
+    AlsoAborts,
+    /// Transactions aborted by a `put_if` condition.
+    PutIfAborts,
+    /// Scans answered with stale consistency.
+    ScansStale,
+    /// Scans answered with linearizable consistency.
+    ScansLinearizable,
+    /// Scans answered with at-least consistency.
+    ScansAtLeast,
+    /// Scans with an empty prefix.
+    ScanEmptyPrefix,
+    /// Scans that started with `From`.
+    ScanFrom,
+    /// Scans that started with `After`.
+    ScanAfter,
+    /// Pages with a cursor.
+    ScanCursor,
+    /// Pages that hold exactly `limit` rows and end the listing.
+    ScanLimitExact,
+    /// Pages cut by the byte limit.
+    ScanByteCut,
+    /// Pages with no rows.
+    ScanEmpty,
+}
+
+impl RefCase {
+    /// Every case, in the order `RefStats` prints them.
+    pub const ALL: [RefCase; 33] = [
+        RefCase::Commits,
+        RefCase::KeyExists,
+        RefCase::KeyMissing,
+        RefCase::VersionMismatch,
+        RefCase::DupSameEntry,
+        RefCase::DupEarlierEntry,
+        RefCase::ReappliedAfterExpiry,
+        RefCase::DeleteMissing,
+        RefCase::Checks,
+        RefCase::Appends,
+        RefCase::MultiAppend,
+        RefCase::SameEntryAppends,
+        RefCase::AppendRetry,
+        RefCase::NotACounter,
+        RefCase::DigitsAboveMax,
+        RefCase::CounterOverflow,
+        RefCase::CounterAtMax,
+        RefCase::EntryExists,
+        RefCase::EntryExistsNoCounter,
+        RefCase::AlsoCommits,
+        RefCase::PutIfCommits,
+        RefCase::AlsoAborts,
+        RefCase::PutIfAborts,
+        RefCase::ScansStale,
+        RefCase::ScansLinearizable,
+        RefCase::ScansAtLeast,
+        RefCase::ScanEmptyPrefix,
+        RefCase::ScanFrom,
+        RefCase::ScanAfter,
+        RefCase::ScanCursor,
+        RefCase::ScanLimitExact,
+        RefCase::ScanByteCut,
+        RefCase::ScanEmpty,
+    ];
+    /// The name a coverage check prints for this case.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Commits => "commits",
+            Self::KeyExists => "key exists",
+            Self::KeyMissing => "key missing",
+            Self::VersionMismatch => "version mismatch",
+            Self::DupSameEntry => "dup_same_entry",
+            Self::DupEarlierEntry => "dup_earlier_entry",
+            Self::ReappliedAfterExpiry => "reapplied_after_expiry",
+            Self::DeleteMissing => "delete_missing",
+            Self::Checks => "checks",
+            Self::Appends => "appends",
+            Self::MultiAppend => "multi append",
+            Self::SameEntryAppends => "same entry appends",
+            Self::AppendRetry => "append retry",
+            Self::NotACounter => "not a counter",
+            Self::DigitsAboveMax => "digits above max",
+            Self::CounterOverflow => "counter overflow",
+            Self::CounterAtMax => "counter at max",
+            Self::EntryExists => "entry exists",
+            Self::EntryExistsNoCounter => "entry exists, no counter",
+            Self::AlsoCommits => "append with also",
+            Self::PutIfCommits => "append with put_if",
+            Self::AlsoAborts => "abort by an also counter",
+            Self::PutIfAborts => "abort by a put_if condition",
+            Self::ScansStale => "stale scans",
+            Self::ScansLinearizable => "linearizable scans",
+            Self::ScansAtLeast => "at-least scans",
+            Self::ScanEmptyPrefix => "scan empty prefix",
+            Self::ScanFrom => "scan from",
+            Self::ScanAfter => "scan after",
+            Self::ScanCursor => "scan cursor",
+            Self::ScanLimitExact => "scan limit exact",
+            Self::ScanByteCut => "scan byte cut",
+            Self::ScanEmpty => "scan empty",
+        }
+    }
+    /// The case's name in snake case, such as `dup_same_entry`.
+    fn snake_name(self) -> String {
+        let mut name = String::new();
+        for c in format!("{self:?}").chars() {
+            if c.is_ascii_uppercase() && !name.is_empty() {
+                name.push('_');
+            }
+            name.push(c.to_ascii_lowercase());
+        }
+        name
+    }
+}
+
 /// How often the reference model took each path; a sweep uses it to show its inputs reached
 /// every case.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RefStats {
-    pub commits: u64,
-    pub key_exists: u64,
-    pub key_missing: u64,
-    pub version_mismatch: u64,
-    /// A transaction answered from a record made earlier in the same entry.
-    pub dup_same_entry: u64,
-    /// A transaction answered from a record made in an earlier entry.
-    pub dup_earlier_entry: u64,
-    /// An id applied again because its earlier record had left the window.
-    pub reapplied_after_expiry: u64,
-    /// A committed `Delete` of a key that was absent.
-    pub delete_missing: u64,
-    /// `Check` ops evaluated.
-    pub checks: u64,
-    /// `Append` ops committed.
-    pub appends: u64,
-    /// Committed transactions with two or more `Append` ops.
-    pub multi_append: u64,
-    /// An `Append` committed to a counter another committed `Append` of the same entry used.
-    pub same_entry_appends: u64,
-    /// A transaction with an `Append` answered from an earlier record.
-    pub append_retry: u64,
-    /// An `Append` that found a value that is not a counter.
-    pub not_a_counter: u64,
-    /// Of those, a value of 20 digits that is above `u64::MAX`.
-    pub digits_above_max: u64,
-    /// An `Append` that would pass `u64::MAX`.
-    pub counter_overflow: u64,
-    /// An `Append` that reached `u64::MAX` exactly.
-    pub counter_at_max: u64,
-    /// An `Append` whose entry key exists.
-    pub entry_exists: u64,
-    /// Of those, with no counter present.
-    pub entry_exists_no_counter: u64,
-    /// Committed `Append` ops with `also` counters, and with `put_if` writes.
-    pub also_commits: u64,
-    pub put_if_commits: u64,
-    /// Transactions aborted by an `also` counter, and by a `put_if` condition.
-    pub also_aborts: u64,
-    pub put_if_aborts: u64,
-    /// Scans answered, by the consistency asked.
-    pub scans_stale: u64,
-    pub scans_linearizable: u64,
-    pub scans_at_least: u64,
-    /// Scans with an empty prefix.
-    pub scan_empty_prefix: u64,
-    /// Scans that started with `From`, and with `After`.
-    pub scan_from: u64,
-    pub scan_after: u64,
-    /// Pages with a cursor.
-    pub scan_cursor: u64,
-    /// Pages that hold exactly `limit` rows and end the listing.
-    pub scan_limit_exact: u64,
-    /// Pages cut by the byte limit.
-    pub scan_byte_cut: u64,
-    /// Pages with no rows.
-    pub scan_empty: u64,
+    /// One count per case, indexed by the case.
+    counts: [u64; RefCase::ALL.len()],
+}
+
+/// Written out because the standard library derives `Default` only for arrays of up to 32 items.
+impl Default for RefStats {
+    fn default() -> Self {
+        Self {
+            counts: [0; RefCase::ALL.len()],
+        }
+    }
 }
 
 impl RefStats {
+    /// Counts `case` once.
+    pub fn note(&mut self, case: RefCase) {
+        self.note_n(case, 1);
+    }
+    /// Counts `case` `n` times.
+    pub fn note_n(&mut self, case: RefCase, n: u64) {
+        if let Some(count) = self.counts.get_mut(case as usize) {
+            *count = count.saturating_add(n);
+        }
+    }
+    pub fn get(&self, case: RefCase) -> u64 {
+        self.counts.get(case as usize).copied().unwrap_or(0)
+    }
     /// Adds `other`'s counts to these.
     pub fn add(&mut self, other: &Self) {
-        let f = |a: &mut u64, b: u64| *a = a.saturating_add(b);
-        f(&mut self.commits, other.commits);
-        f(&mut self.key_exists, other.key_exists);
-        f(&mut self.key_missing, other.key_missing);
-        f(&mut self.version_mismatch, other.version_mismatch);
-        f(&mut self.dup_same_entry, other.dup_same_entry);
-        f(&mut self.dup_earlier_entry, other.dup_earlier_entry);
-        f(
-            &mut self.reapplied_after_expiry,
-            other.reapplied_after_expiry,
-        );
-        f(&mut self.delete_missing, other.delete_missing);
-        f(&mut self.checks, other.checks);
-        f(&mut self.appends, other.appends);
-        f(&mut self.multi_append, other.multi_append);
-        f(&mut self.same_entry_appends, other.same_entry_appends);
-        f(&mut self.append_retry, other.append_retry);
-        f(&mut self.not_a_counter, other.not_a_counter);
-        f(&mut self.digits_above_max, other.digits_above_max);
-        f(&mut self.counter_overflow, other.counter_overflow);
-        f(&mut self.counter_at_max, other.counter_at_max);
-        f(&mut self.entry_exists, other.entry_exists);
-        f(
-            &mut self.entry_exists_no_counter,
-            other.entry_exists_no_counter,
-        );
-        f(&mut self.also_commits, other.also_commits);
-        f(&mut self.put_if_commits, other.put_if_commits);
-        f(&mut self.also_aborts, other.also_aborts);
-        f(&mut self.put_if_aborts, other.put_if_aborts);
-        f(&mut self.scans_stale, other.scans_stale);
-        f(&mut self.scans_linearizable, other.scans_linearizable);
-        f(&mut self.scans_at_least, other.scans_at_least);
-        f(&mut self.scan_empty_prefix, other.scan_empty_prefix);
-        f(&mut self.scan_from, other.scan_from);
-        f(&mut self.scan_after, other.scan_after);
-        f(&mut self.scan_cursor, other.scan_cursor);
-        f(&mut self.scan_limit_exact, other.scan_limit_exact);
-        f(&mut self.scan_byte_cut, other.scan_byte_cut);
-        f(&mut self.scan_empty, other.scan_empty);
+        for (count, more) in self.counts.iter_mut().zip(other.counts) {
+            *count = count.saturating_add(more);
+        }
     }
     /// Counts one scan page that was answered under `consistency`.
     pub fn note_scan(&mut self, consistency: ReadConsistency, page: &ScanPage) {
-        let one = |c: &mut u64| *c = c.saturating_add(1);
-        match consistency {
-            ReadConsistency::Stale => one(&mut self.scans_stale),
-            ReadConsistency::Linearizable => one(&mut self.scans_linearizable),
-            ReadConsistency::AtLeast(_) => one(&mut self.scans_at_least),
-        }
-        if page.scan.prefix().as_bytes().is_empty() {
-            one(&mut self.scan_empty_prefix);
-        }
-        match page.scan.start() {
-            Some(ScanStart::From(_)) => one(&mut self.scan_from),
-            Some(ScanStart::After(_)) => one(&mut self.scan_after),
-            None => {}
-        }
+        self.note(match consistency {
+            ReadConsistency::Stale => RefCase::ScansStale,
+            ReadConsistency::Linearizable => RefCase::ScansLinearizable,
+            ReadConsistency::AtLeast(_) => RefCase::ScansAtLeast,
+        });
         let full = page.items.len() >= page.scan.limit().get();
-        match (&page.cursor, full) {
-            (Some(_), false) => one(&mut self.scan_byte_cut),
-            (None, true) => one(&mut self.scan_limit_exact),
-            _ => {}
+        let start = page.scan.start();
+        let seen = [
+            (
+                RefCase::ScanEmptyPrefix,
+                page.scan.prefix().as_bytes().is_empty(),
+            ),
+            (RefCase::ScanFrom, matches!(start, Some(ScanStart::From(_)))),
+            (
+                RefCase::ScanAfter,
+                matches!(start, Some(ScanStart::After(_))),
+            ),
+            (RefCase::ScanByteCut, page.cursor.is_some() && !full),
+            (RefCase::ScanLimitExact, page.cursor.is_none() && full),
+            (RefCase::ScanCursor, page.cursor.is_some()),
+            (RefCase::ScanEmpty, page.items.is_empty()),
+        ];
+        for (case, hit) in seen {
+            self.note_n(case, u64::from(hit));
         }
-        if page.cursor.is_some() {
-            one(&mut self.scan_cursor);
+    }
+}
+
+/// Prints each count under its case's snake-case name, like a struct with one field per case.
+impl std::fmt::Debug for RefStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("RefStats");
+        for case in RefCase::ALL {
+            out.field(&case.snake_name(), &self.get(case));
         }
-        if page.items.is_empty() {
-            one(&mut self.scan_empty);
-        }
+        out.finish()
     }
 }
 
@@ -553,10 +682,18 @@ pub struct RefModel {
     history: Vec<(LogPos, TxnId, TxnOutcome)>,
     /// The records in `history`, by id, oldest first: the same records, found without a scan.
     by_id: BTreeMap<TxnId, Vec<(LogPos, TxnOutcome)>>,
-    /// What the last `apply` wrote: the version of the writing transaction, the key, and the
-    /// value, or `None` for a delete.
-    wrote: Vec<(Version, Key, Option<Value>)>,
     stats: RefStats,
+}
+
+/// What `RefModel::apply` did with one entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    /// The outcome of each transaction, in the entry's order.
+    pub outcomes: Vec<TxnOutcome>,
+    /// What the entry wrote, in no particular order: the version of the writing transaction,
+    /// the key, and the new value, or `None` for a delete. Transactions that aborted wrote
+    /// nothing.
+    pub writes: Vec<(Version, Key, Option<Value>)>,
 }
 
 impl RefModel {
@@ -567,7 +704,6 @@ impl RefModel {
             state: BTreeMap::new(),
             history: Vec::new(),
             by_id: BTreeMap::new(),
-            wrote: Vec::new(),
             stats: RefStats::default(),
         }
     }
@@ -579,10 +715,11 @@ impl RefModel {
         }
         model
     }
-    /// Applies the entry at `pos`, which the caller keeps consecutive, and returns its outcomes.
-    pub fn apply(&mut self, pos: LogPos, entry: &DataEntry) -> Vec<TxnOutcome> {
+    /// Applies the entry at `pos`, which the caller keeps consecutive, and returns its outcomes
+    /// and writes.
+    pub fn apply(&mut self, pos: LogPos, entry: &DataEntry) -> Applied {
         let mut outcomes = Vec::new();
-        self.wrote.clear();
+        let mut writes = Vec::new();
         let mut appended = BTreeSet::new();
         for (i, txn) in entry.txns().iter().enumerate() {
             let id = txn.id();
@@ -593,23 +730,22 @@ impl RefModel {
                 .filter(|(q, _)| q.get().saturating_add(self.window) > pos.get())
                 .cloned();
             if let Some((q, outcome)) = repeat {
-                if q == pos {
-                    self.stats.dup_same_entry = self.stats.dup_same_entry.saturating_add(1);
+                self.stats.note(if q == pos {
+                    RefCase::DupSameEntry
                 } else {
-                    self.stats.dup_earlier_entry = self.stats.dup_earlier_entry.saturating_add(1);
-                }
+                    RefCase::DupEarlierEntry
+                });
                 if txn.ops().iter().any(|op| matches!(op, Op::Append { .. })) {
-                    self.stats.append_retry = self.stats.append_retry.saturating_add(1);
+                    self.stats.note(RefCase::AppendRetry);
                 }
                 outcomes.push(outcome);
                 continue;
             }
             if self.by_id.contains_key(&id) {
-                self.stats.reapplied_after_expiry =
-                    self.stats.reapplied_after_expiry.saturating_add(1);
+                self.stats.note(RefCase::ReappliedAfterExpiry);
             }
             let version = Version::new(pos, u16::try_from(i).unwrap_or(u16::MAX));
-            let outcome = self.apply_txn(txn, version, &mut appended);
+            let outcome = self.apply_txn(txn, version, &mut appended, &mut writes);
             self.history.push((pos, id, outcome.clone()));
             self.by_id
                 .entry(id)
@@ -618,13 +754,18 @@ impl RefModel {
             outcomes.push(outcome);
         }
         self.next = LogPos::new(pos.get().saturating_add(1));
-        outcomes
+        Applied { outcomes, writes }
     }
-    /// Writes what a committed transaction held aside into the state, noting each write.
-    fn commit_writes(&mut self, version: Version, staged: BTreeMap<Key, Option<(Version, Value)>>) {
+    /// Writes what a committed transaction held aside into the state, adding each write to
+    /// `writes`.
+    fn commit_writes(
+        &mut self,
+        version: Version,
+        staged: BTreeMap<Key, Option<(Version, Value)>>,
+        writes: &mut Vec<(Version, Key, Option<Value>)>,
+    ) {
         for (key, write) in staged {
-            self.wrote
-                .push((version, key.clone(), write.clone().map(|(_, v)| v)));
+            writes.push((version, key.clone(), write.clone().map(|(_, v)| v)));
             match write {
                 Some(entry) => {
                     self.state.insert(key, entry);
@@ -638,11 +779,9 @@ impl RefModel {
     /// Counts an abort by its reason, and what caused it. `counter` is the value at an Append's
     /// own counter key, if there is one.
     fn note_abort(&mut self, reason: AbortReason, cause: Cause, counter: Option<&Value>) {
-        let stats = &mut self.stats;
-        let one = |c: &mut u64| *c = c.saturating_add(1);
         match cause {
-            Cause::Also => one(&mut stats.also_aborts),
-            Cause::PutIf => one(&mut stats.put_if_aborts),
+            Cause::Also => self.stats.note(RefCase::AlsoAborts),
+            Cause::PutIf => self.stats.note(RefCase::PutIfAborts),
             Cause::Own | Cause::Op => {}
         }
         let digits = |v: &Value| {
@@ -650,29 +789,31 @@ impl RefModel {
         };
         if cause == Cause::Own {
             if reason == AbortReason::NotACounter && counter.is_some_and(digits) {
-                one(&mut stats.digits_above_max);
+                self.stats.note(RefCase::DigitsAboveMax);
             }
             if reason == AbortReason::KeyExists && counter.is_none() {
-                one(&mut stats.entry_exists_no_counter);
+                self.stats.note(RefCase::EntryExistsNoCounter);
             }
         }
-        one(match reason {
-            AbortReason::KeyExists if cause == Cause::Own => &mut stats.entry_exists,
-            AbortReason::KeyExists => &mut stats.key_exists,
-            AbortReason::KeyMissing => &mut stats.key_missing,
-            AbortReason::VersionMismatch { .. } => &mut stats.version_mismatch,
-            AbortReason::NotACounter => &mut stats.not_a_counter,
-            AbortReason::CounterOverflow => &mut stats.counter_overflow,
+        self.stats.note(match reason {
+            AbortReason::KeyExists if cause == Cause::Own => RefCase::EntryExists,
+            AbortReason::KeyExists => RefCase::KeyExists,
+            AbortReason::KeyMissing => RefCase::KeyMissing,
+            AbortReason::VersionMismatch { .. } => RefCase::VersionMismatch,
+            AbortReason::NotACounter => RefCase::NotACounter,
+            AbortReason::CounterOverflow => RefCase::CounterOverflow,
         });
     }
     /// Runs the ops in order, holding their writes aside; they reach the state only if no op
     /// failed. A key written earlier in the transaction is read from the writes held aside.
-    /// `appended` holds the counters that Appends of the same entry already used.
+    /// `appended` holds the counters that Appends of the same entry already used; the writes
+    /// that reach the state are added to `writes`.
     fn apply_txn(
         &mut self,
         txn: &Txn,
         version: Version,
         appended: &mut BTreeSet<Key>,
+        writes: &mut Vec<(Version, Key, Option<Value>)>,
     ) -> TxnOutcome {
         let mut staged = Staged::new();
         let mut counters = Vec::new();
@@ -690,7 +831,7 @@ impl RefModel {
                     .and_then(|c| condition_fails(c, held(key).map(|(v, _)| v)))
                     .map(|reason| (reason, Cause::Op)),
                 Op::Check { key, cond } => {
-                    self.stats.checks = self.stats.checks.saturating_add(1);
+                    self.stats.note(RefCase::Checks);
                     condition_fails(*cond, held(key).map(|(v, _)| v))
                         .map(|reason| (reason, Cause::Op))
                 }
@@ -728,31 +869,26 @@ impl RefModel {
                 }
             }
         }
-        self.commit_writes(version, staged);
+        self.commit_writes(version, staged, writes);
         for op in txn.ops() {
             if let Op::Append { key, .. } = op
                 && !appended.insert(key.as_key().clone())
             {
-                self.stats.same_entry_appends = self.stats.same_entry_appends.saturating_add(1);
+                self.stats.note(RefCase::SameEntryAppends);
             }
         }
         let stats = &mut self.stats;
-        stats.commits = stats.commits.saturating_add(1);
-        stats.delete_missing = stats.delete_missing.saturating_add(missing_deletes);
-        stats.appends = stats.appends.saturating_add(appends);
-        stats.multi_append = stats.multi_append.saturating_add(u64::from(appends >= 2));
-        stats.counter_at_max = stats.counter_at_max.saturating_add(at_max);
-        stats.also_commits = stats.also_commits.saturating_add(with_also);
-        stats.put_if_commits = stats.put_if_commits.saturating_add(with_put_if);
+        stats.note(RefCase::Commits);
+        stats.note_n(RefCase::DeleteMissing, missing_deletes);
+        stats.note_n(RefCase::Appends, appends);
+        stats.note_n(RefCase::MultiAppend, u64::from(appends >= 2));
+        stats.note_n(RefCase::CounterAtMax, at_max);
+        stats.note_n(RefCase::AlsoCommits, with_also);
+        stats.note_n(RefCase::PutIfCommits, with_put_if);
         TxnOutcome::Committed { version, counters }
     }
     pub fn stats(&self) -> RefStats {
         self.stats
-    }
-    /// What the last `apply` wrote, in no particular order: version, key and the new value (or
-    /// `None` for a delete). Transactions that aborted wrote nothing.
-    pub fn wrote(&self) -> &[(Version, Key, Option<Value>)] {
-        &self.wrote
     }
     /// The page `scan` gets from the model's state.
     pub fn scan(&self, scan: &Scan) -> (Vec<ScanRow>, Option<Key>) {
@@ -861,19 +997,6 @@ pub fn replicas_converge(snapshot: &ReplicaSnapshot) -> ReplicaCheck {
     Ok(())
 }
 
-/// A replica answers each call it accepts exactly once, whatever the kind of request. A call
-/// that reaches a replica while still waiting there (a duplicate) draws no answer, and a call
-/// is answered later only if it was waiting. A copy that arrives after the answer is a new
-/// call to the replica and may be answered again.
-pub fn answered_once(ledger: &ReplicaLedger) -> ReplicaCheck {
-    ledger.resent.map_or(Ok(()), Err)
-}
-
-/// Every answer told for one transaction id, through any replica, is the same outcome.
-pub fn outcomes_agree(ledger: &ReplicaLedger) -> ReplicaCheck {
-    ReplicaWatch::new(DEDUP_WINDOW).outcomes(ledger)
-}
-
 /// Each replica's state equals the reference model's at the replica's applied position, and
 /// every outcome told to a client is one the model gave that transaction.
 pub fn matches_reference(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> ReplicaCheck {
@@ -891,9 +1014,7 @@ pub fn matches_reference(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> 
         LogPos::new(p.get().saturating_add(1))
     });
     let model = RefModel::replay(snapshot.log, end, snapshot.window);
-    match ledger
-        .txns
-        .iter()
+    match (ledger.since(Mark::default()).txns.iter())
         .find(|t| !model.applied_outcomes(&t.txn).any(|o| o == t.outcome))
     {
         Some(t) => Err(violation(
@@ -909,7 +1030,7 @@ pub fn matches_reference(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> 
 /// as committed for one id are at least a window of positions apart.
 pub fn commits_at_most_once(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) -> ReplicaCheck {
     let mut seen: BTreeMap<TxnId, Vec<Version>> = BTreeMap::new();
-    for told in &ledger.txns {
+    for told in ledger.since(Mark::default()).txns {
         if let TxnOutcome::Committed { version, .. } = told.outcome {
             let versions = seen.entry(told.txn).or_default();
             let close = versions.iter().any(|v| {
@@ -929,51 +1050,29 @@ pub fn commits_at_most_once(snapshot: &ReplicaSnapshot, ledger: &ReplicaLedger) 
     Ok(())
 }
 
-/// A linearizable read reflects every transaction acknowledged before the read started.
-///
-/// For a read started at `t`, take every transaction told `Committed` at a time before `t`. The
-/// read's position must be above the position of each one's version, so the read's state
-/// includes it. Each key's answer is also checked against the reference model's state at that
-/// position, so for every key read the answer is the value of the last write to it that had been
-/// acknowledged before `t`, or of a later one. The rule is about acknowledgements, not about
-/// which keys the transaction wrote, so a read of other keys is held to it too.
-pub fn linearizable_reads_fresh(ledger: &ReplicaLedger) -> ReplicaCheck {
-    ReplicaWatch::new(DEDUP_WINDOW).linearizable(ledger)
-}
-
-/// An at-least read reflects a state at a position above the one it asked for.
-pub fn at_least_reads_fresh(ledger: &ReplicaLedger) -> ReplicaCheck {
-    ReplicaWatch::new(DEDUP_WINDOW).at_least(ledger)
-}
-
-/// A stale read of one replica incarnation never reflects a lower position than a stale read
-/// of the same replica that was told before it started.
-pub fn stale_reads_monotonic(ledger: &ReplicaLedger) -> ReplicaCheck {
-    ReplicaWatch::new(DEDUP_WINDOW).stale(ledger)
-}
-
-/// How many answers of each kind a watch has already looked at.
-#[derive(Clone, Copy, Debug, Default)]
-struct Seen {
-    outcomes: usize,
-    commits: usize,
-    linearizable: usize,
-    at_least: usize,
-    stale: usize,
-    model_txns: usize,
-    model_reads: usize,
-    returned: usize,
-}
-
 type KeyState = Option<(Version, Value)>;
 
-/// The same checks as the functions above, done incrementally: every method looks only at
-/// what was added to the ledger and the log since its last call, and keeps what it needs from
+/// How the clients whose answers a watch checks use transaction ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnIds {
+    /// Every transaction id is used for one transaction for the whole run, so every answer for
+    /// an id must be the same outcome.
+    Unique,
+    /// A client may reuse an id once the dedup window has passed, and a reapplied id may get a
+    /// new outcome, so the same-outcome rule does not hold and is not checked. Each answer is
+    /// still checked against the reference model.
+    ReusedAfterWindow,
+}
+
+/// Checks the rules on its steps below incrementally: each `check` looks only at what was added
+/// to the ledger and the log since the last check that passed, and keeps what it needs from
 /// before. Ledger entries must be appended in time order.
 #[derive(Clone, Debug)]
 pub struct ReplicaWatch {
     window: u64,
-    seen: Seen,
+    ids: TxnIds,
+    /// The end of the ledger as the last passing check saw it.
+    mark: Mark,
     first: BTreeMap<TxnId, TxnOutcome>,
     /// Running maximum of committed positions, with the time each commit was told.
     commits: Vec<(Instant, LogPos)>,
@@ -991,10 +1090,11 @@ pub struct ReplicaWatch {
 }
 
 impl ReplicaWatch {
-    pub fn new(window: u64) -> Self {
+    pub fn new(window: u64, ids: TxnIds) -> Self {
         Self {
             window,
-            seen: Seen::default(),
+            ids,
+            mark: Mark::default(),
             first: BTreeMap::new(),
             commits: Vec::new(),
             stale: BTreeMap::new(),
@@ -1016,8 +1116,30 @@ impl ReplicaWatch {
         stats
     }
 
-    pub fn outcomes(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
-        for t in ledger.txns.iter().skip(self.seen.outcomes) {
+    /// Checks `views`, the log's new entries, and the answers `ledger` recorded since the last
+    /// check that passed, against every rule of the steps below, in order. `log` must hold the
+    /// whole committed log.
+    pub fn check(
+        &mut self,
+        log: &[(LogPos, DataEntry)],
+        views: &[ReplicaView],
+        ledger: &ReplicaLedger,
+    ) -> ReplicaCheck {
+        let told = ledger.since(self.mark);
+        self.against_model(log, views, &told)?;
+        if self.ids == TxnIds::Unique {
+            self.outcomes(&told)?;
+        }
+        self.linearizable(&told)?;
+        Self::at_least(&told)?;
+        self.stale(&told)?;
+        self.mark = ledger.mark();
+        Ok(())
+    }
+
+    /// Every answer told for one transaction id, through any replica, is the same outcome.
+    fn outcomes(&mut self, told: &Told<'_>) -> ReplicaCheck {
+        for t in told.txns {
             match self.first.get(&t.txn) {
                 Some(first) if *first != t.outcome => {
                     return Err(violation(
@@ -1032,19 +1154,26 @@ impl ReplicaWatch {
                 }
             }
         }
-        self.seen.outcomes = ledger.txns.len();
         Ok(())
     }
 
-    pub fn linearizable(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
-        for t in ledger.txns.iter().skip(self.seen.commits) {
+    /// A linearizable read reflects every transaction acknowledged before the read started.
+    ///
+    /// For a read started at `t`, take every transaction told `Committed` at a time before `t`.
+    /// The read's position must be above the position of each one's version, so the read's
+    /// state includes it. Each key's answer is also checked against the reference model's state
+    /// at that position, so for every key read the answer is the value of the last write to it
+    /// that had been acknowledged before `t`, or of a later one. The rule is about
+    /// acknowledgements, not about which keys the transaction wrote, so a read of other keys is
+    /// held to it too.
+    fn linearizable(&mut self, told: &Told<'_>) -> ReplicaCheck {
+        for t in told.txns {
             if let TxnOutcome::Committed { version: v, .. } = t.outcome {
                 let high = self.commits.last().map_or(v.pos(), |c| c.1.max(v.pos()));
                 self.commits.push((t.at, high));
             }
         }
-        self.seen.commits = ledger.txns.len();
-        for r in ledger.reads.iter().skip(self.seen.linearizable) {
+        for (r, _) in &told.reads {
             if r.consistency != ReadConsistency::Linearizable {
                 continue;
             }
@@ -1060,12 +1189,12 @@ impl ReplicaWatch {
                 ));
             }
         }
-        self.seen.linearizable = ledger.reads.len();
         Ok(())
     }
 
-    pub fn at_least(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
-        for r in ledger.reads.iter().skip(self.seen.at_least) {
+    /// An at-least read reflects a state at a position above the one it asked for.
+    fn at_least(told: &Told<'_>) -> ReplicaCheck {
+        for (r, _) in &told.reads {
             if let ReadConsistency::AtLeast(pos) = r.consistency
                 && r.at <= pos
             {
@@ -1076,17 +1205,18 @@ impl ReplicaWatch {
                 ));
             }
         }
-        self.seen.at_least = ledger.reads.len();
         Ok(())
     }
 
-    pub fn stale(&mut self, ledger: &ReplicaLedger) -> ReplicaCheck {
-        for r in ledger.reads.iter().skip(self.seen.stale) {
+    /// A stale read of one replica incarnation never reflects a lower position than a stale
+    /// read of the same replica that was told before it started.
+    fn stale(&mut self, told: &Told<'_>) -> ReplicaCheck {
+        for (r, _) in &told.reads {
             if r.consistency != ReadConsistency::Stale {
                 continue;
             }
             let earlier = self.stale.entry(r.replica).or_default();
-            let n = earlier.partition_point(|(told, _)| *told < r.started);
+            let n = earlier.partition_point(|(at, _)| *at < r.started);
             let high = n.checked_sub(1).and_then(|i| earlier.get(i));
             if let Some((_, pos)) = high
                 && r.at < *pos
@@ -1100,7 +1230,6 @@ impl ReplicaWatch {
             let top = earlier.last().map_or(r.at, |e| e.1.max(r.at));
             earlier.push((r.told, top));
         }
-        self.seen.stale = ledger.reads.len();
         Ok(())
     }
 
@@ -1144,12 +1273,12 @@ impl ReplicaWatch {
             .ok()
             .and_then(|i| log.get(i))
         {
-            let outcomes = self.global.apply(*pos, entry);
-            for (version, key, value) in self.global.wrote() {
-                let state = value.clone().map(|v| (*version, v));
-                let history = self.keys.entry(key.clone()).or_default();
+            let Applied { outcomes, writes } = self.global.apply(*pos, entry);
+            for (version, key, value) in writes {
+                let state = value.map(|v| (version, v));
+                let history = self.keys.entry(key).or_default();
                 if history.last().is_none_or(|(_, last)| *last != state) {
-                    history.push((*version, state));
+                    history.push((version, state));
                 }
             }
             for (i, (txn, outcome)) in entry.txns().iter().zip(&outcomes).enumerate() {
@@ -1214,12 +1343,8 @@ impl ReplicaWatch {
     }
 
     /// Each counter an Append returned to a client was returned for one transaction only.
-    fn returned_once(
-        &mut self,
-        ledger: &ReplicaLedger,
-        log: &[(LogPos, DataEntry)],
-    ) -> ReplicaCheck {
-        for t in ledger.txns.iter().skip(self.seen.returned) {
+    fn returned_once(&mut self, told: &Told<'_>, log: &[(LogPos, DataEntry)]) -> ReplicaCheck {
+        for t in told.txns {
             let TxnOutcome::Committed { version, counters } = &t.outcome else {
                 continue;
             };
@@ -1255,18 +1380,17 @@ impl ReplicaWatch {
                 }
             }
         }
-        self.seen.returned = ledger.txns.len();
         Ok(())
     }
 
-    /// Compares every replica, and every answer told so far, with the reference model of
-    /// `log`, which must hold the whole committed log. Replicas and answers are compared
-    /// only if they are new or changed.
-    pub fn against_model(
+    /// Compares every replica, and every answer in `told`, with the reference model of `log`,
+    /// which must hold the whole committed log. Replicas are compared only if they are new or
+    /// changed.
+    fn against_model(
         &mut self,
         log: &[(LogPos, DataEntry)],
         views: &[ReplicaView],
-        ledger: &ReplicaLedger,
+        told: &Told<'_>,
     ) -> ReplicaCheck {
         self.advance(log)?;
         self.views
@@ -1297,7 +1421,7 @@ impl ReplicaWatch {
                 *agreed = Some(applied);
             }
         }
-        for t in ledger.txns.iter().skip(self.seen.model_txns) {
+        for t in told.txns {
             if !self.global.applied_outcomes(&t.txn).any(|o| o == t.outcome) {
                 return Err(violation(
                     ReplicaViolationKind::ModelMismatch,
@@ -1306,10 +1430,9 @@ impl ReplicaWatch {
                 ));
             }
         }
-        self.seen.model_txns = ledger.txns.len();
-        self.returned_once(ledger, log)?;
-        for (i, r) in ledger.reads.iter().enumerate().skip(self.seen.model_reads) {
-            let wrong = match ledger.pages.get(&i) {
+        self.returned_once(told, log)?;
+        for &(r, page) in &told.reads {
+            let wrong = match page {
                 Some(page) => {
                     let expected = self.page_at(&page.scan, r.at);
                     let same = expected.0 == page.items && expected.1 == page.cursor;
@@ -1335,7 +1458,6 @@ impl ReplicaWatch {
                 ));
             }
         }
-        self.seen.model_reads = ledger.reads.len();
         Ok(())
     }
 }

@@ -4,9 +4,8 @@ use crate::kit::{Ctx, Outcome, created, expect_item, fetch, show, slot, stored_a
 use crate::page::{Want, expect_page};
 use pulicat_core::{CasStore, ReadError, WriteError, chain_key};
 
-pub(crate) async fn virtual_tables_isolated<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let neighbour = cx.open("other")?;
-    let (main, neighbour) = (&cx.main, &neighbour);
+pub(super) async fn virtual_tables_isolated<S: CasStore>(cx: &Ctx<'_, S>, main: &S) -> Outcome {
+    let neighbour = &cx.open("other")?;
     let key = slot(1200, 1);
     let (mine, theirs) = (value(b"main table")?, value(b"neighbour table")?);
     let main_version = created(main, &key, &mine).await?;
@@ -40,8 +39,8 @@ pub(crate) async fn virtual_tables_isolated<S: CasStore>(cx: &Ctx<'_, S>) -> Out
         .map_err(|e| format!("after the neighbour wrote its chain: {e}"))
 }
 
-pub(crate) async fn missing_storage_unavailable<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.stores.missing;
+/// `store` is over storage that does not exist.
+pub(super) async fn missing_storage_unavailable<S: CasStore>(store: &S) -> Outcome {
     let key = slot(1300, 1);
     let item = value(b"nowhere")?;
     let wrote = store.put_if_absent(key.clone(), item.clone()).await;
@@ -77,8 +76,7 @@ fn one_to_five() -> pulicat_core::ListLimit {
     pulicat_core::ListLimit::new(std::num::NonZeroU32::MIN.saturating_add(4))
 }
 
-pub(crate) async fn lost_answer_indeterminate<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let main = &cx.main;
+pub(super) async fn lost_answer_indeterminate<S: CasStore>(cx: &Ctx<'_, S>, main: &S) -> Outcome {
     let impatient = cx.impatient("main")?;
     let k1 = slot(1400, 1);
     let lost = value(b"lost")?;

@@ -15,6 +15,7 @@
     clippy::doc_markdown
 )]
 
+pub mod admin;
 pub mod config;
 pub mod convert;
 pub mod driver;
@@ -22,6 +23,10 @@ pub mod env;
 pub mod run;
 pub mod service;
 pub mod snapshots;
+pub mod stores;
+
+/// The error type of the start-up calls.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The generated protobuf and gRPC types, from `pulicat-proto`.
 pub use pulicat_proto::v1 as pb;

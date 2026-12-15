@@ -84,7 +84,7 @@ async fn nothing_listed<S: CasStore>(store: &S, from: &StoreKey) -> Outcome {
     }
 }
 
-pub(crate) async fn trim_deletes_exactly_the_range<S: CasStore + TrimStore>(
+pub(super) async fn trim_deletes_exactly_the_range<S: CasStore + TrimStore>(
     cx: &Ctx<'_, S>,
 ) -> Outcome {
     let store = &cx.open("trim-exact")?;
@@ -108,7 +108,7 @@ pub(crate) async fn trim_deletes_exactly_the_range<S: CasStore + TrimStore>(
         .map_err(|e| format!("the chain key: {e}"))
 }
 
-pub(crate) async fn trim_is_idempotent<S: CasStore + TrimStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn trim_is_idempotent<S: CasStore + TrimStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("trim-twice")?;
     let loglet = 5010;
     fill(store, loglet, 0..=9).await?;
@@ -124,7 +124,7 @@ pub(crate) async fn trim_is_idempotent<S: CasStore + TrimStore>(cx: &Ctx<'_, S>)
         .map_err(|e| format!("a loglet that never existed: {e}"))
 }
 
-pub(crate) async fn trim_range_with_missing_keys_succeeds<S: CasStore + TrimStore>(
+pub(super) async fn trim_range_with_missing_keys_succeeds<S: CasStore + TrimStore>(
     cx: &Ctx<'_, S>,
 ) -> Outcome {
     let store = &cx.open("trim-gaps")?;
@@ -138,7 +138,7 @@ pub(crate) async fn trim_range_with_missing_keys_succeeds<S: CasStore + TrimStor
     present(store, loglet, [30]).await
 }
 
-pub(crate) async fn trim_removes_keys_from_reads<S: CasStore + TrimStore>(
+pub(super) async fn trim_removes_keys_from_reads<S: CasStore + TrimStore>(
     cx: &Ctx<'_, S>,
 ) -> Outcome {
     let store = &cx.open("trim-reads")?;
@@ -151,7 +151,7 @@ pub(crate) async fn trim_removes_keys_from_reads<S: CasStore + TrimStore>(
     nothing_listed(store, &slot(loglet, 0)).await
 }
 
-pub(crate) async fn trim_crosses_batches<S: CasStore + TrimStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn trim_crosses_batches<S: CasStore + TrimStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("trim-long")?;
     let (loglet, sealed) = (5040, 120);
     fill(store, loglet, 0..sealed).await?;
@@ -163,7 +163,7 @@ pub(crate) async fn trim_crosses_batches<S: CasStore + TrimStore>(cx: &Ctx<'_, S
     present(store, 5041, 0..=2).await
 }
 
-pub(crate) async fn trim_refuses_bad_ranges<S: CasStore + TrimStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn trim_refuses_bad_ranges<S: CasStore + TrimStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("trim-refused")?;
     let (a, b) = (5050, 5051);
     fill(store, a, 0..=10).await?;
@@ -203,7 +203,7 @@ pub(crate) async fn trim_refuses_bad_ranges<S: CasStore + TrimStore>(cx: &Ctx<'_
     expect_absent(store, &slot(a, FAR)).await
 }
 
-pub(crate) async fn trim_leaves_other_virtual_tables<S: CasStore + TrimStore>(
+pub(super) async fn trim_leaves_other_virtual_tables<S: CasStore + TrimStore>(
     cx: &Ctx<'_, S>,
 ) -> Outcome {
     let (mine, theirs) = (cx.open("trim-vt-a")?, cx.open("trim-vt-b")?);

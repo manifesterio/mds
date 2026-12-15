@@ -22,7 +22,6 @@ mod join;
 mod kit;
 mod page;
 
-use kit::Ctx;
 use pulicat_core::{CasStore, SnapshotLocation, SnapshotStore, TrimStore, VirtualTableId};
 use std::fmt;
 
@@ -70,18 +69,6 @@ impl fmt::Display for ContractViolation {
     }
 }
 
-/// Runs each named check in order and records the failure of any that fail. The reported name is
-/// the function's own name.
-macro_rules! run_checks {
-    ($cx:expr, $found:expr, $($check:ident),+ $(,)?) => {
-        $(
-            if let Err(what) = checks::$check($cx).await {
-                $found.push(ContractViolation { check: stringify!($check), what });
-            }
-        )+
-    };
-}
-
 /// Runs every check against `stores` and returns every violation, not only the first.
 ///
 /// A check stops at its own first failure; the other checks still run.
@@ -91,55 +78,7 @@ macro_rules! run_checks {
 pub async fn check_store_contract<S: CasStore>(
     stores: &Stores<S>,
 ) -> Result<Observed, Vec<ContractViolation>> {
-    let mut found = Vec::new();
-    let cx = match Ctx::new(stores) {
-        Ok(cx) => cx,
-        Err(what) => {
-            found.push(ContractViolation {
-                check: "open_main",
-                what,
-            });
-            return Err(found);
-        }
-    };
-    run_checks!(
-        &cx,
-        found,
-        create_once,
-        create_race_one_winner,
-        replace_on_matching_version,
-        replace_refuses_wrong_version,
-        replace_race_one_winner,
-        slot_replace_refused,
-        value_sizes_round_trip,
-        chain_key_works,
-        reads_see_acknowledged_writes,
-        listing_ordered_and_bounded,
-        listing_pages_cover_everything_once,
-        listing_keeps_to_its_loglet,
-        listing_stops_at_a_gap,
-        virtual_tables_isolated,
-        missing_storage_unavailable,
-        lost_answer_indeterminate,
-        large_entries_page_through,
-    );
-    if found.is_empty() {
-        Ok(cx.observed())
-    } else {
-        Err(found)
-    }
-}
-
-/// Runs each named check against a store and a location and records the failure of any that
-/// fail.
-macro_rules! run_snapshot_checks {
-    ($store:expr, $at:expr, $found:expr, $($check:ident),+ $(,)?) => {
-        $(
-            if let Err(what) = checks::$check($store, $at).await {
-                $found.push(ContractViolation { check: stringify!($check), what });
-            }
-        )+
-    };
+    checks::store(stores).await
 }
 
 /// Runs the trim checks against `stores`: deleting the keys of a loglet removes exactly the
@@ -150,29 +89,7 @@ macro_rules! run_snapshot_checks {
 pub async fn check_trim_contract<S: CasStore + TrimStore>(
     stores: &Stores<S>,
 ) -> Result<(), Vec<ContractViolation>> {
-    let mut found = Vec::new();
-    let cx = match Ctx::new(stores) {
-        Ok(cx) => cx,
-        Err(what) => {
-            found.push(ContractViolation {
-                check: "open_main",
-                what,
-            });
-            return Err(found);
-        }
-    };
-    run_checks!(
-        &cx,
-        found,
-        trim_deletes_exactly_the_range,
-        trim_is_idempotent,
-        trim_range_with_missing_keys_succeeds,
-        trim_removes_keys_from_reads,
-        trim_crosses_batches,
-        trim_refuses_bad_ranges,
-        trim_leaves_other_virtual_tables,
-    );
-    if found.is_empty() { Ok(()) } else { Err(found) }
+    checks::trim(stores).await
 }
 
 /// Runs the snapshot object checks against `store`, which writes under `at`. The snapshot ids
@@ -184,16 +101,5 @@ pub async fn check_snapshot_store_contract<S: SnapshotStore>(
     store: &S,
     at: &SnapshotLocation,
 ) -> Result<(), Vec<ContractViolation>> {
-    let mut found = Vec::new();
-    run_snapshot_checks!(
-        store,
-        at,
-        found,
-        snapshot_round_trips_by_ranges,
-        snapshot_is_never_overwritten,
-        missing_snapshot_reads_none,
-        deleted_snapshot_reads_none,
-        deleting_a_missing_snapshot_is_fine,
-    );
-    if found.is_empty() { Ok(()) } else { Err(found) }
+    checks::snapshots(store, at).await
 }

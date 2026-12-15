@@ -16,8 +16,7 @@ fn racer_values() -> Result<Vec<StoreValue>, String> {
     (0..RACERS).map(|i| value(&[i])).collect()
 }
 
-pub(crate) async fn create_once<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn create_once<S: CasStore>(store: &S) -> Outcome {
     let key = slot(101, 1);
     let (first, second) = (value(b"first")?, value(b"second")?);
     expect_absent(store, &key).await?;
@@ -27,8 +26,7 @@ pub(crate) async fn create_once<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
     expect_item(store, &key, &first, Some(&version)).await
 }
 
-pub(crate) async fn create_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn create_race_one_winner<S: CasStore>(store: &S) -> Outcome {
     let key = slot(102, 1);
     let values = racer_values()?;
     let results = join_all(
@@ -54,8 +52,7 @@ pub(crate) async fn create_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outc
     expect_item(store, &key, &values[*index], Some(version)).await
 }
 
-pub(crate) async fn slot_replace_refused<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn slot_replace_refused<S: CasStore>(store: &S) -> Outcome {
     let key = slot(103, 1);
     let (first, second) = (value(b"first")?, value(b"second")?);
     let version = created(store, &key, &first).await?;
@@ -74,7 +71,7 @@ pub(crate) async fn slot_replace_refused<S: CasStore>(cx: &Ctx<'_, S>) -> Outcom
     expect_item(store, &key, &first, Some(&version)).await
 }
 
-pub(crate) async fn replace_on_matching_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn replace_on_matching_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("c-replace")?;
     let key = chain_key();
     let first = value(b"first")?;
@@ -99,7 +96,7 @@ pub(crate) async fn replace_on_matching_version<S: CasStore>(cx: &Ctx<'_, S>) ->
     expect_item(store, &key, &latest, versions.last()).await
 }
 
-pub(crate) async fn replace_refuses_wrong_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn replace_refuses_wrong_version<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("c-stale")?;
     let key = chain_key();
     let (first, second, other) = (value(b"first")?, value(b"second")?, value(b"other")?);
@@ -129,7 +126,7 @@ pub(crate) async fn replace_refuses_wrong_version<S: CasStore>(cx: &Ctx<'_, S>) 
     expect_absent(empty, &key).await
 }
 
-pub(crate) async fn replace_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn replace_race_one_winner<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("c-replace-race")?;
     let key = chain_key();
     let version = created(store, &key, &value(b"first")?).await?;
@@ -171,8 +168,7 @@ async fn expect_listed<S: CasStore>(
     expect_page(cx, store, key, 5, &[want]).await
 }
 
-pub(crate) async fn value_sizes_round_trip<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn value_sizes_round_trip<S: CasStore>(cx: &Ctx<'_, S>, store: &S) -> Outcome {
     let empty_key = slot(106, 1);
     let empty = value(b"")?;
     let version = created(store, &empty_key, &empty).await?;
@@ -195,7 +191,7 @@ pub(crate) async fn value_sizes_round_trip<S: CasStore>(cx: &Ctx<'_, S>) -> Outc
     expect_listed(cx, chains, &chain, &bigger).await
 }
 
-pub(crate) async fn chain_key_works<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
+pub(super) async fn chain_key_works<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
     let store = &cx.open("c-chain")?;
     let key = chain_key();
     let (first, second) = (value(b"first chain")?, value(b"second chain")?);

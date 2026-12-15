@@ -1,24 +1,18 @@
-//! The server side of snapshots and trim: writing a snapshot object, loading one at start and on
-//! reload, the guard that allows one snapshot at a time, and the two admin calls.
-use crate::config::Config;
-use crate::driver::{AnyStore, Handle, StoreFactory};
-use crate::env::{DynSnapshotStore, Encoder, Env, WallClock};
-use crate::pb;
-use pulicat_adapters::{S3SnapshotStore, connect_s3};
+//! The server side of snapshots: uploading a snapshot object, loading one at start and on
+//! reload, and reading and updating the chain record.
+use crate::BoxError;
+use crate::env::{DynSnapshotStore, Encoder};
+use crate::stores::AnyStore;
 use pulicat_core::{
-    Chain, GarbageItem, KvState, Publish, PutIfVersionOutcome, ReadError, ReplicaRequest,
-    ReplicaResult, SNAPSHOT_PART_BYTES, SealedSegment, SnapshotError, SnapshotId, SnapshotLocation,
-    SnapshotManifest, SnapshotReader, SnapshotWriter, StoreKey, StoreResponse, StoredChain,
-    TrimError, WriteError, chain_get_request, frame_len,
+    Chain, KvState, PutIfVersionOutcome, ReadError, SNAPSHOT_PART_BYTES, SnapshotError, SnapshotId,
+    SnapshotLocation, SnapshotManifest, SnapshotReader, SnapshotWriter, StoreResponse, StoredChain,
+    WriteError, chain_get_request, frame_len,
 };
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::Status;
-
-use crate::run::BoxError;
 
 /// How often a store call is tried before giving up, and the pauses between tries.
 const TRIES: u32 = 8;
@@ -35,7 +29,7 @@ pub const LOAD_ATTEMPTS: u32 = 5;
 pub const LOAD_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Runs `op`, again after a growing pause while it fails with an error `again` accepts.
-async fn retry<T, E, Fut: Future<Output = Result<T, E>>>(
+pub(crate) async fn retry<T, E, Fut: Future<Output = Result<T, E>>>(
     mut op: impl FnMut() -> Fut,
     again: impl Fn(&E) -> bool,
 ) -> Result<T, E> {
@@ -54,7 +48,7 @@ async fn retry<T, E, Fut: Future<Output = Result<T, E>>>(
 
 /// Every write error is worth another try: none of them is a final refusal.
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn write_again(_: &WriteError) -> bool {
+pub(crate) fn write_again(_: &WriteError) -> bool {
     true
 }
 
@@ -128,7 +122,7 @@ pub async fn upload_parts<S: DynSnapshotStore + ?Sized>(
 /// A snapshot writer the encoder thread and the caller can both reach: the caller takes the
 /// object's size and checksum from it once the upload is over.
 #[derive(Debug)]
-struct Shared(Arc<Mutex<Option<SnapshotWriter>>>);
+pub(crate) struct Shared(pub(crate) Arc<Mutex<Option<SnapshotWriter>>>);
 
 impl Iterator for Shared {
     type Item = Vec<u8>;
@@ -308,7 +302,7 @@ pub async fn read_chain(meta: &AnyStore) -> Result<Chain, Status> {
 }
 
 /// What one step of [`update_chain`] decides.
-enum Step<T> {
+pub(crate) enum Step<T> {
     /// Replace the chain with this one.
     Write(Chain, T),
     /// The chain needs no change.
@@ -319,7 +313,7 @@ enum Step<T> {
 /// at the version read; when it is not, reads again and repeats. After an indeterminate write,
 /// the record is read back: if it holds exactly what was written, the write was ours. Returns
 /// the chain that stands afterwards.
-async fn update_chain<T>(
+pub(crate) async fn update_chain<T>(
     meta: &AnyStore,
     mut step: impl FnMut(&Chain) -> Result<Step<T>, Status>,
 ) -> Result<(Chain, T), Status> {
@@ -349,239 +343,10 @@ async fn update_chain<T>(
     ))
 }
 
-/// Allows one snapshot at a time in a process.
-#[derive(Clone, Debug, Default)]
-pub struct SnapshotGate {
-    busy: Arc<AtomicBool>,
-}
-
-/// Held while a snapshot runs; dropping it lets the next one start.
-#[derive(Debug)]
-pub struct GateGuard {
-    busy: Arc<AtomicBool>,
-}
-
-impl Drop for GateGuard {
-    fn drop(&mut self) {
-        self.busy.store(false, Ordering::SeqCst);
-    }
-}
-
-impl SnapshotGate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The guard, or `UNAVAILABLE` while another snapshot holds it.
-    pub fn acquire(&self) -> Result<GateGuard, Status> {
-        match self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => Ok(GateGuard {
-                busy: Arc::clone(&self.busy),
-            }),
-            Err(_) => Err(Status::unavailable("another snapshot is already running")),
-        }
-    }
-}
-
 /// Where a driver loads snapshots from when its replica falls behind the trimmed log.
 #[derive(Clone, Debug)]
 pub struct Snapshots {
     pub store: Arc<dyn DynSnapshotStore>,
-}
-
-/// Everything the admin calls `Snapshot` and `Trim` need beyond the driver and the chain.
-#[derive(Debug)]
-pub struct SnapshotAdmin {
-    pub store: Arc<dyn DynSnapshotStore>,
-    pub wall: WallClock,
-    pub encoder: Encoder,
-    pub location: SnapshotLocation,
-    pub bytes_per_sec: u64,
-    pub grace: Duration,
-    pub gate: SnapshotGate,
-}
-
-/// `Admin.Snapshot`: seals the tail loglet, captures the state past it, registers the attempt in
-/// the chain, uploads the object and publishes it.
-pub async fn snapshot(
-    admin: &SnapshotAdmin,
-    driver: &Handle,
-    meta: &AnyStore,
-    virtual_table: &str,
-) -> Result<pb::SnapshotResponse, Status> {
-    let _guard = admin.gate.acquire()?;
-    let chain = read_chain(meta).await?;
-    let after = chain.tail().loglet();
-    let extend = ReplicaRequest::Extend {
-        after,
-        new: chain.tail().config().clone(),
-    };
-    if !matches!(driver.call(extend).await?, ReplicaResult::Extend(_)) {
-        return Err(Status::unavailable("the log cannot be extended now"));
-    }
-    let chain = read_chain(meta).await?;
-    let at_least = chain
-        .sealed()
-        .iter()
-        .find(|s| s.loglet() == after)
-        .map_or_else(|| chain.first_readable(), SealedSegment::end);
-    let ReplicaResult::Captured(kv) = driver.call(ReplicaRequest::Capture { at_least }).await?
-    else {
-        return Err(Status::unavailable("the state cannot be captured now"));
-    };
-    let covers = kv.applied();
-    let (_, id) = update_chain(meta, |c| {
-        c.with_attempt(admin.wall.now(), admin.location.clone())
-            .map(|(next, id)| Step::Write(next, id))
-            .map_err(|e| Status::internal(format!("the attempt cannot be recorded: {e:?}")))
-    })
-    .await?;
-
-    let writer = SnapshotWriter::new(kv, id, SNAPSHOT_PART_BYTES);
-    let writer = Arc::new(Mutex::new(Some(writer)));
-    let (store, at, rate) = (&*admin.store, &admin.location, admin.bytes_per_sec);
-    let parts = Shared(Arc::clone(&writer));
-    upload_parts(store, id, at, parts, rate, admin.encoder)
-        .await
-        .map_err(|e| Status::unavailable(format!("the upload failed: {e:?}")))?;
-    let finished = writer.lock().ok().and_then(|mut w| w.take());
-    let (bytes, count, checksum) = finished
-        .ok_or_else(|| Status::internal("the snapshot writer is gone"))?
-        .finish();
-    let manifest =
-        SnapshotManifest::new(id, covers, admin.location.clone(), bytes, count, checksum);
-
-    let (chain, ()) = update_chain(meta, |c| match c.published(&manifest, admin.wall.now()) {
-        Publish::Next(next) => Ok(Step::Write(next, ())),
-        Publish::Done => Ok(Step::Keep(())),
-        Publish::Abandoned | Publish::Superseded => Err(Status::aborted("the chain refuses it")),
-    })
-    .await?;
-    Ok(pb::SnapshotResponse {
-        covers: covers.get(),
-        snapshot_id: id.get(),
-        bytes,
-        location: format!(
-            "s3://{}/{}/vt:{virtual_table}/snap:{}",
-            admin.location.bucket.as_str(),
-            admin.location.prefix.as_str(),
-            id.get()
-        ),
-        chain_version: chain.version().get(),
-    })
-}
-
-fn item_pb(item: &GarbageItem) -> pb::GarbageItem {
-    pb::GarbageItem {
-        item: Some(match item {
-            GarbageItem::Loglet(s) => pb::garbage_item::Item::Loglet(s.loglet().get()),
-            GarbageItem::Snapshot { id, .. } => pb::garbage_item::Item::Snapshot(id.get()),
-        }),
-    }
-}
-
-/// Deletes what one garbage item names from storage.
-async fn delete_item(
-    admin: &SnapshotAdmin,
-    factory: &StoreFactory,
-    item: &GarbageItem,
-) -> Result<(), Status> {
-    match item {
-        GarbageItem::Loglet(s) => {
-            let store = factory
-                .build(s.config())
-                .map_err(Status::failed_precondition)?;
-            let slot = |pos| StoreKey::for_slot(s.loglet(), pos);
-            let again = |e: &TrimError| matches!(e, TrimError::Unavailable | TrimError::Throttled);
-            retry(|| store.delete_run(slot(s.start()), slot(s.end())), again)
-                .await
-                .map_err(|e| match e {
-                    TrimError::Denied => Status::permission_denied(format!(
-                        "the backend refuses to delete loglet {}; its mark stays in the chain",
-                        s.loglet().get()
-                    )),
-                    TrimError::Refused => Status::internal("the loglet's slot range was refused"),
-                    TrimError::Unavailable | TrimError::Throttled => {
-                        Status::unavailable("the loglet cannot be deleted now")
-                    }
-                })
-        }
-        GarbageItem::Snapshot { id, at } => retry(|| admin.store.delete(*id, at), write_again)
-            .await
-            .map_err(|_| Status::unavailable("the snapshot object cannot be deleted now")),
-    }
-}
-
-/// `Admin.Trim`: marks the garbage past its grace period as being deleted, deletes it from
-/// storage, then removes it from the chain.
-pub async fn trim(
-    admin: &SnapshotAdmin,
-    meta: &AnyStore,
-    factory: &StoreFactory,
-) -> Result<pb::TrimResponse, Status> {
-    let grace_ms = u64::try_from(admin.grace.as_millis()).unwrap_or(u64::MAX);
-    let now = admin.wall.now();
-    let (_, items) = update_chain(meta, |c| {
-        let due: Vec<GarbageItem> = c
-            .due(now, grace_ms)
-            .iter()
-            .map(|g| g.item().clone())
-            .collect();
-        Ok(match c.marked(&due) {
-            Some(next) => Step::Write(next, due),
-            None => Step::Keep(due),
-        })
-    })
-    .await?;
-    for item in &items {
-        delete_item(admin, factory, item).await?;
-    }
-    let (chain, ()) = update_chain(meta, |c| {
-        Ok(c.forgotten(&items)
-            .map_or(Step::Keep(()), |next| Step::Write(next, ())))
-    })
-    .await?;
-    let waiting = chain.garbage().iter().map(|g| pb::Waiting {
-        item: Some(item_pb(g.item())),
-        ready_at_unix_ms: g.since().get().saturating_add(grace_ms),
-    });
-    Ok(pb::TrimResponse {
-        deleted: items.iter().map(item_pb).collect(),
-        waiting: waiting.collect(),
-        chain_version: chain.version().get(),
-    })
-}
-
-/// The snapshot store and settings `config` asks for; `None` when it names no snapshot bucket,
-/// or when `env` supplies stores and none for snapshots.
-pub fn admin_from(config: &Config, env: &Env) -> Result<Option<Arc<SnapshotAdmin>>, BoxError> {
-    let Some(bucket) = &config.snapshot_bucket else {
-        return Ok(None);
-    };
-    let store: Arc<dyn DynSnapshotStore> = if let Some(injected) = &env.backend {
-        let Some(store) = &injected.snapshots else {
-            return Ok(None);
-        };
-        Arc::clone(store)
-    } else {
-        let client = connect_s3(&config.snapshot_endpoint, bucket)?;
-        Arc::new(S3SnapshotStore::new(client, config.virtual_table.clone()))
-    };
-    Ok(Some(Arc::new(SnapshotAdmin {
-        store,
-        wall: env.wall.clone(),
-        encoder: env.encoder,
-        location: SnapshotLocation {
-            bucket: bucket.clone(),
-            prefix: config.snapshot_prefix.clone(),
-        },
-        bytes_per_sec: config.snapshot_bytes_per_sec,
-        grace: config.trim_grace,
-        gate: SnapshotGate::new(),
-    })))
 }
 
 #[cfg(test)]
@@ -886,16 +651,6 @@ mod tests {
         assert_eq!(count, 4);
         let whole: Vec<u8> = plain(4, 10).flatten().collect();
         assert_eq!(store.object.lock().unwrap().as_ref(), Some(&whole));
-    }
-
-    #[test]
-    fn a_second_snapshot_while_one_runs_is_unavailable() {
-        let gate = SnapshotGate::new();
-        let first = gate.acquire().unwrap();
-        let second = gate.acquire().unwrap_err();
-        assert_eq!(second.code(), tonic::Code::Unavailable);
-        drop(first);
-        assert!(gate.acquire().is_ok());
     }
 
     fn txn(id: u64, key: u32, len: usize) -> Txn {

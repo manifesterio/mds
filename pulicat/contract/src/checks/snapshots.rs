@@ -2,7 +2,7 @@
 use crate::kit::blob;
 use pulicat_core::{SnapshotId, SnapshotLocation, SnapshotStore, WriteError};
 
-pub(crate) type Outcome = Result<(), String>;
+type Outcome = Result<(), String>;
 
 /// The smallest size of any part of an upload but the last that every object store accepts.
 const BIG_PART: usize = 5 * 1024 * 1024;
@@ -86,7 +86,7 @@ async fn expect_gone<S: SnapshotStore>(
     }
 }
 
-pub(crate) async fn snapshot_round_trips_by_ranges<S: SnapshotStore>(
+pub(super) async fn snapshot_round_trips_by_ranges<S: SnapshotStore>(
     store: &S,
     at: &SnapshotLocation,
 ) -> Outcome {
@@ -128,7 +128,7 @@ pub(crate) async fn snapshot_round_trips_by_ranges<S: SnapshotStore>(
         .map_err(|e| format!("a range past the end: {e}"))
 }
 
-pub(crate) async fn snapshot_is_never_overwritten<S: SnapshotStore>(
+pub(super) async fn snapshot_is_never_overwritten<S: SnapshotStore>(
     store: &S,
     at: &SnapshotLocation,
 ) -> Outcome {
@@ -152,14 +152,14 @@ pub(crate) async fn snapshot_is_never_overwritten<S: SnapshotStore>(
         .map_err(|e| format!("after the refused complete, the last part: {e}"))
 }
 
-pub(crate) async fn missing_snapshot_reads_none<S: SnapshotStore>(
+pub(super) async fn missing_snapshot_reads_none<S: SnapshotStore>(
     store: &S,
     at: &SnapshotLocation,
 ) -> Outcome {
     expect_gone(store, SnapshotId::new(3), at).await
 }
 
-pub(crate) async fn deleted_snapshot_reads_none<S: SnapshotStore>(
+pub(super) async fn deleted_snapshot_reads_none<S: SnapshotStore>(
     store: &S,
     at: &SnapshotLocation,
 ) -> Outcome {
@@ -174,7 +174,7 @@ pub(crate) async fn deleted_snapshot_reads_none<S: SnapshotStore>(
     expect_gone(store, id, at).await
 }
 
-pub(crate) async fn deleting_a_missing_snapshot_is_fine<S: SnapshotStore>(
+pub(super) async fn deleting_a_missing_snapshot_is_fine<S: SnapshotStore>(
     store: &S,
     at: &SnapshotLocation,
 ) -> Outcome {

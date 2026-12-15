@@ -14,21 +14,21 @@ pub(crate) type Outcome = Result<(), String>;
 /// The virtual table most checks use, for slot keys.
 const MAIN: &str = "main";
 
-/// The stores of one run, the `main` store opened once, and what the run has observed so far.
+/// The stores of one run and what the run has observed so far.
 pub(crate) struct Ctx<'a, S> {
-    pub(crate) stores: &'a Stores<S>,
-    pub(crate) main: S,
+    stores: &'a Stores<S>,
     short_pages: AtomicU32,
 }
 
 impl<'a, S> Ctx<'a, S> {
-    pub(crate) fn new(stores: &'a Stores<S>) -> Result<Self, String> {
+    /// The context of a run over `stores`, and the `main` store, opened once for the whole run.
+    pub(crate) fn new(stores: &'a Stores<S>) -> Result<(Self, S), String> {
         let main = (stores.open)(&table(MAIN)?);
-        Ok(Self {
+        let cx = Self {
             stores,
-            main,
             short_pages: AtomicU32::new(0),
-        })
+        };
+        Ok((cx, main))
     }
 
     /// A store for virtual table `name` over the storage under test.

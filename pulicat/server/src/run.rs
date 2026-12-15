@@ -2,12 +2,15 @@
 //! from a [`Config`], builds the stores, bootstraps the chain record, starts the driver and
 //! serves both gRPC services. The connections can be TCP listeners ([`Connections::bind`]) or any
 //! other stream tonic accepts, such as `pulicat_proto::in_process`.
+use crate::BoxError;
+use crate::admin::{PulicatAdmin, admin_from};
 use crate::config::{BackendConfig, Config, Listen};
-use crate::driver::{AnyStore, BackendClient, Driver, StoreFactory, Stores, bootstrap};
+use crate::driver::Driver;
 use crate::env::Env;
 use crate::pb::{admin_server::AdminServer, kv_server::KvServer};
 use crate::service::{AdminService, KvService};
 use crate::snapshots::{self, Snapshots};
+use crate::stores::{AnyStore, BackendClient, StoreFactory, Stores, bootstrap};
 use pulicat_adapters::{
     DynamoStore, PostgresStore, S3Store, connect, connect_postgres, connect_s3,
 };
@@ -22,9 +25,6 @@ use tokio_stream::Stream;
 use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpIncoming};
 use tracing::{Instrument, Span};
-
-/// The error type of the start-up calls.
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// A running server. Dropping it does not stop it; call [`Running::stop`].
 #[derive(Debug)]
@@ -119,7 +119,7 @@ where
             loglets: BTreeMap::new(),
             factory: factory.clone(),
         };
-        let admin = snapshots::admin_from(&config, &env)?;
+        let admin = admin_from(&config, &env)?;
         let snapshot_store = admin.as_ref().map(|a| Arc::clone(&a.store));
         let read_chain = || {
             let meta = Arc::clone(&stores.meta);
@@ -145,9 +145,9 @@ where
             .add_service(KvServer::new(KvService::new(handle.clone())))
             .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
         let admin = Server::builder()
-            .add_service(AdminServer::new(AdminService::new(
+            .add_service(AdminServer::new(AdminService::new(PulicatAdmin::new(
                 handle, factory, meta, admin,
-            )))
+            ))))
             .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
         let tasks = vec![
             tokio::spawn(driver.run().instrument(span.clone())),

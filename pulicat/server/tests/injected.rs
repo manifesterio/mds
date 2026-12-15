@@ -10,7 +10,7 @@ use pulicat_core::{
 };
 use pulicat_proto::in_process;
 use pulicat_server::config::{BackendConfig, Config};
-use pulicat_server::driver::{AnyStore, BackendClient, Driver, StoreFactory, Stores};
+use pulicat_server::driver::Driver;
 use pulicat_server::env::{
     BoxFuture, DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds, WallClock,
 };
@@ -18,6 +18,7 @@ use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
 use pulicat_server::run::{Connections, Running, serve_with};
+use pulicat_server::stores::{AnyStore, BackendClient, StoreFactory, Stores};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

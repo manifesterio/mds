@@ -9,7 +9,7 @@ use crate::lin::{LIN_OUT_OF_STEPS, LIN_TOO_LONG, check_linearizable};
 use crate::reference::{check_reference, durable_log, landed};
 use crate::stores::LinkFaults;
 use pulicat_server::pb;
-use pulicat_sim::{Rng, sub_seed};
+use pulicat_sim::{RefCase, Rng, sub_seed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -926,11 +926,11 @@ pub fn coverage(run: &Run) -> BTreeMap<&'static str, u64> {
     }
     if let Ok(stats) = check_reference(&run.history, &log) {
         *counts.entry("log.duplicates_skipped").or_default() +=
-            stats.dup_same_entry + stats.dup_earlier_entry;
-        *counts.entry("appends.also_committed").or_default() += stats.also_commits;
-        *counts.entry("appends.put_if_committed").or_default() += stats.put_if_commits;
-        *counts.entry("appends.aborted.also").or_default() += stats.also_aborts;
-        *counts.entry("appends.aborted.put_if").or_default() += stats.put_if_aborts;
+            stats.get(RefCase::DupSameEntry) + stats.get(RefCase::DupEarlierEntry);
+        *counts.entry("appends.also_committed").or_default() += stats.get(RefCase::AlsoCommits);
+        *counts.entry("appends.put_if_committed").or_default() += stats.get(RefCase::PutIfCommits);
+        *counts.entry("appends.aborted.also").or_default() += stats.get(RefCase::AlsoAborts);
+        *counts.entry("appends.aborted.put_if").or_default() += stats.get(RefCase::PutIfAborts);
     }
     counts
 }

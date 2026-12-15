@@ -4,8 +4,10 @@ use crate::kit::{Ctx, Outcome, blob, created, expect_item, show, slot, value};
 use crate::page::{Want, expect_page, list, page_through};
 use pulicat_core::{CasStore, MAX_ENTRY_BYTES, StoreValue, chain_key};
 
-pub(crate) async fn reads_see_acknowledged_writes<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn reads_see_acknowledged_writes<S: CasStore>(
+    cx: &Ctx<'_, S>,
+    store: &S,
+) -> Outcome {
     for pos in 1..=20 {
         let key = slot(801, pos);
         let first = payload_value(801, pos)?;
@@ -20,8 +22,10 @@ pub(crate) async fn reads_see_acknowledged_writes<S: CasStore>(cx: &Ctx<'_, S>) 
     Ok(())
 }
 
-pub(crate) async fn listing_ordered_and_bounded<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn listing_ordered_and_bounded<S: CasStore>(
+    cx: &Ctx<'_, S>,
+    store: &S,
+) -> Outcome {
     for pos in [5, 1, 3, 2, 4] {
         created(store, &slot(901, pos), &payload_value(901, pos)?).await?;
     }
@@ -34,8 +38,7 @@ pub(crate) async fn listing_ordered_and_bounded<S: CasStore>(cx: &Ctx<'_, S>) ->
     page_through(cx, store, &slot(901, 1), 2, &wants(901, 1..=5)?).await
 }
 
-pub(crate) async fn listing_stops_at_a_gap<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn listing_stops_at_a_gap<S: CasStore>(cx: &Ctx<'_, S>, store: &S) -> Outcome {
     for pos in [1, 2, 4] {
         created(store, &slot(1600, pos), &payload_value(1600, pos)?).await?;
     }
@@ -53,8 +56,10 @@ pub(crate) async fn listing_stops_at_a_gap<S: CasStore>(cx: &Ctx<'_, S>) -> Outc
     Ok(())
 }
 
-pub(crate) async fn listing_pages_cover_everything_once<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn listing_pages_cover_everything_once<S: CasStore>(
+    cx: &Ctx<'_, S>,
+    store: &S,
+) -> Outcome {
     let mut expected = Vec::new();
     for pos in 1..=7_u8 {
         let item = Want {
@@ -69,8 +74,10 @@ pub(crate) async fn listing_pages_cover_everything_once<S: CasStore>(cx: &Ctx<'_
     page_through(cx, store, &slot(1001, 1), 4, &expected).await
 }
 
-pub(crate) async fn listing_keeps_to_its_loglet<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn listing_keeps_to_its_loglet<S: CasStore>(
+    cx: &Ctx<'_, S>,
+    store: &S,
+) -> Outcome {
     // The chain item lives in the same table as the slots; no listing of a loglet may return it.
     // It may already exist, which is fine.
     store
@@ -94,8 +101,7 @@ pub(crate) async fn listing_keeps_to_its_loglet<S: CasStore>(cx: &Ctx<'_, S>) ->
     Ok(())
 }
 
-pub(crate) async fn large_entries_page_through<S: CasStore>(cx: &Ctx<'_, S>) -> Outcome {
-    let store = &cx.main;
+pub(super) async fn large_entries_page_through<S: CasStore>(cx: &Ctx<'_, S>, store: &S) -> Outcome {
     let mut expected = Vec::new();
     for pos in 1..=4_u8 {
         let item = Want {
