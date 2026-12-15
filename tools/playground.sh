@@ -311,14 +311,77 @@ cmd_demo() {
   step "11. down"; cmd_down
 }
 
+# Turns "KEY=N" into an also item (also_json) or fails.
+parse_also() {
+  local spec="$1" key n
+  [[ "$spec" == *=* ]] || { echo "--also needs KEY=N, got: $spec" >&2; return 1; }
+  key="${spec%=*}"; n="${spec##*=}"
+  [[ -n "$key" && "$n" =~ ^[0-9]+$ ]] || { echo "--also needs KEY=N with N a number, got: $spec" >&2; return 1; }
+  echo "{\"key\":\"$(b64 "$key")\",\"n\":\"$n\"}"
+}
+
+# Turns "KEY=VALUE[@COND]" into a put_if item. COND is "new" (must not exist, the default),
+# "exists", "POS.IDX" (a version) or a version as printed by get, e.g. {"pos":"7","idx":2}.
+parse_put_if() {
+  local spec="$1" kv="$1" cond='{"not_exists":{}}' key value
+  if [[ "$spec" =~ ^(.*)@exists$ ]]; then kv="${BASH_REMATCH[1]}"; cond='{"exists":{}}'
+  elif [[ "$spec" =~ ^(.*)@new$ ]]; then kv="${BASH_REMATCH[1]}"
+  elif [[ "$spec" =~ ^(.*)@([0-9]+)\.([0-9]+)$ ]]; then
+    kv="${BASH_REMATCH[1]}"; cond="{\"version_eq\":{\"pos\":\"${BASH_REMATCH[2]}\",\"idx\":${BASH_REMATCH[3]}}}"
+  elif [[ "$spec" =~ ^(.*)@([0-9]+)$ ]]; then
+    kv="${BASH_REMATCH[1]}"; cond="{\"version_eq\":{\"pos\":\"${BASH_REMATCH[2]}\"}}"
+  elif [[ "$spec" =~ ^(.*)@(\{.*\})$ ]]; then
+    kv="${BASH_REMATCH[1]}"; cond="{\"version_eq\":${BASH_REMATCH[2]}}"
+  fi
+  [[ "$kv" == *=* ]] || { echo "--put-if needs KEY=VALUE[@COND], got: $spec" >&2; return 1; }
+  key="${kv%%=*}"; value="${kv#*=}"
+  echo "{\"key\":\"$(b64 "$key")\",\"cond\":$cond,\"value\":\"$(b64 "$value")\"}"
+}
+
+# One line for a Submit response with one Append. Args: response JSON, the Append's key, then
+# the also keys in order.
+append_report() {
+  local out="$1" own="$2"; shift 2
+  local alsos="" k
+  for k in "$@"; do alsos+="$k"$'\n'; done
+  jq -r --arg own "$own" --arg alsos "$alsos" '
+    if .committed then
+      (.committed.counters // []) as $c | ($alsos | split("\n") | map(select(. != ""))) as $k |
+      "committed version=\(.committed.version | tojson)  own(\($own))=\($c[0] // "?")"
+        + ([range(0; $k | length)] | map("  \($k[.])=\($c[. + 1] // "?")") | join(""))
+    else
+      "aborted op=\(.aborted.failedOp // 0) reason=\(.aborted.reason | keys[0])"
+        + (if .aborted.reason.versionMismatch then " actual=\(.aborted.reason.versionMismatch.actual | tojson)" else "" end)
+    end' <<<"$out"
+}
+
 cmd_append() {
-  local key="${1:?usage: append <counter> <value> [n]}" value="${2:?usage: append <counter> <value> [n]}" n="${3:-1}"
+  local usage="usage: append <counter> <value> [n] [--also KEY=N]... [--put-if KEY=VALUE[@COND]]... [--txn ID]"
+  local key="" value="" n="" txn="" also="" putif="" alsokeys=() item
+  local npos=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --also) item="$(parse_also "${2:?$usage}")" || return 1; also+="${also:+,}$item"
+              alsokeys+=("${2%=*}"); shift 2 ;;
+      --put-if) item="$(parse_put_if "${2:?$usage}")" || return 1; putif+="${putif:+,}$item"; shift 2 ;;
+      --txn) txn="${2:?$usage}"; shift 2 ;;
+      -*) echo "unknown option: $1" >&2; echo "$usage" >&2; return 1 ;;
+      *) npos=$((npos + 1))
+         case "$npos" in 1) key="$1" ;; 2) value="$1" ;; 3) n="$1" ;; *) echo "$usage" >&2; return 1 ;; esac
+         shift ;;
+    esac
+  done
+  [[ $npos -ge 2 ]] || { echo "$usage" >&2; return 1; }
+  n="${n:-1}"
+  if [[ -z "$txn" ]]; then txn="$(new_txn_id)"; echo "txn id: $txn  (reuse with --txn '$txn')" >&2; fi
   local body out
-  body="{\"txn_id\":\"$(new_txn_id)\",\"ops\":[{\"append\":{\"key\":\"$(b64 "$key")\",\"value\":\"$(b64 "$value")\",\"n\":\"$n\"}}]}"
+  body="{\"txn_id\":\"$txn\",\"ops\":[{\"append\":{\"key\":\"$(b64 "$key")\",\"value\":\"$(b64 "$value")\",\"n\":\"$n\""
+  [[ -n "$also" ]] && body+=",\"also\":[$also]"
+  [[ -n "$putif" ]] && body+=",\"put_if\":[$putif]"
+  body+="}}]}"
   out="$(grpc "$KV_ADDR" pulicat.v1.Kv/Submit "$body")" || return 1
   echo "$out"
-  jq -r 'if .committed then "committed version=\(.committed.version | tojson) counters=\(.committed.counters // [] | tojson)"
-         else "aborted op=\(.aborted.failedOp // 0) reason=\(.aborted.reason | keys[0])" end' <<<"$out"
+  append_report "$out" "$key" ${alsokeys[@]+"${alsokeys[@]}"}
 }
 
 # Prints one Scan response: the position, the cursor, then one line per item.
@@ -389,6 +452,95 @@ cmd_counters() {
   cmd_append "$c" x 0 || true
 }
 
+# Prints the current version of a key as JSON, as get shows it.
+version_of() {
+  grpc "$KV_ADDR" pulicat.v1.Kv/Get "{\"key\":\"$(b64 "$1")\",\"consistency\":{\"linearizable\":{}}}" \
+    | jq -c '.state.found.version // {}'
+}
+
+# Builds a one-Append body with many also counters and many put_if items.
+# Args: key, number of also items, number of put_if items, put_if value size in bytes.
+big_append_body() {
+  local key="$1" na="$2" np="$3" size="$4" i also="" putif="" v
+  v="$(b64 "$(head -c "$size" /dev/zero | tr '\0' 'v')")"
+  for i in $(seq 1 "$na"); do
+    also+="${also:+,}{\"key\":\"$(b64 "$key-c$i")\",\"n\":\"1\"}"
+  done
+  for i in $(seq 1 "$np"); do
+    putif+="${putif:+,}{\"key\":\"$(b64 "$key-s$i")\",\"cond\":{\"not_exists\":{}},\"value\":\"$v\"}"
+  done
+  echo "{\"txn_id\":\"$(new_txn_id)\",\"ops\":[{\"append\":{\"key\":\"$(b64 "$key")\",\"value\":\"$(b64 big)\",\"n\":\"1\",\"also\":[$also],\"put_if\":[$putif]}}]}"
+}
+
+# Like grpc, but reads the body from stdin and prints a one-line summary instead of the body.
+grpc_big() {
+  local addr="$1" method="$2" body="$3" summary="$4"
+  printf '$ grpcurl -plaintext -import-path pulicat/proto/proto -proto pulicat/v1/kv.proto -d @ %s %s   # %s, %d bytes of JSON\n' \
+    "$addr" "$method" "$summary" "${#body}" >&2
+  printf '%s' "$body" | grpcurl "${PROTO_ARGS[@]}" -d @ "$addr" "$method"
+}
+
+# Narrated demo of Append's also counters and put_if items; assumes the server is already up.
+cmd_extras() {
+  step() { printf '\n\n########## %s\n' "$*"; }
+  local p="extras-$(date +%s)" out ver_old ver_now
+  local i="$p/i" x="$p/x" y="$p/y" s="$p/s" n="$p/n" t
+  step "1. counters x=5 and y=7 by put; then ONE append to counter i with also x+=10 and y+=3"
+  cmd_put "$x" "$(printf '%020d' 5)" >/dev/null
+  cmd_put "$y" "$(printf '%020d' 7)" >/dev/null
+  cmd_append "$i" item-1 --also "$x=10" --also "$y=3" | tail -1
+  echo "(expect own(i)=1, x=15, y=10)"
+  echo "-- the append's own entries, under $i/:"
+  cmd_scan "$i/"
+  echo "-- nothing is stored under the also counters' prefixes:"
+  cmd_scan "$x/"; cmd_scan "$y/"
+  echo "-- the counters themselves:"
+  cmd_get "$i"; cmd_get "$x"; cmd_get "$y"
+  step "2. the stored log entry of step 1, decoded (the last log item)"
+  if [[ -x "$BIN" ]]; then cmd_slots 1
+  else echo "(skipped: decoding needs $BIN, which is not built here; run 'slots 1' where it is)"; fi
+  step "3. put_if with the key's current version: committed, value replaced"
+  cmd_put "$s" first >/dev/null
+  ver_old="$(version_of "$s")"
+  echo "version of $s: $ver_old"
+  cmd_append "$i" item-2 --put-if "$s=second@$ver_old" | tail -1
+  cmd_get "$s"
+  step "4. the same with the now stale version: aborted with version_mismatch; no counter moved"
+  cmd_append "$i" item-3 --also "$x=100" --put-if "$s=third@$ver_old" | tail -1
+  cmd_get "$i"; cmd_get "$x"; cmd_get "$s"
+  echo "(expect i=2, x=15, s=second)"
+  step "5. put_if that must not exist: on a missing key it writes, on an existing key it aborts with keyExists"
+  cmd_append "$i" item-4 --put-if "$n=fresh@new" | tail -1
+  cmd_append "$i" item-5 --put-if "$n=again@new" | tail -1
+  cmd_get "$n"; cmd_get "$i"
+  echo "(expect n=fresh and i=3: the aborted append moved nothing)"
+  step "6. retry with the same transaction id: same version and counters, counters not moved again"
+  t="$(new_txn_id)"
+  cmd_append "$i" item-6 --also "$x=1" --txn "$t" | tail -1
+  cmd_append "$i" item-6 --also "$x=1" --txn "$t" | tail -1
+  cmd_get "$i"; cmd_get "$x"
+  step "7. refused with INVALID_ARGUMENT (nothing reaches the log)"
+  echo "-- a counter named twice (x in two also items)"
+  cmd_append "$i" bad --also "$x=1" --also "$x=1" 2>&1 | grep -E "Code|Message"
+  echo "-- another op on a put_if key (a put of $s next to an append with put_if on $s)"
+  out="$(grpc "$KV_ADDR" pulicat.v1.Kv/Submit "{\"txn_id\":\"$(new_txn_id)\",\"ops\":[{\"append\":{\"key\":\"$(b64 "$i")\",\"value\":\"$(b64 bad)\",\"n\":\"1\",\"put_if\":[{\"key\":\"$(b64 "$s")\",\"cond\":{\"exists\":{}},\"value\":\"$(b64 v)\"}]}},{\"put\":{\"key\":\"$(b64 "$s")\",\"value\":\"$(b64 other)\"}}]}" 2>&1)"
+  grep -E "Code|Message" <<<"$out"
+  echo "-- an op under an also counter's prefix (a put of $x/z next to an append with also $x)"
+  out="$(grpc "$KV_ADDR" pulicat.v1.Kv/Submit "{\"txn_id\":\"$(new_txn_id)\",\"ops\":[{\"append\":{\"key\":\"$(b64 "$i")\",\"value\":\"$(b64 bad)\",\"n\":\"1\",\"also\":[{\"key\":\"$(b64 "$x")\",\"n\":\"1\"}]}},{\"put\":{\"key\":\"$(b64 "$x/z")\",\"value\":\"$(b64 other)\"}}]}" 2>&1)"
+  grep -E "Code|Message" <<<"$out"
+  step "8. one large append: 288 also counters and 288 put_if items of 900 bytes"
+  out="$(grpc_big "$KV_ADDR" pulicat.v1.Kv/Submit "$(big_append_body "$p/big" 288 288 900)" "one append, 288 also, 288 put_if x 900 bytes")" || return 1
+  jq -r 'if .committed then "committed: \(.committed.counters | length) counters returned, first=\(.committed.counters[0]) last=\(.committed.counters[-1])"
+         else "aborted op=\(.aborted.failedOp // 0) reason=\(.aborted.reason | keys[0])" end' <<<"$out"
+  echo "-- one of the 288 put_if keys, and the last also counter:"
+  cmd_get "$p/big-s288" | cut -c1-60; cmd_get "$p/big-c288"
+  step "9. an append too large for one log entry (400 put_if items of 900 bytes): refused"
+  out="$(grpc_big "$KV_ADDR" pulicat.v1.Kv/Submit "$(big_append_body "$p/huge" 1 400 900)" "one append, 1 also, 400 put_if x 900 bytes" 2>&1)"
+  grep -E "Code|Message" <<<"$out" || echo "$out" | cut -c1-200
+  echo "-- and nothing was written:"
+  cmd_get "$p/huge-s1"
+}
+
 cmd_help() {
   cat <<HELP
 usage: tools/playground.sh <subcommand> [args]
@@ -401,13 +553,25 @@ usage: tools/playground.sh <subcommand> [args]
   get <key> [mode]        e.g. get a   |   get a stale   |   get a atleast 12   (mode: stale, linear, atleast N)
   mget <k1> <k2>...       e.g. mget a b c   (TransactGet)
   fill <n>                put key-1..key-n with value-1..value-n
-  append <counter> <value> [n]
+  append <counter> <value> [n] [options]
                           one Append: counter += n (default 1), value stored at <counter>/<20-digit counter>
+      --also KEY=N        also add N to the counter at KEY (no entry stored for it); repeatable
+      --put-if KEY=VALUE[@COND]
+                          also write VALUE at KEY only if COND holds; repeatable. COND is
+                            new      the key must not exist (default when no @COND)
+                            exists   the key must exist
+                            P.I      the key's version has pos P and idx I, e.g. @7.2 (or @7)
+                            {...}    a version as get prints it, e.g. @{"pos":"7","idx":2}
+      --txn ID            use this transaction id (base64 of 16 bytes) so a retry can be tried;
+                          a generated id is printed
+                          e.g. append orders/c o1 --also stats/n=5 --put-if flag=on@exists
+                               append orders/c o2 --txn 'AAAAAAAAAAAAAAAAAAAAAA==' --also stats/n=5
   scan <prefix> [from <key> | after <key>] [limit <n>] [mode]
                           one Scan page, e.g. scan orders/ limit 3   |   scan orders/ after orders/00000000000000000002
   scanall <prefix> [limit <n>]
                           follow the cursor page by page until it ends
   counters                narrated Append and Scan demo (server must be up)
+  extras                  narrated demo of append --also, --put-if, retries, refusals (server must be up)
   snapshot                Admin Snapshot; saves the object location
   trim                    Admin Trim; shows deleted items and what is still waiting
   chain                   decoded chain: sealed loglets, snapshot manifest, garbage list
@@ -436,6 +600,7 @@ case "$sub" in
   scan) cmd_scan "$@" ;;
   scanall) cmd_scanall "$@" ;;
   counters) cmd_counters ;;
+  extras) cmd_extras ;;
   snapshot) cmd_snapshot ;;
   trim) cmd_trim ;;
   chain) cmd_chain ;;
