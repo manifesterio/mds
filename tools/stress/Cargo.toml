@@ -1,0 +1,15 @@
+[package]
+name = "pulicat-stress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pulicat-proto = { path = "../../pulicat/proto" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen"] }
+serde_json = "1"
+
+[lints]
+workspace = true

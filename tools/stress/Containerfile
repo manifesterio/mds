@@ -1,0 +1,23 @@
+# Builds one binary of the workspace into a small image: the server (PACKAGE=pulicat-cli,
+# BIN=pulicat) or the load generator (PACKAGE=pulicat-stress, BIN=pulicat-stress).
+# Context: a source tree of the repository.
+FROM docker.io/library/rust:1.98-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config build-essential && rm -rf /var/lib/apt/lists/*
+ARG PACKAGE
+ARG BIN
+WORKDIR /src
+COPY . .
+# The cache mounts keep downloaded crates and compiled dependencies between builds. Touching the
+# sources makes cargo rebuild the workspace crates, so that a tree of an older commit is never
+# taken for already built.
+RUN --mount=type=cache,id=pulicat-stress-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=pulicat-stress-target,target=/src/target \
+    find . -path ./target -prune -o -type f -exec touch {} + \
+ && CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --release --locked -p "$PACKAGE" \
+ && cp "target/release/$BIN" /app
+
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app /usr/local/bin/app
+USER 10001
+ENTRYPOINT ["/usr/local/bin/app"]

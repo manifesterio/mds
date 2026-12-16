@@ -7,12 +7,17 @@ package pulicat.v1;
 // Retry contract
 // --------------
 // Every transaction carries a `txn_id` chosen by the client: exactly 16 bytes, unique per
-// logical transaction. If a Submit fails with UNAVAILABLE or DEADLINE_EXCEEDED, the client does
-// not know whether the transaction was applied. It may send the same request again, with the
-// same `txn_id`, to any replica, as long as the retry reaches a replica within the dedup window
-// (the most recent 8192 transactions of the table). The transaction is applied at most once
-// however many times it is sent, and every attempt that is answered returns the same outcome.
+// logical transaction. If a Submit fails with UNAVAILABLE, RESOURCE_EXHAUSTED or
+// DEADLINE_EXCEEDED, the client does not know whether the transaction was applied. It may send
+// the same request again, with the same `txn_id`, to any replica, as long as the retry reaches a
+// replica within the dedup window (the most recent 8192 transactions of the table). The
+// transaction is applied at most once however many times it is sent, and every attempt that is
+// answered returns the same outcome.
 // A retry sent after the id has left the dedup window may be applied a second time.
+//
+// A client keeps retrying, with backoff, for as long as it still wants the transaction. A store
+// that stalls for a few seconds refuses requests for that long; a client that gives up after a
+// few quick retries loses them.
 //
 // Reads and Extend can be retried freely.
 //
@@ -35,6 +40,11 @@ package pulicat.v1;
 //                      waited too long, the log was busy or the server is shutting down. Nothing
 //                      was applied by this attempt, but an earlier attempt of the same Submit
 //                      may have been. Retry after a short backoff.
+//   RESOURCE_EXHAUSTED The connection or the server as a whole already has the maximum number
+//                      of requests in progress (256 per connection, 1024 per server). This
+//                      attempt was not started and applied nothing, but an earlier attempt of
+//                      the same Submit may have been. Retry after a short backoff, a Submit with
+//                      the same txn_id.
 //   DEADLINE_EXCEEDED  The client's deadline passed. For Submit the outcome is unknown.
 //   INTERNAL           A bug in the server. Do not retry.
 service Kv {

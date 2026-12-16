@@ -738,11 +738,15 @@ fn elapsed_ms() -> u64 {
     now_ms()
 }
 
-/// Whether a client tries the call again: the server is unavailable, or the connection broke
-/// (tonic reports a connection that closed under a call as `UNKNOWN` or `CANCELLED`). Sending a
-/// request again is safe: a submit keeps its transaction id.
+/// Whether a client tries the call again: the server is unavailable, the connection has too many
+/// requests in progress, or the connection broke (tonic reports a connection that closed under a
+/// call as `UNKNOWN` or `CANCELLED`). Sending a request again is safe: a submit keeps its
+/// transaction id.
 fn broken(code: Code) -> bool {
-    matches!(code, Code::Unavailable | Code::Unknown | Code::Cancelled)
+    matches!(
+        code,
+        Code::Unavailable | Code::ResourceExhausted | Code::Unknown | Code::Cancelled
+    )
 }
 
 /// What a call came to: the answer, if one came, and the server that gave it.

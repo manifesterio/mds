@@ -28,6 +28,11 @@ use tonic::transport::Server;
 use tonic::transport::server::{Connected, TcpIncoming};
 use tracing::{Instrument, Span};
 
+/// The most `Kv` requests one client connection may have in progress. A request over it is
+/// refused at once with `RESOURCE_EXHAUSTED` rather than queued, so that under overload a caller
+/// hears no instead of waiting until its own deadline passes.
+pub const MAX_REQUESTS_PER_CONNECTION: usize = 256;
+
 /// A running server. Dropping it does not stop it; call [`Running::stop`].
 #[derive(Debug)]
 pub struct Running {
@@ -144,7 +149,11 @@ where
         }
 
         let (stop, stopped) = watch::channel(false);
+        // Load shedding refuses a request over the limit at once. Without it the request would
+        // wait for a free slot, and its deadline only starts counting once it has one.
         let kv = Server::builder()
+            .concurrency_limit_per_connection(MAX_REQUESTS_PER_CONNECTION)
+            .load_shed(true)
             .add_service(KvServer::new(KvService::new(handle.clone())))
             .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
         let admin = Server::builder()

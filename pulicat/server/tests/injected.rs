@@ -17,12 +17,16 @@ use pulicat_server::env::{
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
-use pulicat_server::run::{Connections, Running, serve_with};
+use pulicat_server::pb::submit_response::Outcome;
+use pulicat_server::run::{Connections, MAX_REQUESTS_PER_CONNECTION, Running, serve_with};
+use pulicat_server::service::MAX_REQUESTS_IN_PROGRESS;
 use pulicat_server::stores::{AnyStore, BackendClient, StoreFactory, Stores};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_stream::{StreamExt, StreamMap};
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 
@@ -461,4 +465,166 @@ async fn a_stale_scan_sends_no_store_request_and_a_linearizable_scan_no_more_tha
         "scan sent {scan_cost}, get sent {get_cost}"
     );
     running.stop().await;
+}
+
+/// Passes every request to the store, but each write first waits for a permit of `gate`: with
+/// the permit taken, writes wait.
+struct Held {
+    inner: Arc<Mem>,
+    gate: Arc<Semaphore>,
+}
+
+impl DynStore for Held {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse> {
+        let write = matches!(
+            req,
+            StoreRequest::PutIfAbsent { .. } | StoreRequest::PutIfVersion { .. }
+        );
+        Box::pin(async move {
+            if write {
+                drop(self.gate.acquire().await.unwrap());
+            }
+            self.inner.execute(req).await
+        })
+    }
+
+    fn delete_run(&self, from: StoreKey, to: StoreKey) -> BoxFuture<'_, Result<(), TrimError>> {
+        DynStore::delete_run(&*self.inner, from, to)
+    }
+}
+
+/// A put of key `k{n}` with transaction id `n`.
+fn numbered(n: usize) -> pb::SubmitRequest {
+    let mut request = put(&format!("k{n}"), b"v");
+    request.txn_id = u128::try_from(n).unwrap().to_be_bytes().to_vec();
+    request
+}
+
+/// A server whose loglet writes each wait for a permit of `gate`, with one client on each of
+/// several connections.
+struct Gated {
+    running: Running,
+    kvs: Vec<KvClient<Channel>>,
+    gate: Arc<Semaphore>,
+    _admin: Channel,
+}
+
+/// Starts a [`Gated`] server with `connections` connections and commits one submit on each, so
+/// every connection is open and the server is ready.
+async fn gated(connections: usize) -> Gated {
+    let (mut injected, _meta, _snapshots) = injected();
+    let gate = Arc::new(Semaphore::new(1));
+    let held = Arc::new(Held {
+        inner: Arc::new(Mem::default()),
+        gate: Arc::clone(&gate),
+    });
+    injected.loglets = Arc::new(move |config| match config {
+        LogletConfig::Dynamo { .. } => Some(Arc::clone(&held) as Arc<dyn DynStore>),
+        _ => None,
+    });
+    // Each in-process pair is a channel with its own connection; the server accepts from all.
+    let mut incoming = StreamMap::new();
+    let mut kvs = Vec::new();
+    for c in 0..connections {
+        let (server_side, channel) = in_process::pair();
+        incoming.insert(c, server_side);
+        kvs.push(KvClient::new(channel));
+    }
+    let client = incoming.map(|(_, conn)| conn);
+    let (admin, admin_channel) = in_process::pair();
+    let env = env_of(injected, WallClock::system(), ReplicaIds::random());
+    let running = serve_with(env, Connections { client, admin }, config())
+        .await
+        .unwrap();
+    for (c, kv) in kvs.iter_mut().enumerate() {
+        submit(kv, numbered(1_000_000 + c)).await;
+    }
+    Gated {
+        running,
+        kvs,
+        gate,
+        _admin: admin_channel,
+    }
+}
+
+/// Sends `per_connection` submits at once on each connection while the store holds its writes.
+/// Checks that `refused` of them are refused with `RESOURCE_EXHAUSTED` and that the rest commit
+/// once writes go through. Returns the numbers of the refused submits.
+async fn overload(g: &Gated, per_connection: usize, refused: usize) -> Vec<usize> {
+    g.gate.acquire().await.unwrap().forget();
+    let (answers, mut answered) = mpsc::unbounded_channel();
+    for (c, kv) in g.kvs.iter().enumerate() {
+        for n in c * per_connection..(c + 1) * per_connection {
+            let mut kv = kv.clone();
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                let answer = kv.submit(numbered(n)).await;
+                answers
+                    .send((n, answer.map(tonic::Response::into_inner)))
+                    .unwrap();
+            });
+        }
+    }
+    drop(answers);
+
+    // No write can finish, so every answer that comes now is a refusal.
+    let mut numbers = Vec::new();
+    while numbers.len() < refused {
+        let next = tokio::time::timeout(Duration::from_secs(10), answered.recv()).await;
+        let (n, answer) = next
+            .expect("no submit was refused while the store held its writes")
+            .unwrap();
+        let status = answer.expect_err("a submit committed while the store held its writes");
+        assert_eq!(status.code(), Code::ResourceExhausted, "{status}");
+        numbers.push(n);
+    }
+
+    g.gate.add_permits(1);
+    while let Some((n, answer)) = answered.recv().await {
+        let outcome = answer.unwrap_or_else(|s| panic!("submit {n}: {s}")).outcome;
+        assert!(matches!(outcome, Some(Outcome::Committed(_))));
+    }
+    numbers
+}
+
+/// Checks that each refused submit applied nothing, then sends it again and sees it commit.
+async fn send_again(kv: &mut KvClient<Channel>, refused: &[usize]) {
+    for &n in refused {
+        let get = pb::GetRequest {
+            key: format!("k{n}").into_bytes(),
+            consistency: Some(pb::ReadConsistency {
+                level: Some(pb::read_consistency::Level::Linearizable(
+                    pb::Linearizable {},
+                )),
+            }),
+        };
+        let got = kv.get(get).await.unwrap().into_inner();
+        let found = got.state.unwrap().found;
+        assert_eq!(found, None, "refused submit {n} was applied");
+        let outcome = kv.submit(numbered(n)).await.unwrap().into_inner().outcome;
+        assert!(matches!(outcome, Some(Outcome::Committed(_))));
+    }
+}
+
+#[tokio::test]
+async fn submits_over_the_connection_limit_are_refused_at_once_and_commit_when_sent_again() {
+    let mut g = gated(1).await;
+    let refused = overload(&g, MAX_REQUESTS_PER_CONNECTION + 44, 44).await;
+    send_again(&mut g.kvs[0], &refused).await;
+    g.running.stop().await;
+}
+
+#[tokio::test]
+async fn submits_over_the_server_limit_are_refused_at_once_and_commit_when_sent_again() {
+    const CONNECTIONS: usize = 5;
+    let sent = CONNECTIONS * MAX_REQUESTS_PER_CONNECTION;
+    let mut g = gated(CONNECTIONS).await;
+    let refused = overload(
+        &g,
+        MAX_REQUESTS_PER_CONNECTION,
+        sent - MAX_REQUESTS_IN_PROGRESS,
+    )
+    .await;
+    send_again(&mut g.kvs[0], &refused).await;
+    g.running.stop().await;
 }
