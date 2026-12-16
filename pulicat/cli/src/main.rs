@@ -2,7 +2,9 @@
 //!
 //! `pulicat serve` reads the configuration from the environment (see
 //! `pulicat_server::config`), serves both gRPC services on TCP and runs until interrupted. It
-//! logs through `tracing` to standard error, filtered by `RUST_LOG` (default `info`).
+//! logs through `tracing` to standard error, filtered by `RUST_LOG` (default `info`). If the
+//! server's driver or one of its services ends on its own, the server cannot serve any more:
+//! the command then exits with code 1 without a graceful stop, so a supervisor can restart it.
 //!
 //! # Debugging stored values
 //!
@@ -62,13 +64,16 @@ async fn serve_command() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     let config = Config::from_env()?;
     let listen = Listen::from_env()?;
     let (connections, bound) = Connections::bind(&listen)?;
-    let running = serve(connections, config).await?;
+    let mut running = serve(connections, config).await?;
     tracing::info!(
         client_addr = %bound.client_addr,
         admin_addr = %bound.admin_addr,
         "serving clients and admin"
     );
-    tokio::signal::ctrl_c().await?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+        error = running.failed() => return Err(error),
+    }
     tracing::info!("shutting down");
     running.stop().await;
     Ok(())

@@ -17,7 +17,9 @@ use pulicat_adapters::{
 use pulicat_core::{KeyPrefix, LogletConfig, TableName};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -30,7 +32,8 @@ use tracing::{Instrument, Span};
 #[derive(Debug)]
 pub struct Running {
     stop: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    /// The driver and the two services, by name. A task is taken out once it is seen to end.
+    tasks: Vec<(&'static str, Option<JoinHandle<()>>)>,
     span: Span,
 }
 
@@ -149,24 +152,27 @@ where
                 handle, factory, meta, admin,
             ))))
             .serve_with_incoming_shutdown(connections.admin, wait_for(stopped));
+        let driver = tokio::spawn(driver.run().instrument(span.clone()));
+        let kv = tokio::spawn(
+            async move {
+                if let Err(e) = kv.await {
+                    tracing::error!(service = "client", error = %e, "service stopped with an error");
+                }
+            }
+            .instrument(span.clone()),
+        );
+        let admin = tokio::spawn(
+            async move {
+                if let Err(e) = admin.await {
+                    tracing::error!(service = "admin", error = %e, "service stopped with an error");
+                }
+            }
+            .instrument(span.clone()),
+        );
         let tasks = vec![
-            tokio::spawn(driver.run().instrument(span.clone())),
-            tokio::spawn(
-                async move {
-                    if let Err(e) = kv.await {
-                        tracing::error!(service = "client", error = %e, "service stopped with an error");
-                    }
-                }
-                .instrument(span.clone()),
-            ),
-            tokio::spawn(
-                async move {
-                    if let Err(e) = admin.await {
-                        tracing::error!(service = "admin", error = %e, "service stopped with an error");
-                    }
-                }
-                .instrument(span.clone()),
-            ),
+            ("driver", Some(driver)),
+            ("client service", Some(kv)),
+            ("admin service", Some(admin)),
         ];
         tracing::info!("serving");
         Ok(Running { stop, tasks, span })
@@ -238,12 +244,39 @@ async fn wait_for(mut stopped: watch::Receiver<bool>) {
 }
 
 impl Running {
+    /// Waits until the driver or one of the two services ends, logs which one, and returns an
+    /// error naming it. None of them ends before [`Running::stop`] unless it fails (the driver by
+    /// panicking), and the server cannot serve after that, so the caller should exit. Never
+    /// resolves while all three run. Dropping the future is safe, and `stop` may still be called
+    /// afterwards.
+    pub async fn failed(&mut self) -> BoxError {
+        let (name, result) = std::future::poll_fn(|cx| {
+            for (name, task) in &mut self.tasks {
+                if let Some(handle) = task
+                    && let Poll::Ready(result) = Pin::new(handle).poll(cx)
+                {
+                    *task = None;
+                    return Poll::Ready((*name, result));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        let error = match result {
+            Ok(()) => format!("the {name} stopped before the server was stopped"),
+            Err(e) => format!("the {name} failed: {e}"),
+        };
+        self.span
+            .in_scope(|| tracing::error!(task = name, %error, "the server cannot serve"));
+        error.into()
+    }
+
     /// Stops accepting requests, lets requests in progress finish, and waits for the driver to
     /// exit.
     pub async fn stop(self) {
         async {
             let _ = self.stop.send(true);
-            for task in self.tasks {
+            for task in self.tasks.into_iter().filter_map(|(_, task)| task) {
                 let _ = task.await;
             }
             tracing::info!("stopped");

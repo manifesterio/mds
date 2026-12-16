@@ -1614,8 +1614,26 @@ mod tests {
         let mut rig = Rig::new();
         rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
         rig.indeterminate_put = true;
-        // The write's reply is lost; the loglet must read the slot back before it can say.
+        // The write's reply is lost; the loglet must read the slot back before it can say. It
+        // does so on the next tick, when the replica also polls the log: both reads are held.
         rig.settle(|req| matches!(req, crate::StoreRequest::Get { .. }));
+        rig.tick();
+        rig.settle(|req| {
+            matches!(
+                req,
+                crate::StoreRequest::Get { .. } | crate::StoreRequest::ListFrom { .. }
+            )
+        });
+        let read_back = |m: &VirtualMsg| {
+            matches!(
+                m,
+                VirtualMsg::ToLoglet {
+                    req: crate::StoreRequest::Get { .. },
+                    ..
+                }
+            )
+        };
+        assert!(rig.held.iter().any(read_back));
         assert!(rig.answers.is_empty());
         assert_eq!(rig.r.state().applied(), LogPos::new(0));
         rig.release();

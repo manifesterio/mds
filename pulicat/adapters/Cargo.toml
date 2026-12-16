@@ -8,6 +8,7 @@ license.workspace = true
 pulicat-core = { path = "../core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
+aws-smithy-runtime-api = { version = "1", default-features = false, features = ["client"] }
 tokio-postgres = "0.7.18"
 deadpool-postgres = "0.14.2"
 tokio = { version = "1", features = ["time"] }

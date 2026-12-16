@@ -533,6 +533,11 @@ impl CasLoglet {
                 if self.skips_readback(&outcome) {
                     c.pos = plus(c.pos, 1);
                     self.resume(c, Step::Put, out);
+                } else if outcome.is_err() {
+                    // A failed write is read back on the next tick, so a store that throttles
+                    // or fails is not asked again at once.
+                    c.pending.errored = true;
+                    self.park(c);
                 } else {
                     // Any outcome other than `Written` is settled by reading the slot back.
                     self.resume(c, Step::Read, out);
@@ -684,7 +689,8 @@ impl StateMachine for CasLoglet {
                 if !c.pending.errored {
                     bump(&mut self.stats.reasked);
                 }
-                // A write with no reply is never asked again as a write: its fate is read back.
+                // A write with no reply or a failed one is never asked again as a write: its
+                // fate is read back.
                 let step = if c.step == Step::Scan {
                     Step::Scan
                 } else {
@@ -731,6 +737,73 @@ mod tests {
     fn seal_marker_is_the_encoded_seal() {
         let encoded = encode_entry(&EntryV::V1(Entry::Seal)).unwrap();
         assert_eq!(seal_marker().as_bytes(), encoded.as_slice());
+    }
+
+    fn entry() -> EncodedEntry {
+        let op = crate::Op::Put {
+            key: crate::Key::try_from(b"k".to_vec()).unwrap(),
+            value: crate::Value::try_from(b"v".to_vec()).unwrap(),
+            cond: None,
+        };
+        let txn = crate::Txn::new(crate::TxnId::new([1; 16]), vec![op]).unwrap();
+        let batch = crate::BatchId::new(ReplicaId::new(1), 0);
+        EncodedEntry::new(DataEntry::new(batch, vec![txn]).unwrap()).unwrap()
+    }
+
+    /// A loglet whose writer or sealer, after listing an empty loglet, has just sent its first
+    /// write; with that write's id and key.
+    fn at_first_write(req: LogletRequest) -> (CasLoglet, ReqId, StoreKey) {
+        let mut l = CasLoglet::new(layout(), ReplicaId::new(1));
+        let call = LogletMsg::Call {
+            call: CallId::new(1),
+            req,
+        };
+        let out = l.receive(call, Instant::new(0));
+        let [(LogletMsg::ToStore { id, .. }, Dest::Store)] = out.as_slice() else {
+            unreachable!("{out:?}");
+        };
+        let resp = StoreResponse::ListFrom(Ok(crate::Page::new(Vec::new(), true)));
+        let out = l.receive(LogletMsg::FromStore { id: *id, resp }, Instant::new(0));
+        let [(LogletMsg::ToStore { id, req }, Dest::Store)] = out.as_slice() else {
+            unreachable!("{out:?}");
+        };
+        let StoreRequest::PutIfAbsent { key, .. } = req else {
+            unreachable!("{req:?}");
+        };
+        (l, *id, key.clone())
+    }
+
+    fn is_get_of(out: &Outbox<LogletMsg, Dest>, key: &StoreKey) -> bool {
+        matches!(
+            out.as_slice(),
+            [(LogletMsg::ToStore { req: StoreRequest::Get { key: read }, .. }, Dest::Store)]
+                if read == key
+        )
+    }
+
+    #[test]
+    fn a_failed_write_is_read_back_on_the_next_tick() {
+        use crate::WriteError::{Indeterminate, Throttled, Unavailable};
+        for req in [LogletRequest::Append(entry()), LogletRequest::Seal] {
+            for error in [Throttled, Unavailable, Indeterminate] {
+                let (mut l, id, key) = at_first_write(req.clone());
+                let resp = StoreResponse::PutIfAbsent(Err(error));
+                let out = l.receive(LogletMsg::FromStore { id, resp }, Instant::new(0));
+                assert!(out.is_empty(), "{req:?} {error:?}: {out:?}");
+                let out = l.tick(Instant::new(1));
+                assert!(is_get_of(&out, &key), "{req:?} {error:?}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_occupied_slot_is_read_back_at_once() {
+        for req in [LogletRequest::Append(entry()), LogletRequest::Seal] {
+            let (mut l, id, key) = at_first_write(req.clone());
+            let resp = StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists));
+            let out = l.receive(LogletMsg::FromStore { id, resp }, Instant::new(0));
+            assert!(is_get_of(&out, &key), "{req:?}: {out:?}");
+        }
     }
 
     #[test]

@@ -99,6 +99,16 @@ impl Running {
         self.broker.as_ref()
     }
 
+    /// Waits until the pulicat server this process runs cannot serve any more, and returns the
+    /// error that says why (see [`pulicat_server::run::Running::failed`]). Never resolves when
+    /// the process runs no pulicat server.
+    pub async fn failed(&mut self) -> BoxError {
+        match &mut self.pulicat {
+            Some(pulicat) => pulicat.failed().await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Stops the broker, then the controller, then pulicat.
     pub async fn stop(self) {
         if let Some(broker) = self.broker {

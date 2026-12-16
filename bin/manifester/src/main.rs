@@ -3,7 +3,9 @@
 //! `manifester serve [--roles=controller,broker]` runs the roles named by `--roles` or, without
 //! the flag, `MANIFESTER_ROLES` (default both), configured from the environment (see
 //! `manifester::config`). It logs through `tracing` to standard error, filtered by `RUST_LOG`
-//! (default `info`), and runs until interrupted.
+//! (default `info`), and runs until interrupted. If the pulicat server the controller runs on
+//! can no longer serve, it exits with code 1 without a graceful stop, so a supervisor can
+//! restart it.
 use manifester::{Config, Roles, start};
 use std::process::ExitCode;
 
@@ -30,8 +32,11 @@ async fn serve_command(
         ("MANIFESTER_ROLES", Some(flag)) => Some(flag.clone()),
         _ => std::env::var(name).ok(),
     })?;
-    let running = start(config).await?;
-    tokio::signal::ctrl_c().await?;
+    let mut running = start(config).await?;
+    tokio::select! {
+        interrupted = tokio::signal::ctrl_c() => interrupted?,
+        error = running.failed() => return Err(error),
+    }
     tracing::info!("shutting down");
     running.stop().await;
     Ok(())

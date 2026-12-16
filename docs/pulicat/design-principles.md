@@ -479,6 +479,7 @@ These are worked through in the design review that follows. Answers will be reco
 **D37. A write's outcome is never guessed.**
 - **R1:** after any write outcome other than `Written` (`AlreadyExists`, `Indeterminate`, an error, or a lost reply), the writer reads the slot back and compares the `BatchId`.
   - The network can duplicate a request, so `AlreadyExists` may be the writer's own entry.
+  - `AlreadyExists` is read back at once. After an error the read-back waits for the next tick, so a store that throttles or fails is not asked again at once.
 - **R2:** an empty read-back never counts as a failure. The writer puts the same bytes to the same slot again.
   - That retry is idempotent, because a rewrite with the same `BatchId` is recognised as its own.
   - No timeout ever decides an outcome, because a write with an unknown outcome can land arbitrarily late.
@@ -549,7 +550,7 @@ These are worked through in the design review that follows. Answers will be reco
   - An aborted transaction is a normal result.
   - `Unavailable` maps to UNAVAILABLE.
   - `TooLarge` and invalid input map to INVALID_ARGUMENT.
-- **DynamoDB writes:** anything that fails after a write may have been sent counts as `Indeterminate`, including timeouts, connection drops and 5xx. Misconfiguration counts as `Unavailable`, with a loud log. SDK retries are off.
+- **DynamoDB writes:** anything that fails after a write may have been sent counts as `Indeterminate`, including timeouts, connection drops and 5xx. Misconfiguration counts as `Unavailable`, with a loud log. The SDK retries throttled requests only, in its standard mode with AWS's defaults for DynamoDB (4 attempts, backoff with full jitter from 1 s, a shared retry quota), all within the request timeout. A throttled request was not applied, so this cannot hide a write that landed; every other failure reaches the caller after one attempt.
 - **Driver:**
   - One tokio task owns the replica.
   - Ticks every 50 ms, and an unanswered responder times out after 30 s.
