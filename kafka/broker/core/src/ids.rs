@@ -109,3 +109,25 @@ impl fmt::Display for TopicName {
         f.write_str(&self.0)
     }
 }
+
+/// A producer id, given out once in the cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProducerId(pub i64);
+
+/// One partition of a topic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TopicPartition {
+    pub topic: TopicNum,
+    pub partition: u32,
+}
+
+/// A file a broker wrote: its run and its number in that run, from 1. Never used twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileName {
+    pub run: RunId,
+    pub seq: u64,
+}
+
+/// The place of a file in the order files were committed, from 1. 0 is before every file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IngestSeq(pub u64);

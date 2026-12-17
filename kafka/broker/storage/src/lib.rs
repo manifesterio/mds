@@ -1,5 +1,6 @@
 //! The broker's tables in pulicat: the topic catalog and the broker registry, over the `Kv`
-//! service. Every key and value format lives here.
+//! service, and the layout of the files brokers write to S3. Every key, value and file format
+//! lives here.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::must_use_candidate,
@@ -9,6 +10,7 @@
 )]
 
 pub mod catalog;
+pub mod files;
 pub mod keys;
 pub mod kv;
 pub mod registry;

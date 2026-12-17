@@ -347,22 +347,23 @@ down or brokers are lost.
   - The segment writer: one open segment per broker; the flush rule (K40); segment numbers
     reserved 64 at a time in `r/{run}`; the S3 PUT; the commit `Submit` and its abort handling
     (design.md, "The segment commit"). Changed by E19: the commit is one Append on `i` with every
-    partition's counter in `also` and the producer states in `put_if` (K48, D91), so there is no
+    partition's counter in `also` and claims of new producers in `put_if` (K48, K59, D91), so there is no
     entry row per partition and no limit of about 49 partitions per segment.
   - The segment object format (K39).
   - acks 0, 1 and all: all three wait for the commit; acks 0 sends no answer.
   - Validation (K38) and the produce-time topic configs: `max.message.bytes`,
     `message.timestamp.type`, `message.timestamp.before.max.ms`, `message.timestamp.after.max.ms`
     and `message.timestamp.difference.max.ms`.
-  - Idempotent producers: producer state `d/{t}/{p}/p/{pid}`, the sequence and epoch checks, and
-    the duplicate locator (K26).
+  - Idempotent producers: the state in the memory of the broker that owns the producer, the sequence
+    and epoch checks, taking a producer from another broker, and rebuilding its state from file
+    footers (K59, K60).
   - Backpressure (K41).
 - Out: Fetch and ListOffsets (E16); `d/{t}/{p}/s`, DeleteRecords, compaction, liveness, GC and
   the orphan sweep (E18). Segments written in E15 stay in S3 until E18's jobs exist.
 
 **Tables and keys:** `cluster` only: `pid`; `r/{run}` (`reserved`); `w/{run}/{seq}` at level 0;
 `i` and `i/{seq}` and `d/{t}/{p}/l` (changed by E19: no entries under `d/{t}/{p}/l/` at commit);
-`d/{t}/{p}/p/{pid}`; and the commit's checks of `f/{run}` and `t/{num}`. S3: `wal/{run}/{seq}`.
+`po/{pid}` and `pt/{run}`; and the commit's checks of `f/{run}`, `pt/{run}` and `t/{num}`. S3: `wal/{run}/{seq}`.
 
 **Backpressure (K41):**
 - The signals are the broker's unflushed bytes and unflushed segments. Limits are derived from the
@@ -378,8 +379,8 @@ down or brokers are lost.
 - Background jobs get their own limits in E18.
 
 **Allow-list tests it turns on:**
-- Conformance, 10 cases: produce (8) and init_producer_id (2). C15-0 confirms that none needs
-  Fetch; a case that does moves to E16.
+- Conformance, 10 cases: produce (8) and init_producer_id (2). None needs Fetch: they call only
+  CreateTopics, Metadata, InitProducerId and Produce.
 - kafka-cli: none (its console tests need a consumer).
 - franz-go, librdkafka and kafka-java: each suite runs against `manifester` at C15e, and every
   test that passes joins its allow-list.
@@ -407,7 +408,7 @@ planted bug that its checker catches. One scenario is a stress test known from s
 three brokers under load drop to one, then return; R1 holds throughout, and R2 holds after they return.
 
 **Kill or pivot signals:**
-- The `kafka` system passes 5,980 lines (130% of 4,600).
+- The `kafka` system passes 7,900 lines (130% of the 3,300 lines E15 is planned to add).
 - A produce case passes on Kafka 3.9.1 but cannot pass here without changing a K-decision.
 - A broker cannot commit 4 segments a second (K3) on the Air against pulicat's in-memory backend.
 - Any K- or D-decision would have to change.
@@ -422,19 +423,32 @@ three brokers under load drop to one, then return; R1 holds throughout, and R2 h
 - **C15b: the segment writer.** Buffering, flush, reservation, PUT, the multi-counter commit
   (E13b), aborts and acks. Red,
   then green: the produce cases for acks, per-partition errors and a future CreateTime.
-- **C15c: idempotent producers.** Red, then green: the five idempotent cases.
+- **C15c: idempotent producers.** The state in memory, claims, taking a producer, and rebuilding from
+  footers. Red, then green: the five idempotent cases, and a retry through another broker after its
+  first broker died, or stalled and woke.
 - **C15d: validation, configs and backpressure.** K38, the produce-time configs, the read gate, the
   accept pause and limits from memory, with a measurement on the Air (segments a second, and
   unflushed bytes under load).
 - **C15e: simulation and gates.** The simulation with O1–O6, P1–P3, R1–R2 and their planted bugs;
   the external suites; the allow-lists grown; the docs updated.
 
-**Line budget:** `kafka` grows by about 2,000 lines from the 3,600 of E14: segment format and
-writer 450, produce handler and validation 450, producer state 350, commit and aborts 300, S3
-store 150, backpressure 150, InitProducerId 100, other 50.
+**Line budget:** `kafka` goes from 3,600 to 6,900 (proposed on 2026-12-17, to be confirmed). The
+first estimate was 2,000 lines. Counting the parts again gives about 2,150, and E14 took 1.56 times
+its count (3,434 lines written against 2,200 planned), so about 3,300:
 
-**Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
-tests run on the Air.
+| checkpoint | lines planned | E14's nearest | E14 took |
+|---|---|---|---|
+| C15-0 types | 700 | C14-0 types | 1,058 |
+| C15a producer IDs | 150 | C14a roles and the listener | 419 |
+| C15b the segment writer | 1,350 | C14c the catalog | 939 |
+| C15c idempotent producers | 400 | C14b the registry | 448 |
+| C15d validation and backpressure | 500 | C14d configs | 505 |
+| C15e simulation and gates, then fixes | 200 | C14e, then fixes | 65 |
+
+`manifester` stays at 600: 424 used, and the S3 settings take about 120. The budgets of E16 to E19
+start from this total; their own estimates are not corrected yet.
+
+**Who builds it:** Opus 5.5 subagents, reviewed in the main session. Builds and tests run on the Air.
 
 ## E16. Fetch and ListOffsets
 
@@ -492,7 +506,7 @@ and faults: a slow or failed GET, a replica behind the others, cache eviction, a
 Each invariant is shown by a planted bug that its checker catches.
 
 **Kill or pivot signals:**
-- The `kafka` system passes 7,540 lines (130% of 5,800).
+- The `kafka` system passes 10,530 lines (130% of 8,100).
 - A fetch case passes on Kafka 3.9.1 but cannot pass here without changing a K-decision.
 - Consumer latency on the Air passes one flush plus one poll by more than 100 ms at the median.
 - Any K- or D-decision would have to change.
@@ -510,7 +524,7 @@ Each invariant is shown by a planted bug that its checker catches.
 - **C16e: simulation and gates.** The simulation with F1–F5, R3 and their planted bugs; the
   external suites; the allow-lists grown; the docs updated.
 
-**Line budget:** `kafka` goes from 4,600 to 5,800, about 1,200 lines added: fetch handler 400, read
+**Line budget:** `kafka` goes from 6,900 to 8,100, about 1,200 lines added: fetch handler 400, read
 path and cache 350, ListOffsets 200, poller 150, backpressure 50, other 50.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
@@ -569,7 +583,7 @@ unavailable; a consumer crashing; a static member restarting; network delay.
   `max.poll.interval.ms`, and an offset commit during a rebalance.
 
 **Kill or pivot signals:**
-- The `kafka` system passes 10,530 lines (130% of 8,100).
+- The `kafka` system passes 13,520 lines (130% of 10,400).
 - A group case passes on Kafka 3.9.1 but cannot pass here without changing a K-decision.
 - A behaviour of Kafka 3.9.1's coordinator that groups.md does not describe, which the
   conformance suite or an external suite depends on.
@@ -590,7 +604,7 @@ unavailable; a consumer crashing; a static member restarting; network delay.
 - **C17d: the simulation.** I1–I19 with their planted bugs, and the scenarios.
 - **C17e: gates.** The external suites; the allow-lists grown; the docs updated.
 
-**Line budget:** `kafka` goes from 5,800 to 8,100, about 2,300 lines added: state machine and timers
+**Line budget:** `kafka` goes from 8,100 to 10,400, about 2,300 lines added: state machine and timers
 900, request handlers 600, table layer and fence 350, offsets 250, retention and the `gd/` job 200.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
@@ -666,7 +680,7 @@ Each invariant is shown by a planted bug that its checker catches. (G5, G6 and G
 compaction in E19.)
 
 **Kill or pivot signals:**
-- The `kafka` system passes 11,960 lines (130% of 9,200).
+- The `kafka` system passes 14,950 lines (130% of 11,500).
 - A retention or DeleteRecords case passes on Kafka 3.9.1 but cannot pass here without changing a
   K-decision.
 - A leak (G2) that cannot be closed without listing S3.
@@ -687,7 +701,7 @@ compaction in E19.)
   external suites; the allow-lists grown; the docs updated; the compose file and the OpenMessaging
   Benchmark smoke run, with its results kept in the checkpoint report.
 
-**Line budget:** `kafka` goes from 8,100 to 9,200, about 1,100 lines added: liveness, GC and sweep
+**Line budget:** `kafka` goes from 10,400 to 11,500, about 1,100 lines added: liveness, GC and sweep
 350, retention 250, job runner, backpressure and settings 200, DeleteRecords 100, topic delete 100,
 other 100.
 
@@ -764,7 +778,7 @@ the grace, a LIST in GC, a split read from another zone, a copy throttle that ig
 - Compaction above the 25% cap.
 - Any LIST needed.
 - Any cross-zone byte.
-- The `kafka` system passes 13,520 lines (130% of 10,400).
+- The `kafka` system passes 16,510 lines (130% of 12,700).
 - Any K- or D-decision other than K28 and the ones amended here would have to change.
 
 **Checkpoints:** each ends with `make check` and `make check-all` on the Air.
@@ -784,7 +798,7 @@ the grace, a LIST in GC, a split read from another zone, a copy throttle that ig
   setup, a sustained OpenMessaging Benchmark run with compaction on, reporting rows in pulicat,
   copies per byte and compaction bandwidth from it; the external suites; the docs updated.
 
-**Line budget:** `kafka` goes from 9,200 to about 10,400, about 1,200 lines added: planner 300,
+**Line budget:** `kafka` goes from 11,500 to about 12,700, about 1,200 lines added: planner 300,
 split 300, merges and closeout 200, sealing, index and swap 200, read path 100, simulation
 additions 100.
 
@@ -809,10 +823,10 @@ Not blocking E12; each is asked at the checkpoint that needs it.
   same from every broker, and its data may cross zones; Metadata logs a warning for it when the
   live brokers are in more than one zone. Zero cross-zone data stays the rule for every client
   that names its zone (K58).
-- **Duplicates after the split.** K26 answers a retried batch from its file record in `i/`; how to
-  answer one whose `i/` record is already gone is decided at C15-0 or C19-0.
-- **Producer state size.** The bytes of one producer-partition state, and the number of producers
-  per file, against the 350 KB log entry that holds every `put_if` of a file commit (K48).
+- **Duplicates after the split.** The offset of a duplicate this broker did not store itself is found
+  through `i/` records (K59); what to answer when the record is already gone is decided at C19-0.
+  Nothing deletes an `i/` record before E19, so E15 cannot meet the case.
+- **Producer state size.** Settled on 2026-12-17: the state is no longer in pulicat (K59).
 
 ## Environment and references
 

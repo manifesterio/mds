@@ -186,7 +186,7 @@ impl Registry {
                 ops.push(put(keys::fence(old.run), fence(now_ms, node), Cond::Absent));
             }
             match self.kv.submit(ops).await {
-                Ok(Submitted::Committed { version }) => {
+                Ok(Submitted::Committed { version, .. }) => {
                     return Ok(Registered {
                         broker,
                         version,
@@ -221,7 +221,7 @@ impl Registry {
         loop {
             let held = Cond::Version(registered.version);
             let ops = vec![put(key.clone(), record.clone(), held)];
-            if let Submitted::Committed { version } = self.kv.submit(ops).await? {
+            if let Submitted::Committed { version, .. } = self.kv.submit(ops).await? {
                 *registered = Registered {
                     broker,
                     version,

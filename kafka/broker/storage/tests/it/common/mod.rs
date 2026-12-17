@@ -1,9 +1,11 @@
-//! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions
-//! and its limit of 100 keys per transactional read, a submit applied at most once per
-//! transaction id while the fake remembers it, scripted failures, answers that arrive late, slow commits, a switch that cuts
-//! every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was sent.
+//! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions,
+//! Appends and its limit of 100 keys per transactional read, a submit applied at most once per
+//! transaction id while the fake remembers it, scripted failures, answers that arrive late, slow
+//! commits, a switch that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a
+//! record of what it was sent.
 //! The broker server's tests use it too.
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
+use mds_kafka_broker_storage::values::{decode_counter, encode_counter};
 use prost::Message as _;
 use pulicat_proto::in_process;
 use pulicat_proto::v1::abort_reason::Reason;
@@ -11,10 +13,10 @@ use pulicat_proto::v1::condition::Kind;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::{Kv as KvService, KvServer};
 use pulicat_proto::v1::{
-    AbortReason, Aborted, Committed, Condition, Found, GetRequest, GetResponse, KeyExists,
-    KeyMissing, KeyState, Op, ScanItem, ScanRequest, ScanResponse, SubmitRequest, SubmitResponse,
-    TransactGetRequest, TransactGetResponse, Version, VersionMismatch, op, scan_request,
-    submit_response,
+    AbortReason, Aborted, Append, Committed, Condition, CounterOverflow, Found, GetRequest,
+    GetResponse, KeyExists, KeyMissing, KeyState, NotACounter, Op, ScanItem, ScanRequest,
+    ScanResponse, SubmitRequest, SubmitResponse, TransactGetRequest, TransactGetResponse, Version,
+    VersionMismatch, op, scan_request, submit_response,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,8 +65,11 @@ struct Inner {
     scans: usize,
 }
 
+/// A key and its new value, or `None` for a delete.
+type Write = (Vec<u8>, Option<Vec<u8>>);
+
 impl Inner {
-    fn write(&mut self, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Version {
+    fn write(&mut self, writes: Vec<Write>) -> Version {
         self.pos += 1;
         let version = Version {
             pos: self.pos,
@@ -93,9 +98,48 @@ impl Inner {
         }
     }
 
+    /// The counter at `key` after adding `n`, or why it cannot be added to.
+    fn counter(&self, key: &[u8], n: u64) -> Result<u64, Reason> {
+        let old = match self.data.get(key) {
+            None => 0,
+            Some((_, text)) => {
+                decode_counter(text).map_err(|_| Reason::NotACounter(NotACounter {}))?
+            }
+        };
+        old.checked_add(n)
+            .ok_or(Reason::CounterOverflow(CounterOverflow {}))
+    }
+
+    /// The writes and new counters of an Append, checked as pulicat checks it: its own counter
+    /// and entry, then each `also` counter, then each `put_if` condition.
+    fn append(&self, append: &Append) -> Result<(Vec<Write>, Vec<u64>), Reason> {
+        let own = self.counter(&append.key, append.n)?;
+        let entry = [&append.key[..], b"/", &encode_counter(own)].concat();
+        if self.data.contains_key(&entry) {
+            return Err(Reason::KeyExists(KeyExists {}));
+        }
+        let mut writes = vec![
+            (append.key.clone(), Some(encode_counter(own))),
+            (entry, Some(append.value.clone())),
+        ];
+        let mut counters = vec![own];
+        for also in &append.also {
+            let next = self.counter(&also.key, also.n)?;
+            writes.push((also.key.clone(), Some(encode_counter(next))));
+            counters.push(next);
+        }
+        for put in &append.put_if {
+            if let Some(reason) = self.failure(&put.key, put.cond.as_ref()) {
+                return Err(reason);
+            }
+            writes.push((put.key.clone(), Some(put.value.clone())));
+        }
+        Ok((writes, counters))
+    }
+
     /// Applies `ops` if every condition holds against the state before them.
     fn submit(&mut self, ops: &[Op]) -> submit_response::Outcome {
-        let mut writes = Vec::new();
+        let (mut writes, mut counters) = (Vec::new(), Vec::new());
         for (index, operation) in ops.iter().enumerate() {
             let (key, cond, value) = match &operation.op {
                 Some(op::Op::Put(put)) => (&put.key, put.cond.as_ref(), Some(put.value.clone())),
@@ -107,7 +151,15 @@ impl Inner {
                     }
                     continue;
                 }
-                other => panic!("the fake does not serve {other:?}"),
+                Some(op::Op::Append(append)) => match self.append(append) {
+                    Ok((more, added)) => {
+                        writes.extend(more);
+                        counters.extend(added);
+                        continue;
+                    }
+                    Err(reason) => return aborted(index, reason),
+                },
+                None => panic!("the fake does not serve an op without a kind"),
             };
             if let Some(reason) = self.failure(key, cond) {
                 return aborted(index, reason);
@@ -116,7 +168,7 @@ impl Inner {
         }
         submit_response::Outcome::Committed(Committed {
             version: Some(self.write(writes)),
-            counters: vec![],
+            counters,
         })
     }
 }

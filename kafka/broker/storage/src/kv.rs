@@ -10,6 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep, timeout};
 use tonic::transport::Channel;
 use tonic::{Code, Response, Status};
@@ -109,8 +110,12 @@ pub enum AbortKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Submitted {
     /// Applied. `version` is the new version of every key the transaction wrote; a later write
-    /// to one of them is checked against it.
-    Committed { version: Version },
+    /// to one of them is checked against it. `counters` are the new counters of its Appends, in
+    /// op order: for each, its own, then those of its `also`.
+    Committed {
+        version: Version,
+        counters: Vec<u64>,
+    },
     /// Nothing was written, by this submit or by any earlier attempt of it: an abort that
     /// answers a resend after an attempt that may have been applied is
     /// [`StoreError::OutcomeUnknown`] instead. `failed_op` is the index of the first op whose
@@ -156,6 +161,8 @@ pub struct Kv {
     random: RandomBytes,
     clock: WallClock,
     retry_for: Duration,
+    /// The slots a call waits for, when this client shares them.
+    slots: Option<Arc<Semaphore>>,
 }
 
 impl Kv {
@@ -171,6 +178,7 @@ impl Kv {
             random,
             clock,
             retry_for,
+            slots: None,
         }
     }
 
@@ -187,11 +195,16 @@ impl Kv {
     /// the answer is one [`is_retriable`] accepts. A call that is not answered within
     /// `ATTEMPT_TIMEOUT` counts as `DEADLINE_EXCEEDED`. With the answer comes whether an earlier
     /// attempt may have been carried out: one that ended other than `RESOURCE_EXHAUSTED`, which
-    /// pulicat answers only to a call it did not start.
+    /// pulicat answers only to a call it did not start. A client that shares slots first waits
+    /// for one, and holds it until this returns.
     async fn retrying<T, F: Future<Output = Result<Response<T>, Status>>>(
         &self,
         attempt: impl Fn(KvClient<Channel>) -> F,
     ) -> Result<(T, bool), Status> {
+        let _slot = match &self.slots {
+            Some(slots) => slots.acquire().await.ok(),
+            None => None,
+        };
         let started = Instant::now();
         let mut maybe_applied = false;
         loop {
@@ -271,6 +284,29 @@ impl Kv {
             .collect()
     }
 
+    /// A client whose calls wait here once `most` of them are in progress, so that they leave room
+    /// on the connection for commits and heartbeats. Its clones share the `most` slots; calls
+    /// through `self` do not wait for them. A call holds its slot until it is answered or given
+    /// up, resends included.
+    #[must_use]
+    pub fn sharing(&self, most: usize) -> Self {
+        Self {
+            slots: Some(Arc::new(Semaphore::new(most))),
+            ..self.clone()
+        }
+    }
+
+    /// The keys under `prefix` after `after`, in key order, read in pages as
+    /// [`Kv::scan_all`] reads them.
+    pub async fn scan_after(
+        &self,
+        prefix: &[u8],
+        after: Vec<u8>,
+        consistency: Consistency,
+    ) -> Result<Vec<Entry>, StoreError> {
+        self.scan(prefix, Some(after), consistency).await
+    }
+
     /// Every key under `prefix`, in key order, read in pages. Each page is read at one position;
     /// the pages together are not one snapshot.
     pub async fn scan_all(
@@ -278,8 +314,16 @@ impl Kv {
         prefix: &[u8],
         consistency: Consistency,
     ) -> Result<Vec<Entry>, StoreError> {
+        self.scan(prefix, None, consistency).await
+    }
+
+    async fn scan(
+        &self,
+        prefix: &[u8],
+        mut after: Option<Vec<u8>>,
+        consistency: Consistency,
+    ) -> Result<Vec<Entry>, StoreError> {
         let mut entries = Vec::new();
-        let mut after = None;
         loop {
             let request = pb::ScanRequest {
                 prefix: prefix.to_vec(),
@@ -343,7 +387,10 @@ impl Kv {
                 let version = done
                     .version
                     .ok_or_else(|| corrupt(b"", "a commit without a version"))?;
-                Ok(Submitted::Committed { version })
+                Ok(Submitted::Committed {
+                    version,
+                    counters: done.counters,
+                })
             }
             Some(submit_response::Outcome::Aborted(_)) if maybe_applied => {
                 Err(StoreError::OutcomeUnknown)
@@ -452,6 +499,31 @@ pub fn check(key: Vec<u8>, cond: Cond) -> Op {
         op: Some(op::Op::Check(pb::Check {
             key,
             cond: condition(cond),
+        })),
+    }
+}
+
+/// Adds 1 to the counter at `key` and puts `value` under the new count. In the same step adds to
+/// each counter of `also`, and puts each value of `put_if` if its condition holds.
+pub fn append(
+    key: Vec<u8>,
+    value: Vec<u8>,
+    also: Vec<(Vec<u8>, u64)>,
+    put_if: Vec<(Vec<u8>, Vec<u8>, Cond)>,
+) -> Op {
+    let also = also.into_iter().map(|(key, n)| pb::AlsoCounter { key, n });
+    let put_if = put_if.into_iter().map(|(key, value, cond)| pb::PutIf {
+        key,
+        cond: condition(cond),
+        value,
+    });
+    Op {
+        op: Some(op::Op::Append(pb::Append {
+            key,
+            value,
+            n: 1,
+            also: also.collect(),
+            put_if: put_if.collect(),
         })),
     }
 }

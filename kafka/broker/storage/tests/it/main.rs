@@ -4,5 +4,7 @@
 pub mod catalog;
 pub mod common;
 pub mod declared;
+pub mod files;
 pub mod kv;
 pub mod registry;
+pub mod values;

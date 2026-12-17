@@ -1,8 +1,11 @@
-//! The values of the `cluster` table: protobuf messages written with `prost` derives, and the
-//! 20-digit counters.
+//! The values of the `cluster` table and the footer of a file: protobuf messages written with
+//! `prost` derives, and the 20-digit counters.
+use crate::files::Slice;
 use mds_kafka_broker_core::cluster::{Broker, Cluster};
 use mds_kafka_broker_core::configs::ConfigOverrides;
-use mds_kafka_broker_core::ids::{NodeId, RunId, TopicId, TopicName, TopicNum, Zone};
+use mds_kafka_broker_core::ids::{
+    FileName, NodeId, RunId, TopicId, TopicName, TopicNum, TopicPartition, Zone,
+};
 use mds_kafka_broker_core::topic::Topic;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -128,6 +131,86 @@ pub struct FenceValue {
     pub by_node: i32,
 }
 
+/// An `i/{seq}` record: one committed file.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileRecordValue {
+    #[prost(uint64, tag = "1")]
+    pub run: u64,
+    #[prost(uint64, tag = "2")]
+    pub file: u64,
+    /// In file order. A partition may be listed more than once; its offsets run on.
+    #[prost(message, repeated, tag = "3")]
+    pub slices: Vec<SliceValue>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SliceValue {
+    #[prost(uint64, tag = "1")]
+    pub topic: u64,
+    #[prost(uint32, tag = "2")]
+    pub partition: u32,
+    #[prost(uint64, tag = "3")]
+    pub start: u64,
+    #[prost(uint64, tag = "4")]
+    pub len: u64,
+    #[prost(uint32, tag = "5")]
+    pub records: u32,
+}
+
+/// A `w/{run}/{seq}` record.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileValue {
+    #[prost(uint64, tag = "1")]
+    pub bytes: u64,
+    #[prost(uint64, tag = "2")]
+    pub created_ms: u64,
+    /// When nothing pointed at the file any more.
+    #[prost(uint64, optional, tag = "3")]
+    pub dead_ms: Option<u64>,
+    /// The last ingest sequence the broker knew before it sent the commit: the file's record is
+    /// after it.
+    #[prost(uint64, tag = "4")]
+    pub after: u64,
+    /// The batches of the footer that were not stored, each the index of its `FooterBatch`
+    /// counted over all parts in order. Normally empty.
+    #[prost(uint32, repeated, tag = "5")]
+    pub refused: Vec<u32>,
+}
+
+/// The footer of a file: everything in it, whether it was committed or not.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FooterValue {
+    #[prost(message, repeated, tag = "1")]
+    pub parts: Vec<FooterPart>,
+}
+
+/// One partition's batches. Only those with a producer are listed in `producers`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FooterPart {
+    #[prost(message, optional, tag = "1")]
+    pub slice: Option<SliceValue>,
+    #[prost(int64, tag = "2")]
+    pub max_timestamp_ms: i64,
+    #[prost(message, repeated, tag = "3")]
+    pub producers: Vec<FooterBatch>,
+}
+
+/// One batch with a producer.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FooterBatch {
+    #[prost(int64, tag = "1")]
+    pub producer: i64,
+    #[prost(int32, tag = "2")]
+    pub epoch: i32,
+    #[prost(int32, tag = "3")]
+    pub first_seq: i32,
+    #[prost(int32, tag = "4")]
+    pub last_seq: i32,
+    /// The records of the same partition before this batch in the file.
+    #[prost(uint32, tag = "5")]
+    pub delta: u32,
+}
+
 impl ClusterValue {
     pub fn from_cluster(cluster: &Cluster) -> Self {
         Self {
@@ -216,6 +299,56 @@ impl BrokerValue {
             zone: self.rack.map(Zone),
             heartbeat_ms: self.heartbeat_ms,
         })
+    }
+}
+
+impl SliceValue {
+    pub fn from_slice(slice: &Slice) -> Self {
+        Self {
+            topic: slice.at.topic.0,
+            partition: slice.at.partition,
+            start: slice.start,
+            len: slice.len,
+            records: slice.records,
+        }
+    }
+
+    pub fn into_slice(self) -> Slice {
+        let at = TopicPartition {
+            topic: TopicNum(self.topic),
+            partition: self.partition,
+        };
+        Slice {
+            at,
+            start: self.start,
+            len: self.len,
+            records: self.records,
+        }
+    }
+}
+
+impl FileRecordValue {
+    /// The record of `file`, whose batches are stored in `slices`.
+    pub fn from_slices(file: FileName, slices: &[Slice]) -> Self {
+        Self {
+            run: file.run.0,
+            file: file.seq,
+            slices: slices.iter().map(SliceValue::from_slice).collect(),
+        }
+    }
+
+    pub fn into_slices(self) -> (FileName, Vec<Slice>) {
+        let file = FileName {
+            run: RunId(self.run),
+            seq: self.file,
+        };
+        (
+            file,
+            self.slices
+                .into_iter()
+                .map(SliceValue::into_slice)
+                .collect(),
+        )
     }
 }
 

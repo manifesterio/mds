@@ -2118,6 +2118,9 @@ dependencies = [
 [[package]]
 name = "mds-kafka-broker-core"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+]
 
 [[package]]
 name = "mds-kafka-broker-server"
@@ -2141,7 +2144,9 @@ name = "mds-kafka-broker-storage"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "mds-kafka-broker-core",
+ "object_store",
  "prost",
  "pulicat-proto",
  "tokio",
