@@ -11,6 +11,7 @@ use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle;
 use mds_kafka_broker_server::listener::Accepted;
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
+use object_store::ObjectStore;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::KvServer;
 use pulicat_server_sim::Signal;
@@ -62,6 +63,8 @@ pub struct Shared {
     pub zones: Vec<String>,
     /// The node whose proxy hides another broker's record, and the node it hides.
     pub hiding: Option<(NodeId, NodeId)>,
+    /// The bucket every broker of the cluster puts its files in.
+    pub bucket: Arc<dyn ObjectStore>,
 }
 
 impl BrokerHost {
@@ -140,7 +143,10 @@ impl BrokerHost {
         let mut config = BrokerConfig::new(self.node, self.host.to_owned(), KAFKA_PORT);
         config.zone = self.zone.clone();
         let started = loop {
-            if let Ok(started) = lifecycle::start(config.clone(), kv.clone(), env.clone()).await {
+            let bucket = Arc::clone(&shared.bucket);
+            if let Ok(started) =
+                lifecycle::start(config.clone(), kv.clone(), bucket, env.clone()).await
+            {
                 break started;
             }
             shared.recorder.bump("broker.start_failures");

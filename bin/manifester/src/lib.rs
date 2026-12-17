@@ -14,4 +14,4 @@ mod run;
 
 pub use config::{BrokerRole, Config, ConfigError, TableConfig};
 pub use roles::{Roles, RolesError};
-pub use run::{BoxError, Running, start};
+pub use run::{BoxError, Running, bucket, start};

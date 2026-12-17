@@ -168,7 +168,7 @@ here; cleanup deletes `r/{N}` and `f/{N}` once every segment of a fenced run is 
 | `gc/{due}/{object}` | the S3 name of a dead or abandoned object, and its upload id if it is a multipart upload (due is 20 digits, so oldest first) | `gc/00000001764979861000/wal/42/17` |
 
 New keys of E19, by the style of K20: `i`, `i/{seq}`, `pl/wm`, `la/`, `jb/`, `lw/` and `gc/{due}/…`
-(`gc/` changes shape: it was `gc/{run}/{due}/{seq}`); `cp/` goes. S3 keys: `wal/{run}/{seq}` (a
+(`gc/` changes shape: it was `gc/{run}/{due}/{seq}`); `cp/` goes. S3 keys, each under the cluster's id so that two clusters can share a bucket: `wal/{run}/{seq}` (a
 level-0 file), `ln/{lane}/{window}/{n}` (a lane file) and `ix/{lane}/{window}` (an index object).
 
 - Every level-0 file holds one or more slices of every partition (K60). Its bytes carry no offsets: Fetch writes
@@ -276,7 +276,10 @@ One `Submit` per level-0 file (K4, K48):
 | `Check t/{num}` | answers UNKNOWN_TOPIC_OR_PARTITION for that topic and commits the rest again |
 | `Check pt/{run}` | reads `pt/{run}` and then `po/` of the file's producers, answers NOT_LEADER_OR_FOLLOWER for the batches of those it lost, and commits the rest again (K59, K60) |
 | a `put_if` claim (the producer is owned already) | takes the producer, rebuilds its state, checks its batches and commits again |
-| any op, when an earlier attempt of the same `Submit` may have been applied (its answer was lost past the dedup window) | answers REQUEST_TIMED_OUT; idempotent producers retry and are answered from producer state |
+| `Put w/{run}/{seq}`, after an attempt whose outcome was unknown | the file is committed, at offsets the broker does not know: it answers REQUEST_TIMED_OUT, and the retry of an idempotent producer answers DUPLICATE_SEQUENCE_NUMBER, a success without an offset (K59) |
+
+A commit whose outcome is unknown is sent again until the answer is definite, and no later file
+commits before it (K59).
 
 `Put w/{run}/{seq}` is the first op, so a file that was committed is never committed again, even by a
 new `Submit` that changed the rest. Files are put to S3 side by side, up to 4, and commit one at a
@@ -287,7 +290,7 @@ answer KAFKA_STORAGE_ERROR.
 |---|---|---|---|
 | S1 | `i` = 9000, `d/17/3/l` = 1200; run 42 owns producer 48000 | file 42/17 carries 50 records of `orders`-3 from producer 48000, seq 50–99, and records of other partitions | Committed: `i` = 9001, counter 1250, so base 1200. Record `i/9001`; run 42 remembers `(50, 99)` at 1200 in memory. No entry row for `orders`-3. |
 | S2 | as S1 | broker 5 commits 30 records of `orders`-3 at the same moment | Both commit: each takes its own `i` number. One range ends at 1250, the other at 1280. |
-| S3 | after S1, run 42 died before it answered | the producer retries seq 50–99 through broker 7 (run 45) | Run 45 takes producer 48000 (`po/48000` → 45, `pt/42` changed), reads the footer of 42/17 and finds the batch. A duplicate: `i` = 9001 and the counter 1250 give base 1250 − 50 + 0 = 1200; nothing is stored. |
+| S3 | after S1, run 42 died before it answered | the producer retries seq 50–99 through broker 7 (run 45) | Run 45 takes producer 48000 (`po/48000` → 45, `pt/42` changed), reads the footer of 42/17 and finds the batch. A duplicate: it answers DUPLICATE_SEQUENCE_NUMBER, which clients count as success without an offset; nothing is stored. |
 | S4 | last_seq 99 | seq 150 arrives | OUT_OF_ORDER_SEQUENCE_NUMBER; no `Submit`. |
 | S5 | run 42 stalls with a file that holds seq 100–149 of producer 48000, not yet committed | the producer retries through run 45, which takes it and commits the batch; then run 42 wakes | Run 42's commit aborts at `Check pt/42`. It answers NOT_LEADER_OR_FOLLOWER for producer 48000, forgets it, and commits the rest of the file. |
 | F1 | high watermark 1280, not yet split | Fetch at 1210 | No entry found. The `i/` records in the broker's memory give file 42/17, byte range of `orders`-3 at base 1200: returns from the batch that contains 1210, with base offsets written in. |

@@ -5,10 +5,14 @@ use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle;
 use mds_kafka_broker_server::listener;
 use mds_kafka_broker_storage::kv::Kv;
+use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::{ClientOptions, ObjectStore, RetryConfig};
+use pulicat_adapters::S3Endpoint;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_server::run::{Bound, Connections, serve};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -76,6 +80,7 @@ async fn start_broker(role: BrokerRole, local: Option<SocketAddr>) -> Result<Bro
         (None, Some(address)) => address,
         (None, None) => return Err("the broker has no address of the pulicat server".into()),
     };
+    let store = bucket(&role.bucket, &role.s3)?;
     let (incoming, addr) = listener::bind(role.listen).await?;
     let mut config = role.broker;
     if config.advertised_port == 0 {
@@ -91,7 +96,7 @@ async fn start_broker(role: BrokerRole, local: Option<SocketAddr>) -> Result<Bro
         env.wall.clone(),
         RETRY_FOR,
     );
-    let process = lifecycle::start(config, kv, env)
+    let process = lifecycle::start(config, kv, store, env)
         .await
         .map_err(|e| format!("the broker could not open the cluster at pulicat {address}: {e}"))?;
     tracing::info!(%addr, "broker listening");
@@ -109,6 +114,38 @@ async fn start_broker(role: BrokerRole, local: Option<SocketAddr>) -> Result<Bro
         stop,
         running: Some(running),
     })
+}
+
+/// The bucket `name` at `s3`, reached as the pulicat role reaches its own: path-style requests,
+/// conditional puts, and no retries of the client's own, since the broker sends a put again
+/// itself. No request is made until the first put.
+pub fn bucket(name: &str, s3: &S3Endpoint) -> Result<Arc<dyn ObjectStore>, BoxError> {
+    let mut builder = match &s3.static_credentials {
+        Some(fixed) => AmazonS3Builder::new()
+            .with_access_key_id(&fixed.access_key)
+            .with_secret_access_key(&fixed.secret_key),
+        None => AmazonS3Builder::from_env(),
+    }
+    .with_bucket_name(name)
+    .with_region(&s3.region)
+    .with_virtual_hosted_style_request(false)
+    .with_conditional_put(S3ConditionalPut::ETagMatch)
+    .with_retry(RetryConfig {
+        max_retries: 0,
+        retry_timeout: s3.request_timeout,
+        ..RetryConfig::default()
+    })
+    .with_client_options(
+        ClientOptions::new()
+            .with_timeout(s3.request_timeout)
+            .with_connect_timeout(s3.request_timeout),
+    );
+    if let Some(url) = &s3.endpoint_url {
+        builder = builder
+            .with_endpoint(url)
+            .with_allow_http(url.starts_with("http://"));
+    }
+    Ok(Arc::new(builder.build()?))
 }
 
 /// The address to dial for a listener bound at `bound`: an unspecified address accepts

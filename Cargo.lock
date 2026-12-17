@@ -2051,6 +2051,8 @@ dependencies = [
  "mds-kafka-broker-server",
  "mds-kafka-broker-storage",
  "metrics-exporter-prometheus",
+ "object_store",
+ "pulicat-adapters",
  "pulicat-proto",
  "pulicat-server",
  "tokio",
@@ -2067,6 +2069,7 @@ dependencies = [
  "mds-kafka-broker-server",
  "mds-kafka-broker-storage",
  "mds-kafka-protocol",
+ "object_store",
  "prost",
  "pulicat-proto",
  "pulicat-server-sim",
@@ -2080,14 +2083,20 @@ dependencies = [
 name = "manifester-e2e"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "manifester",
  "mds-kafka-broker-core",
+ "mds-kafka-broker-storage",
  "mds-kafka-conformance",
  "mds-kafka-protocol",
+ "object_store",
+ "prost",
  "pulicat-adapters",
  "pulicat-core",
+ "pulicat-proto",
  "tokio",
  "tokio-postgres",
+ "tonic",
 ]
 
 [[package]]
@@ -2120,17 +2129,21 @@ name = "mds-kafka-broker-core"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "mds-kafka-protocol",
 ]
 
 [[package]]
 name = "mds-kafka-broker-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
+ "futures",
  "getrandom 0.3.4",
  "mds-kafka-broker-core",
  "mds-kafka-broker-storage",
  "mds-kafka-protocol",
+ "object_store",
  "prost",
  "pulicat-proto",
  "tokio",
@@ -2143,8 +2156,10 @@ dependencies = [
 name = "mds-kafka-broker-storage"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
+ "futures",
  "mds-kafka-broker-core",
  "object_store",
  "prost",
@@ -2165,6 +2180,7 @@ dependencies = [
  "mds-kafka-broker-server",
  "mds-kafka-broker-storage",
  "mds-kafka-protocol",
+ "object_store",
  "pulicat-proto",
  "pulicat-server",
  "pulicat-server-sim",

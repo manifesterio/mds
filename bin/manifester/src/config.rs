@@ -13,19 +13,29 @@
 //! | `MDS_CLUSTER_ADDR`       | broker role: `host:port` of the pulicat server of `cluster`; required when the process has no pulicat role, ignored otherwise | - |
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
+//! | `MDS_S3_BUCKET`          | broker role: the bucket the broker puts its files in, under the cluster's id | required |
+//! | `MDS_S3_ENDPOINT`        | broker role: endpoint override, for an S3-compatible server such as SeaweedFS | unset (AWS) |
+//! | `MDS_AWS_REGION`         | broker role: the bucket's AWS region                             | `us-east-1`        |
+//! | `MDS_STATIC_ACCESS_KEY`  | broker role: fixed AWS access key, for local use; needs the secret too | unset (standard chain) |
+//! | `MDS_STATIC_SECRET_KEY`  | broker role: fixed AWS secret key, for local use; needs the access key too | unset   |
 use crate::roles::Roles;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 use mds_kafka_broker_server::config::BrokerConfig;
+use pulicat_adapters::{S3Endpoint, StaticCredentials};
 use pulicat_server::config::{Config as PulicatConfig, Listen};
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 /// The virtual tables of the pulicat role, one server each.
 pub const TABLES: &[&str] = &["cluster"];
 
 /// The table the broker keeps its catalog and registry in.
 pub const CLUSTER: &str = "cluster";
+
+/// The longest one request to the broker's bucket may take.
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One pulicat server of the pulicat role.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +54,9 @@ pub struct BrokerRole {
     pub listen: SocketAddr,
     /// `host:port` of the pulicat server of `cluster`, for a process without the pulicat role.
     pub cluster_addr: Option<String>,
+    /// The bucket the broker puts its files in, and how to reach it.
+    pub bucket: String,
+    pub s3: S3Endpoint,
 }
 
 /// What a process runs.
@@ -156,10 +169,29 @@ fn broker(
             "is not set; a broker without the pulicat role needs it",
         ));
     }
+    let bucket = get("MDS_S3_BUCKET");
+    let bucket = bucket.ok_or_else(|| error("MDS_S3_BUCKET", "is not set"))?;
+    let static_credentials = match (get("MDS_STATIC_ACCESS_KEY"), get("MDS_STATIC_SECRET_KEY")) {
+        (Some(access_key), Some(secret_key)) => Some(StaticCredentials {
+            access_key,
+            secret_key,
+        }),
+        (None, None) => None,
+        (Some(_), None) => return Err(error("MDS_STATIC_SECRET_KEY", "is not set")),
+        (None, Some(_)) => return Err(error("MDS_STATIC_ACCESS_KEY", "is not set")),
+    };
+    let s3 = S3Endpoint {
+        endpoint_url: get("MDS_S3_ENDPOINT"),
+        region: get("MDS_AWS_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+        request_timeout: S3_REQUEST_TIMEOUT,
+        static_credentials,
+    };
     Ok(BrokerRole {
         broker,
         listen,
         cluster_addr,
+        bucket,
+        s3,
     })
 }
 
@@ -179,6 +211,7 @@ mod tests {
         let pulicat = [
             ("PULICAT_META_TABLE", "meta"),
             ("PULICAT_LOGLET_TABLE", "log-a"),
+            ("MDS_S3_BUCKET", "files"),
         ];
         Config::from_lookup(lookup(&[&pulicat[..], extra].concat()))
     }
@@ -224,6 +257,7 @@ mod tests {
             ("MDS_ZONE", "use1-az2"),
             ("MDS_NUM_PARTITIONS", "4"),
             ("MDS_AUTO_CREATE_TOPICS", "false"),
+            ("MDS_S3_BUCKET", "files"),
         ];
         let err = Config::from_lookup(lookup(&broker)).unwrap_err();
         assert_eq!(err.variable, "MDS_CLUSTER_ADDR");
@@ -243,6 +277,47 @@ mod tests {
         assert_eq!((b.num_partitions, b.auto_create_topics), (4, false));
         assert_eq!(role.listen, "127.0.0.1:0".parse().unwrap());
         assert_eq!(role.cluster_addr.as_deref(), Some("pulicat:50051"));
+    }
+
+    #[test]
+    fn the_broker_reads_where_its_bucket_is() {
+        let role = with_pulicat(&[]).unwrap().broker.unwrap();
+        let aws = S3Endpoint {
+            endpoint_url: None,
+            region: "us-east-1".to_owned(),
+            request_timeout: Duration::from_secs(5),
+            static_credentials: None,
+        };
+        assert_eq!((role.bucket.as_str(), &role.s3), ("files", &aws));
+        let local = with_pulicat(&[
+            ("MDS_S3_ENDPOINT", "http://localhost:8333"),
+            ("MDS_AWS_REGION", "eu-west-1"),
+            ("MDS_STATIC_ACCESS_KEY", "id"),
+            ("MDS_STATIC_SECRET_KEY", "secret"),
+        ]);
+        let s3 = local.unwrap().broker.unwrap().s3;
+        let keys = StaticCredentials {
+            access_key: "id".to_owned(),
+            secret_key: "secret".to_owned(),
+        };
+        assert_eq!(s3.endpoint_url.as_deref(), Some("http://localhost:8333"));
+        assert_eq!(
+            (s3.region.as_str(), s3.static_credentials),
+            ("eu-west-1", Some(keys))
+        );
+        let no_bucket = [
+            ("PULICAT_META_TABLE", "meta"),
+            ("PULICAT_LOGLET_TABLE", "log-a"),
+        ];
+        let err = Config::from_lookup(lookup(&no_bucket)).unwrap_err();
+        assert_eq!(err.variable, "MDS_S3_BUCKET");
+        for (set, missing) in [
+            ("MDS_STATIC_ACCESS_KEY", "MDS_STATIC_SECRET_KEY"),
+            ("MDS_STATIC_SECRET_KEY", "MDS_STATIC_ACCESS_KEY"),
+        ] {
+            let err = with_pulicat(&[(set, "x")]).unwrap_err();
+            assert_eq!(err.variable, missing);
+        }
     }
 
     #[test]

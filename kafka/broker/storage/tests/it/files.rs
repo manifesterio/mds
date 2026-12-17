@@ -1,10 +1,13 @@
 //! How a file is laid out: each partition's batches together, partitions in order, then the
 //! footer, its length and the format byte.
+use crate::common::Bucket;
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
-use mds_kafka_broker_core::ids::{ProducerId, TopicNum, TopicPartition};
-use mds_kafka_broker_storage::files::{FILE_FORMAT, FileBody, FileError, Slice};
+use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_storage::files::{FILE_FORMAT, FileBody, FileError, Files, Slice};
 use mds_kafka_broker_storage::values::{FooterBatch, FooterPart, FooterValue, SliceValue};
+use std::time::Duration;
+use tokio::time::{Instant, sleep};
 
 fn at(topic: u64, partition: u32) -> TopicPartition {
     TopicPartition {
@@ -88,6 +91,7 @@ fn batches_are_grouped_by_partition_in_order_and_kept_in_the_order_given() {
         place(at(2, 1), 0, 7, 4),
     ];
     assert_eq!(body.places, expected);
+    assert_eq!(body.footer_batches, [Some(0), None, None, Some(1), None]);
     let file = joined(&body);
     for ((_, batch), place) in batches().iter().zip(&body.places) {
         let start = usize::try_from(place.start).unwrap();
@@ -213,4 +217,75 @@ fn a_tail_of_another_format_or_too_short_for_its_footer_is_refused() {
             panic!("{what}: expected a refusal, got {read:?}");
         };
     }
+}
+
+const NAME: FileName = FileName {
+    run: RunId(9),
+    seq: 3,
+};
+
+/// Puts `batches()` as file 9/3 of cluster `c1` in `bucket`, and how long it took.
+async fn put_in(bucket: &Bucket) -> (Result<(), FileError>, Duration) {
+    let started = Instant::now();
+    let files = Files::new(bucket.store(), "c1");
+    let put = files.put(NAME, &FileBody::of(&batches())).await;
+    (put, started.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_is_put_under_the_cluster_id_by_its_run_and_number() {
+    let bucket = Bucket::default();
+    let (put, _) = put_in(&bucket).await;
+    assert_eq!(put, Ok(()));
+    assert_eq!(bucket.attempts(), ["c1/wal/9/3"]);
+    let stored = bucket.object("c1/wal/9/3").await.unwrap();
+    assert_eq!(stored, joined(&FileBody::of(&batches())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_put_is_sent_again_every_200_ms() {
+    let bucket = Bucket::default();
+    bucket.down(true);
+    let up = bucket.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(1_100)).await;
+        up.down(false);
+    });
+    let (put, took) = put_in(&bucket).await;
+    assert_eq!(put, Ok(()));
+    assert_eq!(took, Duration::from_millis(1_200));
+    assert_eq!(bucket.attempts().len(), 7, "at 0, 200, ..., 1200 ms");
+    assert!(bucket.object("c1/wal/9/3").await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_s3_does_not_take_for_10_s_is_given_up() {
+    let bucket = Bucket::default();
+    bucket.down(true);
+    let (put, took) = put_in(&bucket).await;
+    let Err(FileError::Unavailable(_)) = put else {
+        panic!("expected Unavailable, got {put:?}");
+    };
+    assert!(
+        (Duration::from_secs(10)..Duration::from_millis(10_200)).contains(&took),
+        "given up after {took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_put_that_hangs_is_cut_after_5_s_and_sent_again() {
+    let bucket = Bucket::default();
+    bucket.slow_puts([Duration::from_secs(60)]);
+    let (put, took) = put_in(&bucket).await;
+    assert_eq!(put, Ok(()));
+    assert_eq!(took, Duration::from_millis(5_200));
+    assert_eq!(bucket.attempts().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_object_an_earlier_attempt_put_counts_as_put() {
+    let bucket = Bucket::default();
+    assert_eq!(put_in(&bucket).await.0, Ok(()));
+    assert_eq!(put_in(&bucket).await.0, Ok(()));
+    assert_eq!(bucket.attempts().len(), 2);
 }

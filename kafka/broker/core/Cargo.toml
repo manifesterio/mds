@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes = "1"
+mds-kafka-protocol = { path = "../../protocol" }
 
 [lints]
 workspace = true

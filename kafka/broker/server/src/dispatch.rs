@@ -1,18 +1,46 @@
 //! One request in, one answer out: chooses the handler by the kind of request.
 use crate::handlers::{alter_configs, api_versions, create_partitions, create_topics};
 use crate::handlers::{delete_topics, describe_cluster, describe_configs, find_coordinator};
-use crate::handlers::{incremental_alter_configs, init_producer_id, metadata};
+use crate::handlers::{incremental_alter_configs, init_producer_id, metadata, produce};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, Body, ErrorCode};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+/// A response that is not ready yet.
+pub struct Later(Pin<Box<dyn Future<Output = Body> + Send>>);
+
+impl Later {
+    pub fn new(response: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self(Box::pin(response))
+    }
+
+    /// Waits for the response.
+    pub async fn ready(self) -> Body {
+        self.0.await
+    }
+}
+
+impl fmt::Debug for Later {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Later")
+    }
+}
 
 /// What the connection does with a request.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Answer {
     /// Send this response, encoded at the request's version.
     Respond(Body),
     /// Send this response encoded at `api_version`, not the request's.
     RespondAt { api_version: i16, body: Body },
-    /// Close the connection. For an API that is not advertised or that has no handler.
+    /// Handle the connection's next request now, and send this response in its turn.
+    Later(Later),
+    /// Send nothing: a produce with `acks=0`.
+    Nothing,
+    /// Close the connection: for an API that is not advertised or that has no handler, and for a
+    /// produce with `acks=0` that found an error.
     Close,
 }
 
@@ -33,6 +61,7 @@ pub async fn dispatch(state: &BrokerState, ctx: &RequestContext, body: Body) -> 
             .await
             .into(),
         Body::InitProducerIdRequest(r) => init_producer_id::handle(state, r).await.into(),
+        Body::ProduceRequest(r) => return produce::handle(state, ctx, r).await,
         _ => return Answer::Close,
     })
 }

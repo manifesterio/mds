@@ -638,11 +638,20 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   librdkafka's. It finds them by name: `w/{run}/{seq}`, counted down from the run's `reserved`. That
   record lists the batches of the footer that were refused. Footers already read are kept for the next
   producer taken from the same run, since a broker's producers all move within seconds.
-- A run that does not know how its own commit ended forgets the producers in that file, and rebuilds
-  them the same way from its own files.
-- A duplicate of a batch this run stored is answered from memory. For a rebuilt one the offset is
-  looked up: read `i` and the partition's counter at one position, Scan `i/` from the file's `after`,
-  and take off the counter what that file and later ones added, then add the batch's `delta`.
+  Files are put in order by the log position at which their `w/` record was written, since a producer can
+  move away from a run and back.
+- A commit whose outcome is unknown is sent again until pulicat gives a definite answer. Its first op
+  is `Put w/{run}/{seq}` if absent, so it applies at most once, and a late copy aborts. Going on without
+  knowing would let that copy store a batch whose retry is already in another file. When the answer is
+  that the file was committed, the run forgets the producers in it and rebuilds them from its own files.
+- A batch is refused only while the run still owns its producer: the commit's check of `pt/{own run}`
+  shows that, or a read of it when the file has nothing to commit. Otherwise the memory may be out of
+  date, and a wrong OUT_OF_ORDER_SEQUENCE_NUMBER can end a producer.
+- A duplicate of a batch this run stored is answered from memory, with its offset. A rebuilt state does
+  not know offsets, so a duplicate found in it answers DUPLICATE_SEQUENCE_NUMBER. Kafka has this code for
+  a broker that knows the batch is stored and no longer knows where: the Java client, librdkafka and
+  franz-go report success without an offset. Looking the offset up would mean reading every file record
+  since that file, at the moment a broker has died and all its producers retry.
 - Limit: a producer that moves after 5 quiet minutes on a partition is unknown there, so any sequence
   is accepted, as Kafka 3.9.1 does for a producer it has forgotten.
 - Reason: at 1 GB/s of 16 KB batches the state would add up to 12 MB a second to pulicat's log,

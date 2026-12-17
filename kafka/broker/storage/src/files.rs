@@ -1,10 +1,23 @@
-//! The objects brokers write to S3, and how a file is laid out.
+//! The objects brokers write to S3: how a file is laid out, and how it is put.
 use crate::values::{FooterBatch, FooterPart, FooterValue, SliceValue};
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
-use mds_kafka_broker_core::ids::TopicPartition;
-use object_store::PutPayload;
+use mds_kafka_broker_core::ids::{FileName, TopicPartition};
+use object_store::path::Path;
+use object_store::{ObjectStore, PutMode, PutPayload};
 use prost::Message as _;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{Instant, sleep, timeout};
+
+/// How long one put may take before it counts as failed.
+const PUT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The pause before a failed put is sent again.
+const PUT_PAUSE: Duration = Duration::from_millis(200);
+
+/// How long a file is put again before it is given up.
+const PUT_GIVE_UP: Duration = Duration::from_secs(10);
 
 /// The last byte of every file: the layout below.
 pub const FILE_FORMAT: u8 = 1;
@@ -25,6 +38,9 @@ pub struct FileBody {
     pub payload: PutPayload,
     /// Where each batch given to [`FileBody::of`] went, in the order given.
     pub places: Vec<Slice>,
+    /// For each batch given, in the order given, the index of its entry among the footer's
+    /// batches with a producer, counted over all parts in order; `None` for a batch without one.
+    pub footer_batches: Vec<Option<u32>>,
 }
 
 impl FileBody {
@@ -34,10 +50,14 @@ impl FileBody {
         let mut order: Vec<usize> = (0..batches.len()).collect();
         order.sort_by_key(|&i| batches[i].0);
         let mut starts = vec![0; batches.len()];
-        let mut end = 0;
+        let (mut end, mut footer_batches, mut counted) = (0, vec![None; batches.len()], 0);
         for &i in &order {
             starts[i] = end;
             end += len(i);
+            if batches[i].1.sequenced.is_some() {
+                footer_batches[i] = Some(counted);
+                counted += 1;
+            }
         }
         let places: Vec<Slice> = batches
             .iter()
@@ -80,6 +100,7 @@ impl FileBody {
         Self {
             payload: shared.chain([Bytes::from(tail)]).collect(),
             places,
+            footer_batches,
         }
     }
 
@@ -116,6 +137,50 @@ pub enum FileError {
     Unavailable(String),
     /// S3 refused it, or it is not a file of this format.
     Refused(String),
+}
+
+/// The bucket, for the files of one cluster. Cheap to clone. Objects are put and read by exact
+/// name; nothing is listed.
+#[derive(Clone, Debug)]
+pub struct Files {
+    store: Arc<dyn ObjectStore>,
+    cluster_id: String,
+}
+
+impl Files {
+    /// The files of the cluster `cluster_id`, whose names all start with it, so that two
+    /// clusters in one bucket never meet.
+    pub fn new(store: Arc<dyn ObjectStore>, cluster_id: &str) -> Self {
+        Self {
+            store,
+            cluster_id: cluster_id.to_owned(),
+        }
+    }
+
+    /// Puts `{cluster id}/wal/{run}/{seq}`, if absent. A put that fails or takes 5 s is sent again
+    /// every 200 ms, until 10 s have passed. Only `file`'s run uses the name, always with these
+    /// bytes, so an object already there is an earlier attempt of this put.
+    pub async fn put(&self, file: FileName, body: &FileBody) -> Result<(), FileError> {
+        let name = Path::from(format!(
+            "{}/wal/{}/{}",
+            self.cluster_id, file.run.0, file.seq
+        ));
+        let started = Instant::now();
+        loop {
+            let attempt = self
+                .store
+                .put_opts(&name, body.payload.clone(), PutMode::Create.into());
+            let failure = match timeout(PUT_TIMEOUT, attempt).await {
+                Ok(Ok(_) | Err(object_store::Error::AlreadyExists { .. })) => return Ok(()),
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("no answer in {PUT_TIMEOUT:?}"),
+            };
+            if started.elapsed() >= PUT_GIVE_UP {
+                return Err(FileError::Unavailable(failure));
+            }
+            sleep(PUT_PAUSE).await;
+        }
+    }
 }
 
 fn footer_batch(sequenced: Sequenced, delta: u32) -> FooterBatch {

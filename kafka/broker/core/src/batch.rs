@@ -2,6 +2,8 @@
 use crate::configs::{ConfigOverrides, config_def};
 use crate::ids::ProducerId;
 use bytes::Bytes;
+use mds_kafka_protocol::record::deflated::{BATCH_OVERHEAD, Frame};
+use mds_kafka_protocol::{Compression, ErrorCode};
 
 /// The topic configs a produce obeys.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,5 +77,77 @@ impl ProduceConfigs {
             max_message_bytes: usize::try_from(max_message_bytes).unwrap_or(usize::MAX),
             timestamps,
         }
+    }
+}
+
+impl CheckedBatch {
+    /// Checks the records of one partition of a produce request of `version`, as Kafka 3.9.1 does
+    /// before it reads any record: exactly one batch, of magic 2, not zstd below version 7; then
+    /// its size against `max.message.bytes` and its CRC; then that its count agrees with its
+    /// offsets, that it is not a control batch, and that a producer's epoch and sequence are not
+    /// negative.
+    ///
+    /// # Errors
+    /// The code the partition is answered with.
+    pub fn check(
+        records: Option<Frame>,
+        version: i16,
+        configs: &ProduceConfigs,
+    ) -> Result<Self, ErrorCode> {
+        let mut batches = records.map(|frame| frame.batches).unwrap_or_default();
+        let Some(batch) = batches.first() else {
+            return Err(ErrorCode::InvalidRecord);
+        };
+        if batch.magic != 2 {
+            return Err(ErrorCode::InvalidRecord);
+        }
+        match Compression::try_from(batch.attributes) {
+            Ok(Compression::Zstd) if version < 7 => {
+                return Err(ErrorCode::UnsupportedCompressionType);
+            }
+            Ok(_) => {}
+            Err(_) => return Err(ErrorCode::UnknownServerError),
+        }
+        if batches.len() > 1 {
+            return Err(ErrorCode::InvalidRecord);
+        }
+        let batch = batches.swap_remove(0);
+        if BATCH_OVERHEAD + batch.record_data.len() > configs.max_message_bytes {
+            return Err(ErrorCode::MessageTooLarge);
+        }
+        if batch.computed_crc() != batch.crc {
+            return Err(ErrorCode::CorruptMessage);
+        }
+        let from_offsets = i64::from(batch.last_offset_delta) + 1;
+        let producer = batch.producer_id >= 0;
+        if from_offsets <= 0
+            || i64::from(batch.record_count) != from_offsets
+            || batch.is_control()
+            || (producer && (batch.producer_epoch < 0 || batch.base_sequence < 0))
+        {
+            return Err(ErrorCode::InvalidRecord);
+        }
+        let sequenced = producer.then(|| Sequenced {
+            producer: ProducerId(batch.producer_id),
+            epoch: batch.producer_epoch,
+            first_seq: batch.base_sequence,
+            last_seq: last_sequence(batch.base_sequence, batch.last_offset_delta),
+        });
+        Ok(Self {
+            records: batch.record_count,
+            max_timestamp_ms: batch.max_timestamp,
+            sequenced,
+            log_append_ms: None,
+            bytes: Bytes::from(batch),
+        })
+    }
+}
+
+/// The sequence `delta` after `first`, wrapping to 0 after `i32::MAX` as Kafka's does.
+fn last_sequence(first: i32, delta: i32) -> i32 {
+    if first > i32::MAX - delta {
+        delta - (i32::MAX - first) - 1
+    } else {
+        first + delta
     }
 }

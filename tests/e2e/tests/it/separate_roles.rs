@@ -14,7 +14,10 @@ fn broker_only(address: &str, node: &str) -> Config {
         ("MDS_KAFKA_LISTEN", "127.0.0.1:0"),
         ("MDS_BROKER_ID", node),
     ];
-    Config::from_lookup(common::lookup(&[], &vars)).unwrap()
+    let bucket = common::bucket_variables();
+    let bucket: Vec<(String, String)> =
+        bucket.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    Config::from_lookup(common::lookup(&bucket, &vars)).unwrap()
 }
 
 /// A pulicat-only process on `backend`, and the address of its `cluster` server.

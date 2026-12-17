@@ -1,9 +1,9 @@
 use crate::common::{EPOCH_MS, Fake, Step, counting, start, start_with};
 use mds_kafka_broker_core::cluster::ClusterDefaults;
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
-use mds_kafka_broker_storage::kv::{Cond, RandomBytes, StoreError, WallClock, delete, put};
+use mds_kafka_broker_storage::kv::{Cond, RandomBytes, StoreError, WallClock, check, delete, put};
 use mds_kafka_broker_storage::registry::{
-    HeartbeatError, RegisterError, Registered, Registration, Registry,
+    HeartbeatError, RegisterError, Registered, Registration, Registry, ReserveError,
 };
 use mds_kafka_broker_storage::values::{BrokerValue, FenceValue, RunValue, encode_counter};
 use prost::Message as _;
@@ -504,5 +504,65 @@ async fn brokers_lists_every_record_with_its_version() {
     let outcome = Registry::new(kv).brokers().await;
     let Err(StoreError::Corrupt { .. }) = outcome else {
         panic!("a node id that is not a number must be corrupt, got {outcome:?}");
+    };
+}
+
+/// A run record of run 9 that has reserved `reserved` file numbers.
+fn run_record(reserved: u64) -> Vec<u8> {
+    let record = RunValue {
+        node_id: 3,
+        host: "h".to_owned(),
+        port: 9092,
+        started_ms: 5,
+        reserved,
+    };
+    record.encode_to_vec()
+}
+
+#[tokio::test(start_paused = true)]
+async fn reserving_raises_the_run_record_and_checks_the_fence() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"r/9", &run_record(0));
+    let registry = Registry::new(kv);
+    assert_eq!(registry.reserve(RunId(9), 64).await.unwrap(), 1..65);
+    let first = fake.version(b"r/9").unwrap();
+    assert_eq!(registry.reserve(RunId(9), 64).await.unwrap(), 65..129);
+    assert_eq!(fake.value(b"r/9"), Some(run_record(128)));
+    let submits = fake.submits();
+    let expected = vec![
+        put(b"r/9".to_vec(), run_record(128), Cond::Version(first)),
+        check(b"f/9".to_vec(), Cond::Absent),
+    ];
+    assert_eq!(submits.last(), Some(&expected));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fenced_run_reserves_nothing() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"r/9", &run_record(64));
+    fake.put(b"f/9", b"x");
+    let reserved = Registry::new(kv).reserve(RunId(9), 64).await;
+    let Err(ReserveError::Fenced) = reserved else {
+        panic!("expected Fenced, got {reserved:?}");
+    };
+    assert_eq!(fake.value(b"r/9"), Some(run_record(64)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reservation_whose_answer_was_lost_is_settled_by_reading_again() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"r/9", &run_record(64));
+    fake.script([Step::Forget]);
+    let registry = Registry::new(kv);
+    assert_eq!(registry.reserve(RunId(9), 64).await.unwrap(), 65..129);
+    assert_eq!(fake.value(b"r/9"), Some(run_record(128)), "raised once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_record_is_gone_was_fenced() {
+    let (_fake, kv) = start(RETRY_FOR);
+    let reserved = Registry::new(kv).reserve(RunId(9), 64).await;
+    let Err(ReserveError::Fenced) = reserved else {
+        panic!("expected Fenced, got {reserved:?}");
     };
 }

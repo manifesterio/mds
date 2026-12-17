@@ -13,6 +13,7 @@ use crate::history::{History, Op};
 use crate::rng::{Rng, derive};
 use broker::{BrokerHost, Shared};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
+use object_store::memory::InMemory;
 use pulicat_server_sim::harness::{Action as ReplicaAction, Harness};
 use record::Recorder;
 use std::collections::{BTreeMap, BTreeSet};
@@ -209,6 +210,7 @@ impl World {
             zones: self.layout.zones.iter().map(|(z, _)| z.0.clone()).collect(),
             hiding: (self.bugs.hide_broker && brokers.len() > 1)
                 .then(|| (brokers[0].0, brokers[brokers.len() - 1].0)),
+            bucket: Arc::new(InMemory::new()),
         };
         let mut cluster = Cluster {
             harness,

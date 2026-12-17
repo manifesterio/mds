@@ -2,10 +2,18 @@
 //! Appends and its limit of 100 keys per transactional read, a submit applied at most once per
 //! transaction id while the fake remembers it, scripted failures, answers that arrive late, slow
 //! commits, a switch that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a
-//! record of what it was sent.
-//! The broker server's tests use it too.
+//! record of what it was sent. Beside it, an in-memory bucket whose puts can fail or take time.
+//! The broker server's tests use them too.
+use bytes::Bytes;
+use futures::stream::BoxStream;
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
 use mds_kafka_broker_storage::values::{decode_counter, encode_counter};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use prost::Message as _;
 use pulicat_proto::in_process;
 use pulicat_proto::v1::abort_reason::Reason;
@@ -19,6 +27,7 @@ use pulicat_proto::v1::{
     VersionMismatch, op, scan_request, submit_response,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -527,4 +536,140 @@ pub fn start_with(retry_for: Duration, random: RandomBytes) -> (Fake, Kv) {
 /// A `Kv` whose random bytes differ at every call.
 pub fn start(retry_for: Duration) -> (Fake, Kv) {
     start_with(retry_for, counting())
+}
+
+#[derive(Debug, Default)]
+struct BucketState {
+    down: bool,
+    waits: VecDeque<Duration>,
+    attempts: Vec<String>,
+    under_way: usize,
+    most_under_way: usize,
+}
+
+/// An in-memory bucket. A put can be made to take time, or to fail while the bucket is down;
+/// every attempt is recorded. Nothing may list, copy or delete in it.
+#[derive(Clone, Debug, Default)]
+pub struct Bucket {
+    objects: Arc<InMemory>,
+    state: Arc<Mutex<BucketState>>,
+}
+
+/// Counts a put as under way until it is dropped, answered or not.
+struct UnderWay(Arc<Mutex<BucketState>>);
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().under_way -= 1;
+    }
+}
+
+impl Bucket {
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::new(self.clone())
+    }
+
+    /// While `down` is set, every put fails when it is served.
+    pub fn down(&self, down: bool) {
+        self.state.lock().unwrap().down = down;
+    }
+
+    /// The next puts are served after these waits, one each.
+    pub fn slow_puts(&self, waits: impl IntoIterator<Item = Duration>) {
+        self.state.lock().unwrap().waits.extend(waits);
+    }
+
+    /// The name of every put attempt, in order.
+    pub fn attempts(&self) -> Vec<String> {
+        self.state.lock().unwrap().attempts.clone()
+    }
+
+    /// The most puts that were in progress at once.
+    pub fn most_under_way(&self) -> usize {
+        self.state.lock().unwrap().most_under_way
+    }
+
+    /// The object at `name`, if it was put.
+    pub async fn object(&self, name: &str) -> Option<Bytes> {
+        let path = Path::from(name);
+        let got = self.objects.get_opts(&path, GetOptions::default()).await;
+        Some(got.ok()?.bytes().await.unwrap())
+    }
+}
+
+impl fmt::Display for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bucket")
+    }
+}
+
+fn refused<T>(what: &str) -> T {
+    panic!("the files of a broker are never {what}")
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Bucket {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let wait = {
+            let mut state = self.state.lock().unwrap();
+            state.attempts.push(location.to_string());
+            state.under_way += 1;
+            state.most_under_way = state.most_under_way.max(state.under_way);
+            state.waits.pop_front().unwrap_or_default()
+        };
+        let _under_way = UnderWay(Arc::clone(&self.state));
+        sleep(wait).await;
+        if self.state.lock().unwrap().down {
+            return Err(object_store::Error::Generic {
+                store: "Bucket",
+                source: "the bucket is down".into(),
+            });
+        }
+        self.objects.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        refused("written in parts")
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.objects.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        _: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        refused("deleted")
+    }
+
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        refused("listed")
+    }
+
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        refused("listed")
+    }
+
+    async fn copy_opts(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        refused("copied")
+    }
 }

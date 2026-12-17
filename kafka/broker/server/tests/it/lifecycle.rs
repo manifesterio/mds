@@ -1,5 +1,6 @@
 use crate::common::{
-    Conn, EPOCH_MS, Fake, Serving, Step, api_versions_request, kv_over, start_on, start_with,
+    Bucket, Conn, EPOCH_MS, Fake, Serving, Step, api_versions_request, kv_over, start_on,
+    start_with,
 };
 use mds_kafka_broker_storage::kv::WallClock;
 use mds_kafka_broker_storage::values::{BrokerValue, FenceValue};
@@ -127,7 +128,8 @@ async fn a_refusal_ends_start_at_once() {
 async fn start_goes_on_when_pulicat_stops_gracefully_under_its_first_call() {
     let fake = Fake::default();
     let kv = kv_over(&fake, fake.going_away());
-    let started = start_with(kv, fake.wall(), 0, None, Duration::from_secs(30)).await;
+    let bucket = Bucket::default();
+    let started = start_with(kv, &bucket, fake.wall(), 0, None, Duration::from_secs(30)).await;
     let process = started.unwrap_or_else(|e| panic!("start ended: {e}"));
     assert_eq!(process.cluster().cluster_id.len(), 22);
     let ids = fake.txn_ids();

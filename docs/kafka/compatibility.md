@@ -14,9 +14,9 @@ In the v1 column:
 
 - **Serve M–N**: v1 serves the API in this range, which is the full range that Kafka 3.9.1
   advertises unless the notes say otherwise. Nothing is advertised until the broker serves it;
-  so far the broker serves ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics,
-  DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs, IncrementalAlterConfigs and
-  InitProducerId.
+  so far the broker serves Produce, ApiVersions, Metadata, FindCoordinator, DescribeCluster,
+  CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
+  IncrementalAlterConfigs and InitProducerId.
 - **No**: v1 does not serve the API and never advertises it.
 
 A client that sends a request for an API the broker did not advertise gets its connection closed,
@@ -205,6 +205,10 @@ there is.
   magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
   Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0
   all the same, as Kafka 4.0 does, because librdkafka turns compression off without it.
+- **A Produce answer waits at least 5 s.** The broker answers once the batches are stored, at most
+  the request's `timeout_ms` later, but never sooner than 5 s, whatever `timeout_ms` says: a batch
+  waits up to 250 ms for its file to be written, so a request that allows 0 ms would otherwise
+  never succeed. Partitions still waiting then answer REQUEST_TIMED_OUT.
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
   one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
   `validate_only` works. Explicit replica assignments are accepted and ignored.

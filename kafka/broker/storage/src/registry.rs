@@ -2,7 +2,7 @@
 //! fencing.
 use crate::keys;
 use crate::kv::Consistency::{Linearizable, Stale};
-use crate::kv::{Cond, Entry, Kv, StoreError, Submitted, corrupt, delete, put};
+use crate::kv::{Cond, Entry, Kv, StoreError, Submitted, check, corrupt, delete, put};
 use crate::values::{BrokerValue, ClusterValue, FenceValue, RunValue};
 use crate::values::{decode_counter, encode_counter};
 use base64::Engine as _;
@@ -11,6 +11,7 @@ use mds_kafka_broker_core::cluster::{BROKER_DEAD_AFTER, Broker, Cluster, Cluster
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 use prost::Message as _;
 use pulicat_proto::v1::Version;
+use std::ops::Range;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -60,6 +61,20 @@ pub enum HeartbeatError {
     /// taken. The caller stops serving and registers a new run.
     Fenced,
     Store(StoreError),
+}
+
+/// Why file numbers could not be reserved.
+#[derive(Debug)]
+pub enum ReserveError {
+    /// The run is fenced: it must stop.
+    Fenced,
+    Store(StoreError),
+}
+
+impl From<StoreError> for ReserveError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
 }
 
 impl From<StoreError> for RegisterError {
@@ -262,6 +277,46 @@ impl Registry {
             let done = matches!(self.kv.submit(ops).await?, Submitted::Committed { .. });
             if done || !self.adopt(&mut registered).await? {
                 return Ok(());
+            }
+        }
+    }
+
+    /// Reserves the next `count` file numbers of `run`, which it may then use for its files: reads
+    /// its run record (linearizable), then raises `reserved` by `count` in one Submit checked
+    /// against the version read, beside a check that the run is not fenced. Only the run writes
+    /// its record, so a Submit whose outcome is unknown is settled by reading it again.
+    pub async fn reserve(&self, run: RunId, count: u64) -> Result<Range<u64>, ReserveError> {
+        let key = keys::run(run);
+        let mut sent: Option<u64> = None;
+        loop {
+            let Some(entry) = self.kv.get(&key, Linearizable).await? else {
+                return Err(ReserveError::Fenced);
+            };
+            let mut record =
+                RunValue::decode(entry.value.as_slice()).map_err(|e| corrupt(&key, e))?;
+            let first = record.reserved + 1;
+            if sent == Some(record.reserved) {
+                return Ok(first - count..first);
+            }
+            record.reserved = record
+                .reserved
+                .checked_add(count)
+                .ok_or_else(|| corrupt(&key, "no file numbers are left"))?;
+            let ops = vec![
+                put(
+                    key.clone(),
+                    record.encode_to_vec(),
+                    Cond::Version(entry.version),
+                ),
+                check(keys::fence(run), Cond::Absent),
+            ];
+            match self.kv.submit(ops).await {
+                Ok(Submitted::Committed { .. }) => return Ok(first..first + count),
+                Ok(Submitted::Aborted { failed_op: 1, .. }) => return Err(ReserveError::Fenced),
+                Ok(Submitted::Aborted { .. }) | Err(StoreError::OutcomeUnknown) => {
+                    sent = Some(record.reserved);
+                }
+                Err(error) => return Err(error.into()),
             }
         }
     }

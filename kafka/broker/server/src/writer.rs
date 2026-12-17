@@ -1,0 +1,347 @@
+//! Gathers the batches of every connection into files, puts the files to S3 side by side, and
+//! commits them one at a time in the order they were filled. A batch is answered only once its
+//! file is committed.
+use crate::topics::ProduceTopics;
+use mds_kafka_broker_core::batch::CheckedBatch;
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_storage::commits::{CommitError, Commits, FileCommit};
+use mds_kafka_broker_storage::files::{FileBody, FileError, Files, Slice};
+use mds_kafka_broker_storage::registry::{Registry, ReserveError};
+use mds_kafka_protocol::ErrorCode;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, sleep_until};
+
+/// A file is closed this long after its first batch.
+const FLUSH_AFTER: Duration = Duration::from_millis(250);
+
+/// A file is closed before the batch that would take it past this size.
+const FLUSH_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most topics in a file. A commit takes 3 ops besides one per topic, of the 100 a Submit
+/// holds, and one more is kept for a check to come.
+const MAX_TOPICS: usize = 96;
+
+/// The most partitions in a file, so that its record stays far below pulicat's 64 KiB value.
+const MAX_PARTITIONS: usize = 1_500;
+
+/// The most files put or being committed at once.
+const UNDER_WAY: usize = 4;
+
+/// How many file numbers a run reserves at once.
+const RESERVED_AT_ONCE: u64 = 64;
+
+/// The pause before a reservation pulicat did not take is tried again.
+const RESERVE_PAUSE: Duration = Duration::from_millis(200);
+
+/// The base offset of a stored batch, or the code its partition is answered with.
+pub type Stored = Result<i64, ErrorCode>;
+
+/// What a writer works with.
+#[derive(Debug)]
+pub struct Tools {
+    pub run: RunId,
+    pub files: Files,
+    pub commits: Commits,
+    pub registry: Registry,
+    /// Told of every topic a commit finds deleted.
+    pub topics: Arc<ProduceTopics>,
+}
+
+/// A batch on its way into a file.
+#[derive(Debug)]
+struct Queued {
+    at: TopicPartition,
+    batch: CheckedBatch,
+    answer: oneshot::Sender<Stored>,
+}
+
+/// The way in for produce handlers. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Writer {
+    queue: mpsc::UnboundedSender<Queued>,
+}
+
+impl Writer {
+    /// A writer for the run of `tools`, and the work behind it, which ends only when the run is
+    /// found fenced.
+    pub fn new(tools: Tools) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let (queue, batches) = mpsc::unbounded_channel();
+        (Self { queue }, write(tools, batches))
+    }
+
+    /// Queues a batch for partition `at`. Batches queued one after another are stored in that
+    /// order. The answer is dropped, unsent, when the run ends first.
+    pub fn append(&self, at: TopicPartition, batch: CheckedBatch) -> oneshot::Receiver<Stored> {
+        let (answer, stored) = oneshot::channel();
+        let _ = self.queue.send(Queued { at, batch, answer });
+        stored
+    }
+}
+
+/// A file being filled.
+#[derive(Default)]
+struct Filling {
+    batches: Vec<(TopicPartition, CheckedBatch)>,
+    answers: Vec<oneshot::Sender<Stored>>,
+    bytes: usize,
+    topics: BTreeSet<TopicNum>,
+    partitions: BTreeSet<TopicPartition>,
+}
+
+/// A closed file: where its batches are, how to answer them, and its put.
+struct Closed {
+    name: FileName,
+    bytes: u64,
+    places: Vec<Slice>,
+    footer_batches: Vec<Option<u32>>,
+    answers: Vec<Option<oneshot::Sender<Stored>>>,
+    put: JoinHandle<Result<(), FileError>>,
+}
+
+impl Filling {
+    /// Whether `queued` may join the file: an empty file takes any batch.
+    fn fits(&self, queued: &Queued) -> bool {
+        let at = queued.at;
+        let topics = self.topics.len() + usize::from(!self.topics.contains(&at.topic));
+        let partitions = self.partitions.len() + usize::from(!self.partitions.contains(&at));
+        self.batches.is_empty()
+            || (self.bytes + queued.batch.bytes.len() <= FLUSH_BYTES
+                && topics <= MAX_TOPICS
+                && partitions <= MAX_PARTITIONS)
+    }
+
+    fn push(&mut self, queued: Queued) {
+        self.bytes += queued.batch.bytes.len();
+        self.topics.insert(queued.at.topic);
+        self.partitions.insert(queued.at);
+        self.batches.push((queued.at, queued.batch));
+        self.answers.push(queued.answer);
+    }
+
+    /// Lays the file out and starts its put.
+    fn close(self, name: FileName, files: &Files) -> Closed {
+        let body = FileBody::of(&self.batches);
+        let files = files.clone();
+        let bytes = u64::try_from(body.payload.content_length()).unwrap_or(u64::MAX);
+        let (places, footer_batches) = (body.places.clone(), body.footer_batches.clone());
+        Closed {
+            name,
+            bytes,
+            places,
+            footer_batches,
+            answers: self.answers.into_iter().map(Some).collect(),
+            put: tokio::spawn(async move { files.put(name, &body).await }),
+        }
+    }
+}
+
+/// The filler and the committer, with at most `UNDER_WAY` files between them, the one being
+/// committed included. Ends when either ends.
+async fn write(tools: Tools, batches: mpsc::UnboundedReceiver<Queued>) {
+    let (closed, files) = mpsc::channel(UNDER_WAY - 1);
+    tokio::select! {
+        () = fill(&tools, batches, closed) => {}
+        () = commit_in_order(&tools, files) => {}
+    }
+}
+
+/// Fills a file from the queue until 250 ms after its first batch, until it is full, or until a
+/// batch does not fit, which then starts the next file. Gives each file the next reserved number
+/// and starts its put once there is room among the files under way. Ends when the run is fenced.
+async fn fill(
+    tools: &Tools,
+    mut batches: mpsc::UnboundedReceiver<Queued>,
+    closed: mpsc::Sender<Closed>,
+) {
+    let (mut numbers, mut next): (Range<u64>, Option<Queued>) = (0..0, None);
+    loop {
+        let first = match next.take() {
+            Some(queued) => queued,
+            None => match batches.recv().await {
+                Some(queued) => queued,
+                None => return,
+            },
+        };
+        let mut file = Filling::default();
+        file.push(first);
+        let deadline = Instant::now() + FLUSH_AFTER;
+        while file.bytes < FLUSH_BYTES {
+            let queued = tokio::select! {
+                () = sleep_until(deadline) => break,
+                queued = batches.recv() => queued,
+            };
+            let Some(queued) = queued else { break };
+            if !file.fits(&queued) {
+                next = Some(queued);
+                break;
+            }
+            file.push(queued);
+        }
+        if numbers.is_empty() {
+            let Some(reserved) = reserve(tools).await else {
+                for answer in file.answers {
+                    let _ = answer.send(Err(ErrorCode::NotLeaderOrFollower));
+                }
+                return;
+            };
+            numbers = reserved;
+        }
+        let name = FileName {
+            run: tools.run,
+            seq: numbers.start,
+        };
+        numbers.start += 1;
+        let Ok(room) = closed.reserve().await else {
+            return;
+        };
+        room.send(file.close(name, &tools.files));
+    }
+}
+
+/// The next file numbers of the run, or `None` when it is fenced. Tries again while pulicat does
+/// not take the reservation.
+async fn reserve(tools: &Tools) -> Option<Range<u64>> {
+    loop {
+        match tools.registry.reserve(tools.run, RESERVED_AT_ONCE).await {
+            Ok(numbers) => return Some(numbers),
+            Err(ReserveError::Fenced) => {
+                tracing::warn!(run = tools.run.0, "the run is fenced; it stops writing");
+                return None;
+            }
+            Err(ReserveError::Store(error)) => {
+                tracing::warn!(%error, "could not reserve file numbers; trying again");
+                sleep(RESERVE_PAUSE).await;
+            }
+        }
+    }
+}
+
+/// Takes the closed files in the order they were filled, waits for each one's put, commits it
+/// and answers its batches. Ends when the run is fenced.
+async fn commit_in_order(tools: &Tools, mut files: mpsc::Receiver<Closed>) {
+    let mut after = IngestSeq::default();
+    while let Some(mut file) = files.recv().await {
+        let put = (&mut file.put).await;
+        let failure = match put {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(format!("{error:?}")),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(failure) = failure {
+            tracing::warn!(%failure, file = file.name.seq, "S3 did not take a file");
+            answer_all(&mut file.answers, Err(ErrorCode::KafkaStorageError));
+            continue;
+        }
+        if !settle(tools, file, &mut after).await {
+            return;
+        }
+    }
+}
+
+/// Commits `file` and answers its batches. A topic found deleted is answered
+/// UNKNOWN_TOPIC_OR_PARTITION and the rest of the file is committed again. `false` when the run
+/// is fenced.
+async fn settle(tools: &Tools, mut file: Closed, after: &mut IngestSeq) -> bool {
+    let mut kept: Vec<usize> = (0..file.places.len()).collect();
+    let mut refused = Vec::new();
+    while !kept.is_empty() {
+        let commit = FileCommit {
+            file: file.name,
+            bytes: file.bytes,
+            after: *after,
+            slices: slices(&file.places, &kept),
+            refused: refused.clone(),
+        };
+        let error = match tools.commits.commit(&commit).await {
+            Ok(done) => {
+                *after = done.ingest;
+                let mut before: BTreeMap<TopicPartition, u64> = BTreeMap::new();
+                for slice in &commit.slices {
+                    *before.entry(slice.at).or_default() += u64::from(slice.records);
+                }
+                for (at, records) in &mut before {
+                    *records = done
+                        .ends
+                        .get(at)
+                        .map_or(0, |end| end.saturating_sub(*records));
+                }
+                for i in kept {
+                    let Slice { at, records, .. } = file.places[i];
+                    let base = before.get_mut(&at).map_or(0, |base| {
+                        let first = *base;
+                        *base += u64::from(records);
+                        first
+                    });
+                    answer(
+                        &mut file.answers[i],
+                        Ok(i64::try_from(base).unwrap_or(i64::MAX)),
+                    );
+                }
+                return true;
+            }
+            Err(CommitError::TopicGone(num)) => {
+                tools.topics.forget(num);
+                kept.retain(|&i| {
+                    if file.places[i].at.topic != num {
+                        return true;
+                    }
+                    answer(
+                        &mut file.answers[i],
+                        Err(ErrorCode::UnknownTopicOrPartition),
+                    );
+                    refused.extend(file.footer_batches[i]);
+                    false
+                });
+                refused.sort_unstable();
+                continue;
+            }
+            Err(error) => error,
+        };
+        let (code, fenced) = match error {
+            CommitError::Fenced => (ErrorCode::NotLeaderOrFollower, true),
+            CommitError::AlreadyCommitted => (ErrorCode::RequestTimedOut, false),
+            CommitError::Store(_) | CommitError::TopicGone(_) => {
+                (ErrorCode::UnknownServerError, false)
+            }
+        };
+        tracing::warn!(?error, file = file.name.seq, "a file was not committed");
+        answer_all(&mut file.answers, Err(code));
+        return !fenced;
+    }
+    true
+}
+
+/// The places of the batches `kept`, in file order, neighbours of one partition joined.
+fn slices(places: &[Slice], kept: &[usize]) -> Vec<Slice> {
+    let mut sorted: Vec<Slice> = kept.iter().map(|&i| places[i]).collect();
+    sorted.sort_by_key(|slice| slice.start);
+    let mut joined: Vec<Slice> = Vec::with_capacity(sorted.len());
+    for slice in sorted {
+        match joined.last_mut() {
+            Some(last) if last.at == slice.at && last.start + last.len == slice.start => {
+                last.len += slice.len;
+                last.records += slice.records;
+            }
+            _ => joined.push(slice),
+        }
+    }
+    joined
+}
+
+fn answer(answer: &mut Option<oneshot::Sender<Stored>>, stored: Stored) {
+    if let Some(answer) = answer.take() {
+        let _ = answer.send(stored);
+    }
+}
+
+fn answer_all(answers: &mut [Option<oneshot::Sender<Stored>>], stored: Stored) {
+    for each in answers {
+        answer(each, stored);
+    }
+}

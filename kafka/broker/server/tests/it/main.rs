@@ -12,5 +12,7 @@ pub mod configs;
 pub mod declared;
 pub mod lifecycle;
 pub mod listener;
+pub mod produce;
 pub mod producer_ids;
 pub mod topics;
+pub mod writer;

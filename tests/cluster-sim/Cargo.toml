@@ -10,6 +10,7 @@ mds-kafka-broker-core = { path = "../../kafka/broker/core" }
 mds-kafka-broker-server = { path = "../../kafka/broker/server" }
 mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
 mds-kafka-protocol = { path = "../../kafka/protocol" }
+object_store = { version = "0.14.2", default-features = false }
 prost = "0.14"
 pulicat-proto = { path = "../../pulicat/proto" }
 pulicat-server-sim = { path = "../../pulicat/server-sim" }

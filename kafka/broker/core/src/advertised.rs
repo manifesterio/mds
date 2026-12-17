@@ -33,7 +33,7 @@ pub struct ApiSupport {
 /// A document row `Serve M–N` is `V1::Planned` until a broker serves it. Rows marked No are
 /// `V1::Never`.
 pub const APIS: &[ApiSupport] = &[
-    api(0, "Produce", 0, 11, V1::Planned(v(3, 11))),
+    api(0, "Produce", 0, 11, V1::Serve(v(3, 11))),
     api(1, "Fetch", 0, 17, V1::Planned(v(4, 17))),
     api(2, "ListOffsets", 0, 9, V1::Planned(v(0, 9))),
     api(3, "Metadata", 0, 12, V1::Serve(v(0, 12))),
@@ -109,10 +109,24 @@ const fn api(key: i16, name: &'static str, min: i16, max: i16, v1: V1) -> ApiSup
     }
 }
 
-/// The keys and version ranges to put in an `ApiVersions` response: the served rows only.
-pub fn advertised() -> impl Iterator<Item = (i16, Versions)> {
+/// The key of Produce.
+const PRODUCE: i16 = 0;
+
+/// The keys and version ranges served: the served rows only. A request outside them closes the
+/// connection, except ApiVersions.
+pub fn served() -> impl Iterator<Item = (i16, Versions)> {
     APIS.iter().filter_map(|api| match api.v1 {
         V1::Serve(versions) => Some((api.key, versions)),
         V1::Planned(_) | V1::Never => None,
+    })
+}
+
+/// The keys and version ranges to put in an `ApiVersions` response: the served ones, except that
+/// Produce is listed from version 0, as Kafka 4.0 lists it. librdkafka (2.11 and older at least)
+/// sends gzip, snappy and lz4 batches uncompressed to a broker that does not list Produce v0.
+pub fn advertised() -> impl Iterator<Item = (i16, Versions)> {
+    served().map(|(key, versions)| match key {
+        PRODUCE => (key, v(0, versions.max)),
+        _ => (key, versions),
     })
 }

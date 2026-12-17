@@ -1,7 +1,7 @@
 //! The Kafka listener: length-prefixed frames on each accepted connection.
 use crate::dispatch::{Answer, dispatch, unsupported_version};
 use crate::state::{BrokerState, RequestContext};
-use mds_kafka_broker_core::advertised::advertised;
+use mds_kafka_broker_core::advertised::served;
 use mds_kafka_broker_core::cluster::ClientOrigin;
 use mds_kafka_protocol::{Body, Frame, Header};
 use std::io;
@@ -25,6 +25,9 @@ const MIN_FRAME: usize = 10;
 
 /// How many requests a connection reads ahead of the one being handled.
 const READ_AHEAD: usize = 4;
+
+/// How many answers of a connection may wait to be sent, in order.
+const PENDING: usize = 8;
 
 /// The pause after a failed accept, so that a persistent failure does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -55,7 +58,7 @@ impl ReadGate {
 ///
 /// Each connection reads frames (a 4-byte big-endian size, then the request) and reads ahead,
 /// but answers in the order the requests came. The connection is closed for an API that is not
-/// advertised, for a version outside an advertised API's range (except ApiVersions, see
+/// advertised, for a version outside the range served (except ApiVersions, see
 /// `dispatch::unsupported_version`), and for a frame that cannot be decoded. Every other error
 /// is answered in the response.
 ///
@@ -96,8 +99,9 @@ struct Queued {
     work: Result<Body, Answer>,
 }
 
-/// One connection: a reader that reads ahead into a small queue, and a worker that answers the
-/// requests one after another. It returns when both are done, or when the worker stops.
+/// One connection: a reader that reads ahead into a small queue, and a worker that handles the
+/// requests one after another and sends their answers in order. It returns when both are done,
+/// or when the worker stops.
 async fn connection<Io>(io: Io, peer: IpAddr, state: Arc<BrokerState>, gate: ReadGate)
 where
     Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -156,7 +160,7 @@ fn classify(frame: &[u8], peer: IpAddr) -> Option<Queued> {
     let key = i16::from_be_bytes(frame.get(4..6)?.try_into().ok()?);
     let version = i16::from_be_bytes(frame.get(6..8)?.try_into().ok()?);
     let correlation_id = i32::from_be_bytes(frame.get(8..12)?.try_into().ok()?);
-    let (_, versions) = advertised().find(|(advertised, _)| *advertised == key)?;
+    let (_, versions) = served().find(|(served, _)| *served == key)?;
     let client = |client_id| ClientOrigin {
         client_id,
         address: peer,
@@ -188,10 +192,31 @@ fn classify(frame: &[u8], peer: IpAddr) -> Option<Queued> {
     })
 }
 
-/// Answers the queued requests in order until the queue ends or a request closes the connection.
+/// Handles the queued requests one at a time, and sends their answers in the same order. A
+/// request whose answer comes later, a produce waiting for its commits, is over for the handling,
+/// so the next request is handled meanwhile; at most `PENDING` answers wait to be sent. Stops when
+/// the queue ends or a request closes the connection.
 async fn answer_requests<W: AsyncWrite + Unpin>(
-    mut write: W,
+    write: W,
+    requests: mpsc::Receiver<Queued>,
+    state: &BrokerState,
+) {
+    // Besides those queued, one answer is being sent and one waits to be queued.
+    let (answers, pending) = mpsc::channel(PENDING - 2);
+    let handling = handle_requests(requests, answers, state);
+    let sending = send_answers(write, pending);
+    tokio::pin!(handling, sending);
+    tokio::select! {
+        () = &mut sending => {}
+        () = &mut handling => sending.await,
+    }
+}
+
+/// Handles each request in turn and passes on its answer, until the requests end or one closes
+/// the connection.
+async fn handle_requests(
     mut requests: mpsc::Receiver<Queued>,
+    answers: mpsc::Sender<(RequestContext, Answer)>,
     state: &BrokerState,
 ) {
     while let Some(Queued { ctx, work }) = requests.recv().await {
@@ -199,9 +224,25 @@ async fn answer_requests<W: AsyncWrite + Unpin>(
             Ok(body) => dispatch(state, &ctx, body).await,
             Err(answer) => answer,
         };
+        let close = matches!(answer, Answer::Close);
+        if answers.send((ctx, answer)).await.is_err() || close {
+            return;
+        }
+    }
+}
+
+/// Sends each answer in turn, waiting for one that comes later, until the answers end, one closes
+/// the connection, or a write fails.
+async fn send_answers<W: AsyncWrite + Unpin>(
+    mut write: W,
+    mut pending: mpsc::Receiver<(RequestContext, Answer)>,
+) {
+    while let Some((ctx, answer)) = pending.recv().await {
         let (api_version, body) = match answer {
             Answer::Respond(body) => (ctx.api_version, body),
             Answer::RespondAt { api_version, body } => (api_version, body),
+            Answer::Later(later) => (ctx.api_version, later.ready().await),
+            Answer::Nothing => continue,
             Answer::Close => return,
         };
         let header = Header::Response {

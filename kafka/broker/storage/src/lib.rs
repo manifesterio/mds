@@ -10,6 +10,7 @@
 )]
 
 pub mod catalog;
+pub mod commits;
 pub mod files;
 pub mod keys;
 pub mod kv;

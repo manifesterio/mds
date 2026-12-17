@@ -1,5 +1,7 @@
 //! What a handler is given besides the request body: the state its run shares and the request's
-//! context. It knows no module of this crate.
+//! context. Of this crate it knows only the writer and the topics it holds.
+use crate::topics::ProduceTopics;
+use crate::writer::Writer;
 use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, Cluster, LiveBrokers, Route};
 use mds_kafka_broker_core::ids::NodeId;
 use mds_kafka_broker_storage::catalog::Catalog;
@@ -12,6 +14,8 @@ pub struct BrokerState {
     catalog: Catalog,
     /// The process's producer ids, which every run of it hands out in turn.
     producer_ids: Arc<ProducerIds>,
+    topics: Arc<ProduceTopics>,
+    writer: Writer,
     cluster: Cluster,
     /// This run, as it registered.
     this: Broker,
@@ -23,6 +27,8 @@ impl BrokerState {
     pub(crate) fn new(
         catalog: Catalog,
         producer_ids: Arc<ProducerIds>,
+        topics: Arc<ProduceTopics>,
+        writer: Writer,
         cluster: Cluster,
         this: Broker,
         now_ms: u64,
@@ -30,6 +36,8 @@ impl BrokerState {
         let state = Self {
             catalog,
             producer_ids,
+            topics,
+            writer,
             cluster,
             this,
             live: Mutex::default(),
@@ -53,6 +61,16 @@ impl BrokerState {
 
     pub fn producer_ids(&self) -> &ProducerIds {
         &self.producer_ids
+    }
+
+    /// The topics produce requests name, as the run keeps them.
+    pub fn topics(&self) -> &ProduceTopics {
+        &self.topics
+    }
+
+    /// Where produced batches go.
+    pub fn writer(&self) -> &Writer {
+        &self.writer
     }
 
     pub fn cluster(&self) -> &Cluster {

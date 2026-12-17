@@ -12,6 +12,7 @@ pub mod find_coordinator;
 pub mod incremental_alter_configs;
 pub mod init_producer_id;
 pub mod metadata;
+pub mod produce;
 
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_protocol::ErrorCode;
