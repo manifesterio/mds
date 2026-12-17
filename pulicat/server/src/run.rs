@@ -140,7 +140,11 @@ where
         .await?;
         let meta = Arc::clone(&stores.meta);
         let (driver, handle) = Driver::new(env.ids.next(), stores, config.tick);
-        let mut driver = driver.with_ids(env.ids.clone());
+        let kv_service = KvService::new(handle.clone());
+        let mut driver = driver
+            .with_ids(env.ids.clone())
+            .with_requests(kv_service.requests())
+            .with_store_timeout(config.request_timeout());
         if let Some(kv) = start_state {
             driver = driver.with_state(kv);
         }
@@ -149,12 +153,19 @@ where
         }
 
         let (stop, stopped) = watch::channel(false);
+        let received = handle.telemetry().received.clone();
         // Load shedding refuses a request over the limit at once. Without it the request would
-        // wait for a free slot, and its deadline only starts counting once it has one.
+        // wait for a free slot, and its deadline only starts counting once it has one. The trace
+        // hook runs for every request before that limit, so it counts them all as they arrive;
+        // the span it returns is the empty one tonic uses without a hook.
         let kv = Server::builder()
             .concurrency_limit_per_connection(MAX_REQUESTS_PER_CONNECTION)
             .load_shed(true)
-            .add_service(KvServer::new(KvService::new(handle.clone())))
+            .trace_fn(move |_| {
+                received.increment(1);
+                Span::none()
+            })
+            .add_service(KvServer::new(kv_service))
             .serve_with_incoming_shutdown(connections.client, wait_for(stopped.clone()));
         let admin = Server::builder()
             .add_service(AdminServer::new(AdminService::new(PulicatAdmin::new(

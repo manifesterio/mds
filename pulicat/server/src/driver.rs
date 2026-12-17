@@ -27,6 +27,10 @@
 //!
 //! The replica never waits on a store, and the driver never inspects a message beyond routing it.
 //!
+//! Metrics. Each store call is timed in its task and recorded when its answer arrives. Every
+//! tick sets the gauges from what the driver holds and adds the time it spent handling events;
+//! every sweep sets the process's memory (see [`crate::telemetry`]).
+//!
 //! Time. The replica takes `Instant` nanoseconds. The driver reads a monotonic clock
 //! (`tokio::time::Instant`) and passes the nanoseconds elapsed since the driver was created.
 //!
@@ -49,6 +53,7 @@
 use crate::env::ReplicaIds;
 use crate::snapshots::{LOAD_ATTEMPTS, LOAD_BACKOFF, Snapshots, load_current, read_chain};
 use crate::stores::{AnyStore, Stores, backend_unavailable};
+use crate::telemetry::{DriverMetrics, StoreCall, Telemetry};
 use pulicat_core::{
     CHAIN_MAX_AGE_NANOS, CallId, Instant, KvState, Outbox, Replica, ReplicaDest, ReplicaId,
     ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest, StoreResponse,
@@ -57,7 +62,7 @@ use pulicat_core::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tonic::Status;
 use tracing::Instrument;
 
@@ -82,8 +87,9 @@ pub enum Event {
         req: ReplicaRequest,
         reply: oneshot::Sender<ReplicaResult>,
     },
-    /// A store's reply for the nested log: `ReplicaMsg::Log` carrying `FromMeta` or `FromLoglet`.
-    Store(ReplicaMsg),
+    /// A store's reply for the nested log: `ReplicaMsg::Log` carrying `FromMeta` or `FromLoglet`,
+    /// with how the call went.
+    Store(ReplicaMsg, StoreCall),
     /// The timer fired.
     Tick,
     /// A reload finished: the state to continue from, or `None` when it failed.
@@ -115,9 +121,15 @@ impl From<CallError> for Status {
 #[derive(Clone, Debug)]
 pub struct Handle {
     events: mpsc::Sender<Event>,
+    telemetry: Arc<Telemetry>,
 }
 
 impl Handle {
+    /// The metrics the services record for this server.
+    pub fn telemetry(&self) -> &Telemetry {
+        &self.telemetry
+    }
+
     /// Asks the driver to tick now, in addition to its timer.
     pub fn tick(&self) {
         let _ = self.events.try_send(Event::Tick);
@@ -129,7 +141,10 @@ impl Handle {
         self.events
             .try_send(Event::Call { req, reply })
             .map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => CallError::Overloaded,
+                mpsc::error::TrySendError::Full(_) => {
+                    self.telemetry.event_queue_full.increment(1);
+                    CallError::Overloaded
+                }
                 mpsc::error::TrySendError::Closed(_) => CallError::Closed,
             })?;
         answer.await.map_err(|_| CallError::Abandoned)
@@ -176,6 +191,13 @@ pub struct Driver {
     ids: ReplicaIds,
     /// True while a reload task runs, or when there is nothing to reload from.
     reloading: bool,
+    metrics: DriverMetrics,
+    /// Time spent handling events since the last tick.
+    busy: Duration,
+    /// The client service's request slots, to report how many are taken.
+    requests: Option<Arc<Semaphore>>,
+    /// How long one store request may take; a failed call that took this long timed out.
+    store_timeout: Duration,
 }
 
 /// Where to send the answer of one call.
@@ -189,6 +211,7 @@ impl Driver {
     /// A driver over a fresh replica with id `replica`, and the handle that reaches it.
     pub fn new(replica: ReplicaId, stores: Stores, tick: Duration) -> (Self, Handle) {
         let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
+        let telemetry = Arc::new(Telemetry::new(&stores.factory.virtual_table));
         let driver = Self {
             replica: Replica::new(VirtualLog::new(replica)),
             clock: Clock::start(),
@@ -203,8 +226,31 @@ impl Driver {
             chain_max_age: CHAIN_MAX_AGE_NANOS,
             ids: ReplicaIds::random(),
             reloading: false,
+            metrics: DriverMetrics::new(&telemetry),
+            busy: Duration::ZERO,
+            requests: None,
+            store_timeout: Duration::MAX,
         };
-        (driver, Handle { events: events_tx })
+        let handle = Handle {
+            events: events_tx,
+            telemetry,
+        };
+        (driver, handle)
+    }
+
+    /// The same driver, reporting how many of `requests`, the client service's request slots,
+    /// are taken.
+    #[must_use]
+    pub fn with_requests(mut self, requests: Arc<Semaphore>) -> Self {
+        self.requests = Some(requests);
+        self
+    }
+
+    /// The same driver, recording a failed store call that took `timeout` or longer as timed out.
+    #[must_use]
+    pub fn with_store_timeout(mut self, timeout: Duration) -> Self {
+        self.store_timeout = timeout;
+        self
     }
 
     /// The same driver drawing the ids of its replicas from `ids`.
@@ -249,10 +295,12 @@ impl Driver {
     pub async fn run(mut self) {
         tokio::spawn(timer(self.events_tx.clone(), self.tick));
         while let Some(event) = self.events.recv().await {
+            let started = tokio::time::Instant::now();
             self.on_event(event);
             if self.replica.needs_reload() && !self.reloading {
                 self.start_reload();
             }
+            self.busy += started.elapsed();
         }
     }
 
@@ -266,7 +314,10 @@ impl Driver {
                 self.responders.insert(call, Responder { reply, deadline });
                 self.replica.receive(ReplicaMsg::Call { call, req }, now)
             }
-            Event::Store(msg) => self.replica.receive(msg, now),
+            Event::Store(msg, call) => {
+                self.metrics.store_call(&call);
+                self.replica.receive(msg, now)
+            }
             Event::Loaded(state) => {
                 self.reloading = false;
                 if let Some(kv) = state {
@@ -281,7 +332,11 @@ impl Driver {
                 if self.ticks_since_sweep >= SWEEP_EVERY_TICKS {
                     self.ticks_since_sweep = 0;
                     self.sweep();
+                    self.metrics.memory();
                 }
+                let (requests, busy) = (self.requests.as_deref(), std::mem::take(&mut self.busy));
+                self.metrics
+                    .tick(&self.replica, now, self.events.len(), requests, busy);
                 self.replica.tick(now)
             }
         };
@@ -303,14 +358,15 @@ impl Driver {
                     ReplicaMsg::Log(VirtualMsg::ToMeta { id, req }),
                 ) => {
                     let store = Some(Arc::clone(&self.stores.meta));
-                    self.spawn_call(store, req, move |resp| VirtualMsg::FromMeta { id, resp });
+                    let reply = move |resp| VirtualMsg::FromMeta { id, resp };
+                    self.spawn_call("meta", store, req, reply);
                 }
                 (
                     ReplicaDest::Log(VirtualDest::Loglet(config)),
                     ReplicaMsg::Log(VirtualMsg::ToLoglet { loglet, id, req }),
                 ) => {
                     let store = self.stores.for_loglet(&config);
-                    self.spawn_call(store, req, move |resp| VirtualMsg::FromLoglet {
+                    self.spawn_call("log", store, req, move |resp| VirtualMsg::FromLoglet {
                         loglet,
                         id,
                         resp,
@@ -322,10 +378,12 @@ impl Driver {
         }
     }
 
-    /// Runs `req` on `store` in its own task and reports the answer, wrapped by `reply`, as an
-    /// event. Without a store, the answer is the backend-unavailable error.
+    /// Runs `req` on `store`, the `meta` or a `log` store, in its own task and reports the answer,
+    /// wrapped by `reply`, as an event with the call's measurements. Without a store, the answer
+    /// is the backend-unavailable error.
     fn spawn_call(
         &self,
+        name: &'static str,
         store: Option<Arc<AnyStore>>,
         req: StoreRequest,
         reply: impl FnOnce(StoreResponse) -> VirtualMsg + Send + 'static,
@@ -333,15 +391,18 @@ impl Driver {
         let Some(events) = self.events_tx.upgrade() else {
             return;
         };
+        let timeout = self.store_timeout;
         // Runs in the span of the driver, so the store's events carry its fields.
         tokio::spawn(
             async move {
+                let mut call = StoreCall::start(name, &req);
                 let resp = match store {
                     Some(store) => store.execute(req).await,
                     None => backend_unavailable(&req),
                 };
+                call.end(&resp, timeout);
                 let _ = events
-                    .send(Event::Store(ReplicaMsg::Log(reply(resp))))
+                    .send(Event::Store(ReplicaMsg::Log(reply(resp)), call))
                     .await;
             }
             .instrument(tracing::Span::current()),

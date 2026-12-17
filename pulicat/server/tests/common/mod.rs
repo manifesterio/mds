@@ -1,5 +1,7 @@
 //! Helpers shared by the test binaries.
 #![allow(dead_code)]
+pub mod mem;
+
 use pulicat_adapters::{DynamoClient, S3Endpoint, S3Store, connect_s3};
 use pulicat_core::{BucketName, CasStore, KeyPrefix, TableName, VirtualTableId, chain_key};
 use std::sync::atomic::{AtomicU64, Ordering};

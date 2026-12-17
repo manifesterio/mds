@@ -186,6 +186,46 @@ async fn a_throttled_write_is_sent_again_after_a_pause() {
     }
 }
 
+/// The SDK runs its retry classifiers twice per attempt; each throttled attempt still counts once.
+/// The counter reads 0 from the client's start. The test's own recorder is set for this thread,
+/// which runs the whole test.
+#[test]
+fn each_throttled_attempt_is_counted_once() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let throttled = Answer::Error(400, "ThrottlingException");
+            let (addr, received) = server(vec![throttled, throttled, Answer::Ok]).await;
+            let client = client(addr, Duration::from_secs(10)).await;
+            let config = client
+                .config()
+                .to_builder()
+                .sleep_impl(Pauses::default())
+                .stalled_stream_protection(StalledStreamProtectionConfig::disabled());
+            let store = store(DynamoClient::from_conf(config.build()));
+            let text = recorder.handle().render();
+            assert!(
+                text.lines()
+                    .any(|l| l == "pulicat_dynamo_throttles_total 0"),
+                "{text}"
+            );
+            let written = store.put_if_absent(key(), value()).await;
+            assert!(matches!(written, Ok(PutIfAbsentOutcome::Written(_))));
+            assert_eq!(received.load(Ordering::SeqCst), 3);
+        });
+    });
+    let text = recorder.handle().render();
+    assert!(
+        text.lines()
+            .any(|l| l == "pulicat_dynamo_throttles_total 2"),
+        "{text}"
+    );
+}
+
 /// Puts once against a server that answers `first`, then success; returns the outcome and the
 /// count of requests sent.
 async fn put_once(

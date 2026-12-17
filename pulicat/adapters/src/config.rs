@@ -3,9 +3,13 @@
 use aws_config::retry::ErrorKind;
 use aws_config::{BehaviorVersion, Region, timeout::TimeoutConfig};
 use aws_sdk_dynamodb::Client;
-use aws_sdk_dynamodb::config::Credentials;
-use aws_sdk_dynamodb::config::interceptors::InterceptorContext;
+use aws_sdk_dynamodb::config::interceptors::{
+    AfterDeserializationInterceptorContextRef, InterceptorContext,
+};
 use aws_sdk_dynamodb::config::retry::{ClassifyRetry, RetryAction};
+use aws_sdk_dynamodb::config::{ConfigBag, Credentials, Intercept, RuntimeComponents};
+use aws_sdk_dynamodb::error::BoxError;
+use aws_smithy_runtime::client::retries::classifiers::run_classifiers_on_ctx;
 use aws_smithy_runtime_api::client::retries::classifiers::{RetryClassifierPriority, RetryReason};
 use std::time::Duration;
 
@@ -49,7 +53,11 @@ pub struct DynamoEndpoint {
 /// shared by the process). A throttled request was not applied, so the answer of the last attempt
 /// is the answer of the whole call. Every other failure reaches the caller after one attempt,
 /// because one that may have been applied must be settled by the caller reading back.
+///
+/// Each throttled attempt, retried or not, adds one to the counter
+/// `pulicat_dynamo_throttles_total`, which exists at 0 from here on.
 pub async fn connect(endpoint: &DynamoEndpoint) -> Client {
+    metrics::counter!("pulicat_dynamo_throttles_total").increment(0);
     let mut loader = aws_config::defaults(BehaviorVersion::latest())
         .region(Region::new(endpoint.region.clone()))
         .timeout_config(
@@ -67,6 +75,7 @@ pub async fn connect(endpoint: &DynamoEndpoint) -> Client {
     }
     let config = aws_sdk_dynamodb::config::Builder::from(&loader.load().await)
         .retry_classifier(ThrottlingOnly)
+        .interceptor(CountThrottles)
         .build();
     Client::from_conf(config)
 }
@@ -82,12 +91,10 @@ impl ClassifyRetry for ThrottlingOnly {
     }
 
     fn classify_retry_v2(&self, _: &InterceptorContext, previous: &RetryAction) -> RetryAction {
-        match previous {
-            RetryAction::RetryIndicated(RetryReason::RetryableError {
-                kind: ErrorKind::ThrottlingError,
-                ..
-            }) => RetryAction::NoActionIndicated,
-            _ => RetryAction::RetryForbidden,
+        if throttled(previous) {
+            RetryAction::NoActionIndicated
+        } else {
+            RetryAction::RetryForbidden
         }
     }
 
@@ -97,5 +104,46 @@ impl ClassifyRetry for ThrottlingOnly {
 
     fn priority(&self) -> RetryClassifierPriority {
         RetryClassifierPriority::run_after(RetryClassifierPriority::transient_error_classifier())
+    }
+}
+
+fn throttled(action: &RetryAction) -> bool {
+    matches!(
+        action,
+        RetryAction::RetryIndicated(RetryReason::RetryableError {
+            kind: ErrorKind::ThrottlingError,
+            ..
+        })
+    )
+}
+
+/// Counts every attempt the SDK classifies as throttled. The SDK keeps the verdict of its retry
+/// classifiers to itself and runs them twice per attempt (also to decide whether to drop the
+/// connection), so counting inside a classifier would count twice. This hook runs once per
+/// attempt, and asks the classifiers again only for an attempt that failed.
+#[derive(Debug)]
+struct CountThrottles;
+
+impl Intercept for CountThrottles {
+    fn name(&self) -> &'static str {
+        "count throttles"
+    }
+
+    fn read_after_deserialization(
+        &self,
+        context: &AfterDeserializationInterceptorContextRef<'_>,
+        components: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let attempt = context.inner();
+        if attempt.is_failed()
+            && throttled(&run_classifiers_on_ctx(
+                components.retry_classifiers(),
+                attempt,
+            ))
+        {
+            metrics::counter!("pulicat_dynamo_throttles_total").increment(1);
+        }
+        Ok(())
     }
 }

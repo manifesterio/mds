@@ -7,6 +7,7 @@
 //! | `MDS_CONTROLLER_LISTEN` | controller role: address of the controller service              | `0.0.0.0:9093`     |
 //! | `MDS_BROKER_ID`         | broker role: this broker's id                                   | `0`                |
 //! | `MDS_CONTROLLER_ADDR`   | broker role: `host:port` of the controller; required when the process runs no controller, ignored otherwise | -  |
+//! | `MANIFESTER_METRICS_LISTEN` | controller role: address of the metrics endpoint; read by `manifester serve` | `127.0.0.1:9464` |
 //!
 //! The controller role also reads the `PULICAT_*` variables of `pulicat_server::config::Config`.
 use crate::roles::Roles;

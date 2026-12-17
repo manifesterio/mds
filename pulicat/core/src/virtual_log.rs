@@ -301,6 +301,11 @@ impl VirtualLog {
         self.refresh_age = nanos / 2;
         self
     }
+    /// The cached chain and when the read that obtained it was sent; `None` before any read
+    /// answered.
+    pub(crate) fn cached_chain(&self) -> Option<(&Chain, Instant)> {
+        self.cached.as_ref().map(|c| (c.chain(), self.cached_at))
+    }
     pub fn stats(&self) -> VirtualStats {
         let mut stats = self.stats;
         stats.paged_on = self.loglets.values().map(|(_, l)| l.stats().paged_on).sum();

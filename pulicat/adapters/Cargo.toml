@@ -9,6 +9,8 @@ pulicat-core = { path = "../core" }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 aws-smithy-runtime-api = { version = "1", default-features = false, features = ["client"] }
+aws-smithy-runtime = { version = "1", default-features = false, features = ["client"] }
+metrics = "0.25"
 tokio-postgres = "0.7.18"
 deadpool-postgres = "0.14.2"
 tokio = { version = "1", features = ["time"] }
@@ -22,6 +24,7 @@ futures = { version = "0.3", default-features = false, features = ["alloc"] }
 pulicat-contract = { path = "../contract" }
 tracing-subscriber = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "rt"] }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 
 [lints]
 workspace = true

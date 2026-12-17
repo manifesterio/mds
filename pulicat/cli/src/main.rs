@@ -6,6 +6,9 @@
 //! server's driver or one of its services ends on its own, the server cannot serve any more:
 //! the command then exits with code 1 without a graceful stop, so a supervisor can restart it.
 //!
+//! It serves the server's metrics in the Prometheus text format over HTTP on
+//! `PULICAT_METRICS_LISTEN` (default `127.0.0.1:9464`); `docs/pulicat/operations.md` lists them.
+//!
 //! # Debugging stored values
 //!
 //! `pulicat decode chain` and `pulicat decode entry` read hex-encoded stored values from stdin,
@@ -19,9 +22,13 @@
 //! ```
 mod decode;
 
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use pulicat_server::BoxError;
 use pulicat_server::config::{Config, Listen};
 use pulicat_server::run::{Connections, serve};
+use pulicat_server::telemetry::SECONDS_BUCKETS;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: pulicat <command>\n\
@@ -59,8 +66,24 @@ fn install_logging() {
         .init();
 }
 
-async fn serve_command() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Serves the metrics recorded from now on over HTTP on `listen`.
+fn install_metrics(listen: SocketAddr) -> Result<(), BoxError> {
+    PrometheusBuilder::new()
+        .with_http_listener(listen)
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), SECONDS_BUCKETS)?
+        .install()
+        .map_err(|e| format!("PULICAT_METRICS_LISTEN {listen}: {e}"))?;
+    tracing::info!(%listen, "serving metrics");
+    Ok(())
+}
+
+async fn serve_command() -> Result<(), BoxError> {
     install_logging();
+    let metrics = std::env::var("PULICAT_METRICS_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:9464".to_owned())
+        .parse()
+        .map_err(|e| format!("PULICAT_METRICS_LISTEN: {e}"))?;
+    install_metrics(metrics)?;
     let config = Config::from_env()?;
     let listen = Listen::from_env()?;
     let (connections, bound) = Connections::bind(&listen)?;
@@ -94,6 +117,45 @@ async fn main() -> ExitCode {
         _ => {
             eprint!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulicat_core::VirtualTableId;
+    use pulicat_server::telemetry::{DriverMetrics, Telemetry};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn the_metrics_endpoint_answers_with_the_metric_names() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = free.local_addr().unwrap();
+        drop(free);
+        install_metrics(listen).unwrap();
+        let table = VirtualTableId::try_from("endpoint".to_owned()).unwrap();
+        let telemetry = Telemetry::new(&table);
+        let _driver = DriverMetrics::new(&telemetry);
+        let work = async { Ok::<_, tonic::Status>(("ok", ())) };
+        telemetry.request("get", work).await.unwrap();
+
+        let mut stream = tokio::net::TcpStream::connect(listen).await.unwrap();
+        let ask = "GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n";
+        stream.write_all(ask.as_bytes()).await.unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).await.unwrap();
+        assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+        for name in [
+            "pulicat_requests_total{",
+            "pulicat_request_duration_seconds_bucket{",
+            "pulicat_requests_refused_total{",
+            "pulicat_requests_received_total{",
+            "pulicat_serving{",
+            "pulicat_last_tick_seconds{",
+            "pulicat_keys{",
+        ] {
+            assert!(body.contains(name), "{name} is missing:\n{body}");
         }
     }
 }

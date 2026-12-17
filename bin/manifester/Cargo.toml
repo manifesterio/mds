@@ -16,6 +16,7 @@ mds-kafka-broker-server = { path = "../../kafka/broker/server" }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [lints]

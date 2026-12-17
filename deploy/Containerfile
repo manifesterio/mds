@@ -10,6 +10,7 @@ RUN apt-get update \
     && useradd --system --no-create-home --shell /usr/sbin/nologin manifester
 COPY --from=builder /src/target/release/manifester /usr/local/bin/manifester
 USER manifester
-EXPOSE 9093
+ENV MANIFESTER_METRICS_LISTEN=0.0.0.0:9464
+EXPOSE 9093 9464
 ENTRYPOINT ["manifester"]
 CMD ["serve"]

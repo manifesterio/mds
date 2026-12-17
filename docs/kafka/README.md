@@ -30,7 +30,8 @@ its state in pulicat), [plan.md](plan.md) (the order of work, starting with the 
 (`MANIFESTER_ROLES`, default both). The controller role also runs pulicat inside the process. A
 broker always reaches the controller over gRPC on TCP, also when both run in one process; a broker
 without a controller in its process needs `MDS_CONTROLLER_ADDR`. The variables are listed in
-`bin/manifester/src/config.rs`.
+`bin/manifester/src/config.rs`. With the controller role the process serves pulicat's metrics; what they
+show and the alarms on them are in [operations.md](../pulicat/operations.md).
 
 ## Boundary with pulicat
 

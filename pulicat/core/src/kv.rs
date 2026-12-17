@@ -192,6 +192,10 @@ impl KvState {
     pub fn iter(&self) -> impl Iterator<Item = (&Key, &(Version, Value))> {
         self.map.iter().map(|(key, entry)| (&**key, &**entry))
     }
+    /// How many keys the state holds.
+    pub fn key_count(&self) -> usize {
+        self.map.size()
+    }
     /// The recorded outcome of `id`, if it is inside the dedup window.
     pub fn outcome(&self, id: &TxnId) -> Option<TxnOutcome> {
         self.dedup.get(id).cloned()

@@ -6,7 +6,14 @@
 //! (default `info`), and runs until interrupted. If the pulicat server the controller runs on
 //! can no longer serve, it exits with code 1 without a graceful stop, so a supervisor can
 //! restart it.
+//!
+//! With the controller role it serves pulicat's metrics in the Prometheus text format over HTTP
+//! on `MANIFESTER_METRICS_LISTEN` (default `127.0.0.1:9464`); `docs/pulicat/operations.md` lists
+//! them. A broker-only process serves none, so it can share a host with a controller.
 use manifester::{Config, Roles, start};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use pulicat_server::telemetry::SECONDS_BUCKETS;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: manifester serve [--roles=controller,broker]\n\
@@ -24,6 +31,21 @@ fn install_logging() {
         .init();
 }
 
+/// Serves the metrics recorded from now on over HTTP on `MANIFESTER_METRICS_LISTEN`.
+fn install_metrics() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let listen: SocketAddr = std::env::var("MANIFESTER_METRICS_LISTEN")
+        .unwrap_or_else(|_| "127.0.0.1:9464".to_owned())
+        .parse()
+        .map_err(|e| format!("MANIFESTER_METRICS_LISTEN: {e}"))?;
+    PrometheusBuilder::new()
+        .with_http_listener(listen)
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_owned()), SECONDS_BUCKETS)?
+        .install()
+        .map_err(|e| format!("MANIFESTER_METRICS_LISTEN {listen}: {e}"))?;
+    tracing::info!(%listen, "serving metrics");
+    Ok(())
+}
+
 async fn serve_command(
     roles_flag: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -32,6 +54,9 @@ async fn serve_command(
         ("MANIFESTER_ROLES", Some(flag)) => Some(flag.clone()),
         _ => std::env::var(name).ok(),
     })?;
+    if config.controller.is_some() {
+        install_metrics()?;
+    }
     let mut running = start(config).await?;
     tokio::select! {
         interrupted = tokio::signal::ctrl_c() => interrupted?,

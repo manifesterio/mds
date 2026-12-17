@@ -13,6 +13,7 @@ use crate::env::{DynSnapshotStore, Encoder, Env, WallClock};
 use crate::pb;
 use crate::snapshots::{Shared, Step, read_chain, retry, update_chain, upload_parts, write_again};
 use crate::stores::{AnyStore, StoreFactory};
+use crate::telemetry::Telemetry;
 use pulicat_adapters::{S3SnapshotStore, connect_s3};
 use pulicat_core::{
     GarbageItem, Publish, ReplicaRequest, ReplicaResult, SNAPSHOT_PART_BYTES, SealedSegment,
@@ -49,6 +50,11 @@ impl PulicatAdmin {
             meta,
             snapshots,
         }
+    }
+
+    /// The metrics of the server the calls run on.
+    pub fn telemetry(&self) -> &Telemetry {
+        self.driver.telemetry()
     }
 
     fn snapshot_admin(&self) -> Result<&SnapshotAdmin, Status> {

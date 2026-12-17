@@ -7,6 +7,7 @@
 //! | `PULICAT_BACKEND`           | the one backend this process serves, for its meta store and its loglets: `dynamo`, `postgres` or `s3` | `dynamo` |
 //! | `PULICAT_LISTEN`            | address of the client service; read by [`Listen`] | `0.0.0.0:50051`  |
 //! | `PULICAT_ADMIN_LISTEN`      | address of the admin service; read by [`Listen`]  | `127.0.0.1:50052`|
+//! | `PULICAT_METRICS_LISTEN`    | address of the metrics endpoint; read by `pulicat serve` | `127.0.0.1:9464` |
 //! | `PULICAT_VIRTUAL_TABLE`     | the virtual table this process serves            | required         |
 //! | `PULICAT_META_TABLE`        | table (`dynamo`), table name (`postgres`) or key prefix (`s3`) holding the chain record | required |
 //! | `PULICAT_LOGLET_TABLE`      | the same for the first loglet, used only when the chain does not exist yet | required |
@@ -221,6 +222,15 @@ impl Config {
             snapshot_prefix: default_snapshot_prefix(),
             trim_grace: Duration::from_secs(DEFAULT_TRIM_GRACE_SECS),
             snapshot_bytes_per_sec: DEFAULT_SNAPSHOT_BYTES_PER_SEC,
+        }
+    }
+
+    /// The longest one backend request may take.
+    pub fn request_timeout(&self) -> Duration {
+        match &self.backend {
+            BackendConfig::Dynamo(endpoint) => endpoint.request_timeout,
+            BackendConfig::Postgres(endpoint) => endpoint.request_timeout,
+            BackendConfig::S3 { endpoint, .. } => endpoint.request_timeout,
         }
     }
 

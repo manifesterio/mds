@@ -24,9 +24,17 @@ pub mod run;
 pub mod service;
 pub mod snapshots;
 pub mod stores;
+pub mod telemetry;
 
 /// The error type of the start-up calls.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The most `Kv` requests the server has in progress across all its connections. A request over
+/// it is refused at once with `RESOURCE_EXHAUSTED`. It stays below the core's queue of
+/// transactions: a deeper queue only holds requests whose callers time out before their turn, and
+/// the server then spends its work on answers nobody waits for.
+pub const MAX_REQUESTS_IN_PROGRESS: usize = 1024;
+const _: () = assert!(MAX_REQUESTS_IN_PROGRESS < pulicat_core::MAX_QUEUED_TXNS);
 
 /// The generated protobuf and gRPC types, from `pulicat-proto`.
 pub use pulicat_proto::v1 as pb;

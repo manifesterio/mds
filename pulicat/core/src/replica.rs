@@ -316,6 +316,26 @@ impl Replica {
     pub fn waiting_reads(&self) -> usize {
         self.held.len()
     }
+    /// Keys in the applied state.
+    pub fn key_count(&self) -> usize {
+        self.kv.key_count()
+    }
+    /// Entries applied since the snapshot that the cached chain publishes, or since the first
+    /// position if it publishes none.
+    pub fn applied_since_snapshot(&self) -> u64 {
+        let snapshot = self
+            .log
+            .cached_chain()
+            .and_then(|(chain, _)| chain.snapshot());
+        let covers = snapshot.map_or(0, |s| s.covers().get());
+        self.kv.applied().get().saturating_sub(covers)
+    }
+    /// Nanoseconds since the read that obtained the cached chain was sent, at `now`; counted
+    /// from 0 before any chain was read.
+    pub fn chain_age(&self, now: Instant) -> u64 {
+        let read_at = self.log.cached_chain().map_or(0, |(_, at)| at.get());
+        now.get().saturating_sub(read_at)
+    }
     /// Transactions accepted and not yet answered.
     pub fn pending_txns(&self) -> usize {
         self.batcher.waiters.len()
