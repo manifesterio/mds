@@ -1,59 +1,63 @@
-//! Process configuration. [`Config`] can be built in code or read from environment variables with
-//! [`Config::from_env`].
+//! Process configuration, read from environment variables with [`Config::from_lookup`].
 //!
-//! | variable                | meaning                                                         | default            |
-//! |-------------------------|-----------------------------------------------------------------|--------------------|
-//! | `MANIFESTER_ROLES`      | `controller`, `broker` or `controller,broker`                   | `controller,broker`|
-//! | `MDS_CONTROLLER_LISTEN` | controller role: address of the controller service              | `0.0.0.0:9093`     |
-//! | `MDS_BROKER_ID`         | broker role: this broker's id                                   | `0`                |
-//! | `MDS_CONTROLLER_ADDR`   | broker role: `host:port` of the controller; required when the process runs no controller, ignored otherwise | -  |
-//! | `MANIFESTER_METRICS_LISTEN` | controller role: address of the metrics endpoint; read by `manifester serve` | `127.0.0.1:9464` |
-//!
-//! The controller role also reads the `PULICAT_*` variables of `pulicat_server::config::Config`.
+//! | variable                 | meaning                                                          | default            |
+//! |--------------------------|------------------------------------------------------------------|--------------------|
+//! | `MANIFESTER_ROLES`       | `broker`, `pulicat` or `broker,pulicat`; `--roles=` overrides it | `broker,pulicat`   |
+//! | `PULICAT_*`              | pulicat role: the variables of `pulicat_server::config::Config` and `Listen`, for every table. `PULICAT_VIRTUAL_TABLE` is ignored: the virtual table is the table's name | see there |
+//! | `PULICAT_CLUSTER_*`      | pulicat role: the same for the `cluster` table, over `PULICAT_*`; for example `PULICAT_CLUSTER_META_TABLE`, `PULICAT_CLUSTER_LISTEN` | -  |
+//! | `MANIFESTER_METRICS_LISTEN` | pulicat role: address of the metrics endpoint; read by `manifester serve` | `127.0.0.1:9464` |
+//! | `MDS_BROKER_ID`          | broker role: this broker's node id                               | `0`                |
+//! | `MDS_KAFKA_LISTEN`       | broker role: where the Kafka listener binds                      | `0.0.0.0:9092`     |
+//! | `MDS_KAFKA_ADVERTISED`   | broker role: the `host:port` clients are told to connect to      | `localhost` and the bound port |
+//! | `MDS_ZONE`               | broker role: the zone the broker is in                           | none               |
+//! | `MDS_CLUSTER_ADDR`       | broker role: `host:port` of the pulicat server of `cluster`; required when the process has no pulicat role, ignored otherwise | - |
+//! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
+//! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
 use crate::roles::Roles;
-use pulicat_server::config::Config as PulicatConfig;
+use mds_kafka_broker_core::ids::{NodeId, Zone};
+use mds_kafka_broker_server::config::BrokerConfig;
+use pulicat_server::config::{Config as PulicatConfig, Listen};
+use std::fmt::Display;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::str::FromStr;
 
-/// How long the controller waits for pulicat to answer before it gives up starting.
-const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The virtual tables of the pulicat role, one server each.
+pub const TABLES: &[&str] = &["cluster"];
 
-/// The controller role.
+/// The table the broker keeps its catalog and registry in.
+pub const CLUSTER: &str = "cluster";
+
+/// One pulicat server of the pulicat role.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ControllerConfig {
-    /// The pulicat store the controller runs on, served inside this process.
+pub struct TableConfig {
+    /// Its virtual table is the table's name.
     pub pulicat: PulicatConfig,
-    /// Where the controller service listens (port 0 picks a free port).
-    pub listen: SocketAddr,
-    /// How long to wait for pulicat to answer.
-    pub ready_timeout: Duration,
+    pub listen: Listen,
 }
 
 /// The broker role.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BrokerConfig {
-    /// This broker's id.
-    pub broker_id: u64,
-    /// `host:port` of the controller. Needed when the process runs no controller; a co-located
-    /// controller's bound address is used instead.
-    pub controller_addr: Option<String>,
+pub struct BrokerRole {
+    /// An advertised port of 0 stands for the port the listener bound.
+    pub broker: BrokerConfig,
+    /// Where the Kafka listener binds (port 0 picks a free port).
+    pub listen: SocketAddr,
+    /// `host:port` of the pulicat server of `cluster`, for a process without the pulicat role.
+    pub cluster_addr: Option<String>,
 }
 
-/// What a process runs: the controller, a broker, or both.
+/// What a process runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// The controller role, if this process runs it.
-    pub controller: Option<ControllerConfig>,
-    /// The broker role, if this process runs it.
-    pub broker: Option<BrokerConfig>,
+    /// One pulicat server per table; empty without the pulicat role.
+    pub tables: Vec<TableConfig>,
+    pub broker: Option<BrokerRole>,
 }
 
-/// A variable that is missing or does not parse, or a configuration that cannot run.
+/// A variable that is missing or does not parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
-    /// The variable at fault.
     pub variable: String,
-    /// What is wrong with it.
     pub problem: String,
 }
 
@@ -65,86 +69,98 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-fn error(variable: &str, problem: impl std::fmt::Display) -> ConfigError {
+fn error(variable: &str, problem: impl Display) -> ConfigError {
     ConfigError {
         variable: variable.to_owned(),
         problem: problem.to_string(),
     }
 }
 
-impl ControllerConfig {
-    /// A controller role with the default readiness timeout.
-    pub fn new(pulicat: PulicatConfig, listen: SocketAddr) -> Self {
-        Self {
-            pulicat,
-            listen,
-            ready_timeout: DEFAULT_READY_TIMEOUT,
-        }
-    }
-}
-
-impl BrokerConfig {
-    /// A broker role.
-    pub fn new(broker_id: u64, controller_addr: Option<String>) -> Self {
-        Self {
-            broker_id,
-            controller_addr,
-        }
-    }
-}
-
 impl Config {
-    /// A configuration from its roles. Check it with [`Config::validate`].
-    pub fn new(controller: Option<ControllerConfig>, broker: Option<BrokerConfig>) -> Self {
-        Self { controller, broker }
-    }
-
-    /// Refuses a configuration that runs no role, or a broker with no controller to reach.
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        match (&self.controller, &self.broker) {
-            (None, None) => Err(error("MANIFESTER_ROLES", "no role to run")),
-            (None, Some(broker)) if broker.controller_addr.is_none() => Err(error(
-                "MDS_CONTROLLER_ADDR",
-                "is not set; a broker without a controller in this process needs it",
-            )),
-            _ => Ok(()),
-        }
-    }
-
-    /// Reads the variables above from the process environment.
-    pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
-    }
-
-    /// The same, from any lookup, so tests need not touch the environment.
+    /// Reads the variables above from `get`, such as `std::env::var`.
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let roles = Roles::parse(
-            &get("MANIFESTER_ROLES").unwrap_or_else(|| "controller,broker".to_owned()),
-        )
-        .map_err(|e| error("MANIFESTER_ROLES", e))?;
-        let controller = if roles.controller {
-            let pulicat =
-                PulicatConfig::from_lookup(&get).map_err(|e| error(e.variable, e.problem))?;
-            let listen = get("MDS_CONTROLLER_LISTEN").unwrap_or_else(|| "0.0.0.0:9093".to_owned());
-            let listen = listen
-                .parse()
-                .map_err(|e| error("MDS_CONTROLLER_LISTEN", e))?;
-            Some(ControllerConfig::new(pulicat, listen))
-        } else {
-            None
-        };
-        let broker = if roles.broker {
-            let broker_id = get("MDS_BROKER_ID")
-                .map_or(Ok(0), |id| id.parse())
-                .map_err(|e| error("MDS_BROKER_ID", e))?;
-            Some(BrokerConfig::new(broker_id, get("MDS_CONTROLLER_ADDR")))
-        } else {
-            None
-        };
-        let config = Self::new(controller, broker);
-        config.validate()?;
-        Ok(config)
+        let roles = get("MANIFESTER_ROLES").unwrap_or_else(|| "broker,pulicat".to_owned());
+        let roles = Roles::parse(&roles).map_err(|e| error("MANIFESTER_ROLES", e))?;
+        let tables = TABLES.iter().filter(|_| roles.pulicat);
+        let tables = tables
+            .map(|name| table(name, &get))
+            .collect::<Result<_, _>>()?;
+        let broker = roles.broker.then(|| broker(&get, roles.pulicat));
+        Ok(Self {
+            tables,
+            broker: broker.transpose()?,
+        })
     }
+}
+
+/// The settings of the table `name`: `PULICAT_<NAME>_X` where it is set, else `PULICAT_X`.
+fn table(name: &str, get: &impl Fn(&str) -> Option<String>) -> Result<TableConfig, ConfigError> {
+    let own = |variable: &str| {
+        variable.replacen("PULICAT_", &format!("PULICAT_{}_", name.to_uppercase()), 1)
+    };
+    let lookup = |variable: &str| match variable {
+        "PULICAT_VIRTUAL_TABLE" => Some(name.to_owned()),
+        _ => get(&own(variable)).or_else(|| get(variable)),
+    };
+    let named = |e: pulicat_server::config::ConfigError| error(&own(e.variable), e.problem);
+    Ok(TableConfig {
+        pulicat: PulicatConfig::from_lookup(lookup).map_err(named)?,
+        listen: Listen::from_lookup(lookup).map_err(named)?,
+    })
+}
+
+/// The value of `variable`, if it is set.
+fn parsed<T: FromStr>(
+    get: &impl Fn(&str) -> Option<String>,
+    variable: &str,
+) -> Result<Option<T>, ConfigError>
+where
+    T::Err: Display,
+{
+    get(variable)
+        .map(|text| text.parse().map_err(|e| error(variable, e)))
+        .transpose()
+}
+
+fn broker(
+    get: &impl Fn(&str) -> Option<String>,
+    with_pulicat: bool,
+) -> Result<BrokerRole, ConfigError> {
+    let listen: SocketAddr =
+        parsed(get, "MDS_KAFKA_LISTEN")?.unwrap_or(([0, 0, 0, 0], 9092).into());
+    let advertised = get("MDS_KAFKA_ADVERTISED");
+    let advertised = advertised.unwrap_or_else(|| format!("localhost:{}", listen.port()));
+    let bad = |problem: String| error("MDS_KAFKA_ADVERTISED", problem);
+    let (host, port) = advertised
+        .rsplit_once(':')
+        .ok_or_else(|| bad("is not host:port".to_owned()))?;
+    let port = port
+        .parse()
+        .map_err(|e: std::num::ParseIntError| bad(e.to_string()))?;
+    let node = parsed(get, "MDS_BROKER_ID")?.unwrap_or(0);
+    if node < 0 {
+        return Err(error("MDS_BROKER_ID", "must not be negative"));
+    }
+    let mut broker = BrokerConfig::new(NodeId(node), host.to_owned(), port);
+    broker.zone = get("MDS_ZONE").map(Zone);
+    broker.num_partitions = parsed(get, "MDS_NUM_PARTITIONS")?.unwrap_or(broker.num_partitions);
+    if broker.num_partitions == 0 {
+        return Err(error("MDS_NUM_PARTITIONS", "must be at least 1"));
+    }
+    broker.auto_create_topics =
+        parsed(get, "MDS_AUTO_CREATE_TOPICS")?.unwrap_or(broker.auto_create_topics);
+    let cluster_addr = get("MDS_CLUSTER_ADDR");
+    if cluster_addr.is_none() && !with_pulicat {
+        return Err(error(
+            "MDS_CLUSTER_ADDR",
+            "is not set; a broker without the pulicat role needs it",
+        ));
+    }
+    Ok(BrokerRole {
+        broker,
+        listen,
+        cluster_addr,
+    })
 }
 
 #[cfg(test)]
@@ -159,77 +175,110 @@ mod tests {
         move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
     }
 
-    const PULICAT: [(&str, &str); 3] = [
-        ("PULICAT_VIRTUAL_TABLE", "orders"),
-        ("PULICAT_META_TABLE", "meta"),
-        ("PULICAT_LOGLET_TABLE", "log-a"),
-    ];
-
-    fn with_pulicat(extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let all: Vec<(&str, &str)> = PULICAT.iter().chain(extra).copied().collect();
-        lookup(&all)
+    fn with_pulicat(extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let pulicat = [
+            ("PULICAT_META_TABLE", "meta"),
+            ("PULICAT_LOGLET_TABLE", "log-a"),
+        ];
+        Config::from_lookup(lookup(&[&pulicat[..], extra].concat()))
     }
 
     #[test]
     fn both_roles_by_default() {
-        let config = Config::from_lookup(with_pulicat(&[])).unwrap();
-        let controller = config.controller.unwrap();
-        assert_eq!(controller.listen, "0.0.0.0:9093".parse().unwrap());
-        let broker = config.broker.unwrap();
-        assert_eq!(broker.broker_id, 0);
-        assert_eq!(broker.controller_addr, None);
+        let config = with_pulicat(&[]).unwrap();
+        let [table] = &config.tables[..] else {
+            panic!("expected one table, got {:?}", config.tables);
+        };
+        assert_eq!(table.pulicat.virtual_table.as_str(), "cluster");
+        assert_eq!(table.listen.client, "0.0.0.0:50051".parse().unwrap());
+        let role = config.broker.unwrap();
+        let mut expected = BrokerConfig::new(NodeId(0), "localhost".to_owned(), 9092);
+        expected.ready_timeout = role.broker.ready_timeout;
+        assert_eq!(role.broker, expected);
+        assert_eq!(role.listen, "0.0.0.0:9092".parse().unwrap());
+        assert_eq!(role.cluster_addr, None);
     }
 
     #[test]
-    fn controller_only_ignores_broker_variables() {
-        let config = Config::from_lookup(with_pulicat(&[
-            ("MANIFESTER_ROLES", "controller"),
-            ("MDS_BROKER_ID", "not a number"),
-            ("MDS_CONTROLLER_LISTEN", "127.0.0.1:0"),
-        ]))
+    fn a_table_variable_wins_over_the_common_one() {
+        let config = with_pulicat(&[
+            ("PULICAT_CLUSTER_META_TABLE", "cluster-meta"),
+            ("PULICAT_CLUSTER_LISTEN", "127.0.0.1:7000"),
+            ("PULICAT_VIRTUAL_TABLE", "orders"),
+        ])
         .unwrap();
-        assert!(config.broker.is_none());
+        let table = &config.tables[0];
+        assert_eq!(table.pulicat.virtual_table.as_str(), "cluster");
+        assert_eq!(table.pulicat.meta_table.as_str(), "cluster-meta");
+        assert_eq!(table.pulicat.first_loglet_table.as_str(), "log-a");
+        assert_eq!(table.listen.client, "127.0.0.1:7000".parse().unwrap());
+    }
+
+    #[test]
+    fn a_broker_alone_reads_its_variables_and_needs_the_cluster_address() {
+        let broker = [
+            ("MANIFESTER_ROLES", "broker"),
+            ("MDS_BROKER_ID", "7"),
+            ("MDS_KAFKA_LISTEN", "127.0.0.1:0"),
+            ("MDS_KAFKA_ADVERTISED", "kafka.example:19092"),
+            ("MDS_ZONE", "use1-az2"),
+            ("MDS_NUM_PARTITIONS", "4"),
+            ("MDS_AUTO_CREATE_TOPICS", "false"),
+        ];
+        let err = Config::from_lookup(lookup(&broker)).unwrap_err();
+        assert_eq!(err.variable, "MDS_CLUSTER_ADDR");
+        let with_addr = [&broker[..], &[("MDS_CLUSTER_ADDR", "pulicat:50051")]].concat();
+        let config = Config::from_lookup(lookup(&with_addr)).unwrap();
+        assert!(config.tables.is_empty(), "{:?}", config.tables);
+        let role = config.broker.unwrap();
+        let b = &role.broker;
         assert_eq!(
-            config.controller.unwrap().listen,
-            "127.0.0.1:0".parse().unwrap()
+            (b.node_id, b.zone.clone()),
+            (NodeId(7), Some(Zone::from("use1-az2")))
+        );
+        assert_eq!(
+            (b.advertised_host.as_str(), b.advertised_port),
+            ("kafka.example", 19092)
+        );
+        assert_eq!((b.num_partitions, b.auto_create_topics), (4, false));
+        assert_eq!(role.listen, "127.0.0.1:0".parse().unwrap());
+        assert_eq!(role.cluster_addr.as_deref(), Some("pulicat:50051"));
+    }
+
+    #[test]
+    fn the_advertised_port_defaults_to_the_listen_port() {
+        let config = with_pulicat(&[("MDS_KAFKA_LISTEN", "0.0.0.0:9093")]).unwrap();
+        let broker = config.broker.unwrap().broker;
+        assert_eq!(
+            (broker.advertised_host.as_str(), broker.advertised_port),
+            ("localhost", 9093)
         );
     }
 
     #[test]
-    fn broker_only_needs_the_controller_address() {
-        let err = Config::from_lookup(lookup(&[("MANIFESTER_ROLES", "broker")])).unwrap_err();
-        assert_eq!(err.variable, "MDS_CONTROLLER_ADDR");
-        let config = Config::from_lookup(lookup(&[
-            ("MANIFESTER_ROLES", "broker"),
-            ("MDS_BROKER_ID", "7"),
-            ("MDS_CONTROLLER_ADDR", "controller:9093"),
-        ]))
-        .unwrap();
-        assert!(config.controller.is_none());
-        let broker = config.broker.unwrap();
-        assert_eq!(broker.broker_id, 7);
-        assert_eq!(broker.controller_addr.as_deref(), Some("controller:9093"));
+    fn pulicat_alone_ignores_the_broker_variables() {
+        let config = with_pulicat(&[("MANIFESTER_ROLES", "pulicat"), ("MDS_BROKER_ID", "x")]);
+        let config = config.unwrap();
+        assert!(config.broker.is_none());
+        assert_eq!(config.tables.len(), 1);
     }
 
     #[test]
     fn errors_name_the_variable() {
-        let bad = |extra: &[(&str, &str)]| Config::from_lookup(with_pulicat(extra)).unwrap_err();
-        assert_eq!(
-            bad(&[("MANIFESTER_ROLES", "bogus")]).variable,
-            "MANIFESTER_ROLES"
-        );
-        assert_eq!(bad(&[("MDS_BROKER_ID", "x")]).variable, "MDS_BROKER_ID");
-        assert_eq!(
-            bad(&[("MDS_CONTROLLER_LISTEN", "nowhere")]).variable,
-            "MDS_CONTROLLER_LISTEN"
-        );
+        for (name, value) in [
+            ("MANIFESTER_ROLES", "bogus"),
+            ("MDS_BROKER_ID", "x"),
+            ("MDS_BROKER_ID", "-1"),
+            ("MDS_KAFKA_LISTEN", "nowhere"),
+            ("MDS_KAFKA_ADVERTISED", "no-port"),
+            ("MDS_NUM_PARTITIONS", "0"),
+            ("MDS_AUTO_CREATE_TOPICS", "yes"),
+            ("PULICAT_CLUSTER_LISTEN", "nowhere"),
+        ] {
+            let err = with_pulicat(&[(name, value)]).unwrap_err();
+            assert_eq!(err.variable, name, "for {name}={value}: {err}");
+        }
         let missing = Config::from_lookup(lookup(&[])).unwrap_err();
-        assert_eq!(missing.variable, "PULICAT_VIRTUAL_TABLE");
-    }
-
-    #[test]
-    fn a_configuration_with_no_role_is_refused() {
-        let err = Config::new(None, None).validate().unwrap_err();
-        assert_eq!(err.variable, "MANIFESTER_ROLES");
+        assert_eq!(missing.variable, "PULICAT_CLUSTER_META_TABLE");
     }
 }

@@ -47,7 +47,7 @@ allowed() { grep -Ev '^[[:space:]]*(#|$)' "$HERE/tests.allow" | awk '{print $1}'
 excluded() { grep -Ev '^[[:space:]]*(#|$)' "$HERE/excluded.txt" | awk '{print $1}' | LC_ALL=C sort -u; }
 
 if [[ "$MODE" == allow ]]; then
-    missing="$(comm -23 <(allowed) <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u))"
+    missing="$(LC_ALL=C comm -23 <(allowed) <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u))"
     if [[ -n "$missing" ]]; then
         echo "tests.allow names not in reference.pass:" >&2; echo "$missing" >&2; exit 1
     fi
@@ -69,16 +69,16 @@ registered() {
         awk '{ flags = ($0 ~ /TEST_F_LOCAL/ ? "L" : "") ($0 ~ /TEST_F_MANUAL/ ? "M" : ""); print $1, (flags == "" ? "-" : flags) }'
 }
 reg="$(registered | LC_ALL=C sort)"
-bad="$(comm -13 <(awk '{print $1}' <<<"$reg") <(excluded))"
+bad="$(LC_ALL=C comm -13 <(awk '{print $1}' <<<"$reg") <(excluded))"
 if [[ -n "$bad" ]]; then echo "excluded.txt names no registered test:" >&2; echo "$bad" >&2; exit 1; fi
-candidates="$(awk '$2 == "-" {print $1}' <<<"$reg" | LC_ALL=C sort | comm -23 - <(excluded))"
+candidates="$(awk '$2 == "-" {print $1}' <<<"$reg" | LC_ALL=C sort | LC_ALL=C comm -23 - <(excluded))"
 
 case "$MODE" in
     allow) names="$(allowed)" ;;
     ceiling) names="$(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u)" ;;
     *) names="$candidates" ;;
 esac
-unknown="$(comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(printf '%s\n' "$candidates"))"
+unknown="$(LC_ALL=C comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(printf '%s\n' "$candidates"))"
 if [[ -n "$unknown" ]]; then echo "not candidate tests:" >&2; echo "$unknown" >&2; exit 1; fi
 
 printf 'bootstrap.servers=%s\ntest.timeout.multiplier=%s\n' "$BOOTSTRAP_SERVERS" "$TEST_TIMEOUT_MULTIPLIER" >"$WORK/test.conf"

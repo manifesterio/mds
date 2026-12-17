@@ -1,0 +1,264 @@
+//! One broker process and its runs. [`start`] opens the cluster; [`Process::run`] then serves run
+//! after run: each run registers, reads the live brokers, serves and keeps itself alive until it
+//! ends, and the next run starts on the same listener.
+use crate::config::BrokerConfig;
+use crate::env::Env;
+use crate::listener::{Accepted, ReadGate, serve};
+use crate::state::BrokerState;
+use mds_kafka_broker_core::cluster::{BROKER_DEAD_AFTER, HEARTBEAT_INTERVAL};
+use mds_kafka_broker_core::cluster::{Broker, Cluster, ClusterDefaults};
+use mds_kafka_broker_core::ids::{NodeId, RunId};
+use mds_kafka_broker_storage::catalog::Catalog;
+use mds_kafka_broker_storage::kv::{Kv, StoreError};
+use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
+use mds_kafka_broker_storage::registry::{Registration, Registry};
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, sleep, timeout, timeout_at};
+use tokio_stream::Stream;
+
+/// The pause before the cluster record is opened again.
+const READY_PAUSE: Duration = Duration::from_millis(500);
+
+/// A broker process that has opened its cluster. [`Process::run`] serves it.
+#[derive(Debug)]
+pub struct Process {
+    config: BrokerConfig,
+    registry: Registry,
+    catalog: Catalog,
+    cluster: Cluster,
+    env: Env,
+}
+
+/// Why a broker could not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// Pulicat did not answer within the ready timeout, which is given.
+    NotReady(Duration),
+    Store(StoreError),
+}
+
+/// Opens the cluster record, writing it from the configuration if this is the first broker, and
+/// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed.
+///
+/// # Errors
+/// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
+/// corrupt.
+pub async fn start(config: BrokerConfig, kv: Kv, env: Env) -> Result<Process, StartError> {
+    let registry = Registry::new(kv.clone());
+    let defaults = ClusterDefaults {
+        num_partitions: config.num_partitions,
+        auto_create: config.auto_create_topics,
+    };
+    let open = async {
+        loop {
+            match registry.open_cluster(defaults).await {
+                Err(e @ (StoreError::Unavailable(_) | StoreError::OutcomeUnknown)) => {
+                    tracing::warn!(error = %e, "pulicat is not ready");
+                    sleep(READY_PAUSE).await;
+                }
+                other => return other,
+            }
+        }
+    };
+    let cluster = timeout(config.ready_timeout, open)
+        .await
+        .map_err(|_| StartError::NotReady(config.ready_timeout))?
+        .map_err(StartError::Store)?;
+    Ok(Process {
+        config,
+        catalog: Catalog::new(kv),
+        registry,
+        cluster,
+        env,
+    })
+}
+
+impl Process {
+    pub fn cluster(&self) -> &Cluster {
+        &self.cluster
+    }
+
+    /// Serves the connections `incoming` yields, run after run, until `stop` completes.
+    ///
+    /// Each run registers as soon as pulicat answers (fencing the run before it), reads the live
+    /// brokers, and serves with a state of its own. Every 2 s it heartbeats; beside that, every
+    /// 2 s it reads the live brokers again and hands those whose heartbeat is 9 s old to be
+    /// fenced, so that how fresh the live brokers are does not depend on how long a commit takes.
+    /// A run ends when its heartbeat answers that it was fenced, or when 9 s have passed since
+    /// the start of its last heartbeat that succeeded (its registration counts as the first):
+    /// then every connection is closed and the next run registers and serves on the same
+    /// `incoming`. Other errors are logged and tried again at the next beat.
+    ///
+    /// When `stop` completes, or `incoming` ends, the run stops serving and deregisters, so that
+    /// a restart does not wait.
+    pub async fn run<S, Io>(self, mut incoming: S, stop: impl Future<Output = ()>)
+    where
+        S: Stream<Item = io::Result<Accepted<Io>>> + Unpin,
+        Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::pin!(stop);
+        let mut replaces = None;
+        loop {
+            let mut registered = tokio::select! {
+                registered = self.register(replaces) => registered,
+                () = &mut stop => return,
+            };
+            let run = registered.broker.run;
+            replaces = Some(run);
+            let state = Arc::new(self.state(registered.broker.clone()));
+            let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;
+            tracing::info!(run = run.0, "registered; serving");
+            let ended = tokio::select! {
+                () = serve(&mut incoming, Arc::clone(&state), ReadGate::always_open()) => false,
+                () = self.keep_alive(&state, &mut registered) => true,
+                () = &mut stop => false,
+            };
+            if !ended {
+                if let Err(error) = self.registry.deregister(registered).await {
+                    tracing::warn!(%error, run = run.0, "could not deregister");
+                }
+                return;
+            }
+            tracing::warn!(run = run.0, "the run ended; its connections are closed");
+        }
+    }
+
+    fn state(&self, this: Broker) -> BrokerState {
+        let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
+        BrokerState::new(catalog, cluster, this, self.env.wall.now_ms())
+    }
+
+    /// Registers a new run, trying again every heartbeat interval until pulicat takes it.
+    async fn register(&self, replaces: Option<RunId>) -> Registered {
+        let registration = Registration {
+            node_id: self.config.node_id,
+            host: self.config.advertised_host.clone(),
+            port: self.config.advertised_port,
+            zone: self.config.zone.clone(),
+            replaces,
+        };
+        loop {
+            match self.registry.register(&registration).await {
+                Ok(registered) => return registered,
+                Err(RegisterError::Store(error)) => {
+                    tracing::warn!(%error, "could not register; trying again");
+                    sleep(HEARTBEAT_INTERVAL).await;
+                }
+            }
+        }
+    }
+
+    /// Heartbeats, reads the live brokers and fences the dead, each at its own pace, until `beat`
+    /// returns: then the run must stop serving, and the reads and fences stop with it.
+    async fn keep_alive(&self, state: &BrokerState, registered: &mut Registered) {
+        let (found, dead) = watch::channel(Vec::new());
+        let watching = async {
+            tokio::join!(
+                self.read_live(state, &found),
+                self.fence(dead, state.node_id())
+            );
+        };
+        tokio::select! {
+            biased;
+            () = self.beat(registered) => {}
+            () = watching => {}
+        }
+    }
+
+    /// Heartbeats at a fixed rate. Returns when the run must stop serving: its heartbeat answered
+    /// that it was fenced, or 9 s have passed since the start of its last heartbeat that
+    /// succeeded. No beat is waited on past that time.
+    async fn beat(&self, registered: &mut Registered) {
+        let mut beats = every_beat();
+        loop {
+            let deadline = registered.sent + BROKER_DEAD_AFTER;
+            let beat = async {
+                beats.tick().await;
+                self.registry.heartbeat(registered).await
+            };
+            let Ok(beaten) = timeout_at(deadline, beat).await else {
+                tracing::warn!("no heartbeat succeeded for {BROKER_DEAD_AFTER:?}");
+                return;
+            };
+            if let Err(error) = beaten {
+                tracing::warn!(?error, "heartbeat failed");
+                if let HeartbeatError::Fenced = error {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Refreshes the live brokers at the heartbeat rate, and hands every other run whose
+    /// heartbeat is 9 s old to `found`. A read waits for no commit.
+    async fn read_live(&self, state: &BrokerState, found: &watch::Sender<Vec<Registered>>) {
+        let mut reads = every_beat();
+        loop {
+            reads.tick().await;
+            let dead = self.refresh(state).await;
+            if !dead.is_empty() {
+                found.send_replace(dead);
+            }
+        }
+    }
+
+    /// Fences the runs `dead` was last handed, one at a time, each time it is handed some. A run
+    /// handed again while its fence is in progress is fenced again only after that fence.
+    async fn fence(&self, mut dead: watch::Receiver<Vec<Registered>>, by: NodeId) {
+        while dead.changed().await.is_ok() {
+            let runs = dead.borrow_and_update().clone();
+            for run in &runs {
+                let (node, id) = (run.broker.node_id.0, run.broker.run.0);
+                let fenced = self.registry.fence(run, by).await;
+                tracing::info!(
+                    node,
+                    run = id,
+                    ?fenced,
+                    "fenced a run whose heartbeat is 9 s old"
+                );
+            }
+        }
+    }
+
+    /// Reads the broker records (stale) and sets the live brokers of `state`. Returns the other
+    /// runs whose heartbeat is 9 s old.
+    async fn refresh(&self, state: &BrokerState) -> Vec<Registered> {
+        let listed = match self.registry.brokers().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the brokers");
+                return Vec::new();
+            }
+        };
+        let now_ms = self.env.wall.now_ms();
+        state.set_live(listed.iter().map(|r| r.broker.clone()).collect(), now_ms);
+        let this = state.node_id();
+        let dead = |r: &Registered| r.broker.node_id != this && r.broker.is_dead_at(now_ms);
+        listed.into_iter().filter(dead).collect()
+    }
+}
+
+/// A fixed-rate tick every heartbeat interval from one interval from now, skipping the ticks
+/// missed while a beat or a read took longer.
+fn every_beat() -> Interval {
+    let mut ticks = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticks
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotReady(waited) => write!(f, "pulicat did not answer within {waited:?}"),
+            Self::Store(e) => write!(f, "could not open the cluster: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}

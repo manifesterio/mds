@@ -1,0 +1,219 @@
+//! A whole scenario drawn from one seed: the layout, the clients' script and the plan of faults.
+//!
+//! Faults happen in the first part of a run and end in a heal. Clients work all through it, and
+//! after the heal and the settling of the live set they ask every broker for Metadata and group
+//! owners, so that the settled answers can be compared.
+use super::{Action, Ending, Layout, Scripted, Timed};
+use crate::history::Op;
+use crate::rng::{Rng, derive};
+use mds_kafka_broker_core::ids::{NodeId, Zone};
+
+/// When the faults may start, and when they all end.
+const FAULTS_FROM_MS: u64 = 4_000;
+pub const HEAL_MS: u64 = 40_000;
+/// When the clients ask for the settled answers, and how long a run lasts.
+const SETTLED_FROM_MS: u64 = 68_000;
+pub const RUN_MS: u64 = 80_000;
+
+const NAMES: [&str; 4] = ["t0", "t1", "t2", "t3"];
+const GROUPS: [&str; 4] = ["g0", "g1", "g2", "g3"];
+
+/// Everything one seed decides.
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub layout: Layout,
+    pub script: Vec<Scripted>,
+    pub plan: Vec<Timed>,
+    pub run_ms: u64,
+}
+
+/// The scenario of `seed`.
+pub fn scenario(seed: u64) -> Scenario {
+    let mut rng = Rng::new(derive(seed, 0x706c_616e));
+    let zones = ["az1", "az2", "az3"]
+        .iter()
+        .map(|z| (Zone::from(*z), u8::try_from(rng.range(1, 2)).unwrap_or(1)))
+        .collect();
+    let layout = Layout { zones, replicas: 3 };
+    let nodes: Vec<NodeId> = layout.brokers().into_iter().map(|(n, _)| n).collect();
+    let mut plan = faults(&mut rng, &nodes, usize::from(layout.replicas));
+    plan.extend(slow_commits(seed, &nodes));
+    plan.push(Timed {
+        at_ms: HEAL_MS,
+        action: Action::Heal,
+    });
+    let script = script(&mut rng, &layout, &nodes);
+    Scenario {
+        layout,
+        script,
+        plan,
+        run_ms: RUN_MS,
+    }
+}
+
+fn faults(rng: &mut Rng, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
+    let mut plan = Vec::new();
+    let mut at = |at_ms: u64, action: Action| plan.push(Timed { at_ms, action });
+    for _ in 0..rng.range(3, 6) {
+        let start = rng.range(FAULTS_FROM_MS, HEAL_MS - 6_000);
+        let node = *rng.pick(nodes);
+        let replica = usize::try_from(rng.below(replicas as u64)).unwrap_or(0);
+        let end = |rng: &mut Rng, lo: u64, hi: u64| (start + rng.range(lo, hi)).min(HEAL_MS - 1);
+        match rng.below(10) {
+            0 => {
+                at(start, Action::CrashBroker(node));
+                at(end(rng, 2_000, 14_000), Action::RestartBroker(node));
+            }
+            1 => at(start, Action::BounceBroker(node)),
+            2 => {
+                at(start, Action::StopBroker(node));
+                at(end(rng, 1_000, 6_000), Action::RestartBroker(node));
+            }
+            3 => {
+                at(start, Action::CutOff(node));
+                at(end(rng, 3_000, 15_000), Action::Reconnect(node));
+            }
+            4 => {
+                at(start, Action::CrashReplica(replica));
+                at(end(rng, 2_000, 10_000), Action::RestartReplica(replica));
+            }
+            5 => at(start, Action::DuplicateBroker(node)),
+            6 => {
+                at(start, Action::Hold(node));
+                at(end(rng, 1_000, 6_000), Action::Release(node));
+            }
+            7 | 8 => {
+                at(start, Action::Lossy(node));
+                at(end(rng, 3_000, 14_000), Action::Steady(node));
+            }
+            _ => {
+                let ending = if rng.percent(50) {
+                    Ending::Crash
+                } else {
+                    Ending::Stop
+                };
+                at(start, Action::ArmRegistration(node, ending));
+            }
+        }
+    }
+    plan
+}
+
+/// In half the seeds, commits of one broker slow for 10 to 30 s, from the first 20 s. Drawn from
+/// a stream of its own, so that the other faults of a seed stay as they are.
+fn slow_commits(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
+    let mut rng = Rng::new(derive(seed, 0x736c_6f77));
+    if !rng.percent(50) {
+        return Vec::new();
+    }
+    let node = *rng.pick(nodes);
+    let start = rng.range(FAULTS_FROM_MS, 20_000);
+    let end = (start + rng.range(10_000, 30_000)).min(HEAL_MS - 1);
+    vec![
+        Timed {
+            at_ms: start,
+            action: Action::SlowCommits(node),
+        },
+        Timed {
+            at_ms: end,
+            action: Action::FastCommits(node),
+        },
+    ]
+}
+
+fn script(rng: &mut Rng, layout: &Layout, nodes: &[NodeId]) -> Vec<Scripted> {
+    let clients = usize::try_from(rng.range(4, 6)).unwrap_or(4);
+    let zones: Vec<Zone> = layout.zones.iter().map(|(z, _)| z.clone()).collect();
+    let client_zones: Vec<Option<Zone>> = (0..clients)
+        .map(|c| (c > 0 || rng.percent(50)).then(|| rng.pick(&zones).clone()))
+        .collect();
+    let mut script = Vec::new();
+    let mut step = |rng: &mut Rng, at_ms: u64, client: usize, op: Op, by_id: bool| {
+        script.push(Scripted {
+            at_ms,
+            client,
+            zone: client_zones[client].clone(),
+            connect_to: *rng.pick(nodes),
+            op,
+            by_id,
+        });
+    };
+    for client in 0..clients {
+        let mut at_ms = rng.range(1_500, 3_000);
+        while at_ms < HEAL_MS + 20_000 {
+            let (op, by_id) = random_op(rng);
+            step(rng, at_ms, client, op, by_id);
+            at_ms += rng.range(300, 2_500);
+        }
+        let mut at_ms = SETTLED_FROM_MS + rng.range(0, 1_000);
+        while at_ms < RUN_MS - 4_000 {
+            let op = if rng.percent(50) {
+                Op::Metadata {
+                    topics: None,
+                    allow_auto_create: false,
+                }
+            } else {
+                let group = (*rng.pick(&GROUPS)).to_owned();
+                Op::FindCoordinator { group }
+            };
+            step(rng, at_ms, client, op, false);
+            at_ms += rng.range(300, 1_200);
+        }
+    }
+    for _ in 0..rng.range(3, 6) {
+        let at_ms = rng.range(FAULTS_FROM_MS, HEAL_MS + 15_000);
+        let name = (*rng.pick(&NAMES)).to_owned();
+        let racers = rng.range(2, 3);
+        let first = rng.below(clients as u64);
+        for k in 0..racers {
+            let client = usize::try_from((first + k) % clients as u64).unwrap_or(0);
+            let op = Op::Create {
+                name: name.clone(),
+                partitions: u32::try_from(rng.range(1, 3)).unwrap_or(1),
+            };
+            step(rng, at_ms, client, op, false);
+        }
+    }
+    script.sort_by_key(|s| (s.client, s.at_ms));
+    script
+}
+
+fn random_op(rng: &mut Rng) -> (Op, bool) {
+    let name = (*rng.pick(&NAMES)).to_owned();
+    let partitions = u32::try_from(rng.range(1, 6)).unwrap_or(1);
+    match rng.below(100) {
+        0..30 => (Op::Create { name, partitions }, false),
+        30..42 => (Op::Delete { name }, rng.percent(40)),
+        42..52 => (Op::Grow { name, partitions }, false),
+        52..72 => {
+            let auto = rng.percent(15);
+            let name = if auto {
+                format!("auto{}", rng.below(4))
+            } else {
+                name
+            };
+            let mut names = vec![name];
+            if rng.percent(30) {
+                names.push((*rng.pick(&NAMES)).to_owned());
+                names.dedup();
+            }
+            let op = Op::Metadata {
+                topics: Some(names),
+                allow_auto_create: auto,
+            };
+            (op, !auto && rng.percent(30))
+        }
+        72..80 => (
+            Op::Metadata {
+                topics: None,
+                allow_auto_create: false,
+            },
+            false,
+        ),
+        80..92 => {
+            let group = (*rng.pick(&GROUPS)).to_owned();
+            (Op::FindCoordinator { group }, false)
+        }
+        _ => (Op::DescribeCluster, false),
+    }
+}

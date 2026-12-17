@@ -1,22 +1,40 @@
-//! One process with both roles on a real pulicat backend.
+//! One process with both roles on a real pulicat backend, started twice on the same tables: a
+//! clean stop removes the broker's registration, so the restart registers at once.
 use crate::common::{self, Backend};
 use manifester::{Config, start};
+use std::time::{Duration, Instant};
 
 async fn both_roles(backend: Backend, test: &str) {
-    let Some(vars) = common::controller_variables(backend, test, "both").await else {
+    let Some(vars) = common::pulicat_variables(backend, test, "both").await else {
         return;
     };
-    let config = Config::from_lookup(common::lookup(&vars, &[])).unwrap();
-    // `start` returns only after the controller saw pulicat answer over the in-process channel.
-    let running = start(config).await.unwrap();
-    assert!(
-        running.controller_addr().is_some(),
-        "the controller is not listening"
-    );
-    let Some(broker) = running.broker() else {
-        panic!("the process runs both roles but has no broker");
+    let config = || Config::from_lookup(common::lookup(&vars, &[])).unwrap();
+    let running = start(config()).await.unwrap();
+    let Some(kafka) = running.kafka_addr() else {
+        panic!("the process runs both roles but no broker");
     };
-    common::assert_registration_unimplemented(broker.registration());
+    assert_eq!(common::api_versions(kafka).await.unwrap(), common::served());
+    common::until_described(kafka, &[0], Duration::from_secs(5)).await;
+    let cluster = running.cluster().cloned();
+    running.stop().await;
+
+    let restarted = Instant::now();
+    let running = start(config()).await.unwrap();
+    assert_eq!(
+        running.cluster(),
+        cluster.as_ref(),
+        "the cluster record after a restart"
+    );
+    let Some(kafka) = running.kafka_addr() else {
+        panic!("the restarted process runs no broker");
+    };
+    common::until_described(kafka, &[0], Duration::from_secs(5)).await;
+    assert!(
+        restarted.elapsed() < Duration::from_secs(5),
+        "the restart answered with itself after {:?}",
+        restarted.elapsed()
+    );
+    assert_eq!(common::api_versions(kafka).await.unwrap(), common::served());
     running.stop().await;
 }
 

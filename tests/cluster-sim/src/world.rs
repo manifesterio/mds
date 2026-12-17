@@ -1,0 +1,462 @@
+//! A simulated cluster: pulicat replicas and brokers as `turmoil` hosts, scripted clients, and a
+//! plan of faults.
+mod broker;
+mod client;
+mod extract;
+pub mod plan;
+mod proxy;
+mod record;
+
+pub use record::Ending;
+
+use crate::history::{History, Op};
+use crate::rng::{Rng, derive};
+use broker::{BrokerHost, Shared};
+use mds_kafka_broker_core::ids::{NodeId, Zone};
+use pulicat_server_sim::harness::{Action as ReplicaAction, Harness};
+use record::Recorder;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+/// The shape of the cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// Each zone and how many brokers it has. Nodes are numbered from 1 in this order.
+    pub zones: Vec<(Zone, u8)>,
+    /// Pulicat replicas of the `cluster` table.
+    pub replicas: u8,
+}
+
+impl Layout {
+    /// Every broker node with its zone.
+    pub fn brokers(&self) -> Vec<(NodeId, Zone)> {
+        let per_zone = self
+            .zones
+            .iter()
+            .flat_map(|(zone, n)| std::iter::repeat_n(zone.clone(), usize::from(*n)));
+        (1..).map(NodeId).zip(per_zone).collect()
+    }
+}
+
+/// What a plan does to the cluster at one moment. A broker is named by its node id and a pulicat
+/// replica by its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Stops a broker and leaves it down.
+    CrashBroker(NodeId),
+    /// Starts a broker that is down, as a new process.
+    RestartBroker(NodeId),
+    /// Stops a broker cleanly and starts it again as soon as it has stopped.
+    BounceBroker(NodeId),
+    /// Stops a broker cleanly and leaves it down.
+    StopBroker(NodeId),
+    /// Drops every message between a broker and pulicat until [`Action::Reconnect`].
+    CutOff(NodeId),
+    Reconnect(NodeId),
+    /// Stops a pulicat replica and leaves it down.
+    CrashReplica(usize),
+    RestartReplica(usize),
+    /// Starts a second process with the node id of a broker that is running, until the heal.
+    DuplicateBroker(NodeId),
+    /// Holds the messages between a broker and pulicat until released.
+    Hold(NodeId),
+    Release(NodeId),
+    /// Delays some messages between a broker and pulicat and loses some, or their answers,
+    /// until [`Action::Steady`].
+    Lossy(NodeId),
+    Steady(NodeId),
+    /// Holds every Submit of a broker for 2.1 to 3.2 s before it reaches pulicat, as a pulicat
+    /// whose log is slow to write, until [`Action::FastCommits`]. Reads are not slowed.
+    SlowCommits(NodeId),
+    FastCommits(NodeId),
+    /// Restarts a broker so that it registers again, keeps the answer of that registration once
+    /// it has committed, and then ends the broker that way: a broker that stops or crashes
+    /// while its registration has an unknown outcome.
+    ArmRegistration(NodeId, Ending),
+    /// Ends every fault: repairs and releases the network, restarts what is down, and stops
+    /// the second processes.
+    Heal,
+}
+
+/// An action and the simulated time it happens at, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timed {
+    pub at_ms: u64,
+    pub action: Action,
+}
+
+/// One client operation at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scripted {
+    pub at_ms: u64,
+    pub client: usize,
+    /// The zone the client names in its client id; `None` for a client that names none.
+    pub zone: Option<Zone>,
+    /// The broker the client connects to.
+    pub connect_to: NodeId,
+    pub op: Op,
+    /// Send a delete, or a Metadata for names, by the ids the client has seen for the names.
+    pub by_id: bool,
+}
+
+/// One planted defect per invariant, for checking that each checker sees its own.
+///
+/// No broker code has a switch for these. Each defect is planted outside the broker, by the
+/// gRPC proxy between the broker and pulicat that alters a Submit or an answer: it replays an
+/// old read, strips a condition, drops an op, or rewrites a counter, a partition count, a zone
+/// or the list of brokers. The broker is always the real one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Bugs {
+    /// The proxy answers some reads of the catalog with the first answer it got to that read.
+    pub stale_reads: bool,
+    /// The proxy writes the topic counter of a create one lower, so that a number is given out
+    /// twice.
+    pub reuse_topic_number: bool,
+    /// The proxy strips the absent-condition from the name key of a create.
+    pub create_ignores_existing_name: bool,
+    /// The proxy rewrites the partition count of a grown topic to 1.
+    pub shrink_partitions: bool,
+    /// The proxy drops the delete of the name key from a delete's Submit.
+    pub delete_keeps_name: bool,
+    /// The proxy drops the fence put from a registration's Submit.
+    pub register_skips_fence: bool,
+    /// The proxy moves every broker record it answers to the next zone, so that brokers route
+    /// clients to another zone.
+    pub answer_other_zone: bool,
+    /// The proxy of the first broker leaves the last broker out of the broker records it
+    /// answers, so that brokers disagree about group owners after the live set has settled.
+    pub hide_broker: bool,
+    /// The proxy answers every broker record a scan returns with a heartbeat of the present
+    /// moment, so that a dead broker looks live.
+    pub fresh_heartbeats: bool,
+}
+
+/// A simulated cluster.
+#[derive(Clone, Debug)]
+pub struct World {
+    pub seed: u64,
+    pub bugs: Bugs,
+    pub layout: Layout,
+}
+
+/// What a run did: its history, how often each path was taken, and a hash of all of it.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub history: History,
+    pub counters: BTreeMap<&'static str, u64>,
+    pub trace_hash: u64,
+}
+
+/// How far a broker's wall clock may be from true time.
+pub const MAX_SKEW_MS: u64 = 250;
+
+const REPLICAS: [&str; 5] = ["r0", "r1", "r2", "r3", "r4"];
+const BROKERS: [&str; 9] = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"];
+const DUPLICATES: [&str; 9] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
+const CLIENTS: [&str; 8] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+
+/// The host a node's broker runs on.
+pub fn broker_host(node: NodeId) -> &'static str {
+    usize::try_from(node.0)
+        .ok()
+        .and_then(|i| BROKERS.get(i))
+        .copied()
+        .unwrap_or("b0")
+}
+
+impl World {
+    pub fn new(seed: u64, layout: Layout, bugs: Bugs) -> Self {
+        Self { seed, bugs, layout }
+    }
+
+    /// Starts the pulicat replicas and the brokers, runs the clients' script under the plan, and
+    /// returns what happened. The simulation runs `run_ms` of simulated time, and a little more
+    /// for calls still waiting for an answer. The plan should end with an [`Action::Heal`]; its
+    /// time is `healed_ms` in the returned [`History`].
+    pub fn run(&self, script: &[Scripted], plan: &[Timed], run_ms: u64) -> Result<Run, String> {
+        let mut rng = Rng::new(derive(self.seed, 0x776f_726c));
+        let (min_ms, max_ms) = (rng.range(1, 3), rng.range(10, 40));
+        let mut harness = Harness::configured(
+            self.seed,
+            pulicat_server_sim::Bugs::default(),
+            min_ms,
+            max_ms,
+        );
+        let replicas: Vec<&'static str> = REPLICAS
+            .iter()
+            .take(usize::from(self.layout.replicas))
+            .copied()
+            .collect();
+        for replica in &replicas {
+            harness.server(replica);
+        }
+        let brokers = self.layout.brokers();
+        let recorder = Recorder::default();
+        let shared = Shared {
+            seed: self.seed,
+            bugs: self.bugs,
+            recorder: recorder.clone(),
+            replicas: replicas.clone(),
+            zones: self.layout.zones.iter().map(|(z, _)| z.0.clone()).collect(),
+            hiding: (self.bugs.hide_broker && brokers.len() > 1)
+                .then(|| (brokers[0].0, brokers[brokers.len() - 1].0)),
+        };
+        let mut cluster = Cluster {
+            harness,
+            shared,
+            hosts: BTreeMap::new(),
+            replicas,
+            down: BTreeSet::new(),
+            restart_on_exit: BTreeSet::new(),
+            healed_ms: None,
+            rng,
+        };
+        for (node, zone) in &brokers {
+            cluster.add_broker(*node, Some(zone.clone()), false);
+        }
+        let mut by_client: BTreeMap<usize, Vec<Scripted>> = BTreeMap::new();
+        for step in script {
+            by_client.entry(step.client).or_default().push(step.clone());
+        }
+        for (index, mut steps) in by_client {
+            steps.sort_by_key(|s| s.at_ms);
+            let name = CLIENTS.get(index).ok_or("too many clients")?;
+            let recorder = recorder.clone();
+            cluster
+                .harness
+                .sim
+                .client(*name, client::run(index, steps, recorder));
+        }
+        cluster.drive(plan, run_ms)?;
+        extract::run(&cluster, &self.layout)
+    }
+}
+
+/// The running simulation and what the plan has done to it.
+struct Cluster<'a> {
+    harness: Harness<'a>,
+    shared: Shared,
+    /// Every broker host by name, with its own and the second processes.
+    hosts: BTreeMap<&'static str, Arc<BrokerHost>>,
+    replicas: Vec<&'static str>,
+    /// Broker hosts that are crashed or stopped.
+    down: BTreeSet<&'static str>,
+    /// Broker hosts to start again once their process has returned.
+    restart_on_exit: BTreeSet<&'static str>,
+    healed_ms: Option<u64>,
+    rng: Rng,
+}
+
+impl Cluster<'_> {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.harness.sim.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn add_broker(&mut self, node: NodeId, zone: Option<Zone>, duplicate: bool) {
+        let index = usize::try_from(node.0).unwrap_or(0);
+        let host = if duplicate {
+            DUPLICATES[index]
+        } else {
+            BROKERS[index]
+        };
+        let spread = i64::try_from(MAX_SKEW_MS).unwrap_or(0);
+        let skew = i64::try_from(self.rng.below(2 * MAX_SKEW_MS + 1)).unwrap_or(0) - spread;
+        let number = u64::try_from(index).unwrap_or(0) + if duplicate { 100 } else { 0 };
+        let broker = Arc::new(BrokerHost::new(host, node, zone, skew, duplicate, number));
+        self.hosts.insert(host, Arc::clone(&broker));
+        let shared = self.shared.clone();
+        self.harness
+            .sim
+            .host(host, move || Arc::clone(&broker).serve(shared.clone()));
+    }
+
+    fn host(&self, node: NodeId) -> Option<Arc<BrokerHost>> {
+        self.hosts.get(broker_host(node)).cloned()
+    }
+
+    fn bump(&self, name: &'static str) {
+        self.shared.recorder.bump(name);
+    }
+
+    /// Runs the simulation, doing each action of `plan` at its time, until `run_ms` and the
+    /// clients are done, or a while longer at most.
+    fn drive(&mut self, plan: &[Timed], run_ms: u64) -> Result<(), String> {
+        let mut due: BTreeMap<(u64, usize), Action> = plan
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ((t.at_ms, i), t.action))
+            .collect();
+        let mut seq = plan.len();
+        loop {
+            let now = self.now_ms();
+            while let Some(entry) = due.first_entry()
+                && entry.key().0 <= now
+            {
+                self.apply(entry.remove());
+            }
+            let fired = std::mem::take(&mut self.shared.recorder.lock().fired);
+            for (node, ending) in fired {
+                self.end(node, ending);
+                let back = now + self.rng.range(1_000, 4_000);
+                due.insert((back, seq), Action::RestartBroker(node));
+                seq += 1;
+            }
+            let exited = std::mem::take(&mut self.shared.recorder.lock().exited);
+            for host in exited {
+                if self.restart_on_exit.remove(host) {
+                    self.restart(host);
+                }
+            }
+            let done = self.harness.sim.step().map_err(|e| e.to_string())?;
+            if (done && now >= run_ms) || now >= run_ms + 25_000 {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Ends the broker of `node` the way an armed registration asks.
+    fn end(&mut self, node: NodeId, ending: Ending) {
+        let Some(broker) = self.host(node) else {
+            return;
+        };
+        match ending {
+            Ending::Crash => self.crash(broker.host),
+            Ending::Stop => {
+                broker.stop();
+                self.down.insert(broker.host);
+            }
+        }
+    }
+
+    fn crash(&mut self, host: &'static str) {
+        if let Some(broker) = self.hosts.get(host) {
+            broker.closing.begin();
+            self.harness.sim.crash(host);
+            self.down.insert(host);
+            self.restart_on_exit.remove(host);
+        }
+    }
+
+    fn restart(&mut self, host: &'static str) {
+        if let Some(broker) = self.hosts.get(host) {
+            broker.closing.begin();
+            self.harness.sim.bounce(host);
+        }
+    }
+
+    fn links(&self, node: NodeId, change: impl Fn(&turmoil::Sim<'_>, &str, &str)) {
+        let host = broker_host(node);
+        for replica in &self.replicas {
+            change(&self.harness.sim, host, replica);
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        let up = |c: &Self, node: NodeId| !c.down.contains(broker_host(node));
+        match action {
+            Action::CrashBroker(node) if up(self, node) => {
+                self.bump("broker.crashes");
+                self.crash(broker_host(node));
+            }
+            Action::RestartBroker(node) if self.down.remove(broker_host(node)) => {
+                self.restart(broker_host(node));
+            }
+            Action::BounceBroker(node) | Action::StopBroker(node) if up(self, node) => {
+                if let Some(broker) = self.host(node) {
+                    broker.stop();
+                    if action == Action::BounceBroker(node) {
+                        self.bump("broker.bounces");
+                        self.restart_on_exit.insert(broker.host);
+                    } else {
+                        self.bump("broker.stops");
+                        self.down.insert(broker.host);
+                    }
+                }
+            }
+            Action::CutOff(node) => {
+                self.bump("net.cutoffs");
+                self.links(node, |sim, a, b| sim.partition(a, b));
+            }
+            Action::Reconnect(node) => self.links(node, |sim, a, b| sim.repair(a, b)),
+            Action::Hold(node) => {
+                self.bump("net.holds");
+                self.links(node, |sim, a, b| sim.hold(a, b));
+            }
+            Action::Release(node) => self.links(node, |sim, a, b| sim.release(a, b)),
+            Action::CrashReplica(i) => {
+                self.bump("replica.crashes");
+                self.harness.apply(ReplicaAction::Crash(i));
+            }
+            Action::RestartReplica(i) => self.harness.apply(ReplicaAction::Restart(i)),
+            Action::DuplicateBroker(node) => self.duplicate(node),
+            Action::Lossy(node) | Action::Steady(node) => {
+                if let Some(broker) = self.host(node) {
+                    let lossy = matches!(action, Action::Lossy(_));
+                    broker.faults.lossy.store(lossy, Ordering::SeqCst);
+                }
+            }
+            Action::SlowCommits(node) | Action::FastCommits(node) => {
+                if let Some(broker) = self.host(node) {
+                    let slow = matches!(action, Action::SlowCommits(_));
+                    if slow {
+                        self.bump("net.slow_commits");
+                    }
+                    broker.faults.slow_commits.store(slow, Ordering::SeqCst);
+                }
+            }
+            Action::ArmRegistration(node, ending) if up(self, node) => {
+                if let Some(broker) = self.host(node) {
+                    *broker
+                        .faults
+                        .armed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ending);
+                    self.restart(broker.host);
+                }
+            }
+            Action::Heal => self.heal(),
+            _ => {}
+        }
+    }
+
+    fn duplicate(&mut self, node: NodeId) {
+        let index = usize::try_from(node.0).unwrap_or(0);
+        let host = DUPLICATES[index];
+        self.bump("duplicates");
+        if !self.hosts.contains_key(host) {
+            let zone = self.host(node).and_then(|b| b.zone.clone());
+            self.add_broker(node, zone, true);
+        } else if self.down.remove(host) {
+            self.restart(host);
+        }
+    }
+
+    fn heal(&mut self) {
+        let hosts: Vec<Arc<BrokerHost>> = self.hosts.values().cloned().collect();
+        for broker in &hosts {
+            for replica in &self.replicas {
+                self.harness.sim.repair(broker.host, *replica);
+                self.harness.sim.release(broker.host, *replica);
+            }
+            broker.faults.lossy.store(false, Ordering::SeqCst);
+            broker.faults.slow_commits.store(false, Ordering::SeqCst);
+            *broker
+                .faults
+                .armed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        for broker in hosts {
+            if broker.duplicate {
+                broker.stop();
+                self.down.insert(broker.host);
+            } else if self.down.remove(broker.host) {
+                self.restart(broker.host);
+            }
+        }
+        self.harness.apply(ReplicaAction::Heal);
+        self.healed_ms = Some(self.now_ms());
+    }
+}

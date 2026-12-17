@@ -1,2 +1,10 @@
 # Scenarios that the manifester broker is expected to pass. One name per line, sorted.
-# Each name must also be in reference.pass. Starts empty: the broker serves nothing yet.
+# Each name must also be in reference.pass. Names are added as broker slices make them pass.
+configs_broker_describe
+configs_topic_describe_alter
+configs_topic_unknown_config_fails
+topics_alter_partitions
+topics_create_describe_delete
+topics_create_duplicate_fails
+topics_create_with_config
+topics_describe_unknown_fails

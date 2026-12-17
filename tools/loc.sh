@@ -9,6 +9,7 @@
 #   kafka        : every kafka/**/src except kafka/sim and the vendored kafka/protocol and kafka/protocol-model
 #   kafka-gates  : every .rs file under tests/kafka-conformance (comments and blanks skipped; 0 while it is missing)
 #   manifester   : every bin/*/src
+# The whole-cluster simulation (tests/cluster-sim) is under tests/, so no system counts it.
 # Budgets: tools/loc-budget.txt (lines "<system> N"); LOC_BUDGET_FILE overrides the path.
 set -euo pipefail
 

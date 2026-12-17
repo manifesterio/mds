@@ -3,8 +3,8 @@
 /// Which roles a process runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Roles {
-    /// Run the controller (and the pulicat store it uses).
-    pub controller: bool,
+    /// Run the pulicat servers, one for each virtual table.
+    pub pulicat: bool,
     /// Run a broker.
     pub broker: bool,
 }
@@ -22,25 +22,25 @@ impl std::fmt::Display for RolesError {
 impl std::error::Error for RolesError {}
 
 impl Roles {
-    /// Parses a comma-separated list of `controller` and `broker`. Refuses an empty list, an
+    /// Parses a comma-separated list of `broker` and `pulicat`. Refuses an empty list, an
     /// empty or unknown name, and a name given twice.
     pub fn parse(text: &str) -> Result<Self, RolesError> {
         let mut roles = Self {
-            controller: false,
+            pulicat: false,
             broker: false,
         };
         for part in text.split(',') {
             let seen = match part.trim() {
-                "controller" => &mut roles.controller,
+                "pulicat" => &mut roles.pulicat,
                 "broker" => &mut roles.broker,
                 "" => {
                     return Err(RolesError(format!(
-                        "empty role in {text:?}; expected controller, broker or both"
+                        "empty role in {text:?}; expected broker, pulicat or both"
                     )));
                 }
                 other => {
                     return Err(RolesError(format!(
-                        "unknown role {other:?}; expected controller or broker"
+                        "unknown role {other:?}; expected broker or pulicat"
                     )));
                 }
             };
@@ -59,27 +59,33 @@ mod tests {
 
     #[test]
     fn parses_each_combination() {
-        let both = Roles::parse("controller,broker").unwrap();
-        assert!(both.controller && both.broker);
-        let flipped = Roles::parse("broker,controller").unwrap();
+        let both = Roles::parse("broker,pulicat").unwrap();
+        assert!(both.pulicat && both.broker);
+        let flipped = Roles::parse("pulicat,broker").unwrap();
         assert_eq!(both, flipped);
-        let controller = Roles::parse("controller").unwrap();
-        assert!(controller.controller && !controller.broker);
+        let pulicat = Roles::parse("pulicat").unwrap();
+        assert!(pulicat.pulicat && !pulicat.broker);
         let broker = Roles::parse("broker").unwrap();
-        assert!(!broker.controller && broker.broker);
+        assert!(!broker.pulicat && broker.broker);
     }
 
     #[test]
     fn refuses_empty_input() {
         assert!(Roles::parse("").is_err());
-        assert!(Roles::parse("controller,").is_err());
+        assert!(Roles::parse("pulicat,").is_err());
         assert!(Roles::parse(",broker").is_err());
     }
 
     #[test]
     fn names_an_unknown_role() {
-        let err = Roles::parse("controller,bogus").unwrap_err();
+        let err = Roles::parse("pulicat,bogus").unwrap_err();
         assert!(err.to_string().contains("bogus"), "{err}");
+    }
+
+    #[test]
+    fn the_old_role_name_is_unknown() {
+        let err = Roles::parse("controller").unwrap_err();
+        assert!(err.to_string().contains("controller"), "{err}");
     }
 
     #[test]

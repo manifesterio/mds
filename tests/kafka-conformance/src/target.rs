@@ -20,8 +20,9 @@ pub enum TargetKind {
 
 impl Target {
     /// Reads `KAFKA_TARGET` (`reference` or `manifester`, the default) and `KAFKA_BOOTSTRAP`.
-    /// The reference needs a bootstrap address; `manifester` runs without one while its
-    /// allow-list is empty.
+    /// The reference needs a bootstrap address. Without one, `manifester` runs on a broker and a
+    /// pulicat server on in-memory stores that the suite starts itself, when its allow-list is
+    /// not empty.
     ///
     /// # Errors
     ///

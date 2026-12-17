@@ -59,9 +59,9 @@ excluded_methods() { excluded | grep '\.'; }
 allowed() { grep -Ev '^[[:space:]]*(#|$)' "$HERE/tests.allow" | awk '{print $1}' | LC_ALL=C sort -u; }
 
 if [[ "$MODE" == allow ]]; then
-    both="$(comm -12 <(allowed) <(excluded))"
+    both="$(LC_ALL=C comm -12 <(allowed) <(excluded))"
     if [[ -n "$both" ]]; then echo "tests.allow names that are excluded:" >&2; echo "$both" >&2; exit 1; fi
-    missing="$(comm -23 <(allowed) <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u))"
+    missing="$(LC_ALL=C comm -23 <(allowed) <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u))"
     if [[ -n "$missing" ]]; then
         echo "tests.allow names not in reference.pass:" >&2; echo "$missing" >&2; exit 1
     fi
@@ -77,13 +77,13 @@ all_classes() {
     done
 }
 every="$(all_classes | LC_ALL=C sort -u)"
-bad="$(comm -13 <(echo "$every") <(excluded_classes))"
+bad="$(LC_ALL=C comm -13 <(echo "$every") <(excluded_classes))"
 for m in $(excluded_methods); do
     f="$(find "$SRC/core/src/test/scala/integration" -name "${m%%.*}.scala" | head -1)"
     if [[ -z "$f" ]] || ! grep -qE "def ${m#*.}\b" "$f"; then bad="$bad"$'\n'"$m"; fi
 done
 if [[ -n "${bad//$'\n'/}" ]]; then echo "excluded.txt names no test class or method:" >&2; echo "$bad" >&2; exit 1; fi
-all="$(comm -23 <(echo "$every") <(excluded_classes))"
+all="$(LC_ALL=C comm -23 <(echo "$every") <(excluded_classes))"
 ceiling() { sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u; }
 case "$MODE" in
     allow) classes="$(allowed | cut -d. -f1 | LC_ALL=C sort -u)" ;;
@@ -169,7 +169,7 @@ fi
 # allow and ceiling modes: every allowed (ceiling) name must have passed
 wanted() { if [[ "$MODE" == ceiling ]]; then ceiling; else allowed; fi; }
 if [[ "$MODE" == ceiling ]]; then
-    extra="$(grep ' PASS$' "$results" | awk '{print $1}' | LC_ALL=C sort -u | comm -23 - <(wanted))"
+    extra="$(grep ' PASS$' "$results" | awk '{print $1}' | LC_ALL=C sort -u | LC_ALL=C comm -23 - <(wanted))"
     [[ -n "$extra" ]] && echo "passing outside the ceiling: $(tr '\n' ' ' <<<"$extra")"
 fi
 bad=0

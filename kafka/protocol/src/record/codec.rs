@@ -340,7 +340,7 @@ impl<T> ByteSize for VarIntSequence<T>
 where
     T: ByteSize,
 {
-    #[instrument(skip_all, ret)]
+    #[instrument(level = "debug", skip_all, ret)]
     fn size_in_bytes(&self) -> Result<usize> {
         self.0.iter().try_fold(
             i32::try_from(self.0.len())

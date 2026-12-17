@@ -14,6 +14,12 @@ tokio = { version = "1", features = ["net", "io-util", "time", "rt-multi-thread"
 
 [dev-dependencies]
 libtest-mimic = "0.8"
+mds-kafka-broker-server = { path = "../../kafka/broker/server" }
+mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
+pulicat-proto = { path = "../../pulicat/proto" }
+pulicat-server = { path = "../../pulicat/server" }
+pulicat-server-sim = { path = "../../pulicat/server-sim" }
+tonic = { version = "0.14", default-features = false, features = ["transport"] }
 
 [[test]]
 name = "it"

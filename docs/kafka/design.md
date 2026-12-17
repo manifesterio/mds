@@ -1,7 +1,7 @@
 # Kafka on pulicat: design
 
 How the broker keeps its state in pulicat. The decisions behind it are in
-[decisions.md](decisions.md) (K1–K53); the order of work is in [plan.md](plan.md).
+[decisions.md](decisions.md) (K1–K58); the order of work is in [plan.md](plan.md).
 
 ## Shape
 
@@ -13,10 +13,13 @@ How the broker keeps its state in pulicat. The decisions behind it are in
   tables, `cluster` and `groups`, each on its own DynamoDB table (K6).
   Pulicat runs as its own role of the `manifester` binary, one server per virtual table, and
   brokers reach it over gRPC on TCP (K19).
-- There is zero traffic between availability zones. Metadata answers, for every partition, one live
-  broker in the client's own zone, and the client sticks to it, so every broker receives every
-  partition (K7, K53). A cluster has at least 3 brokers, one per zone. If the client's zone has no live broker, the
-  broker the client is connected to logs an error and answers itself for every partition.
+- There is zero traffic between availability zones for every client that names its zone. Metadata
+  answers, for every partition, one live broker in the zone the client names, and the client
+  sticks to it, so every broker receives every partition (K7, K53). A cluster has at least 3
+  brokers, one per zone. If the client's zone has no live broker, the broker the client is
+  connected to logs an error and answers itself for every partition. A client that names no zone
+  is answered one live broker of any zone, the same from every broker, and its data may cross
+  zones (K58).
 - Pulicat offers `Submit` (puts, deletes and checks with conditions), `Get`, `TransactGet`, and two
   new operations (K8): **Append** (add n to a counter key and store a value under the new count,
   inside a `Submit`; it also moves extra counters and writes version-checked values, D91) and
@@ -86,7 +89,7 @@ Conventions (K20, K21):
 | AlterConfigs v0–2, IncrementalAlterConfigs v0–1 | `Get t/{num}` (Linearizable), then `Submit[Put t/{num} @v]`; on a version mismatch, read again, reapply and retry | One `Submit` per resource. Broker resources make no call (K17). |
 | DescribeConfigs v0–4 | `Get t/{num}` | Defaults filled in. |
 | Metadata for all topics | `Scan t/`, in pages of up to 1,000 keys or 1 MiB | Each page is read at one position. |
-| Lookups by name (Metadata, Produce, ListOffsets, DeleteRecords) or by ID (Fetch v13+, DeleteTopics v6) | `Get tn/{name}` or `Get ti/{id}`, then `Get t/{num}` | Cached in the broker, read again (Linearizable) on a miss. |
+| Lookups by name (Metadata, Produce, ListOffsets, DeleteRecords) or by ID (Fetch v13+, DeleteTopics v6) | `Get tn/{name}` or `Get ti/{id}`, then `Get t/{num}` | Linearizable, with no cache (K55). E15 adds a cache for Produce, whose commit checks that the topic exists. |
 | DescribeCluster v0–1 | `Get cluster` | |
 | A broker's first start | `Submit[Put cluster if absent]`, then `Get cluster` | |
 
@@ -123,12 +126,12 @@ Retention deletes nothing here.
 
 | event or request | calls on `cluster` | atomicity and consistency |
 |---|---|---|
-| Broker start | `TransactGet[b/{id}, runs]` (Linearizable). If `b/{id}` holds another run with a fresh heartbeat, wait until it is 9 s old (K24). Then `Submit[Put runs = N @v, Put r/{N} if absent, Put b/{id} @v (or if absent), Put f/{old run} if absent]` | Registering and fencing the previous run are one `Submit`. |
-| Heartbeat, every 2 s | `Submit[Put b/{id} @v]` | A version mismatch means the run was fenced or its node ID taken: the run stops serving and the process starts a new run. |
+| Broker start | `TransactGet[b/{id}, runs]` (Linearizable). If `b/{id}` holds another run with a fresh heartbeat, wait until it is 9 s old (K24), reading again every 500 ms; a record that has not changed for 9 s of the waiting broker's own clock also counts as dead, so a heartbeat stamped in the future cannot block a start, and a run of the same process that stopped serving is fenced at once. Then `Submit[Put runs = N @v, Put r/{N} if absent, Put b/{id} @v (or if absent), Put f/{old run} if absent]` | Registering and fencing the previous run are one `Submit`. |
+| Heartbeat, every 2 s | `Submit[Put b/{id} @v]` | On a version mismatch, read `b/{id}` again (Linearizable): an earlier heartbeat whose answer was lost may have moved the version. If it still names this run, take that version and try again. If it is gone or names another run, the run was fenced or its node ID taken: it stops serving and the process starts a new run. The run also stops serving when no heartbeat has succeeded for 9 s (K56). |
 | Reserving 64 segment numbers | `Submit[Put r/{N} with reserved + 64 @v, Check f/{N} absent]` | A fenced run cannot reserve. |
 | A heartbeat 9 s old, seen by any broker | `Submit[Put f/{run} if absent, Delete b/{id} @v]` | Idempotent: the losers abort harmlessly, so it needs no job claim. |
 | Clean shutdown | `Submit[Delete b/{id} @v, Put f/{N} if absent]` | Metadata drops the broker at once, and a restart does not wait. |
-| Metadata v0–12, DescribeCluster v0–1, FindCoordinator v0–6 | `Scan b/` (Stale), cached and read again every 2 s; brokers whose heartbeat is 9 s old are left out. Metadata answers each client, for every partition, one live broker of the client's zone (`b/` holds the rack) and never a broker of another zone (K53). | |
+| Metadata v0–12, DescribeCluster v0–1, FindCoordinator v0–6 | `Scan b/` (Stale), cached and read again every 2 s; brokers whose heartbeat is 9 s old are left out. Metadata answers each client, for every partition, one live broker of the client's zone (`b/` holds the rack) and never a broker of another zone (K53). The client's zone is the `mds_az` item of its `client.id` (K54); a client that names none is answered a live broker of any zone (K58). | |
 | InitProducerId v0–5 with a null `transactional_id` | From the broker's block of 1,000. When the block is used up: `Get pid` (Linearizable), then `Submit[Put pid = n + 1000 @v]`. Epoch 0, as in Kafka 3.9.1. | On a version mismatch, read again and retry (K25). |
 | InitProducerId v0–5 with a `transactional_id` | No call: TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). | |
 
@@ -330,9 +333,9 @@ state of their own: what a job needs is in `jb/`.
   aborted by its recorded upload id.
 - Compaction uses at most 25% of each broker's NIC in each direction, and gives way to produce and
   fetch (K46). Its copy throttle is at least the ingest rate.
-- A broker answers backpressure the way WarpStream's agents do: it stops reading from client
-  sockets once its unflushed bytes or files pass a limit set from its memory, and background jobs
-  give way to produce. The limits are set in E15 and E18.
+- A broker answers backpressure at the socket: it stops reading from client sockets once its
+  unflushed bytes or files pass a limit set from its memory, and background jobs give way to
+  produce. The limits are set in E15 and E18.
 
 | # | state before | event | result |
 |---|---|---|---|

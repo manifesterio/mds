@@ -45,7 +45,7 @@ pub struct Frame {
 }
 
 impl ByteSize for Frame {
-    #[instrument(skip_all, ret)]
+    #[instrument(level = "debug", skip_all, ret)]
     fn size_in_bytes(&self) -> Result<usize> {
         self.batches
             .iter()

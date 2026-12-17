@@ -284,7 +284,7 @@ main() {
     case "$MODE" in
         allow) names="$(allowed)"
             local missing
-            missing="$(comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort))"
+            missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort))"
             if [[ -n "$missing" ]]; then
                 echo "tests.allow names not in reference.pass:" >&2; echo "$missing" >&2; exit 1
             fi ;;

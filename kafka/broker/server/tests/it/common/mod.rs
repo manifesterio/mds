@@ -1,0 +1,318 @@
+//! The fake `Kv` service of the storage crate's tests, brokers started and run on it, and a
+//! client that speaks raw frames over `tokio::io::duplex`.
+use bytes::Bytes;
+use mds_kafka_broker_core::advertised::advertised;
+use mds_kafka_broker_core::cluster::Broker;
+use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
+use mds_kafka_broker_server::config::BrokerConfig;
+use mds_kafka_broker_server::env::Env;
+use mds_kafka_broker_server::lifecycle::{Process, StartError, start};
+use mds_kafka_broker_server::listener::Accepted;
+use mds_kafka_broker_storage::kv::{Kv, WallClock};
+use mds_kafka_broker_storage::values::BrokerValue;
+use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, ApiVersionsResponse, Frame, Header, Request};
+use prost::Message as _;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
+
+// The storage crate's helpers that only its own tests call are unused here.
+#[allow(dead_code)]
+#[path = "../../../../storage/tests/it/common/mod.rs"]
+mod store;
+
+pub use store::{EPOCH_MS, Fake, Step, counting};
+
+/// How long a broker's `Kv` sends a write again while its outcome is unknown.
+const RETRY_FOR: Duration = Duration::from_secs(1);
+
+/// Starts broker `node` of `zone` on `fake`, with `ready_timeout` to reach it.
+pub async fn start_as(
+    fake: &Fake,
+    node: i32,
+    zone: Option<&str>,
+    ready_timeout: Duration,
+) -> Result<Process, StartError> {
+    let kv = fake.kv(RETRY_FOR, counting());
+    start_with(kv, fake.wall(), node, zone, ready_timeout).await
+}
+
+/// Starts broker `node` of `zone` on `kv` with the wall clock `wall`, with `ready_timeout` to
+/// reach pulicat.
+pub async fn start_with(
+    kv: Kv,
+    wall: WallClock,
+    node: i32,
+    zone: Option<&str>,
+    ready_timeout: Duration,
+) -> Result<Process, StartError> {
+    let env = Env {
+        wall,
+        random: counting(),
+    };
+    let mut config = BrokerConfig::new(NodeId(node), format!("host-{node}"), 9092);
+    config.zone = zone.map(Zone::from);
+    config.ready_timeout = ready_timeout;
+    start(config, kv, env).await
+}
+
+/// A `Kv` of broker 0 on `fake` that connects through `channel`.
+pub fn kv_over(fake: &Fake, channel: tonic::transport::Channel) -> Kv {
+    let client = pulicat_proto::v1::kv_client::KvClient::new(channel);
+    Kv::new(client, counting(), fake.wall(), RETRY_FOR)
+}
+
+/// Starts broker 0 on `fake`, with `ready_timeout` to reach it.
+pub async fn start_on(fake: &Fake, ready_timeout: Duration) -> Result<Process, StartError> {
+    start_as(fake, 0, None, ready_timeout).await
+}
+
+/// A broker `node` of `zone`, as broker `0` of `zone_0` registers itself or another broker is
+/// registered in `fake`.
+pub fn broker(node: i32, zone: Option<&str>) -> Broker {
+    Broker {
+        node_id: NodeId(node),
+        run: RunId(1),
+        host: format!("host-{node}"),
+        port: 9092,
+        zone: zone.map(Zone::from),
+        heartbeat_ms: EPOCH_MS,
+    }
+}
+
+/// Broker 0 of `zone_0` running on a fake that also holds live brokers `others`.
+pub async fn cluster(zone_0: Option<&str>, others: &[(i32, Option<&str>)]) -> Serving {
+    let fake = Fake::default();
+    for &(node, zone) in others {
+        let record = BrokerValue::from_broker(&broker(node, zone)).encode_to_vec();
+        fake.put(format!("b/{node}").as_bytes(), &record);
+    }
+    Serving::on(&fake, 0, zone_0).await
+}
+
+/// A broker run, serving the connections `connect` makes.
+#[derive(Debug)]
+pub struct Serving {
+    pub task: JoinHandle<()>,
+    pub fake: Fake,
+    feed: mpsc::Sender<io::Result<Accepted<ServerEnd>>>,
+    stop: oneshot::Sender<()>,
+}
+
+impl Serving {
+    /// Broker 0 on a new fake.
+    pub async fn start() -> Self {
+        Self::on(&Fake::default(), 0, None).await
+    }
+
+    /// Broker `node` of `zone` on `fake`, running.
+    pub async fn on(fake: &Fake, node: i32, zone: Option<&str>) -> Self {
+        let process = start_as(fake, node, zone, Duration::from_secs(30))
+            .await
+            .unwrap();
+        Self::running(fake, process)
+    }
+
+    /// Broker 0 on `fake` with the wall clock `wall`, running.
+    pub async fn with_wall(fake: &Fake, wall: WallClock) -> Self {
+        let kv = fake.kv_at(RETRY_FOR, counting(), wall.clone());
+        let process = start_with(kv, wall, 0, None, Duration::from_secs(30))
+            .await
+            .unwrap();
+        Self::running(fake, process)
+    }
+
+    fn running(fake: &Fake, process: Process) -> Self {
+        let (feed, accepted) = mpsc::channel(8);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        let task = tokio::spawn(process.run(ReceiverStream::new(accepted), stopped));
+        Self {
+            task,
+            fake: fake.clone(),
+            feed,
+            stop,
+        }
+    }
+
+    /// Stops the broker and waits until it has.
+    pub async fn stop(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap();
+    }
+
+    /// A new connection to the broker.
+    pub async fn connect(&self) -> Conn {
+        self.connect_with(false).await
+    }
+
+    /// A new connection whose broker end panics when the broker reads it.
+    pub async fn connect_panicking(&self) -> Conn {
+        self.connect_with(true).await
+    }
+
+    async fn connect_with(&self, panics: bool) -> Conn {
+        let (client, io) = tokio::io::duplex(64 * 1024);
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let server = ServerEnd { io, panics };
+        self.feed
+            .send(Ok(Accepted { io: server, peer }))
+            .await
+            .unwrap();
+        Conn(client)
+    }
+
+    /// An error from the listener's accept.
+    pub async fn accept_fails(&self) {
+        self.feed
+            .send(Err(io::Error::other("accept failed")))
+            .await
+            .unwrap();
+    }
+}
+
+/// The broker's end of a connection.
+#[derive(Debug)]
+pub struct ServerEnd {
+    io: DuplexStream,
+    panics: bool,
+}
+
+impl AsyncRead for ServerEnd {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        assert!(!self.panics, "this connection panics when it is read");
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ServerEnd {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// The client end of a connection.
+#[derive(Debug)]
+pub struct Conn(pub DuplexStream);
+
+impl Conn {
+    pub async fn send(&mut self, bytes: &[u8]) {
+        self.0.write_all(bytes).await.unwrap();
+    }
+
+    /// One whole frame, size prefix included; `None` when the broker closed the connection.
+    pub async fn read_frame(&mut self) -> Option<Bytes> {
+        let mut size = [0_u8; 4];
+        self.0.read_exact(&mut size).await.ok()?;
+        let mut frame = size.to_vec();
+        frame.resize(4 + usize::try_from(i32::from_be_bytes(size)).unwrap(), 0);
+        self.0.read_exact(&mut frame[4..]).await.ok()?;
+        Some(Bytes::from(frame))
+    }
+
+    /// Sends `request` at `version` with `client_id`, and returns the answer.
+    pub async fn call<Q: Request>(
+        &mut self,
+        client_id: &str,
+        version: i16,
+        request: Q,
+    ) -> Q::Response {
+        let header = Header::Request {
+            api_key: Q::KEY,
+            api_version: version,
+            correlation_id: 77,
+            client_id: Some(client_id.to_owned()),
+        };
+        self.send(&Frame::request(header, request.into()).unwrap())
+            .await;
+        let frame = self.read_frame().await.unwrap_or_else(|| {
+            panic!(
+                "expected an answer to key {} v{version}, the connection closed",
+                Q::KEY
+            )
+        });
+        let key = <Q::Response as ApiKey>::KEY;
+        let frame = Frame::response_from_bytes(frame, key, version).unwrap();
+        assert_eq!(frame.correlation_id().unwrap(), 77, "the correlation id");
+        let Ok(answer) = Q::Response::try_from(frame.body) else {
+            panic!("the answer to key {key} v{version} is not its response");
+        };
+        answer
+    }
+
+    /// Sends an `ApiVersions` request and returns the answer decoded at `version`.
+    pub async fn api_versions(
+        &mut self,
+        version: i16,
+        correlation_id: i32,
+    ) -> (i32, ApiVersionsResponse) {
+        self.send(&api_versions_request(version, correlation_id))
+            .await;
+        let frame = self
+            .read_frame()
+            .await
+            .expect("an answer, not a closed connection");
+        decode_answer(frame, version)
+    }
+}
+
+/// An encoded `ApiVersions` request.
+pub fn api_versions_request(version: i16, correlation_id: i32) -> Bytes {
+    let header = Header::Request {
+        api_key: ApiVersionsRequest::KEY,
+        api_version: version,
+        correlation_id,
+        client_id: Some("test".to_owned()),
+    };
+    let request = ApiVersionsRequest::default()
+        .client_software_name(Some("test".to_owned()))
+        .client_software_version(Some("1".to_owned()));
+    Frame::request(header, request.into()).unwrap()
+}
+
+/// The correlation id and the response of an answer frame encoded at `version`.
+pub fn decode_answer(frame: Bytes, version: i16) -> (i32, ApiVersionsResponse) {
+    let frame = Frame::response_from_bytes(frame, ApiVersionsResponse::KEY, version).unwrap();
+    (
+        frame.correlation_id().unwrap(),
+        ApiVersionsResponse::try_from(frame.body).unwrap(),
+    )
+}
+
+/// A frame with this size prefix and these bytes.
+pub fn framed(size: i32, bytes: &[u8]) -> Vec<u8> {
+    let mut frame = size.to_be_bytes().to_vec();
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+/// The (key, min, max) of each API the broker advertises.
+pub fn advertised_ranges() -> Vec<(i16, i16, i16)> {
+    advertised()
+        .map(|(key, versions)| (key, versions.min, versions.max))
+        .collect()
+}

@@ -46,6 +46,47 @@ pub fn durable_log(
     Ok(log)
 }
 
+/// One transaction the log applied: its log position, its index in the entry, its id, and the
+/// keys it wrote, each with its new value or `None` for a delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Applied {
+    pub pos: u64,
+    pub idx: u16,
+    pub txn_id: [u8; 16],
+    pub writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+/// Every transaction of the durable log that wrote something, in log order, as the reference
+/// model applies it: aborts and repeats of a transaction already applied are left out.
+pub fn applied(meta: &SimStore, loglets: &SimStore) -> Result<Vec<Applied>, Violation> {
+    let log = durable_log(meta, loglets)?;
+    let mut model = RefModel::new(DEDUP_WINDOW);
+    let mut applied = Vec::new();
+    for (pos, entry) in &log {
+        let wrote = model.apply(*pos, entry).writes;
+        for (idx, txn) in entry.txns().iter().enumerate() {
+            let idx = u16::try_from(idx).unwrap_or(u16::MAX);
+            let version = Version::new(*pos, idx);
+            let writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = (wrote.iter())
+                .filter(|(v, _, _)| *v == version)
+                .map(|(_, key, value)| {
+                    let value = value.as_ref().map(|v| v.as_bytes().to_vec());
+                    (key.as_bytes().to_vec(), value)
+                })
+                .collect();
+            if !writes.is_empty() {
+                applied.push(Applied {
+                    pos: pos.get(),
+                    idx,
+                    txn_id: txn.id().get(),
+                    writes,
+                });
+            }
+        }
+    }
+    Ok(applied)
+}
+
 /// What the model holds for the keys the clients used, at one log position.
 type Table = BTreeMap<String, Option<(Version, Vec<u8>)>>;
 

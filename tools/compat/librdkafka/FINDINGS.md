@@ -73,3 +73,60 @@ Five full reference runs on 2026-12-08 on the build machine, each against a fres
 passed the same 77 tests, all of them in `reference.pass`, and had the same 12 failures and 9 tests with no result.
 No test passed in some runs only. `0049_consume_conn_close` timed out once in an earlier ceiling run on the same
 machine and passed in all five of these runs, so it stays in the ceiling.
+
+## Against manifester (2026-12-16)
+
+The broker serves ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics,
+DeleteTopics, CreatePartitions and the three config APIs; no Produce, Fetch, ListOffsets,
+InitProducerId or group APIs yet.
+
+Started on the build machine with both roles, pulicat's `cluster` table in the local Postgres
+container, and `MDS_NUM_PARTITIONS=4` on a fresh cluster (see franz-go's FINDINGS.md for the full
+command; tables created beforehand and dropped afterwards):
+
+```
+PULICAT_BACKEND=postgres PULICAT_POSTGRES_URL=postgres://postgres:pulicat@localhost:5432/postgres \
+PULICAT_META_TABLE=c14e-<run>-meta PULICAT_LOGLET_TABLE=c14e-<run>-log \
+PULICAT_LISTEN=127.0.0.1:29051 PULICAT_ADMIN_LISTEN=127.0.0.1:29052 \
+MDS_KAFKA_LISTEN=[::]:29092 MDS_KAFKA_ADVERTISED=localhost:29092 MDS_NUM_PARTITIONS=4 \
+target/release/manifester serve --roles=broker,pulicat
+```
+
+Every name of `reference.pass` was run once (`BOOTSTRAP_SERVERS=localhost:29092`). The 18 whose
+sources do little or no producing ran with `TEST_TIMEOUT=240`; the other 59 with `TEST_TIMEOUT=30`
+(the hang guard per test number; the runner's own timeouts apply inside it); the broker listened
+on 127.0.0.1 then. Six passed. The six then passed three times in a row with the listener on `[::]`
+(IPv4 and IPv6), twice on one cluster and once on a fresh one; the last run was `run.sh` in
+MODE=allow, exit 0. `tests.allow` holds the six:
+
+- `0002_unkpart`: Metadata gives 4 partitions, so producing to partition 9 fails in the client
+  with "unknown partition", as the test expects.
+- `0016_client_swname`: Metadata with three client software names (the JMX check is skipped: no
+  `KAFKA_PATH`).
+- `0035_api_version`: ApiVersions and Metadata.
+- `0063_clusterid`: cluster id and controller id from Metadata, and none for a client that skips
+  ApiVersions.
+- `0068_produce_timeout`: auto-creates its topic through Metadata, then expects 10 messages to
+  time out. **They time out here because the broker does not serve Produce**, not because of the
+  delay the test sets up; the pass says nothing about Produce.
+- `0123_connections_max_idle`: the client closes an idle connection after 5 s.
+
+Why the other 71 fail, by missing API (first cause in each log):
+
+- Produce (E15), most of them: the client logs "No viable ProduceRequest ApiVersions (v0..10)
+  supported by broker" and its messages time out or the test fails waiting for delivery reports.
+  This includes 0021, 0044 and 0057, which pass their Metadata and invalid-topic checks first.
+- Fetch and ListOffsets (E16): 0067_empty_topic and the consume-only steps after producing.
+- Groups (E17): the 0045 tests ("JoinGroup failed: Required feature not supported by broker"),
+  0069, 0099, 0140 and every subscribe or commit test.
+- `0081_admin` passes its CreateTopics (four variants), DeleteTopics and CreatePartitions
+  subtests on manifester, then fails at CreateAcls with `_UNSUPPORTED_FEATURE`; ACLs are never
+  served, so this test cannot pass on manifester.
+- `0075_retry` (no result at 240 s): it creates its topic and then produces.
+
+Listen on IPv6 too when the clients are told `localhost`. With the listener on 127.0.0.1 only,
+librdkafka's first attempt goes to `::1`, is refused, and it logs "Connect to ipv6#[::1]:29092
+failed" and "1/1 brokers are down" before it connects over IPv4. Tests that fail on any client
+error then fail at random: in two repeat runs `0002_unkpart` failed both times on that error,
+`0063_clusterid` once (no cluster id within 2 s) and `0123_connections_max_idle` twice (no idle
+disconnect seen). That is the test setup, not the broker.

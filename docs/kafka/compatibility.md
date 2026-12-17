@@ -13,7 +13,9 @@ settings.
 In the v1 column:
 
 - **Serve 0–N**: v1 serves the API, in the full range that Kafka 3.9.1 advertises. Nothing is
-  advertised until the broker serves it, so no broker advertises anything yet.
+  advertised until the broker serves it; so far the broker serves ApiVersions, Metadata,
+  FindCoordinator, DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions,
+  DescribeConfigs, AlterConfigs and IncrementalAlterConfigs.
 - **No**: v1 does not serve the API and never advertises it.
 
 A client that sends a request for an API the broker did not advertise gets its connection closed,
@@ -26,7 +28,7 @@ as with Kafka.
 | Produce | 0 | 0–11 | Serve 0–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
 | Fetch | 1 | 0–17 | Serve 0–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
 | ListOffsets | 2 | 0–9 | Serve 0–9 |  |
-| Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers and spreads partitions across them by hash (K7). |
+| Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers. Every partition names one broker in the client's own zone (K53), which the client gives as `mds_az` in its `client.id` (K54); a client that gives none gets one live broker of any zone (K58). |
 | OffsetCommit | 8 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
 | OffsetFetch | 9 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
 | FindCoordinator | 10 | 0–6 | Serve 0–6 | key_type 0 (group) answers a broker. key_type 1 (transaction) answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). |
@@ -132,7 +134,11 @@ the configs by class:
   compaction is built (K13).
 - **Accepted, no effect**: stored and described, and nothing else.
 
-A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
+A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does. So does
+`remote.storage.enable=true`, in CreateTopics, AlterConfigs and IncrementalAlterConfigs, with
+3.9.1's message: "Tiered Storage functionality is disabled in the broker. Topic cannot be
+configured with remote log storage." There is no tiered storage, and accepting it would suggest
+there is.
 
 | Config | 3.9.1 default | v1 class | Notes |
 | --- | --- | --- | --- |
@@ -164,7 +170,7 @@ A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
 | `preallocate` | `false` | Accepted, no effect | Stored and described. |
 | `remote.log.copy.disable` | `false` | Accepted, no effect | Stored and described. |
 | `remote.log.delete.on.disable` | `false` | Accepted, no effect | Stored and described. |
-| `remote.storage.enable` | `false` | Accepted, no effect | Stored and described. |
+| `remote.storage.enable` | `false` | Accepted, no effect | Stored and described. `true` answers INVALID_CONFIG, as 3.9.1 does with tiered storage off. |
 | `retention.bytes` | `-1` | Applied | Applied as Kafka 3.9.1 applies it. |
 | `retention.ms` | `604800000` | Applied | Applied as Kafka 3.9.1 applies it. |
 | `segment.bytes` | `1073741824` | Accepted, no effect | Stored and described. |
@@ -201,14 +207,53 @@ A config name that is not one of these 36 answers INVALID_CONFIG, as 3.9.1 does.
 - **No ACLs, no SASL, no delegation tokens, no quotas.** Every client is anonymous and unlimited.
   The APIs for them are not advertised.
 - **No replicas and no leaders.** The cluster has no controller election and no partition
-  reassignment (K7). Metadata spreads partitions across the live brokers by hash and any broker
-  accepts any partition, so a client that asks for a partition's leader gets a broker that will
-  serve it.
-- **Broker configs.** DescribeConfigs for a broker or broker-logger resource answers Kafka 3.9.1's
-  default broker configs. AlterConfigs and IncrementalAlterConfigs on a broker resource are
-  accepted and ignored; Kafka 3.9.1 applies dynamic broker configs and refuses the others.
+  reassignment (K7). Metadata names one broker of the client's own zone for every partition (K53,
+  K54), or one of any zone when the client names none (K58), and any broker accepts any
+  partition, so a client that asks for a partition's leader gets a broker that will serve it.
+- **Broker configs (K17).** DescribeConfigs for a broker resource answers Kafka 3.9.1's 314
+  broker configs at their defaults (`kafka/broker/core/src/broker_configs.tsv`, read from a
+  3.9.1 broker), with no documentation, except that `node.id`, `broker.id`, `broker.rack`,
+  `advertised.listeners`, `num.partitions` and `auto.create.topics.enable` show the broker's and
+  the cluster's real settings. A broker-logger resource answers the root logger at INFO; 3.9.1
+  lists every logger it has made (about 136). AlterConfigs and IncrementalAlterConfigs on this
+  broker's resource, or on its broker logger, are accepted and ignored; 3.9.1 applies dynamic
+  broker configs, refuses read-only ones ("Cannot update these configs dynamically") and bad
+  values, and checks logger names and levels. The checks of the resource name (another broker's
+  id, a name that is not a number) answer as 3.9.1 does.
+- **AlterConfigs naming one resource twice** answers INVALID_REQUEST ("Each resource must appear
+  at most once.") for both, as IncrementalAlterConfigs does in both. 3.9.1 never answers such an
+  AlterConfigs request.
+- **Config values are described as they were set.** 3.9.1 rewrites a value in its type's form first:
+  `TRUE` becomes `true` and `a, b` becomes `a,b`. Both accept the same values.
+- **Two mistakes in one CreateTopics entry.** v1 checks the partition count before the configs, so a
+  topic with 0 partitions and `remote.storage.enable=true` answers INVALID_PARTITIONS; 3.9.1
+  answers INVALID_CONFIG. The topic is refused in both.
+- **Client-metrics resources are not served.** DescribeConfigs and the alter APIs answer
+  INVALID_REQUEST for resource type 16, as for an unknown type; 3.9.1 stores metric subscriptions
+  under it. v1 does not serve the telemetry APIs that use them.
 - **No leader epochs.** Brokers have no leader epochs: Metadata reports −1, and
   OffsetForLeaderEpoch is not served.
 - **Replication factor is accepted and ignored (K15).** CreateTopics accepts any factor of 1 or
   more, or -1, and describes it back. 3.9.1 refuses a factor above the live brokers with
   INVALID_REPLICATION_FACTOR; v1 does not.
+- **Topic names that differ only in `.` and `_` can exist together (K57).** Kafka 3.9.1 refuses to
+  create `a_b` when `a.b` exists, with INVALID_TOPIC_EXCEPTION ("collides with existing topic");
+  v1 creates both.
+- **CreateTopics refuses all three internal names.** `__consumer_offsets`, `__transaction_state`
+  and `__cluster_metadata` answer INVALID_REQUEST ("Creation of internal topic … is
+  prohibited."). 3.9.1 refuses only `__cluster_metadata` and creates the other two as ordinary
+  topics.
+- **Topic IDs in Metadata before version 12.** At versions 10 and 11, 3.9.1 refuses a request
+  that names a topic by ID, or names none, with INVALID_REQUEST in place of the whole answer.
+  v1 looks topics up by name at those versions and answers INVALID_REQUEST only for an entry
+  with no name. From version 12 v1 looks up names and IDs alike, where 3.9.1 ignores the names
+  once any ID is given.
+- **Replica assignments are not checked.** 3.9.1 refuses an assignment to a broker that is not
+  registered, an empty replica list, and in CreateTopics partition numbers that are not 0, 1,
+  2, …, with INVALID_REPLICA_ASSIGNMENT. v1 uses only how many assignments there are.
+- **DeleteTopics with the name and the ID of one topic.** 3.9.1 answers INVALID_REQUEST ("The
+  provided topic name maps to an ID that was already supplied.") and deletes nothing. v1
+  deletes the topic for the first entry and answers the second that the topic is unknown.
+- **CreatePartitions past 10,000 new partitions in one request.** v1 answers POLICY_VIOLATION
+  ("Excessively large number of partitions per request."), as both v1 and 3.9.1 do for
+  CreateTopics; 3.9.1 answers UNKNOWN_SERVER_ERROR.

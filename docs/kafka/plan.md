@@ -7,10 +7,13 @@ every claim, and a stop at every checkpoint and every deviation. Before every co
 docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
 compatibility.md.
 
-## Where things stand (2026-12-14)
+## Where things stand (2026-12-17)
 
-- Pulicat is done through E13 on `main` (5894a00): the replicated KV store on DynamoDB, Postgres
-  and S3, snapshots and trim, whole-server simulation, and Append and prefix Scan.
+- Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
+  and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
+  counters and conditional puts. A server whose driver or service dies makes its process exit, and
+  a Kv request over 256 in progress on its connection, or 1,024 in all, is refused with
+  RESOURCE_EXHAUSTED; the broker sends it again under the same transaction id.
 - E12's gates are on `main`: the vendored protocol code, compatibility.md, the conformance suite
   (78 cases on Kafka 3.9.1), four external suites with empty `manifester` allow-lists, the
   commit-path model with planted bugs, and `make check` and `make compat-*`.
@@ -19,8 +22,18 @@ compatibility.md.
 - Compaction is designed (K48–K53, D91): one Append per level-0 file, one split copy into lane
   files, windows, one index object per sealed lane-window, and a central planner. Measured in a
   simulator, not yet built.
-- The Kafka crates are still a skeleton of 274 lines: placeholders, a controller with a
-  `RegisterBroker` stub, and `manifester serve --roles=...`.
+- E14's parts are all built on `exp/E14-topics`: C14a (roles and the listener), C14b (the
+  registry), C14c (the catalog: CreateTopics, DeleteTopics, CreatePartitions and the topics of
+  Metadata), C14d (configs: DescribeConfigs, AlterConfigs and IncrementalAlterConfigs) and C14e:
+  the whole-cluster simulation (`tests/cluster-sim`, `make sim-cluster`, 16 seeds in
+  `make check`), with T1–T5, B1, B2 and a planted bug for each, and the external suites run
+  against `manifester`. Their allow-lists: franz-go 127 (122 of them need no broker),
+  librdkafka 6, kafka-java 18; each suite's FINDINGS.md says why the rest fail.
+  `remote.storage.enable=true` answers INVALID_CONFIG, as in 3.9.1 (K13).
+- Moved to later experiments: everything else in those suites needs Produce and InitProducerId
+  (E15), Fetch and ListOffsets (E16) or groups, `__consumer_offsets` included (E17).
+  librdkafka's `0081_admin` needs ACLs and never passes. api_versions::ranges_equal_the_apis_table and
+  kafka-cli broker_api_versions wait for the last slice, as planned.
 
 ## Roadmap
 
@@ -190,10 +203,10 @@ partitions.
     that E15's backpressure uses (K41).
   - Broker start, fencing of the previous run, heartbeats every 2 s, dead at 9 s, and waiting out
     a duplicate node ID (B1–B6, K23, K24).
-  - The catalog: `cluster`, `topics`, `t/`, `tn/`, `ti/`, `td/` (T1–T7), with a cache in the
-    broker that is read again (Linearizable) on a miss.
+  - The catalog: `cluster`, `topics`, `t/`, `tn/`, `ti/`, `td/` (T1–T7). Every lookup is
+    Linearizable and nothing is cached (K55).
   - Metadata answers a live broker in the client's own zone for every partition (K53, changed by
-    E19; it was rendezvous leaders). FindCoordinator's group owner stays by rendezvous over the live
+    E19; it was rendezvous leaders). The zone is the `mds_az` item of the client's `client.id` (K54); a client that names none is answered a live broker of any zone (K58). FindCoordinator's group owner stays by rendezvous over the live
     brokers (K30), see the open question on groups.
   - Configs: the three classes and the 36 topic configs of Table 3 (K13); broker resources are
     answered without a call (K17).
@@ -226,7 +239,8 @@ those of design.md's catalog and registry tables.
 **Simulation:** a whole-cluster simulation in turmoil, like `pulicat/server-sim`: real brokers and
 real pulicat servers over the real Kafka wire and gRPC, in-memory stores, and one seed per run.
 Faults: a broker crash and restart, a broker cut off from pulicat, a pulicat replica crash, a
-second process with the same node ID, and message delay and loss.
+second process with the same node ID, message delay and loss, and commits slower than the
+heartbeat interval.
 
 | # | invariant |
 |---|---|
@@ -236,12 +250,50 @@ second process with the same node ID, and message delay and loss.
 | T4 | Partition counts only grow. |
 | T5 | A deleted topic stays deleted: after DeleteTopics answers NONE, no broker serves its ID; a recreate gets a new number and ID. |
 | B1 | At most one unfenced run per node ID; a fenced run's heartbeats abort and it stops answering. |
-| B2 | Once the live brokers have not changed for 11 s, every broker names the same group owner, and Metadata answers each client a live broker of its own zone for every partition (changed by E19). |
+| B2 | Once the live brokers have not changed for 11 s, every broker names the same group owner, and Metadata answers each client a live broker of its own zone for every partition (changed by E19), or of any zone when the client names none (K58). |
+| B3 | A broker that has been dead for 11 s is named in no answer, however long commits take, unless the broker answering could not read pulicat meanwhile. |
 
 Each invariant is shown by a planted bug that its checker catches.
 
+How the checkers of `tests/cluster-sim` read them. They use the `cluster` table's commits in the
+real log order (the durable log replayed), the clients' calls, and what the proxy between each
+broker and pulicat saw. A call with no answer, or REQUEST_TIMED_OUT, may have applied, so nothing
+is concluded from it. A read is known only to fall inside its call, so it may have seen any
+state between the last entry pulicat was seen to hold before the call started and the first
+entry sent after it ended.
+
+- T1: after every commit the `t/`, `tn/` and `ti/` keys agree; every Metadata answer, by name, by
+  id or for all topics, is a state the call may have seen.
+- T2: the counter never falls, a record never passes it, a number's name and id never change,
+  and a deleted number never has `t/` again.
+- T3: every `tn/` put finds the name free; a NONE answer names a topic the table made, and no
+  two claim one; TOPIC_ALREADY_EXISTS ran while the name existed; and every topic made is
+  explained by a call that may have made it (a create answered NONE with its id, unanswered or
+  REQUEST_TIMED_OUT, or a Metadata that may auto-create it), since any other answer is a refusal.
+- T4: no `t/` count falls; two Metadata answers in time order never fall; INVALID_PARTITIONS ran
+  while the count was at least the asked one.
+- T5: from a delete's commit nothing points at the number, the id never returns, and no call
+  that starts after a NONE delete sees the id.
+- B1: at most one registered, unfenced run per node after every commit; no heartbeat of a fenced
+  run commits; a fence by another broker is sent no earlier than 9 s minus the clock spread after
+  the run's last heartbeat; and no run answers or writes later than 9 s after the start of its
+  last committed heartbeat (plus two 2 ms simulation steps). Together these bound how long a run
+  fenced by another broker answers after the fence: by the clock spread at most (K23, K56).
+- B2: every Metadata answer names one broker for every partition and as controller, in its own
+  broker list; for a client that names a zone, of that zone when the list holds one, else the
+  broker asked; for a client that names none, of any zone. A call is settled when it starts 11 s,
+  plus the clock spread and one second for the read of the broker records, after the heal and
+  after the latest moment of the last membership change (a registration, a removal, or the start
+  of a run's last heartbeat), and ends before the next change can take effect; settled answers
+  agree on each group's owner and each client's broker, whichever broker was asked, and name
+  live brokers.
+- B3: during faults as well as after them, no Metadata, DescribeCluster or FindCoordinator answer
+  that starts 11 s, plus the clock spread and one second, after a node left the live set names it,
+  unless the node may have joined again before the answer ended, or a call of the answering
+  broker to pulicat met a fault of the link or of a replica in that time.
+
 **Kill or pivot signals:**
-- The `kafka` system passes 3,380 lines (130% of 2,600).
+- The `kafka` system passes 3,600 lines (was 3,380, 130% of 2,600; moved with the budget at C14d).
 - A conformance case passes on Kafka 3.9.1 but cannot pass here without changing a K-decision.
 - Any K- or D-decision would have to change.
 
@@ -265,12 +317,12 @@ Each invariant is shown by a planted bug that its checker catches.
   bugs, its make target and a fixed seed count in `make check`; the external suites run against
   `manifester`; the allow-lists grown; README, the status table and the not-built list updated.
 
-**Line budget:** `kafka` goes from 1,000 to 2,600 (274 today; about 2,200 lines added and about 280
-removed). The simulation crate is outside the budget, as `kafka/sim` and `pulicat/server-sim` are.
+**Line budget:** `kafka` goes from 1,000 to 3,600. It was planned at 2,600, and raised to 3,300
+at C14c (the catalog took 939 lines) and to 3,600 at C14d (configs took 505). The simulation crate is outside the budget, as `kafka/sim` and `pulicat/server-sim` are.
 `kafka-gates` stays at 8,000.
 
-**Who builds it:** Sonnet for new code, Opus for refactors, Haiku for the controller removal and
-other mechanical work. Builds and tests run on the Air.
+**Who builds it:** Opus 5.5 subagents built it, reviewed in the main session. Builds and tests
+run on the Air.
 
 ## E15. Produce
 
@@ -282,8 +334,8 @@ the same `Submit` (K26).
 
 **Hypothesis:** the segment commit of design.md assigns dense offsets and deduplicates idempotent
 batches under crashes, fencing, retries past the dedup window and two brokers writing one
-partition. Backpressure at the socket, WarpStream-style, keeps a broker's memory bounded when S3 or
-pulicat slows down or brokers are lost.
+partition. Backpressure at the socket keeps a broker's memory bounded when S3 or pulicat slows
+down or brokers are lost.
 
 **Scope:**
 - In:
@@ -312,7 +364,7 @@ pulicat slows down or brokers are lost.
 `i` and `i/{seq}` and `d/{t}/{p}/l` (changed by E19: no entries under `d/{t}/{p}/l/` at commit);
 `d/{t}/{p}/p/{pid}`; and the commit's checks of `f/{run}` and `t/{num}`. S3: `wal/{run}/{seq}`.
 
-**Backpressure (K41), from WarpStream's agents:**
+**Backpressure (K41):**
 - The signals are the broker's unflushed bytes and unflushed segments. Limits are derived from the
   memory the broker has, not fixed.
 - Over a limit, the broker stops reading from client sockets: each connection's loop waits before
@@ -351,8 +403,8 @@ that retry across brokers.
 | R2 | Once faults heal, every produce a broker has read is answered within the request timeout. |
 
 O1–O6 are E12's model invariants, now checked on the broker itself. Each invariant is shown by a
-planted bug that its checker catches. One scenario follows WarpStream's test: three brokers under
-load drop to one, then return; R1 holds throughout, and R2 holds after they return.
+planted bug that its checker catches. One scenario is a stress test known from similar systems:
+three brokers under load drop to one, then return; R1 holds throughout, and R2 holds after they return.
 
 **Kill or pivot signals:**
 - The `kafka` system passes 5,980 lines (130% of 4,600).
@@ -377,7 +429,7 @@ load drop to one, then return; R1 holds throughout, and R2 holds after they retu
 - **C15e: simulation and gates.** The simulation with O1–O6, P1–P3, R1–R2 and their planted bugs;
   the external suites; the allow-lists grown; the docs updated.
 
-**Line budget:** `kafka` goes from 2,600 to 4,600, about 2,000 lines added: segment format and
+**Line budget:** `kafka` grows by about 2,000 lines from the 3,600 of E14: segment format and
 writer 450, produce handler and validation 450, producer state 350, commit and aborts 300, S3
 store 150, backpressure 150, InitProducerId 100, other 50.
 
@@ -699,7 +751,7 @@ during a membership change; GC racing a reader; a restarted broker's cache miss.
 | C4 | An index object is written only for a sealed lane-window and never changes. |
 | G5 | An object is deleted only after the commit that replaced it and the read grace. |
 | G6 | S3 is never listed, and uncommitted outputs and multipart uploads are removed by recorded name and upload id. |
-| G8 | No byte crosses zones. |
+| G8 | No byte crosses zones, except the data of a client that names no zone (K58). |
 | R5 | Compaction stays under 25% of each broker's NIC in each direction. |
 
 Each invariant is shown by a planted bug that its checker catches (for example: a swap that
@@ -753,6 +805,10 @@ Not blocking E12; each is asked at the checkpoint that needs it.
 - Settled on 2026-12-14: a cluster has at least 3 brokers, one per zone. If a client's zone has no
   live broker, the broker it is connected to logs an error and answers itself for every partition
   (K53).
+- Settled on 2026-12-17: a client that names no zone is answered a live broker of any zone, the
+  same from every broker, and its data may cross zones; Metadata logs a warning for it when the
+  live brokers are in more than one zone. Zero cross-zone data stays the rule for every client
+  that names its zone (K58).
 - **Duplicates after the split.** K26 answers a retried batch from its file record in `i/`; how to
   answer one whose `i/` record is already gone is decided at C15-0 or C19-0.
 - **Producer state size.** The bytes of one producer-partition state, and the number of producers

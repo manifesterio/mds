@@ -2,16 +2,14 @@
 resolver = "3"
 members = [
     "pulicat/*",
-    "kafka/proto",
     "kafka/protocol",
     "kafka/protocol-model",
-    "kafka/controller/core",
-    "kafka/controller/server",
     "kafka/broker/core",
     "kafka/broker/storage",
     "kafka/broker/server",
     "kafka/sim",
     "bin/manifester",
+    "tests/cluster-sim",
     "tests/e2e",
     "tests/kafka-conformance",
     "tools/stress",

@@ -1,0 +1,469 @@
+//! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions
+//! and its limit of 100 keys per transactional read, a submit applied at most once per
+//! transaction id, scripted failures, answers that arrive late, slow commits, a switch that cuts
+//! every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was sent.
+//! The broker server's tests use it too.
+use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
+use prost::Message as _;
+use pulicat_proto::in_process;
+use pulicat_proto::v1::abort_reason::Reason;
+use pulicat_proto::v1::condition::Kind;
+use pulicat_proto::v1::kv_client::KvClient;
+use pulicat_proto::v1::kv_server::{Kv as KvService, KvServer};
+use pulicat_proto::v1::{
+    AbortReason, Aborted, Committed, Condition, Found, GetRequest, GetResponse, KeyExists,
+    KeyMissing, KeyState, Op, ScanItem, ScanRequest, ScanResponse, SubmitRequest, SubmitResponse,
+    TransactGetRequest, TransactGetResponse, Version, VersionMismatch, op, scan_request,
+    submit_response,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::{Instant, sleep};
+use tokio_stream::StreamExt as _;
+use tonic::transport::{Channel, Server};
+use tonic::{Code, Request, Response, Status};
+
+/// The wall clock of every `Kv` of a fake, in milliseconds, when the fake is made.
+pub const EPOCH_MS: u64 = 1_000;
+
+/// What the next call does before it is served.
+#[derive(Debug)]
+pub enum Step {
+    Fail(Code),
+    Hang,
+    /// A submit is applied, then answered `UNAVAILABLE`, as if the answer were lost.
+    Lose,
+    /// A submit is applied, then never answered.
+    Stall,
+    /// The call is served as usual.
+    Pass,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    data: BTreeMap<Vec<u8>, (Version, Vec<u8>)>,
+    pos: u64,
+    script: VecDeque<Step>,
+    abort: Option<(u32, Reason)>,
+    cut_off: bool,
+    cut_off_after_submit: bool,
+    lag: Duration,
+    commit_wait: Duration,
+    outcomes: HashMap<Vec<u8>, submit_response::Outcome>,
+    txn_ids: Vec<Vec<u8>>,
+    submits: Vec<Vec<Op>>,
+    transact_reads: Vec<Vec<Vec<u8>>>,
+    scans: usize,
+}
+
+impl Inner {
+    fn write(&mut self, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Version {
+        self.pos += 1;
+        let version = Version {
+            pos: self.pos,
+            idx: 0,
+        };
+        for (key, value) in writes {
+            match value {
+                Some(value) => self.data.insert(key, (version, value)),
+                None => self.data.remove(&key),
+            };
+        }
+        version
+    }
+
+    /// Why `cond` fails for `key`, as pulicat answers, if it does.
+    fn failure(&self, key: &[u8], cond: Option<&Condition>) -> Option<Reason> {
+        let actual = self.data.get(key).map(|(version, _)| *version);
+        match cond.and_then(|c| c.kind.as_ref())? {
+            Kind::Exists(_) => actual
+                .is_none()
+                .then_some(Reason::KeyMissing(KeyMissing {})),
+            Kind::NotExists(_) => actual.is_some().then_some(Reason::KeyExists(KeyExists {})),
+            Kind::VersionEq(v) => {
+                (actual != Some(*v)).then_some(Reason::VersionMismatch(VersionMismatch { actual }))
+            }
+        }
+    }
+
+    /// Applies `ops` if every condition holds against the state before them.
+    fn submit(&mut self, ops: &[Op]) -> submit_response::Outcome {
+        let mut writes = Vec::new();
+        for (index, operation) in ops.iter().enumerate() {
+            let (key, cond, value) = match &operation.op {
+                Some(op::Op::Put(put)) => (&put.key, put.cond.as_ref(), Some(put.value.clone())),
+                Some(op::Op::Delete(delete)) => (&delete.key, delete.cond.as_ref(), None),
+                Some(op::Op::Check(check)) => {
+                    let failure = self.failure(&check.key, check.cond.as_ref());
+                    if let Some(reason) = failure {
+                        return aborted(index, reason);
+                    }
+                    continue;
+                }
+                other => panic!("the fake does not serve {other:?}"),
+            };
+            if let Some(reason) = self.failure(key, cond) {
+                return aborted(index, reason);
+            }
+            writes.push((key.clone(), value));
+        }
+        submit_response::Outcome::Committed(Committed {
+            version: Some(self.write(writes)),
+            counters: vec![],
+        })
+    }
+}
+
+fn aborted(index: usize, reason: Reason) -> submit_response::Outcome {
+    submit_response::Outcome::Aborted(Aborted {
+        failed_op: u32::try_from(index).unwrap(),
+        reason: Some(AbortReason {
+            reason: Some(reason),
+        }),
+    })
+}
+
+/// The state of the fake, shared with the test.
+#[derive(Clone, Debug)]
+pub struct Fake {
+    inner: Arc<Mutex<Inner>>,
+    made: Instant,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            inner: Arc::default(),
+            made: Instant::now(),
+        }
+    }
+}
+
+impl Fake {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap()
+    }
+
+    pub fn script(&self, steps: impl IntoIterator<Item = Step>) {
+        self.lock().script.extend(steps);
+    }
+
+    /// The next submit aborts at op `failed_op` for `reason`.
+    pub fn abort_next(&self, failed_op: u32, reason: Reason) {
+        self.lock().abort = Some((failed_op, reason));
+    }
+
+    /// While `cut_off` is set, no call is answered, as when the network drops every message.
+    pub fn cut_off(&self, cut_off: bool) {
+        self.lock().cut_off = cut_off;
+    }
+
+    /// The next submit is applied and answered, then every caller is cut off.
+    pub fn cut_off_after_next_submit(&self) {
+        self.lock().cut_off_after_submit = true;
+    }
+
+    /// Every answer from now on leaves `lag` after the call was served, as on a slow network.
+    pub fn lag(&self, lag: Duration) {
+        self.lock().lag = lag;
+    }
+
+    /// Every submit from now on is applied and answered `wait` after it arrived, as when
+    /// pulicat's log is slow to write. Reads are not slowed.
+    pub fn slow_commits(&self, wait: Duration) {
+        self.lock().commit_wait = wait;
+    }
+
+    /// Writes `value` at `key` with a new version, as another writer would.
+    pub fn put(&self, key: &[u8], value: &[u8]) {
+        self.lock()
+            .write(vec![(key.to_vec(), Some(value.to_vec()))]);
+    }
+
+    pub fn delete(&self, key: &[u8]) {
+        self.lock().write(vec![(key.to_vec(), None)]);
+    }
+
+    pub fn value(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.lock().data.get(key).map(|(_, v)| v.clone())
+    }
+
+    pub fn version(&self, key: &[u8]) -> Option<Version> {
+        self.lock().data.get(key).map(|(version, _)| *version)
+    }
+
+    /// The transaction id of every submit attempt, in order.
+    pub fn txn_ids(&self) -> Vec<Vec<u8>> {
+        self.lock().txn_ids.clone()
+    }
+
+    /// The ops of every submit attempt, in order.
+    pub fn submits(&self) -> Vec<Vec<Op>> {
+        self.lock().submits.clone()
+    }
+
+    /// The keys of every transactional read, in order.
+    pub fn transact_reads(&self) -> Vec<Vec<Vec<u8>>> {
+        self.lock().transact_reads.clone()
+    }
+
+    pub fn scans(&self) -> usize {
+        self.lock().scans
+    }
+
+    /// The wall clock every `Kv` of this fake reads: [`EPOCH_MS`] when the fake was made, moving
+    /// with `tokio::time`.
+    pub fn wall(&self) -> WallClock {
+        let made = self.made;
+        WallClock::from_fn(move || EPOCH_MS + u64::try_from(made.elapsed().as_millis()).unwrap())
+    }
+
+    /// A new client of this fake over a connection of its own.
+    pub fn kv(&self, retry_for: Duration, random: RandomBytes) -> Kv {
+        self.kv_at(retry_for, random, self.wall())
+    }
+
+    /// A new client of this fake that reads the wall clock `wall`.
+    pub fn kv_at(&self, retry_for: Duration, random: RandomBytes, wall: WallClock) -> Kv {
+        Kv::new(KvClient::new(self.channel()), random, wall, retry_for)
+    }
+
+    /// A new connection to this fake.
+    pub fn channel(&self) -> Channel {
+        let (incoming, channel) = in_process::pair();
+        let server = Server::builder()
+            .add_service(KvServer::new(self.clone()))
+            .serve_with_incoming(incoming);
+        tokio::spawn(server);
+        channel
+    }
+
+    /// A channel to this fake whose first connection takes one call and then closes with a
+    /// GOAWAY that names no stream as taken, as a pulicat that stops gracefully answers a call
+    /// it had not started. Later connections are served as usual.
+    pub fn going_away(&self) -> Channel {
+        let (mut incoming, channel) = in_process::pair();
+        let fake = self.clone();
+        tokio::spawn(async move {
+            if let Some(Ok(first)) = incoming.next().await {
+                fake.go_away(first).await;
+            }
+            let server = Server::builder().add_service(KvServer::new(fake));
+            let _ = server.serve_with_incoming(incoming).await;
+        });
+        channel
+    }
+
+    /// Speaks just enough HTTP/2 on `conn` to read one call, notes it if it is a submit, then
+    /// sends a GOAWAY with no error and last stream 0, and waits for the client to close.
+    async fn go_away(&self, mut conn: in_process::Conn) {
+        let (mut preface, mut body) = ([0_u8; 24], Vec::new());
+        let read = async {
+            conn.write_all(&frame(4, 0, &[])).await?;
+            conn.read_exact(&mut preface).await?;
+            loop {
+                let mut head = [0_u8; 9];
+                conn.read_exact(&mut head).await?;
+                let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+                let mut payload = vec![0; length as usize];
+                conn.read_exact(&mut payload).await?;
+                let (kind, end) = (head[3], head[4] & 1 == 1);
+                if kind == 4 && !end {
+                    conn.write_all(&frame(4, 1, &[])).await?;
+                }
+                if kind == 0 {
+                    body.extend(payload);
+                    if end {
+                        return conn.write_all(&frame(7, 0, &[0; 8])).await;
+                    }
+                }
+            }
+        };
+        if read.await.is_err() {
+            return;
+        }
+        if let Some(submit) = body.get(5..).and_then(|m| SubmitRequest::decode(m).ok()) {
+            let mut inner = self.lock();
+            inner.txn_ids.push(submit.txn_id);
+            inner.submits.push(submit.ops);
+        }
+        let _ = conn.read_to_end(&mut Vec::new()).await;
+    }
+
+    async fn step(&self) -> Result<Option<Step>, Status> {
+        let (step, cut_off) = {
+            let mut inner = self.lock();
+            (inner.script.pop_front(), inner.cut_off)
+        };
+        if cut_off {
+            std::future::pending::<()>().await;
+        }
+        match step {
+            Some(Step::Fail(code)) => Err(Status::new(code, "scripted")),
+            Some(Step::Hang) => std::future::pending().await,
+            other => Ok(other),
+        }
+    }
+
+    async fn late(&self) {
+        let lag = self.lock().lag;
+        sleep(lag).await;
+    }
+
+    /// The outcome of a submit, applying it unless its transaction id was applied before, and
+    /// the lag of its answer.
+    fn apply(&self, request: SubmitRequest) -> (submit_response::Outcome, Duration) {
+        let mut inner = self.lock();
+        let outcome = match (inner.abort.take(), inner.outcomes.get(&request.txn_id)) {
+            (_, Some(done)) => done.clone(),
+            (Some((failed_op, reason)), None) => aborted(failed_op as usize, reason),
+            (None, None) => {
+                let outcome = inner.submit(&request.ops);
+                inner.outcomes.insert(request.txn_id, outcome.clone());
+                outcome
+            }
+        };
+        inner.cut_off |= std::mem::take(&mut inner.cut_off_after_submit);
+        (outcome, inner.lag)
+    }
+
+    fn state(&self, key: &[u8]) -> KeyState {
+        let found = self.lock().data.get(key).map(|(version, value)| Found {
+            version: Some(*version),
+            value: value.clone(),
+        });
+        KeyState { found }
+    }
+}
+
+#[tonic::async_trait]
+impl KvService for Fake {
+    async fn submit(
+        &self,
+        request: Request<SubmitRequest>,
+    ) -> Result<Response<SubmitResponse>, Status> {
+        let request = request.into_inner();
+        {
+            let mut inner = self.lock();
+            inner.txn_ids.push(request.txn_id.clone());
+            inner.submits.push(request.ops.clone());
+        }
+        let step = self.step().await?;
+        let wait = self.lock().commit_wait;
+        let (outcome, lag) = if wait.is_zero() {
+            self.apply(request)
+        } else {
+            // As in pulicat, a submit that arrived is carried out even if its caller has gone.
+            let fake = self.clone();
+            let applied = tokio::spawn(async move {
+                sleep(wait).await;
+                fake.apply(request)
+            });
+            applied.await.unwrap()
+        };
+        sleep(lag).await;
+        match step {
+            Some(Step::Lose) => return Err(Status::unavailable("the answer was lost")),
+            Some(Step::Stall) => std::future::pending::<()>().await,
+            _ => {}
+        }
+        Ok(Response::new(SubmitResponse {
+            outcome: Some(outcome),
+        }))
+    }
+
+    async fn get(&self, request: Request<GetRequest>) -> Result<Response<GetResponse>, Status> {
+        self.step().await?;
+        let state = self.state(&request.into_inner().key);
+        self.late().await;
+        Ok(Response::new(GetResponse {
+            at: 0,
+            state: Some(state),
+        }))
+    }
+
+    async fn transact_get(
+        &self,
+        request: Request<TransactGetRequest>,
+    ) -> Result<Response<TransactGetResponse>, Status> {
+        self.step().await?;
+        let keys = request.into_inner().keys;
+        self.lock().transact_reads.push(keys.clone());
+        if !(1..=100).contains(&keys.len()) {
+            return Err(Status::invalid_argument(
+                "a transact get reads 1 to 100 keys",
+            ));
+        }
+        let states = keys.iter().map(|key| self.state(key)).collect();
+        self.late().await;
+        Ok(Response::new(TransactGetResponse { at: 0, states }))
+    }
+
+    async fn scan(&self, request: Request<ScanRequest>) -> Result<Response<ScanResponse>, Status> {
+        self.step().await?;
+        let request = request.into_inner();
+        let (items, cursor) = {
+            let mut inner = self.lock();
+            inner.scans += 1;
+            let after = match request.start {
+                Some(scan_request::Start::After(key) | scan_request::Start::From(key)) => Some(key),
+                None => None,
+            };
+            let mut rest = inner
+                .data
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with(&request.prefix) && after.as_ref().is_none_or(|a| *key > a)
+                })
+                .map(|(key, (version, value))| ScanItem {
+                    key: key.clone(),
+                    version: Some(*version),
+                    value: value.clone(),
+                });
+            let items: Vec<ScanItem> = rest.by_ref().take(request.limit as usize).collect();
+            let cursor = rest.next().and(items.last()).map(|item| item.key.clone());
+            (items, cursor)
+        };
+        self.late().await;
+        Ok(Response::new(ScanResponse {
+            at: 0,
+            items,
+            cursor,
+        }))
+    }
+}
+
+/// An HTTP/2 frame of `kind` with `flags` on the connection's stream 0.
+fn frame(kind: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    let mut frame = vec![length[1], length[2], length[3], kind, flags, 0, 0, 0, 0];
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Random bytes that differ at every call of every source in the process, so that two clients
+/// never send the same transaction id.
+pub fn counting() -> RandomBytes {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    RandomBytes::from_fn(|bytes| {
+        let next = NEXT.fetch_add(1, Ordering::SeqCst).to_le_bytes();
+        for (byte, from) in bytes.iter_mut().zip(next.iter().cycle()) {
+            *byte = *from;
+        }
+    })
+}
+
+/// A `Kv` on a new fake, whose random bytes are `fill`ed by `random`.
+pub fn start_with(retry_for: Duration, random: RandomBytes) -> (Fake, Kv) {
+    let fake = Fake::default();
+    let kv = fake.kv(retry_for, random);
+    (fake, kv)
+}
+
+/// A `Kv` whose random bytes differ at every call.
+pub fn start(retry_for: Duration) -> (Fake, Kv) {
+    start_with(retry_for, counting())
+}

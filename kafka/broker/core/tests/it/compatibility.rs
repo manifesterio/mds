@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use mds_kafka_broker_core::advertised::{APIS, ApiSupport, V1, Versions};
+use mds_kafka_broker_core::configs::{ConfigClass, TOPIC_CONFIGS};
 
 use crate::common::{range, table_rows};
 
@@ -8,8 +9,8 @@ fn versions((min, max): (i16, i16)) -> Versions {
     Versions { min, max }
 }
 
-/// What the document's v1 cell means in code: a served API is planned until a broker serves it,
-/// and No is never.
+/// What the document's v1 cell means in code: a served API, which `from_code` shows as planned
+/// whether a broker serves it yet or not, and No is never.
 #[track_caller]
 fn v1_from_doc(cell: &str) -> V1 {
     match cell.strip_prefix("Serve ") {
@@ -30,7 +31,10 @@ fn from_code(api: &ApiSupport) -> Row {
     Row {
         name: api.name.to_owned(),
         kafka: api.kafka,
-        v1: api.v1,
+        v1: match api.v1 {
+            V1::Serve(range) => V1::Planned(range),
+            other => other,
+        },
     }
 }
 
@@ -76,4 +80,36 @@ fn table_1_equals_apis() {
         differing.len(),
         differing.join("\n  ")
     );
+}
+
+#[test]
+fn table_3_equals_topic_configs() {
+    let cell = |text: &str| text.trim_matches('`').to_owned();
+    let class = |text: &str| match text {
+        "Applied" => ConfigClass::Applied,
+        "Accepted, applied with compaction" => ConfigClass::AppliedWithCompaction,
+        "Accepted, no effect" => ConfigClass::NoEffect,
+        other => panic!("class cell must be one of the three classes, got `{other}`"),
+    };
+    let mut expected = Vec::new();
+    for cells in table_rows("Table 3") {
+        let [name, default, class_cell, _notes] = &cells[..] else {
+            panic!("a Table 3 row has 4 cells, got {cells:?}");
+        };
+        let default = if default == "(empty)" {
+            String::new()
+        } else {
+            cell(default)
+        };
+        expected.push((cell(name), default, class(class_cell)));
+    }
+    let actual: Vec<(String, String, ConfigClass)> = TOPIC_CONFIGS
+        .iter()
+        .map(|c| (c.name.to_owned(), c.default.to_owned(), c.class))
+        .collect();
+    assert_eq!(
+        expected, actual,
+        "TOPIC_CONFIGS differs from Table 3 of the document"
+    );
+    assert_eq!(36, actual.len(), "Table 3 lists 36 configs");
 }

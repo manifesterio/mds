@@ -37,7 +37,7 @@ fi
 allowed() { grep -Ev '^[[:space:]]*(#|$)' "$HERE/tests.allow" | awk '{print $1}' | LC_ALL=C sort -u; }
 
 if [[ "$MODE" == allow ]]; then
-    missing="$(comm -23 <(allowed) <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u))"
+    missing="$(LC_ALL=C comm -23 <(allowed) <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort -u))"
     if [[ -n "$missing" ]]; then
         echo "tests.allow names not in reference.pass:" >&2; echo "$missing" >&2; exit 1
     fi

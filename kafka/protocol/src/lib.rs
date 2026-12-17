@@ -604,7 +604,7 @@ impl IntoVersion for Frame {
 }
 
 impl MaximumAllocationSize for Frame {
-    #[instrument(skip_all, ret)]
+    #[instrument(level = "debug", skip_all, ret)]
     fn maximum_allocation_size(&self) -> Result<usize> {
         Ok(self.size.maximum_allocation_size()?
             + self.header.maximum_allocation_size()?

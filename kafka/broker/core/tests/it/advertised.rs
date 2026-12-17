@@ -16,9 +16,12 @@ fn advertised_yields_only_served_rows() {
         actual, expected,
         "keys from advertised() against the Serve rows of APIS"
     );
-    assert!(
-        actual.is_empty(),
-        "no broker serves anything yet, but advertised() yields {actual:?}"
+    assert_eq!(
+        actual,
+        [3, 10, 18, 19, 20, 32, 33, 37, 44, 60],
+        "Metadata, FindCoordinator, ApiVersions, CreateTopics, DeleteTopics, DescribeConfigs, \
+         AlterConfigs, CreatePartitions, IncrementalAlterConfigs and DescribeCluster are served \
+         so far"
     );
 }
 

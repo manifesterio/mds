@@ -4,5 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+base64 = "0.22"
+mds-kafka-broker-core = { path = "../core" }
+pulicat-proto = { path = "../../../pulicat/proto" }
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time", "test-util", "net", "io-util"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+
 [lints]
 workspace = true

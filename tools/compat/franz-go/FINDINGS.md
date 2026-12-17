@@ -61,3 +61,60 @@ on any broker, including none. They are in the candidate set because the brief s
 Five full reference runs on 2026-12-08 on the build machine, each against a fresh Kafka 3.9.1, `MODE=reference`.
 Durations 360 to 373 s (367, 360, 360, 365 and 373 s). Every run passed the same 147 tests, all of them in
 `reference.pass`, and had the same failure (`TestTxnEtl`) and the same 10 skips. No test passed in some runs only.
+
+## Against manifester (2026-12-16)
+
+The broker serves ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics,
+DeleteTopics, CreatePartitions and the three config APIs; no Produce, Fetch, ListOffsets,
+InitProducerId or group APIs yet.
+
+How it was started, on the build machine, with pulicat's `cluster` table in the local Postgres
+container (tables created beforehand, dropped afterwards; no AWS variable set):
+
+```
+PULICAT_BACKEND=postgres PULICAT_POSTGRES_URL=postgres://postgres:pulicat@localhost:5432/postgres \
+PULICAT_META_TABLE=c14e-<run>-meta PULICAT_LOGLET_TABLE=c14e-<run>-log \
+PULICAT_LISTEN=127.0.0.1:29051 PULICAT_ADMIN_LISTEN=127.0.0.1:29052 \
+MDS_KAFKA_LISTEN=127.0.0.1:29092 MDS_KAFKA_ADVERTISED=localhost:29092 MDS_NUM_PARTITIONS=1 \
+target/release/manifester serve --roles=broker,pulicat
+```
+
+Runs (`BOOTSTRAP_SERVERS=localhost:29092`):
+
+1. `MODE=ceiling TEST_TIMEOUT=45s` on a fresh broker: all 147 names of `reference.pass`;
+   passed 127, failed 20 (850 s).
+2. The 127 in allow mode, same broker state: passed 127.
+3. The 127 in allow mode, on a fresh broker: passed 127.
+4. The 127 in allow mode against `127.0.0.1:1`, where nothing listens: passed 122.
+
+`tests.allow` holds the 127. **122 of them never reach the broker**: they pass with no broker at
+all (unit tests of encoders, balancers, rings, formatters, configs). One of the 122,
+`TestUnknownGroupOffsetFetchPinned`, does connect, but only checks that an OffsetFetch does not
+panic, which holds whatever the broker answers. Five need the broker and pass on it:
+
+- `TestPing`: ApiVersions and Metadata.
+- `TestIssue1034`: FindCoordinator v4 with three keys in one request.
+- `TestIssue648`: a consumer of a missing topic sees UNKNOWN_TOPIC_OR_PARTITION from Metadata.
+- `TestIssue810`: CreateTopics, regex topic discovery through Metadata, DeleteTopics.
+- `TestIssue831`: CreateTopics and Metadata, then 500 records whose context is already canceled
+  (no Produce is sent).
+
+Why the other 20 fail, by missing API:
+
+- Produce and InitProducerId (E15), 16 tests that time out at 45 s: `TestAddRemovePartitions`,
+  `TestClient_Produce`, `TestClient_ProduceLargeMessages`, `TestConsumeMaxDecompressBatchBytes`,
+  `TestDirectPartitionPurge`, `TestGroupSimple`, `TestHookPollStart`, `TestIssue325`,
+  `TestIssue337`, `TestIssue434`, `TestIssue523`, `TestIssue769`, `TestIssue865`,
+  `TestIssueFetchLargerThanBrokerMaxReadBytes`,
+  `TestIssueProduceSyncManualPartitionNegativeDoesNotPanic`, `TestPooling`. They wait on
+  InitProducerID.
+- Produce and Fetch (E15, E16): `TestPauseIssue489`, `TestPauseIssueOct2023` (no records reach the consumer).
+- Groups (E17): `TestGroupETL` (JoinGroup), `TestConsumeRegex` (expects `__consumer_offsets` in
+  Metadata).
+
+How franz-go treats the broker: it takes an ApiVersions answer without Produce (key 0) as "no
+versions known" (`reqVersion` in `broker.go` tests `maxVersion(0) >= 0`), so it sends
+unadvertised requests (InitProducerID, JoinGroup, OffsetFetch) anyway, at its own highest
+version. The broker closes the connection for an unadvertised API, as Kafka does, and franz-go
+reports "broker closed the connection immediately after a request was issued ... is SASL
+missing?". This goes away once Produce is advertised.

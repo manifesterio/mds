@@ -1,2 +1,8 @@
 # Tests that the manifester broker is expected to pass. One name per line, sorted.
-# Each name must also be in reference.pass. Starts empty: the broker serves nothing yet.
+# Each name must also be in reference.pass. See FINDINGS.md for what each one shows.
+0002_unkpart
+0016_client_swname
+0035_api_version
+0063_clusterid
+0068_produce_timeout
+0123_connections_max_idle

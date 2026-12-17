@@ -2,7 +2,7 @@
 
 A pulicat server records metrics about itself; `pulicat serve` serves them in the Prometheus text
 format on `PULICAT_METRICS_LISTEN`, and `manifester serve` on `MANIFESTER_METRICS_LISTEN` when it
-runs the controller role (a broker-only process serves none). Both default to `127.0.0.1:9464`,
+runs the pulicat role (a broker-only process serves none). Both default to `127.0.0.1:9464`,
 like the admin service's loopback default; the container image (`deploy/Containerfile`) sets
 `0.0.0.0:9464` and exposes the port. Two processes on one host need two addresses.
 

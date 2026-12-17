@@ -11,6 +11,6 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/manifester /usr/local/bin/manifester
 USER manifester
 ENV MANIFESTER_METRICS_LISTEN=0.0.0.0:9464
-EXPOSE 9093 9464
+EXPOSE 9092 9464
 ENTRYPOINT ["manifester"]
 CMD ["serve"]

@@ -2047,8 +2047,9 @@ dependencies = [
 name = "manifester"
 version = "0.1.0"
 dependencies = [
+ "mds-kafka-broker-core",
  "mds-kafka-broker-server",
- "mds-kafka-controller-server",
+ "mds-kafka-broker-storage",
  "metrics-exporter-prometheus",
  "pulicat-proto",
  "pulicat-server",
@@ -2059,15 +2060,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "manifester-cluster-sim"
+version = "0.1.0"
+dependencies = [
+ "mds-kafka-broker-core",
+ "mds-kafka-broker-server",
+ "mds-kafka-broker-storage",
+ "mds-kafka-protocol",
+ "prost",
+ "pulicat-proto",
+ "pulicat-server-sim",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "turmoil",
+]
+
+[[package]]
 name = "manifester-e2e"
 version = "0.1.0"
 dependencies = [
  "manifester",
+ "mds-kafka-broker-core",
+ "mds-kafka-conformance",
+ "mds-kafka-protocol",
  "pulicat-adapters",
  "pulicat-core",
  "tokio",
  "tokio-postgres",
- "tonic",
 ]
 
 [[package]]
@@ -2103,8 +2123,15 @@ version = "0.1.0"
 name = "mds-kafka-broker-server"
 version = "0.1.0"
 dependencies = [
- "mds-kafka-proto",
+ "bytes",
+ "getrandom 0.3.4",
+ "mds-kafka-broker-core",
+ "mds-kafka-broker-storage",
+ "mds-kafka-protocol",
+ "prost",
+ "pulicat-proto",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
 ]
@@ -2112,6 +2139,15 @@ dependencies = [
 [[package]]
 name = "mds-kafka-broker-storage"
 version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "mds-kafka-broker-core",
+ "prost",
+ "pulicat-proto",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+]
 
 [[package]]
 name = "mds-kafka-conformance"
@@ -2121,35 +2157,14 @@ dependencies = [
  "futures",
  "libtest-mimic",
  "mds-kafka-broker-core",
+ "mds-kafka-broker-server",
+ "mds-kafka-broker-storage",
  "mds-kafka-protocol",
- "tokio",
-]
-
-[[package]]
-name = "mds-kafka-controller-core"
-version = "0.1.0"
-
-[[package]]
-name = "mds-kafka-controller-server"
-version = "0.1.0"
-dependencies = [
- "mds-kafka-proto",
  "pulicat-proto",
+ "pulicat-server",
+ "pulicat-server-sim",
  "tokio",
- "tokio-stream",
  "tonic",
- "tracing",
-]
-
-[[package]]
-name = "mds-kafka-proto"
-version = "0.1.0"
-dependencies = [
- "prost",
- "protox",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
 ]
 
 [[package]]

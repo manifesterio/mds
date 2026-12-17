@@ -1,13 +1,15 @@
-.PHONY: check check-all sim sim-server compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-java compat-reference
+.PHONY: check check-all sim sim-server sim-cluster compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-java compat-reference
 
-FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim
-# The kafka crates that do not pull in the pulicat server or its backends, without the simulation.
-KAFKA_TESTED = -p mds-kafka-proto -p mds-kafka-controller-core \
-	-p mds-kafka-controller-server -p mds-kafka-broker-core -p mds-kafka-broker-storage \
+FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim -p manifester-cluster-sim
+# The kafka crates, without the simulation. Only the conformance suite pulls in the pulicat server,
+# as a dev-dependency, to run a broker on in-memory stores.
+KAFKA_TESTED = -p mds-kafka-broker-core -p mds-kafka-broker-storage \
 	-p mds-kafka-broker-server -p mds-kafka-conformance
 KAFKA = $(KAFKA_TESTED) -p mds-kafka-sim
 # Seeds the kafka simulation runs in the fast check.
 KAFKA_SIM_SEEDS = 500
+# Seeds the whole-cluster simulation runs in the fast check.
+CLUSTER_SIM_SEEDS = 16
 # Where the compat-* targets find the broker.
 BOOTSTRAP_SERVERS ?= localhost:19092
 # Copied crates whose memory-budget tests need one process per test, so they run under cargo-nextest.
@@ -15,11 +17,12 @@ VENDORED = -p mds-kafka-protocol -p mds-kafka-protocol-model
 
 # Fast loop: core, sim and the store contract, and the kafka crates. The kafka tests include the
 # advertised-versions test and the conformance suite against `manifester` with its allow-list (it
-# needs no broker while the list is empty). The vendored protocol crates run under nextest.
+# starts its own broker and pulicat server on in-memory stores when KAFKA_BOOTSTRAP is not set).
+# The vendored protocol crates run under nextest.
 check:
 	cargo fmt $(FAST) $(KAFKA) $(VENDORED) -- --check
 	cargo clippy $(FAST) $(KAFKA) $(VENDORED) --all-targets -- -D warnings
-	cargo test $(FAST) $(KAFKA_TESTED)
+	CLUSTER_SIM_SEEDS=$(CLUSTER_SIM_SEEDS) cargo test $(FAST) $(KAFKA_TESTED)
 	SIM_SEEDS=$(KAFKA_SIM_SEEDS) cargo test -p mds-kafka-sim
 	cargo nextest run $(VENDORED)
 	cargo test --doc $(VENDORED)
@@ -53,6 +56,11 @@ sim:
 # The whole-server simulation over many seeds, in release; prints the coverage table.
 sim-server:
 	SIM_SEEDS=1000 cargo test --release -p pulicat-server-sim -- --nocapture
+
+# The whole-cluster simulation over many seeds, in release; prints the coverage table. A failure
+# names the seed and how to run it again on its own.
+sim-cluster:
+	CLUSTER_SIM_SEEDS=1000 cargo test --release -p manifester-cluster-sim --test it -- --nocapture
 
 # The external client suites against the broker at BOOTSTRAP_SERVERS, in allow mode: only the tests in
 # the suite's tests.allow run, and any failure fails. Start a broker first; for the reference broker,

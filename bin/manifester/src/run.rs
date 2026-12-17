@@ -1,29 +1,49 @@
 //! Brings the chosen roles up and stops them.
-use crate::config::{BrokerConfig, Config, ControllerConfig};
-use mds_kafka_broker_server as broker;
-use mds_kafka_controller_server as controller;
-use pulicat_proto::in_process;
-use pulicat_proto::v1::{admin_client::AdminClient, kv_client::KvClient};
-use pulicat_server::run::{Connections, serve as serve_pulicat};
-use std::net::{IpAddr, SocketAddr};
+use crate::config::{BrokerRole, CLUSTER, Config};
+use mds_kafka_broker_core::cluster::Cluster;
+use mds_kafka_broker_server::env::Env;
+use mds_kafka_broker_server::lifecycle;
+use mds_kafka_broker_server::listener;
+use mds_kafka_broker_storage::kv::Kv;
+use pulicat_proto::v1::kv_client::KvClient;
+use pulicat_server::run::{Bound, Connections, serve};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tonic::transport::Endpoint;
-use tonic::transport::server::TcpIncoming;
 
-pub use broker::BoxError;
+/// The error type of [`start`].
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// How long the broker sends a write to pulicat again while its outcome is unknown.
+const RETRY_FOR: Duration = Duration::from_secs(10);
+
+/// How long the broker waits for a TCP connection to pulicat.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The roles of a running process. Dropping it does not stop them; call [`Running::stop`].
 #[derive(Debug, Default)]
 pub struct Running {
-    pulicat: Option<pulicat_server::run::Running>,
-    controller: Option<controller::Running>,
-    controller_addr: Option<SocketAddr>,
-    broker: Option<broker::Running>,
+    /// Each table's name, where its server is bound, and the server.
+    pulicat: Vec<(String, Bound, pulicat_server::run::Running)>,
+    broker: Option<Broker>,
 }
 
-/// Starts the roles `config` names: the controller (with the pulicat store it runs on) first,
-/// then the broker. A failure stops whatever had started.
+#[derive(Debug)]
+struct Broker {
+    addr: SocketAddr,
+    cluster: Cluster,
+    stop: oneshot::Sender<()>,
+    /// The broker's task, until `failed` sees it end.
+    running: Option<JoinHandle<()>>,
+}
+
+/// Starts the roles `config` names: the pulicat servers first, then the broker, which dials the
+/// pulicat server of `cluster` over TCP. A failure stops whatever had started.
 pub async fn start(config: Config) -> Result<Running, BoxError> {
-    config.validate()?;
     let mut running = Running::default();
     if let Err(e) = start_roles(config, &mut running).await {
         running.stop().await;
@@ -33,92 +53,141 @@ pub async fn start(config: Config) -> Result<Running, BoxError> {
 }
 
 async fn start_roles(config: Config, running: &mut Running) -> Result<(), BoxError> {
-    if let Some(config) = config.controller {
-        start_controller(config, running).await?;
+    for table in config.tables {
+        let name = table.pulicat.virtual_table.as_str().to_owned();
+        let (connections, bound) = Connections::bind(&table.listen)?;
+        let server = serve(connections, table.pulicat).await;
+        let server = server.map_err(|e| format!("the pulicat server of {name}: {e}"))?;
+        tracing::info!(table = name, addr = %bound.client_addr, "pulicat listening");
+        running.pulicat.push((name, bound, server));
     }
-    if let Some(config) = config.broker {
-        start_broker(&config, running).await?;
+    if let Some(role) = config.broker {
+        let local = running.pulicat_addr(CLUSTER).map(|bound| bound.client_addr);
+        running.broker = Some(start_broker(role, local).await?);
     }
     Ok(())
 }
 
-async fn start_controller(config: ControllerConfig, running: &mut Running) -> Result<(), BoxError> {
-    let (kv_incoming, kv_channel) = in_process::pair();
-    let (admin_incoming, admin_channel) = in_process::pair();
-    let connections = Connections {
-        client: kv_incoming,
-        admin: admin_incoming,
-    };
-    running.pulicat = Some(serve_pulicat(connections, config.pulicat).await?);
-    let pulicat = controller::Pulicat {
-        kv: KvClient::new(kv_channel),
-        admin: AdminClient::new(admin_channel),
-    };
-    let incoming = TcpIncoming::bind(config.listen)?;
-    let bound = incoming.local_addr()?;
-    running.controller = Some(controller::serve(incoming, pulicat, config.ready_timeout).await?);
-    running.controller_addr = Some(bound);
-    tracing::info!(addr = %bound, "controller listening");
-    Ok(())
-}
-
-async fn start_broker(config: &BrokerConfig, running: &mut Running) -> Result<(), BoxError> {
-    let address = match (running.controller_addr, &config.controller_addr) {
+/// Binds the Kafka listener, opens the cluster through pulicat at `local` or the configured
+/// address, and only then runs the broker, which registers and serves.
+async fn start_broker(role: BrokerRole, local: Option<SocketAddr>) -> Result<Broker, BoxError> {
+    let address = match (local, role.cluster_addr) {
         (Some(bound), _) => reachable(bound).to_string(),
-        (None, Some(address)) => address.clone(),
-        (None, None) => return Err("the broker has no controller address".into()),
+        (None, Some(address)) => address,
+        (None, None) => return Err("the broker has no address of the pulicat server".into()),
     };
+    let (incoming, addr) = listener::bind(role.listen).await?;
+    let mut config = role.broker;
+    if config.advertised_port == 0 {
+        config.advertised_port = addr.port();
+    }
     let channel = Endpoint::from_shared(format!("http://{address}"))?
-        .connect()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_lazy();
+    let env = Env::real();
+    let kv = Kv::new(
+        KvClient::new(channel),
+        env.random.clone(),
+        env.wall.clone(),
+        RETRY_FOR,
+    );
+    let process = lifecycle::start(config, kv, env)
         .await
-        .map_err(|e| format!("could not connect to the controller at {address}: {e}"))?;
-    running.broker = Some(broker::start(channel, config.broker_id).await?);
-    Ok(())
+        .map_err(|e| format!("the broker could not open the cluster at pulicat {address}: {e}"))?;
+    tracing::info!(%addr, "broker listening");
+    let cluster = process.cluster().clone();
+    let (stop, stopped) = oneshot::channel();
+    let stopped = async {
+        if stopped.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    let running = tokio::spawn(process.run(incoming, stopped));
+    Ok(Broker {
+        addr,
+        cluster,
+        stop,
+        running: Some(running),
+    })
 }
 
-/// The address to dial for a listener bound at `bound`: an unspecified address (`0.0.0.0`)
-/// accepts connections on loopback.
+/// The address to dial for a listener bound at `bound`: an unspecified address accepts
+/// connections on loopback.
 fn reachable(bound: SocketAddr) -> SocketAddr {
     let ip = match bound.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
         ip => ip,
     };
     SocketAddr::new(ip, bound.port())
 }
 
 impl Running {
-    /// The address the controller service is bound to (the real port when the config asked for
-    /// port 0), if this process runs the controller.
-    pub fn controller_addr(&self) -> Option<SocketAddr> {
-        self.controller_addr
+    /// Where the Kafka listener is bound, if this process runs the broker.
+    pub fn kafka_addr(&self) -> Option<SocketAddr> {
+        self.broker.as_ref().map(|broker| broker.addr)
     }
 
-    /// The broker, if this process runs one.
-    pub fn broker(&self) -> Option<&broker::Running> {
-        self.broker.as_ref()
+    /// Where the pulicat server of `table` is bound, if this process runs it.
+    pub fn pulicat_addr(&self, table: &str) -> Option<Bound> {
+        let mut servers = self.pulicat.iter();
+        servers
+            .find(|(name, ..)| name == table)
+            .map(|(_, bound, _)| *bound)
     }
 
-    /// Waits until the pulicat server this process runs cannot serve any more, and returns the
-    /// error that says why (see [`pulicat_server::run::Running::failed`]). Never resolves when
-    /// the process runs no pulicat server.
+    /// The cluster record the broker opened, if this process runs the broker.
+    pub fn cluster(&self) -> Option<&Cluster> {
+        self.broker.as_ref().map(|broker| &broker.cluster)
+    }
+
+    /// Waits until a role this process runs cannot serve any more, and returns the error that
+    /// says which and why: a pulicat server (see [`pulicat_server::run::Running::failed`]), or the
+    /// broker, whose task ended or panicked before [`Running::stop`]. Never resolves while they
+    /// all run. `stop` may still be called afterwards.
     pub async fn failed(&mut self) -> BoxError {
-        match &mut self.pulicat {
-            Some(pulicat) => pulicat.failed().await,
-            None => std::future::pending().await,
-        }
+        let mut waits: Vec<_> = self
+            .pulicat
+            .iter_mut()
+            .map(|(name, _, server)| {
+                Box::pin(async move {
+                    format!("the pulicat server of {name}: {}", server.failed().await)
+                })
+            })
+            .collect();
+        let mut broker = self.broker.as_mut().map(|broker| &mut broker.running);
+        let error = std::future::poll_fn(|cx| {
+            for wait in &mut waits {
+                if let Poll::Ready(error) = wait.as_mut().poll(cx) {
+                    return Poll::Ready(error);
+                }
+            }
+            if let Some(running) = broker.as_deref_mut()
+                && let Some(task) = running
+                && let Poll::Ready(ended) = Pin::new(task).poll(cx)
+            {
+                *running = None;
+                return Poll::Ready(match ended {
+                    Ok(()) => "the broker stopped before the process was stopped".to_owned(),
+                    Err(e) => format!("the broker failed: {e}"),
+                });
+            }
+            Poll::Pending
+        })
+        .await;
+        error.into()
     }
 
-    /// Stops the broker, then the controller, then pulicat.
+    /// Stops the broker, which closes its connections and deregisters, then the pulicat servers.
     pub async fn stop(self) {
         if let Some(broker) = self.broker {
-            broker.stop().await;
+            let _ = broker.stop.send(());
+            if let Some(running) = broker.running {
+                let _ = running.await;
+            }
         }
-        if let Some(controller) = self.controller {
-            controller.stop().await;
-        }
-        if let Some(pulicat) = self.pulicat {
-            pulicat.stop().await;
+        for (_, _, server) in self.pulicat {
+            server.stop().await;
         }
     }
 }
@@ -129,9 +198,62 @@ mod tests {
 
     #[test]
     fn unspecified_addresses_are_dialled_on_loopback() {
-        let any: SocketAddr = "0.0.0.0:9093".parse().unwrap();
-        assert_eq!(reachable(any), "127.0.0.1:9093".parse().unwrap());
-        let host: SocketAddr = "10.1.2.3:9093".parse().unwrap();
+        let any: SocketAddr = "0.0.0.0:50051".parse().unwrap();
+        assert_eq!(reachable(any), "127.0.0.1:50051".parse().unwrap());
+        let any6: SocketAddr = "[::]:50051".parse().unwrap();
+        assert_eq!(reachable(any6), "[::1]:50051".parse().unwrap());
+        let host: SocketAddr = "10.1.2.3:50051".parse().unwrap();
         assert_eq!(reachable(host), host);
+    }
+
+    /// A process that runs only a broker, whose task is `task`.
+    fn broker_only(stop: oneshot::Sender<()>, task: JoinHandle<()>) -> Running {
+        let cluster = Cluster {
+            cluster_id: "c".repeat(22),
+            layout_format: 1,
+            num_partitions: 1,
+            auto_create: false,
+            created_ms: 0,
+        };
+        let broker = Broker {
+            addr: "127.0.0.1:9092".parse().unwrap(),
+            cluster,
+            stop,
+            running: Some(task),
+        };
+        Running {
+            pulicat: Vec::new(),
+            broker: Some(broker),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_ends_or_panics_fails_the_process() {
+        let ends = tokio::spawn(async {});
+        let panics: JoinHandle<()> = tokio::spawn(async { panic!("the broker broke") });
+        for (task, says) in [(ends, "stopped"), (panics, "the broker broke")] {
+            let (stop, _stopped) = oneshot::channel();
+            let mut running = broker_only(stop, task);
+            let failed = tokio::time::timeout(Duration::from_secs(5), running.failed()).await;
+            let error = failed.expect("the broker's end is reported").to_string();
+            assert!(error.contains("broker") && error.contains(says), "{error}");
+            running.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_serving_broker_is_not_failed_and_stops() {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async {
+            let _ = stopped.await;
+        });
+        let mut running = broker_only(stop, task);
+        let failed = tokio::time::timeout(Duration::from_millis(200), running.failed()).await;
+        assert!(
+            failed.is_err(),
+            "reported failed: {:?}",
+            failed.map(|e| e.to_string())
+        );
+        running.stop().await;
     }
 }

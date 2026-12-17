@@ -47,6 +47,13 @@ Edited files:
 - `src/record.rs`, `src/record/codec.rs`, `src/record/deflated.rs`, `src/record/inflated.rs`: in the
   `#[cfg(test)]` modules, removed `init_tracing` (a `tracing_subscriber` writing to `../logs`), its
   calls, and the imports only it used; `record.rs` also has the doctest rename.
+- `src/lib.rs` (`Frame::maximum_allocation_size`), `src/record/codec.rs` (`size_in_bytes`),
+  `src/record/deflated.rs` (`Frame::size_in_bytes`), `src/primitive/varint.rs` (`VarInt::decode`,
+  `LongVarInt::decode`): `#[instrument(skip_all, ret)]` became
+  `#[instrument(level = "debug", skip_all, ret)]`. `ret` logs at the span's level, which was INFO,
+  so every response (and every record batch and varint) wrote a line at INFO. These are the only
+  `ret` or `err` attributes and INFO events on the request and response path; `consumer.rs`'s
+  `next_action` keeps its INFO `ret` because the broker does not use the consumer state machine.
 - `tests/it/main.rs`: removed `mod common;`.
 - `tests/it/*.rs` (`add_partitions_to_txn`, `batch`, `codec`, `consumer`, `create_topics`, `decode`,
   `describe_configs`, `describe_topic_partitions`, `encode`, `fetch`, `fetch_response`,

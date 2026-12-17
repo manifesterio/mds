@@ -6,6 +6,7 @@ use std::fmt::Debug;
 
 pub mod config;
 pub mod group;
+pub mod local;
 
 use bytes::Bytes;
 use mds_kafka_conformance::{Client, Ctx, Failure};

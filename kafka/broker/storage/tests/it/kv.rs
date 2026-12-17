@@ -1,0 +1,515 @@
+use crate::common::{Fake, Step, counting, start};
+use mds_kafka_broker_storage::kv::{
+    AbortKind, Cond, Consistency, Kv, StoreError, Submitted, check, delete, put,
+};
+use pulicat_proto::v1::abort_reason::Reason;
+use pulicat_proto::v1::condition::Kind;
+use pulicat_proto::v1::kv_client::KvClient;
+use pulicat_proto::v1::kv_server::KvServer;
+use pulicat_proto::v1::{self as pb, Version};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Code;
+use tonic::transport::{Channel, Endpoint, Server};
+
+const RETRY_FOR: Duration = Duration::from_secs(3);
+
+fn one_put() -> Vec<pb::Op> {
+    vec![put(b"k".to_vec(), b"v".to_vec(), Cond::Unconditional)]
+}
+
+#[track_caller]
+fn unknown(outcome: &Result<Submitted, StoreError>) {
+    let Err(StoreError::OutcomeUnknown) = outcome else {
+        panic!("expected OutcomeUnknown, got {outcome:?}");
+    };
+}
+
+#[track_caller]
+fn unavailable<T: std::fmt::Debug>(read: &Result<T, StoreError>) {
+    let Err(StoreError::Unavailable(_)) = read else {
+        panic!("expected Unavailable, got {read:?}");
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_reuses_the_txn_id() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([
+        Step::Fail(Code::Unavailable),
+        Step::Fail(Code::DeadlineExceeded),
+    ]);
+    let outcome = kv.submit(one_put()).await.unwrap();
+    let Submitted::Committed { .. } = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    let ids = fake.txn_ids();
+    assert_eq!(ids.len(), 3, "attempts");
+    assert_eq!(ids[0].len(), 16, "txn id length");
+    assert!(ids.iter().all(|id| *id == ids[0]), "ids differ: {ids:?}");
+    assert_eq!(fake.value(b"k").as_deref(), Some(&b"v"[..]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_different_submit_uses_another_txn_id() {
+    let (fake, kv) = start(RETRY_FOR);
+    kv.submit(one_put()).await.unwrap();
+    kv.submit(one_put()).await.unwrap();
+    let ids = fake.txn_ids();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_reasons_map_to_a_kind_and_the_failed_op() {
+    let (fake, kv) = start(RETRY_FOR);
+    let cases = [
+        (Reason::KeyExists(pb::KeyExists {}), AbortKind::KeyExists),
+        (Reason::KeyMissing(pb::KeyMissing {}), AbortKind::KeyMissing),
+        (
+            Reason::VersionMismatch(pb::VersionMismatch { actual: None }),
+            AbortKind::VersionMismatch,
+        ),
+        (Reason::NotACounter(pb::NotACounter {}), AbortKind::Counter),
+        (
+            Reason::CounterOverflow(pb::CounterOverflow {}),
+            AbortKind::Counter,
+        ),
+    ];
+    for (reason, kind) in cases {
+        fake.abort_next(2, reason);
+        let outcome = kv.submit(one_put()).await.unwrap();
+        assert_eq!(
+            outcome,
+            Submitted::Aborted { failed_op: 2, kind },
+            "for {reason:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_condition_that_fails_is_an_abort_not_an_error() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"k", b"old");
+    let ops = vec![
+        put(b"a".to_vec(), vec![], Cond::Absent),
+        put(b"k".to_vec(), b"new".to_vec(), Cond::Absent),
+    ];
+    let outcome = kv.submit(ops).await.unwrap();
+    assert_eq!(
+        outcome,
+        Submitted::Aborted {
+            failed_op: 1,
+            kind: AbortKind::KeyExists
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pages_are_joined() {
+    let (fake, kv) = start(RETRY_FOR);
+    for n in 0..2_500 {
+        fake.put(format!("p/{n:05}").as_bytes(), b"x");
+    }
+    fake.put(b"q/other", b"x");
+    fake.put(b"a/other", b"x");
+    let entries = kv.scan_all(b"p/", Consistency::Linearizable).await.unwrap();
+    assert_eq!(entries.len(), 2_500);
+    let keys: Vec<&Vec<u8>> = entries.iter().map(|e| &e.key).collect();
+    assert!(
+        keys.windows(2).all(|pair| pair[0] < pair[1]),
+        "keys are not in order"
+    );
+    assert_eq!(keys[0], b"p/00000");
+    assert_eq!(keys[2_499], b"p/02499");
+    assert_eq!(fake.scans(), 3, "pages read");
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_and_transact_get_return_entries_in_the_order_asked() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"a", b"1");
+    fake.put(b"c", b"3");
+    let got = kv.get(b"a", Consistency::Stale).await.unwrap().unwrap();
+    assert_eq!(
+        (got.key.as_slice(), got.value.as_slice()),
+        (&b"a"[..], &b"1"[..])
+    );
+    assert!(
+        kv.get(b"zz", Consistency::Linearizable)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let keys = vec![b"c".to_vec(), b"b".to_vec(), b"a".to_vec()];
+    let all = kv
+        .transact_get(&keys, Consistency::Linearizable)
+        .await
+        .unwrap();
+    let values: Vec<Option<&[u8]>> = all
+        .iter()
+        .map(|e| e.as_ref().map(|e| e.value.as_slice()))
+        .collect();
+    assert_eq!(values, [Some(&b"3"[..]), None, Some(&b"1"[..])]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_outcome_is_unknown_after_the_deadline() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script((0..1_000).map(|_| Step::Fail(Code::Unavailable)));
+    let started = Instant::now();
+    unknown(&kv.submit(one_put()).await);
+    assert!(
+        started.elapsed() >= RETRY_FOR,
+        "gave up after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < RETRY_FOR * 2,
+        "kept trying for {:?}",
+        started.elapsed()
+    );
+    let ids = fake.txn_ids();
+    assert!(ids.len() > 2, "attempts: {}", ids.len());
+    assert!(ids.iter().all(|id| *id == ids[0]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_attempt_does_not_block_for_ever() {
+    let (fake, kv) = start(Duration::from_secs(1));
+    fake.script((0..100).map(|_| Step::Hang));
+    let started = Instant::now();
+    unknown(&kv.submit(one_put()).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "waited {:?}",
+        started.elapsed()
+    );
+    unavailable(&kv.get(b"k", Consistency::Linearizable).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_not_retried() {
+    let (fake, kv) = start(RETRY_FOR);
+    for code in [Code::InvalidArgument, Code::Internal] {
+        fake.script([Step::Fail(code)]);
+        let outcome = kv.submit(one_put()).await;
+        let Err(StoreError::Rejected(status)) = outcome else {
+            panic!("expected Rejected for {code:?}, got {outcome:?}");
+        };
+        assert_eq!(status.code(), code);
+    }
+    assert_eq!(fake.txn_ids().len(), 2, "each refused submit is sent once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_submit_cut_off_by_a_graceful_stop_is_sent_again_with_the_same_txn_id() {
+    let fake = Fake::default();
+    let kv = Kv::new(
+        KvClient::new(fake.going_away()),
+        counting(),
+        fake.wall(),
+        RETRY_FOR,
+    );
+    let outcome = kv.submit(one_put()).await.unwrap();
+    let Submitted::Committed { version } = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(fake.version(b"k"), Some(version), "applied once");
+    let ids = fake.txn_ids();
+    assert_eq!(ids.len(), 2, "the call cut off and the one sent again");
+    assert_eq!(ids[0], ids[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_cut_off_by_a_graceful_stop_is_sent_again() {
+    let fake = Fake::default();
+    fake.put(b"k", b"v");
+    let kv = Kv::new(
+        KvClient::new(fake.going_away()),
+        counting(),
+        fake.wall(),
+        RETRY_FOR,
+    );
+    let found = kv.get(b"k", Consistency::Linearizable).await.unwrap();
+    assert_eq!(found.map(|e| e.value), Some(b"v".to_vec()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_goaway_is_internal_with_a_cause_and_an_internal_answer_has_none() {
+    let fake = Fake::default();
+    let cut = KvClient::new(fake.going_away())
+        .get(linearizable_get())
+        .await
+        .unwrap_err();
+    assert_eq!(cut.code(), Code::Internal, "{cut:?}");
+    assert!(std::error::Error::source(&cut).is_some(), "{cut:?}");
+    fake.script([Step::Fail(Code::Internal)]);
+    let refused = KvClient::new(fake.channel())
+        .get(linearizable_get())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Internal, "{refused:?}");
+    assert!(std::error::Error::source(&refused).is_none(), "{refused:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_store_is_asked_again_with_the_same_txn_id() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([
+        Step::Fail(Code::ResourceExhausted),
+        Step::Fail(Code::ResourceExhausted),
+    ]);
+    let outcome = kv.submit(one_put()).await.unwrap();
+    let Submitted::Committed { .. } = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    let ids = fake.txn_ids();
+    assert_eq!(ids.len(), 3, "attempts");
+    assert!(ids.iter().all(|id| *id == ids[0]), "ids differ: {ids:?}");
+    fake.script([Step::Fail(Code::ResourceExhausted)]);
+    let read = kv.get(b"k", Consistency::Linearizable).await.unwrap();
+    assert_eq!(read.map(|e| e.value), Some(b"v".to_vec()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_busy_until_the_deadline_is_unavailable() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script((0..1_000).map(|_| Step::Fail(Code::ResourceExhausted)));
+    unknown(&kv.submit(one_put()).await);
+    unavailable(&kv.get(b"k", Consistency::Stale).await);
+    assert!(
+        fake.txn_ids().len() > 2,
+        "attempts: {}",
+        fake.txn_ids().len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_end_as_unavailable() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script((0..1_000).map(|_| Step::Fail(Code::Unavailable)));
+    let keys = vec![b"a".to_vec()];
+    unavailable(&kv.get(b"a", Consistency::Stale).await);
+    unavailable(&kv.transact_get(&keys, Consistency::Stale).await);
+    unavailable(&kv.scan_all(b"a/", Consistency::Stale).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_is_retried_until_it_answers() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"a", b"1");
+    fake.script([
+        Step::Fail(Code::Unavailable),
+        Step::Fail(Code::DeadlineExceeded),
+    ]);
+    assert!(
+        kv.get(b"a", Consistency::Linearizable)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn the_builders_make_the_ops_of_the_wire() {
+    let version = Version { pos: 7, idx: 1 };
+    let condition = |kind| Some(pb::Condition { kind: Some(kind) });
+    let cases = [
+        (Cond::Unconditional, None),
+        (Cond::Absent, condition(Kind::NotExists(pb::NotExists {}))),
+        (Cond::Exists, condition(Kind::Exists(pb::Exists {}))),
+        (Cond::Version(version), condition(Kind::VersionEq(version))),
+    ];
+    for (cond, expected) in cases {
+        let put_op = pb::Op {
+            op: Some(pb::op::Op::Put(pb::Put {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+                cond: expected,
+            })),
+        };
+        assert_eq!(put(b"k".to_vec(), b"v".to_vec(), cond), put_op);
+        let delete_op = pb::Op {
+            op: Some(pb::op::Op::Delete(pb::Delete {
+                key: b"k".to_vec(),
+                cond: expected,
+            })),
+        };
+        assert_eq!(delete(b"k".to_vec(), cond), delete_op);
+        let check_op = pb::Op {
+            op: Some(pb::op::Op::Check(pb::Check {
+                key: b"k".to_vec(),
+                cond: expected,
+            })),
+        };
+        assert_eq!(check(b"k".to_vec(), cond), check_op);
+    }
+}
+
+/// The fake served by tonic over loopback TCP. It keeps a second handle on every socket it
+/// accepts, so that a test can close the connections under a call.
+struct OverTcp {
+    addr: SocketAddr,
+    sockets: Arc<Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl OverTcp {
+    async fn serve(fake: &Fake) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sockets: Arc<Mutex<Vec<std::net::TcpStream>>> = Arc::default();
+        let (feed, accepted) = mpsc::channel(8);
+        let kept = Arc::clone(&sockets);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let stream = stream.into_std().unwrap();
+                kept.lock().unwrap().push(stream.try_clone().unwrap());
+                let stream = tokio::net::TcpStream::from_std(stream).unwrap();
+                if feed.send(Ok::<_, std::io::Error>(stream)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let server = Server::builder()
+            .add_service(KvServer::new(fake.clone()))
+            .serve_with_incoming(ReceiverStream::new(accepted));
+        tokio::spawn(server);
+        Self { addr, sockets }
+    }
+
+    fn client(&self) -> KvClient<Channel> {
+        client_of(self.addr)
+    }
+
+    fn kv(&self, fake: &Fake) -> Kv {
+        Kv::new(self.client(), counting(), fake.wall(), RETRY_FOR)
+    }
+
+    /// Closes both directions of every connection, as when the peer's host goes away.
+    fn break_connections(&self) {
+        for socket in self.sockets.lock().unwrap().drain(..) {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn client_of(addr: SocketAddr) -> KvClient<Channel> {
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    KvClient::new(endpoint.connect_lazy())
+}
+
+fn linearizable_get() -> pb::GetRequest {
+    pb::GetRequest {
+        key: b"k".to_vec(),
+        consistency: Some(Consistency::Linearizable.into()),
+    }
+}
+
+/// How a raw call waiting on the server ends once the server process goes: its runtime is
+/// dropped, so its tasks go and the kernel closes its sockets.
+async fn when_the_process_goes(fake: &Fake) -> Code {
+    let (bound, addr) = oneshot::channel();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let shared = fake.clone();
+    let process = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            bound.send(listener.local_addr().unwrap()).unwrap();
+            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+            let server = Server::builder().add_service(KvServer::new(shared));
+            tokio::spawn(server.serve_with_incoming(incoming));
+            let _ = tokio::task::spawn_blocking(move || ended.recv()).await;
+        });
+    });
+    let mut client = client_of(addr.await.unwrap());
+    let request = pb::SubmitRequest {
+        txn_id: vec![9; 16],
+        ops: one_put(),
+    };
+    let call = tokio::spawn(async move { client.submit(request).await });
+    sleep(Duration::from_millis(200)).await;
+    end.send(()).unwrap();
+    process.join().unwrap();
+    let ended = timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    ended.expect_err("no answer can come").code()
+}
+
+#[tokio::test]
+async fn a_broken_connection_answers_unknown_and_a_refused_one_unavailable() {
+    let fake = Fake::default();
+    fake.script([Step::Hang]);
+    let served = OverTcp::serve(&fake).await;
+    let mut client = served.client();
+    let call = tokio::spawn(async move { client.get(linearizable_get()).await });
+    sleep(Duration::from_millis(200)).await;
+    served.break_connections();
+    let closed = timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.map(drop).map_err(|s| s.code()), Err(Code::Unknown));
+    fake.script([Step::Stall]);
+    assert_eq!(when_the_process_goes(&fake).await, Code::Unknown);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = client_of(listener.local_addr().unwrap());
+    drop(listener);
+    let refused = client.get(linearizable_get()).await;
+    assert_eq!(
+        refused.map(drop).map_err(|s| s.code()),
+        Err(Code::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn a_submit_applied_before_its_connection_breaks_commits_once() {
+    let fake = Fake::default();
+    fake.script([Step::Stall]);
+    let served = OverTcp::serve(&fake).await;
+    let kv = served.kv(&fake);
+    let submit = tokio::spawn(async move { kv.submit(one_put()).await });
+    sleep(Duration::from_millis(200)).await;
+    served.break_connections();
+    let outcome = timeout(Duration::from_secs(5), submit)
+        .await
+        .unwrap()
+        .unwrap();
+    let Ok(Submitted::Committed { version }) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(fake.version(b"k"), Some(version), "applied once");
+    let ids = fake.txn_ids();
+    assert!(
+        ids.len() >= 2 && ids.iter().all(|id| *id == ids[0]),
+        "{ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_read_whose_connection_breaks_is_sent_again() {
+    let fake = Fake::default();
+    fake.put(b"k", b"v");
+    fake.script([Step::Hang]);
+    let served = OverTcp::serve(&fake).await;
+    let kv = served.kv(&fake);
+    let read = tokio::spawn(async move { kv.get(b"k", Consistency::Linearizable).await });
+    sleep(Duration::from_millis(200)).await;
+    served.break_connections();
+    let read = timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    let found = read.expect("the read is answered once sent again");
+    assert_eq!(found.map(|e| e.value), Some(b"v".to_vec()));
+}

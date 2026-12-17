@@ -1,0 +1,22 @@
+[package]
+name = "manifester-cluster-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mds-kafka-broker-core = { path = "../../kafka/broker/core" }
+mds-kafka-broker-server = { path = "../../kafka/broker/server" }
+mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
+mds-kafka-protocol = { path = "../../kafka/protocol" }
+prost = "0.14"
+pulicat-proto = { path = "../../pulicat/proto" }
+pulicat-server-sim = { path = "../../pulicat/server-sim" }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
+turmoil = "=0.7.2"
+tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "macros"] }
+tokio-stream = "0.1"
+
+[lints]
+workspace = true

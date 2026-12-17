@@ -16,7 +16,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Out: transactions. Every other API is decided one at a time in `compatibility.md`, written in E12.
 - The APIs served in v1 are those marked Serve in `compatibility.md`.
 
-**K3. Brokers are stateless and write a shared write-ahead log, WarpStream-style.**
+**K3. Brokers are stateless and write a shared write-ahead log.**
 - A broker batches the produce requests it receives, from many partitions of many topics, for up
   to 250 ms, and writes them as one segment object to S3.
 - So a broker makes at most 4 commits a second. A cluster has 3 to 20 brokers: 12 to 80 commits a
@@ -113,6 +113,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Accepted, stored and described, no effect: the other 24, including the `compression.*` settings
   (batches are stored as the producer sent them).
 - A config name that is not one of Kafka 3.9.1's 36 answers INVALID_CONFIG, as 3.9.1 does.
+- `remote.storage.enable=true` answers INVALID_CONFIG, as in Kafka 3.9.1 with tiered storage
+  off, because accepting it would suggest tiering is on. Decided on 2026-12-16.
 - Reason: clients set many configs by habit and fail if they are refused; applying only what the
   design can honour keeps the broker honest, and the document says which is which.
 
@@ -146,9 +148,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   true). A test suite may set them, as librdkafka's runs with 4 partitions.
 
 **K17. Broker-resource configs are described with Kafka 3.9.1's defaults, and changes to them are ignored.**
-- DescribeConfigs for a broker or broker-logger resource answers Kafka 3.9.1's default broker
-  configs (K16). AlterConfigs and IncrementalAlterConfigs on a broker resource are accepted and
-  ignored.
+- DescribeConfigs for a broker resource answers Kafka 3.9.1's default broker configs (K16), with the
+  real values of the settings that this broker and the cluster have. For a broker-logger resource it
+  answers the root logger at INFO (changed at C14d: 3.9.1 lists loggers there, not broker configs).
+  AlterConfigs and IncrementalAlterConfigs on a broker resource are accepted and ignored.
 - Reason: brokers are stateless and have almost nothing worth changing at runtime; tools such as
   `kafka-configs --entity-type brokers` keep working. nisshi does the same. Kafka 3.9.1 applies
   dynamic broker configs and refuses the others, so this is a listed difference.
@@ -263,7 +266,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   every cached entry and running fetch that may still use it. A fenced run's uploads that never
   committed are deleted 1 hour after the fence, longer than S3 accepts a signed request. S3 is
   never listed.
-- Reason: as in WarpStream, liveness is a question to the metadata, so retention, topic delete and
+- Reason: liveness is a question to the metadata, so retention, topic delete and
   compaction only delete or repoint entries, with no reference counts to keep. An owner keeps no
   state, so a dead owner only delays the next check. The queue is in pulicat because we never
   LIST: a lost in-memory queue would leak files.
@@ -369,7 +372,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   64 KiB value (about 3,200 partitions) and the 350 KiB entry, which also holds the producer states;
   past them the broker writes more than one file in a flush.
 
-**K41. Backpressure stops reading from sockets, WarpStream-style.**
+**K41. Backpressure stops reading from sockets.**
 - The broker measures its unflushed bytes and unflushed segments, with limits derived from its
   memory. Over a limit, every connection waits before reading its next request header, and accept
   pauses for new connections. Requests already read are served. Rejecting a produce for overload
@@ -377,8 +380,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   get their own limits (E18).
 - Each connection reads requests ahead and answers them in order, as the protocol requires, so a
   producer that pipelines (up to 5 in flight) is not held to one request per segment.
-- Reason: WarpStream found that rejecting after reading costs the memory the rejection means to
-  save. TCP carries the pressure to clients with no Kafka error. Limits from memory adapt to the
+- Reason: rejecting a request after reading it has already spent the memory the rejection means
+  to save. TCP carries the pressure to clients with no Kafka error. Limits from memory adapt to the
   machine and need no tuning.
 
 **K42. Each broker keeps an LRU of whole level-0 segments for Fetch.**
@@ -404,7 +407,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - The broker counts in-flight fetch bytes (responses being built and sent), with a limit derived
   from its memory. Over it, connections wait before reading their next request, as in K41.
   Responses already being built finish.
-- Reason: WarpStream gives fetch its own limits, and the same read gate keeps one mechanism.
+- Reason: fetch holds memory apart from produce, so it gets its own limits, and the same read
+  gate keeps one mechanism.
 
 **K45. The group state machine is sans-io, in `mds-kafka-broker-core`.**
 - It takes events (a request, a timer that fired, the result of a write) and returns actions
@@ -420,8 +424,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-14 by K50: compaction also uses at most 25% of each broker's NIC in each
   direction, so produce and fetch always have the other 75%. The copy throttle is at least the
   ingest rate, so compaction keeps up.
-- Reason: WarpStream gives each role its own backpressure. Foreground traffic comes first, and the
-  jobs catch up when load drops.
+- Reason: each kind of work gets its own backpressure, so background jobs cannot starve produce
+  and fetch. Foreground traffic comes first, and the jobs catch up when load drops.
 
 **K47. Job intervals and delays are broker settings.**
 - The retention interval (5 min), the liveness interval (5 min), the group retention interval (10
@@ -548,3 +552,65 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   leader field) are used as Kafka defines them. The field names the broker the client should use.
 - Reason: brokers are stateless like app servers (K3, K7), and a cross-zone byte costs money and
   breaks the rule.
+- Amended on 2026-12-17 by K58: "the client's zone" is the zone the client names. A client that
+  names no zone is answered any live broker, of any zone, so its data may cross zones. Zero
+  cross-zone data stays the rule for every client that names its zone.
+
+**K54. A client names its zone in its `client.id`.**
+- The `client.id` is read as items separated by commas, and the item `mds_az=<zone>` is the client's
+  zone, as in `my-app,mds_az=use1-az2`. The value is compared as it is with the zone each broker
+  registers (`rack` in `b/{node_id}`).
+- A client with no `mds_az` counts as in the zone of the broker it is connected to. If that broker
+  has no zone either, the broker answers itself.
+- Several live brokers in the zone: the one with the highest hash of the client (client ID and
+  address) and the node ID. A client gets the same broker whichever broker it asks. Partitions are
+  never hashed.
+- Known gap: a client with no `mds_az` can ask a broker of another zone on a later Metadata request,
+  and then moves there and sends data across zones. A map from subnets to zones in the broker's
+  configuration, used when there is no `mds_az`, can close it later without changing clients.
+- Reason: the Metadata request has no zone field, and every client can set its `client.id`
+  without a code change. Similar systems name the zone the same way and also offer the subnet
+  map. Decided on 2026-12-15.
+- Amended on 2026-12-17 by K58: a client with no `mds_az`, or an empty one, no longer counts as in
+  the zone of the broker it is connected to, and a broker without a zone no longer answers itself
+  for it. It is answered any live broker, chosen by the same hash of the client over all live
+  brokers. This settles the known gap: such a client gets the same broker whichever broker it
+  asks, so it no longer moves when it asks another broker, but that broker may be in another
+  zone. The subnet map stays a possible later addition.
+
+**K55. Topic lookups are Linearizable, with no cache until Produce.**
+- Metadata and the topic and config requests read the catalog from pulicat (Linearizable) each time.
+- Reason: a cache that is read again only on a miss would keep answering a topic that another broker
+  deleted or grew. Metadata requests are rare. Produce gets a cache in E15, where each commit checks
+  that its topics exist (K22). Decided on 2026-12-15.
+
+**K56. A broker that cannot heartbeat for 9 s stops answering.**
+- The time runs from the moment the last heartbeat that succeeded was started. At 9 s the broker
+  closes its client connections, registers as a new run once pulicat answers, and serves again.
+- Reason: at 9 s the other brokers may fence the run (K23), and a broker cut off from pulicat cannot
+  know it. It would go on answering from an old list of brokers. If pulicat itself is down for more
+  than 9 s, every broker drops its clients; topic requests fail by then anyway, because they read
+  pulicat (K55). Decided on 2026-12-15.
+
+**K57. Topic names that differ only in `.` and `_` can exist together.**
+- Kafka 3.9.1 refuses to create `a_b` when `a.b` exists, with INVALID_TOPIC_EXCEPTION, because the two
+  clash in its metric names. This broker creates both. It is a listed difference in
+  [compatibility.md](compatibility.md).
+- Reason: topics are stored by number (K20), so the two never meet. Refusing would need one more key
+  per topic, written by every create and removed by every delete. Decided on 2026-12-16.
+
+**K58. A client that names no zone is answered a live broker of any zone.**
+- A client with no `mds_az` item in its `client.id`, or an empty one, is answered, for every
+  partition and as the controller, the live broker with the highest hash of the client (client ID
+  and address) and the node ID, among all live brokers of every zone. It gets the same broker
+  whichever broker it asks, and such clients spread over all brokers. A client that names its zone
+  is answered as before: a live broker of that zone, or, when the zone has none, the broker it is
+  connected to, with an error logged. Zero cross-zone data stays the rule for every client that
+  names its zone.
+- When the live brokers are in more than one zone, Metadata logs a warning that names the client
+  ID for each such client. DescribeCluster answers the same broker and logs nothing.
+- Cost: with 3 equal zones, about two in three of these clients send their data across zones.
+- Reason: a client whose zone is unknown has no zone to stay in, so the broker prefers a stable,
+  even choice over guessing: the same broker from every broker, with such clients spread over all
+  brokers. Counting the client as in the zone of the broker it asked made it move to another zone
+  whenever it asked a broker of another zone (the gap of K54). Decided on 2026-12-17.

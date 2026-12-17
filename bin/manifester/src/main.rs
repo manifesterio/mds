@@ -1,24 +1,26 @@
 //! The `manifester` command.
 //!
-//! `manifester serve [--roles=controller,broker]` runs the roles named by `--roles` or, without
+//! `manifester serve [--roles=broker,pulicat]` runs the roles named by `--roles` or, without
 //! the flag, `MANIFESTER_ROLES` (default both), configured from the environment (see
 //! `manifester::config`). It logs through `tracing` to standard error, filtered by `RUST_LOG`
-//! (default `info`), and runs until interrupted. If the pulicat server the controller runs on
-//! can no longer serve, it exits with code 1 without a graceful stop, so a supervisor can
-//! restart it.
+//! (default `info`), and runs until Ctrl-C or SIGTERM, then stops cleanly. If one of its pulicat
+//! servers or its broker can no longer serve, it exits with code 1 without a graceful stop, so a
+//! supervisor can restart it.
 //!
-//! With the controller role it serves pulicat's metrics in the Prometheus text format over HTTP
-//! on `MANIFESTER_METRICS_LISTEN` (default `127.0.0.1:9464`); `docs/pulicat/operations.md` lists
-//! them. A broker-only process serves none, so it can share a host with a controller.
+//! With the pulicat role it serves pulicat's metrics in the Prometheus text format over HTTP on
+//! `MANIFESTER_METRICS_LISTEN` (default `127.0.0.1:9464`); `docs/pulicat/operations.md` lists
+//! them. A broker-only process serves none, so it can share a host with a pulicat process.
 use manifester::{Config, Roles, start};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use pulicat_server::telemetry::SECONDS_BUCKETS;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "usage: manifester serve [--roles=controller,broker]\n\
+const USAGE: &str = "usage: manifester serve [--roles=broker,pulicat]\n\
 commands:\n  \
-serve   run the roles in --roles (default: MANIFESTER_ROLES, else controller,broker)\n";
+serve   run the roles in --roles (default: MANIFESTER_ROLES, else broker,pulicat)\n";
 
 /// Sends the process's `tracing` events to standard error, filtered by `RUST_LOG` (default `info`).
 fn install_logging() {
@@ -54,17 +56,32 @@ async fn serve_command(
         ("MANIFESTER_ROLES", Some(flag)) => Some(flag.clone()),
         _ => std::env::var(name).ok(),
     })?;
-    if config.controller.is_some() {
+    if !config.tables.is_empty() {
         install_metrics()?;
     }
     let mut running = start(config).await?;
+    let cluster_id = running.cluster().map(|cluster| cluster.cluster_id.as_str());
+    tracing::info!(kafka = ?running.kafka_addr(), cluster_id, "running");
+    let shutdown = shutdown_signal()?;
     tokio::select! {
-        interrupted = tokio::signal::ctrl_c() => interrupted?,
+        () = shutdown => {}
         error = running.failed() => return Err(error),
     }
     tracing::info!("shutting down");
     running.stop().await;
     Ok(())
+}
+
+/// Waits for Ctrl-C or SIGTERM. The SIGTERM handler is installed before this returns, so a signal
+/// sent after the call is not lost.
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+        }
+    })
 }
 
 /// The `--roles=` value of `manifester serve [--roles=...]`: `Ok(None)` without the flag, or
@@ -107,6 +124,19 @@ mod tests {
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn sigterm_ends_the_wait() {
+        let signalled = shutdown_signal().unwrap();
+        let pid = std::process::id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "kill -TERM {pid}: {sent}");
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(5), signalled).await;
+        assert!(waited.is_ok(), "SIGTERM did not end the wait within 5 s");
     }
 
     #[test]

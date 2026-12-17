@@ -1,0 +1,89 @@
+//! What a handler is given besides the request body: the state its run shares and the request's
+//! context. It knows no module of this crate.
+use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, Cluster, LiveBrokers, Route};
+use mds_kafka_broker_core::ids::NodeId;
+use mds_kafka_broker_storage::catalog::Catalog;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// What every connection of one run shares. Each run has its own.
+#[derive(Debug)]
+pub struct BrokerState {
+    catalog: Catalog,
+    cluster: Cluster,
+    /// This run, as it registered.
+    this: Broker,
+    live: Mutex<Arc<LiveBrokers>>,
+}
+
+impl BrokerState {
+    /// The state of the run `this`, with only itself live as of `now_ms`.
+    pub(crate) fn new(catalog: Catalog, cluster: Cluster, this: Broker, now_ms: u64) -> Self {
+        let state = Self {
+            catalog,
+            cluster,
+            this,
+            live: Mutex::default(),
+        };
+        state.set_live(Vec::new(), now_ms);
+        state
+    }
+
+    pub fn node_id(&self) -> NodeId {
+        self.this.node_id
+    }
+
+    /// This run, as it registered.
+    pub fn this(&self) -> &Broker {
+        &self.this
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn cluster(&self) -> &Cluster {
+        &self.cluster
+    }
+
+    /// The live brokers as last read, this run always among them. It can be up to a heartbeat
+    /// interval old.
+    pub fn live(&self) -> Arc<LiveBrokers> {
+        Arc::clone(&self.live.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The broker `client` is told to use, from `live`, the live brokers the answer lists: a
+    /// broker of the zone it names, any live broker when it names none, or, when its zone has no
+    /// live broker, this broker, with an error logged.
+    pub fn broker_for(&self, live: &LiveBrokers, client: &ClientOrigin) -> NodeId {
+        match live.route(client, self.node_id()) {
+            Some(Route::SameZone(broker) | Route::AnyZone(broker)) => broker.node_id,
+            Some(Route::NoBrokerInZone { zone, .. }) => {
+                let client_id = client.client_id.as_deref();
+                tracing::error!(%zone, client_id, "no live broker in the client's zone");
+                self.node_id()
+            }
+            None => self.node_id(),
+        }
+    }
+
+    /// Sets the live brokers from `brokers` as read at `now_ms`, with this run's own broker in
+    /// place of whatever the read held for its node.
+    pub(crate) fn set_live(&self, mut brokers: Vec<Broker>, now_ms: u64) {
+        brokers.retain(|broker| broker.node_id != self.node_id());
+        let this = Broker {
+            heartbeat_ms: now_ms,
+            ..self.this.clone()
+        };
+        brokers.push(this);
+        let live = Arc::new(LiveBrokers::at(brokers, now_ms));
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
+    }
+}
+
+/// What a handler knows about the request besides its body.
+#[derive(Clone, Debug)]
+pub struct RequestContext {
+    pub client: ClientOrigin,
+    pub api_version: i16,
+    pub correlation_id: i32,
+}

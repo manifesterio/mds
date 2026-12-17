@@ -26,7 +26,7 @@ tools/kafka-reference.sh stop
 - Names are `Class.method`. A method passes when every variant that ran passed; skipped variants are
   ignored. The run fails on any failure, on an allowed test with no result, on an allowed name that is
   not in `reference.pass`, and on an allowed name that is in `excluded.txt`.
-  `tests.allow` is empty, so MODE=allow runs nothing and exits 0.
+  With an empty `tests.allow`, MODE=allow runs nothing and exits 0.
 - A class that runs out of time leaves no result at all (Gradle writes a class's XML when it ends).
 
 ## What harness.patch does
@@ -131,3 +131,73 @@ Durations 821 to 1174 s (873, 1088, 821, 1174 and 876 s); every run exited 0.
 - No class timed out at 900 s, so that is the default `CLASS_TIMEOUT`.
 
 A test enters `reference.pass` only if it passed every measured run.
+
+## Against manifester (2026-12-16)
+
+The broker serves ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics,
+DeleteTopics, CreatePartitions and the three config APIs; no Produce, Fetch, ListOffsets,
+InitProducerId or group APIs yet. It was started as for librdkafka (see its FINDINGS.md), with
+`MDS_NUM_PARTITIONS=1`, pulicat's `cluster` table in the local Postgres container, and the Podman
+VM running (Gradle heap 1g).
+
+Runs (`BOOTSTRAP_SERVERS=localhost:29092`):
+
+1. 23 names whose source neither produces nor consumes before its assertion, method by method
+   (Gradle `--tests Class.method`), three times: on a fresh broker, again on another fresh one,
+   and once more on that one. 11 passed every time.
+2. `run.sh` in MODE=allow with those 11: it runs their 6 classes whole (93 methods, 722 s, exit 0)
+   and three more names of `reference.pass` passed.
+3. `run.sh` in MODE=ceiling on a fresh broker: every name of `reference.pass` (15 classes, 795 s).
+   14 passed: the 11 and the three new ones, which then passed a third time on their own.
+4. After `remote.storage.enable=true` came to answer INVALID_CONFIG as 3.9.1 does (same day), the
+   other four `RemoteTopicCrudTest` methods, method by method, three times (twice on one fresh
+   broker, once on another): all four passed every time.
+
+`tests.allow` holds the 18:
+
+- Metadata and CreateTopics: `PlaintextConsumerTest.testPartitionsFor`,
+  `testPartitionsForAutoCreate` (Metadata auto-creates the topic), `testPartitionsForInvalidTopic`
+  (INVALID_TOPIC_EXCEPTION), `ProducerFailureHandlingTest.testInvalidPartition` (the producer times
+  out waiting for partition 1 of a one-partition topic),
+  `PlaintextConsumerSubscriptionTest.testSubscribeInvalidTopic`, and
+  `RemoteTopicCrudTest.testClusterWithoutTieredStorageStartsSuccessfullyIfTopicWithTieringDisabled`
+  (creates a topic with `remote.storage.enable=false` and describes its configs).
+- CreateTopics refusing remote storage with 3.9.1's INVALID_CONFIG and message:
+  `RemoteTopicCrudTest.testCreateCompactedRemoteStorage`,
+  `testCreateRemoteTopicWithInvalidRetentionSize`, `testCreateRemoteTopicWithInvalidRetentionTime`
+  and `testEnableRemoteLogWhenSystemRemoteStorageIsDisabled`. They expect an
+  InvalidConfigurationException and do not check which rule refused it; on 3.9.1 with tiered
+  storage off, and on manifester, the answer is the tiering message.
+- **Talk to the broker only to create and delete the test's topics**; the assertion is about the
+  client: `PlaintextConsumerTest.testNullGroupIdNotSupportedIfCommitting`,
+  `testPositionWithErrorConnectionRespectsWakeup` (its consumer uses `localhost:12345`),
+  `PlaintextProducerSendTest.testWrongSerializer`, `ProducerFailureHandlingTest.testWrongBrokerList`
+  and `MirrorMakerIntegrationTest.testCommitOffsetsThrowTimeoutException` (a 1 ms API timeout).
+- **Pass without Produce, for a reason other than the one they test**:
+  `PlaintextProducerSendTest.testFlush` (it checks that every send is done after `flush()`; here
+  each one completes at once with UnsupportedVersionException), and
+  `testValidBeforeAndAfterTimestampsAtThreshold` and `testValidBeforeAndAfterTimestampsWithinThreshold`
+  (they create a topic with `message.timestamp.before.max.ms` or `after.max.ms` and check only that
+  `send()` does not throw).
+
+Two methods outside `reference.pass` also passed (`ProducerFailureHandlingTest.testNonExistentTopic`,
+`testTooLargeRecordWithAckOne`); they are not allowed.
+
+Why the other 99 of `reference.pass` fail, by missing API (first error of each):
+
+- Produce (E15): the `PlaintextProducerSendTest` and `ProducerFailureHandlingTest` methods that
+  wait for an acknowledgement, and every consumer test that produces its records first
+  ("The node does not support PRODUCE").
+- ListOffsets and Fetch (E16):
+  `ConsumerWithLegacyMessageFormatIntegrationTest`, `ListOffsetsIntegrationTest`
+  ("The node does not support LIST_OFFSETS"), `PlaintextConsumerTest.testPositionRespectsTimeout`
+  and `testPositionRespectsWakeup`.
+- Groups (E17): subscribe and commit tests (JoinGroup, OFFSET_COMMIT, OffsetFetch),
+  `PlaintextConsumerTest.testListTopics` (expects 5 topics, one of them `__consumer_offsets`; gets 4)
+  and `ProducerFailureHandlingTest.testCannotSendToInternalTopic` (`__consumer_offsets` is not in
+  Metadata).
+
+A failing class fails fast here (most in 4 to 20 s); `PlaintextProducerSendTest` (456 s) and
+`RemoteTopicCrudTest` (65 s) wait out the 90 s test timeout in some methods, so MODE=allow, which
+runs whole classes, stays well inside `CLASS_TIMEOUT`. The last MODE=allow run, with the 18 names on
+a fresh broker, took 586 s and exited 0.

@@ -1,0 +1,120 @@
+//! Every seed of the sweep runs clean, does real work and, together, takes every path.
+use crate::common::{clean, replay, run, seeds, sweep};
+use manifester_cluster_sim::coverage::REQUIRED;
+use manifester_cluster_sim::{Answer, Bugs, Op, check_all};
+use std::collections::BTreeMap;
+
+#[test]
+fn one_seed() {
+    let Some(seed) = std::env::var("CLUSTER_SIM_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    else {
+        return;
+    };
+    let run = match run(seed, Bugs::default()) {
+        Ok(run) => run,
+        Err(error) => panic!("seed {seed}: the run failed: {error}"),
+    };
+    let history = &run.history;
+    for event in &history.events {
+        println!("{event:?}");
+    }
+    for commit in &history.commits {
+        println!("{commit:?}");
+    }
+    println!("{:#?}", history.runs);
+    println!("{:#?}", history.membership);
+    println!("{:#?}", run.counters);
+    println!("trace {:016x}", run.trace_hash);
+    let violations = check_all(history);
+    assert!(violations.is_empty(), "seed {seed}: {violations:#?}");
+}
+
+#[test]
+fn every_seed_is_clean() {
+    let failures: Vec<String> = sweep(|seed| match &*clean(seed) {
+        Ok(run) => check_all(&run.history)
+            .iter()
+            .map(|v| {
+                format!(
+                    "seed {seed}: {}: {}\n  {}",
+                    v.invariant,
+                    v.detail,
+                    replay(seed)
+                )
+            })
+            .collect(),
+        Err(error) => vec![format!(
+            "seed {seed}: the run failed: {error}\n  {}",
+            replay(seed)
+        )],
+    })
+    .into_iter()
+    .flat_map(|(_, found)| found)
+    .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn every_run_does_real_work() {
+    for (seed, problem) in sweep(|seed| {
+        let run = clean(seed);
+        let Ok(run) = &*run else {
+            return None;
+        };
+        let events = &run.history.events;
+        let count = |f: &dyn Fn(&Op, &Answer) -> bool| {
+            events.iter().filter(|e| f(&e.op, &e.answer)).count()
+        };
+        let created = count(&|op, a| {
+            matches!(
+                (op, a),
+                (Op::Create { .. }, Answer::Topic { error_code: 0, .. })
+            )
+        });
+        let listed =
+            count(&|_, a| matches!(a, Answer::Metadata { topics, .. } if !topics.is_empty()));
+        let owners = count(&|_, a| matches!(a, Answer::Coordinator { error_code: 0, .. }));
+        (created < 3 || listed < 10 || owners < 5).then(|| {
+            format!("{created} creates, {listed} Metadata answers with topics, {owners} owners")
+        })
+    }) {
+        assert!(
+            problem.is_none(),
+            "seed {seed}: too little work: {problem:?}; {}",
+            replay(seed)
+        );
+    }
+}
+
+#[test]
+fn every_path_is_reached() {
+    let mut total: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    for (_, counters) in sweep(|seed| {
+        clean(seed)
+            .as_ref()
+            .as_ref()
+            .map(|r| r.counters.clone())
+            .ok()
+    }) {
+        for (name, count) in counters.unwrap_or_default() {
+            let entry = total.entry(name).or_default();
+            entry.0 += count;
+            entry.1 += u64::from(count > 0);
+        }
+    }
+    let n = seeds();
+    println!("coverage over {n} seeds (total, seeds that reached it):");
+    for (name, (count, reached)) in &total {
+        println!("  {name:<36} {count:>8} {reached:>6}");
+    }
+    let missing: Vec<&&str> = REQUIRED
+        .iter()
+        .filter(|name| total.get(**name).is_none_or(|(count, _)| *count == 0))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "never reached in {n} seeds: {missing:?}"
+    );
+}

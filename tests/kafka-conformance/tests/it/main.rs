@@ -3,7 +3,8 @@
 //!
 //! - `KAFKA_TARGET=reference` (with `KAFKA_BOOTSTRAP`) runs every case, and any failure fails.
 //! - `KAFKA_TARGET=manifester`, the default, runs the cases named in `manifester.allow` and
-//!   reports the others as ignored.
+//!   reports the others as ignored. Without `KAFKA_BOOTSTRAP` it runs them on a broker and a
+//!   pulicat server it starts itself (`common::local`).
 //! - `CONFORMANCE_REPORT=1` also runs the other cases on `manifester`, prints the ones that pass
 //!   but are not allow-listed, and never fails because of them.
 //! - `CONFORMANCE_SEED` repeats the random names of an earlier run.
@@ -151,7 +152,7 @@ fn trial(
 
 fn main() {
     let args = Arguments::from_args();
-    let target = Target::from_env().unwrap_or_else(|e| fail(&e));
+    let mut target = Target::from_env().unwrap_or_else(|e| fail(&e));
     let allowed = allow::manifester().unwrap_or_else(|e| fail(&e));
     let passing = allow::reference().unwrap_or_else(|e| fail(&e));
     let report = env::var("CONFORMANCE_REPORT").is_ok_and(|v| v == "1");
@@ -162,6 +163,14 @@ fn main() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("cannot start the runtime: {e}")));
+    let local =
+        target.kind == TargetKind::Manifester && !allowed.is_empty() && target.bootstrap.is_empty();
+    let _local = local.then(|| {
+        let local = common::local::start(&runtime)
+            .unwrap_or_else(|e| fail(&format!("cannot start a broker and pulicat: {e}")));
+        target.bootstrap.clone_from(&local.bootstrap);
+        local
+    });
 
     let files = files();
     let ctx = Ctx {

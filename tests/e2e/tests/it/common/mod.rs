@@ -1,15 +1,23 @@
 //! Helpers shared by the test files: unique table names, the guard that a table must not exist
-//! yet, and the environment of a controller that runs on a real pulicat backend. Every helper
-//! panics on a failure; they are for tests.
-#![allow(clippy::missing_panics_doc)]
+//! yet, the environment of a process that runs pulicat on a real backend, and an `ApiVersions` call
+//! over TCP. Every helper panics on a failure; they are for tests.
+#![allow(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    clippy::must_use_candidate
+)]
+use mds_kafka_broker_core::advertised::advertised;
+use mds_kafka_conformance::{Client, ClientError};
+use mds_kafka_protocol::{ApiVersionsRequest, DescribeClusterRequest, FindCoordinatorRequest};
 use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, S3Store, StaticCredentials, connect,
     connect_postgres, connect_s3, create_postgres_tables, create_table,
 };
 use pulicat_core::{BucketName, CasStore, KeyPrefix, TableName, VirtualTableId, chain_key};
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -136,10 +144,10 @@ fn must_not_exist(existing: Option<String>, table: &TableName) {
     }
 }
 
-/// The environment (`PULICAT_*` and the controller's listen address) of a controller on `backend`, with
-/// fresh tables created for it; or `None`, after saying so, when the backend is not configured.
-/// Panics if a table of the same name exists already.
-pub async fn controller_variables(
+/// The environment of a process on `backend`: the `PULICAT_*` variables of the `cluster` table,
+/// with fresh tables created for it, and every listener on a free localhost port. `None`, after
+/// saying so, when the backend is not configured. Panics if a table of the same name exists.
+pub async fn pulicat_variables(
     backend: Backend,
     test: &str,
     tag: &str,
@@ -152,10 +160,11 @@ pub async fn controller_variables(
     let meta = unique_table(&tag, "meta");
     let loglet = unique_table(&tag, "loglet");
     let mut vars = vec![
-        ("PULICAT_VIRTUAL_TABLE", "e2e".to_owned()),
         ("PULICAT_META_TABLE", meta.as_str().to_owned()),
         ("PULICAT_LOGLET_TABLE", loglet.as_str().to_owned()),
-        ("MDS_CONTROLLER_LISTEN", "127.0.0.1:0".to_owned()),
+        ("PULICAT_LISTEN", "127.0.0.1:0".to_owned()),
+        ("PULICAT_ADMIN_LISTEN", "127.0.0.1:0".to_owned()),
+        ("MDS_KAFKA_LISTEN", "127.0.0.1:0".to_owned()),
     ];
     match backend {
         Backend::Postgres => {
@@ -207,7 +216,7 @@ pub async fn controller_variables(
             let bucket_name = BucketName::try_from(bucket.clone()).unwrap();
             for prefix in [&meta, &loglet] {
                 must_not_exist(
-                    existing_s3_prefix(&endpoint, &bucket_name, prefix, "e2e").await,
+                    existing_s3_prefix(&endpoint, &bucket_name, prefix, "cluster").await,
                     prefix,
                 );
             }
@@ -244,16 +253,72 @@ pub fn lookup(
     }
 }
 
-/// Panics unless `registration` is an error with code `Unimplemented`: the broker reached the
-/// controller over gRPC and the controller answered that registering is not built.
-#[track_caller]
-pub fn assert_registration_unimplemented(registration: &Result<(), tonic::Status>) {
-    let Err(status) = registration else {
-        panic!("expected the registration to be refused as Unimplemented, got Ok");
-    };
-    assert_eq!(
-        status.code(),
-        tonic::Code::Unimplemented,
-        "expected the registration to be refused as Unimplemented, got {status:?}"
-    );
+/// The keys and ranges the broker at `addr` advertises, asked with `ApiVersions` v3 over TCP.
+pub async fn api_versions(addr: SocketAddr) -> Result<Vec<(i16, i16, i16)>, ClientError> {
+    let mut client = Client::connect(&addr.to_string()).await?;
+    let mut request = ApiVersionsRequest::default();
+    request.client_software_name = Some("e2e".to_owned());
+    request.client_software_version = Some("1".to_owned());
+    let answer = client.call(3, request).await?;
+    let keys = answer.api_keys.unwrap_or_default();
+    Ok(keys
+        .iter()
+        .map(|k| (k.api_key, k.min_version, k.max_version))
+        .collect())
+}
+
+/// What a broker advertises: the served rows of the APIs table.
+pub fn served() -> Vec<(i16, i16, i16)> {
+    advertised().map(|(key, v)| (key, v.min, v.max)).collect()
+}
+
+/// The node ids the broker at `addr` lists in `DescribeCluster` v1, sorted.
+pub async fn described(addr: SocketAddr) -> Result<Vec<i32>, ClientError> {
+    let mut client = Client::connect(&addr.to_string()).await?;
+    let answer = client
+        .call(1, DescribeClusterRequest::default().endpoint_type(Some(1)))
+        .await?;
+    let mut nodes: Vec<i32> = answer
+        .brokers
+        .unwrap_or_default()
+        .iter()
+        .map(|b| b.broker_id)
+        .collect();
+    nodes.sort_unstable();
+    Ok(nodes)
+}
+
+/// Asks the broker at `addr` every quarter second until it lists exactly `nodes`, and returns how
+/// long that took. Panics, with the last answer, when it has not after `within`.
+pub async fn until_described(addr: SocketAddr, nodes: &[i32], within: Duration) -> Duration {
+    let started = Instant::now();
+    loop {
+        let answer = described(addr).await;
+        if answer.as_ref().is_ok_and(|found| found == nodes) {
+            return started.elapsed();
+        }
+        assert!(
+            started.elapsed() < within,
+            "the broker at {addr} lists {answer:?} after {:?}, expected {nodes:?}",
+            started.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The node the broker at `addr` names as the coordinator of each group, in one `FindCoordinator`
+/// v4. Panics when a group is answered with an error.
+pub async fn owners(addr: SocketAddr, groups: &[String]) -> Vec<i32> {
+    let mut client = Client::connect(&addr.to_string()).await.unwrap();
+    let request = FindCoordinatorRequest::default()
+        .key_type(Some(0))
+        .coordinator_keys(Some(groups.to_vec()));
+    let answer = client.call(4, request).await.unwrap();
+    let coordinators = answer.coordinators.unwrap_or_default();
+    let keys: Vec<&str> = coordinators.iter().map(|c| c.key.as_str()).collect();
+    assert_eq!(keys, groups, "the keys answered by {addr}");
+    for coordinator in &coordinators {
+        assert_eq!(coordinator.error_code, 0, "{coordinator:?} from {addr}");
+    }
+    coordinators.iter().map(|c| c.node_id).collect()
 }

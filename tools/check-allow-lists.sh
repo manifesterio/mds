@@ -35,7 +35,7 @@ while IFS= read -r file; do
     [[ -n "$file" ]] || continue
     now=""
     if [[ -f "$file" ]]; then now="$(names <"$file")"; fi
-    gone="$(comm -23 <(git show "$base:$file" | names) <(printf '%s\n' "$now" | sed '/^$/d'))"
+    gone="$(LC_ALL=C comm -23 <(git show "$base:$file" | names) <(printf '%s\n' "$now" | sed '/^$/d'))"
     if [[ -n "$gone" ]]; then
         echo "check-allow-lists: names removed from $file since ${base:0:10}:" >&2
         printf '  %s\n' $gone >&2

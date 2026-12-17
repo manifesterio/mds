@@ -10,18 +10,26 @@
 #   pulicat-server                : must not depend on pulicat-sim
 #   pulicat-proto                 : depends on no other pulicat crate
 #   pulicat-cli                   : no crate depends on it
-#   pulicat-server-sim            : no crate depends on it (normal, dev or build)
+#   pulicat-server-sim            : only manifester-cluster-sim may depend on it, and
+#                                   mds-kafka-conformance as a dev-dependency
 #   tracing-subscriber            : only the binary packages listed in log_installers may have it
 #                                   as a normal dependency (dev-dependencies are fine)
 #   pulicat-*                     : depends on no workspace crate outside pulicat/ (any kind)
-#   mds-kafka-controller-*        : the only pulicat crate they may depend on is pulicat-proto
-#   other mds-kafka-*             : depend on no pulicat crate
+#   mds-kafka-broker-storage,
+#   mds-kafka-broker-server       : the only pulicat crate they may depend on is pulicat-proto
+#   other mds-kafka-*             : depend on no pulicat crate (broker-core included), except
+#                                   that mds-kafka-conformance may have pulicat-server,
+#                                   pulicat-server-sim and pulicat-proto as dev-dependencies, to
+#                                   run a broker on in-memory stores
+#   manifester-cluster-sim        : the only pulicat crates it may depend on are pulicat-server,
+#                                   pulicat-server-sim, pulicat-core and pulicat-proto; no crate
+#                                   depends on it
 #   mds-kafka-protocol(-model)    : vendored; any mds-kafka-* crate may depend on them, and the pulicat-*
 #                                   rule above already keeps every pulicat crate from doing so
-#   outside pulicat/              : only manifester may depend on pulicat-server
-#   mds-kafka-controller-core,
+#   outside pulicat/              : only manifester and manifester-cluster-sim may depend on
+#                                   pulicat-server, and mds-kafka-conformance as a dev-dependency
 #   mds-kafka-broker-core         : no normal dependency on tokio, tonic, prost or any *-server crate
-#                                   (they stay sans-IO)
+#                                   (it stays sans-IO)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -66,6 +74,12 @@ is_internal() {
     grep -qxF "$1" <<<"$internal"
 }
 
+# Whether the edge is one of the dev-dependencies the conformance suite may have on pulicat.
+conformance_dev() {
+    [[ "$1" == "mds-kafka-conformance" && "$3" == "dev" ]] &&
+        [[ "$2" =~ ^pulicat-(server|server-sim|proto)$ ]]
+}
+
 while read -r pkg dep kind pkg_folder dep_folder; do
     [[ -z "${pkg:-}" ]] && continue
     case "$pkg" in
@@ -107,22 +121,31 @@ while read -r pkg dep kind pkg_folder dep_folder; do
         fail "$pkg must not depend on a workspace crate outside pulicat/, found '$dep' ($kind)"
     fi
     case "$pkg" in
-        mds-kafka-controller-*)
+        mds-kafka-broker-storage|mds-kafka-broker-server)
             if [[ "$dep" == pulicat-* && "$dep" != "pulicat-proto" ]]; then
                 fail "$pkg may use only pulicat-proto among the pulicat crates, found '$dep' ($kind)"
             fi
             ;;
         mds-kafka-*)
-            if [[ "$dep" == pulicat-* ]]; then
+            if [[ "$dep" == pulicat-* ]] && ! conformance_dev "$pkg" "$dep" "$kind"; then
                 fail "$pkg must not depend on a pulicat crate, found '$dep' ($kind)"
             fi
             ;;
     esac
-    if [[ "$dep" == "pulicat-server" && "$pkg_folder" != pulicat/* && "$pkg" != "manifester" ]]; then
-        fail "$pkg must not depend on pulicat-server; only manifester may outside pulicat/ ($kind)"
+    if [[ "$dep" == "pulicat-server" && "$pkg_folder" != pulicat/* && "$pkg" != "manifester" && "$pkg" != "manifester-cluster-sim" ]] && ! conformance_dev "$pkg" "$dep" "$kind"; then
+        fail "$pkg must not depend on pulicat-server; only manifester and manifester-cluster-sim may outside pulicat/ ($kind)"
+    fi
+    if [[ "$pkg" == "manifester-cluster-sim" && "$dep" == pulicat-* ]]; then
+        case "$dep" in
+            pulicat-server|pulicat-server-sim|pulicat-core|pulicat-proto) ;;
+            *) fail "$pkg may use only pulicat-server, pulicat-server-sim, pulicat-core and pulicat-proto among the pulicat crates, found '$dep' ($kind)" ;;
+        esac
+    fi
+    if [[ "$dep" == "manifester-cluster-sim" ]]; then
+        fail "$pkg must not depend on manifester-cluster-sim ($kind)"
     fi
     case "$pkg" in
-        mds-kafka-controller-core|mds-kafka-broker-core)
+        mds-kafka-broker-core)
             if [[ "$kind" == "normal" ]] && { [[ "$dep" =~ ^(tokio|tonic|prost)$ ]] || [[ "$dep" == *-server ]]; }; then
                 fail "$pkg must stay sans-IO: no normal dependency on '$dep'"
             fi
@@ -134,7 +157,7 @@ while read -r pkg dep kind pkg_folder dep_folder; do
     if [[ "$dep" == "pulicat-cli" ]]; then
         fail "$pkg must not depend on pulicat-cli ($kind)"
     fi
-    if [[ "$dep" == "pulicat-server-sim" ]]; then
+    if [[ "$dep" == "pulicat-server-sim" && "$pkg" != "manifester-cluster-sim" ]] && ! conformance_dev "$pkg" "$dep" "$kind"; then
         fail "$pkg must not depend on pulicat-server-sim ($kind)"
     fi
 done <<<"$edges"
