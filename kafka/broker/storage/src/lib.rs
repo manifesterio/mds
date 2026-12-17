@@ -13,5 +13,6 @@ pub mod catalog;
 pub mod files;
 pub mod keys;
 pub mod kv;
+pub mod producer_ids;
 pub mod registry;
 pub mod values;

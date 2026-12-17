@@ -4,7 +4,8 @@ use manifester_cluster_sim::{
     Answer, Commit, Event, History, MembershipChange, Op, PartitionAnswer, RunRecord, TopicAnswer,
     TopicRecord, Violation, Write, catalog_consistent, dead_brokers_are_left_out,
     deleted_topics_stay_deleted, metadata_answers_the_clients_zone, no_unknown_server_errors,
-    one_create_wins, one_unfenced_run_per_node, partitions_only_grow, topic_numbers_never_reused,
+    one_create_wins, one_unfenced_run_per_node, partitions_only_grow, producer_ids_are_unique,
+    topic_numbers_never_reused,
 };
 use mds_kafka_broker_core::ids::{NodeId, RunId, TopicNum, Zone};
 
@@ -483,7 +484,21 @@ fn the_delete_checker_refuses_a_name_left_behind_and_a_deleted_id_served() {
     );
 }
 
-/// A create, a Metadata answer and a coordinator answer, each answered `error_code`.
+/// An `InitProducerId` of `client` that `broker` answered at `at` with `error_code` and
+/// `producer_id`.
+fn producer_id(client: usize, broker: i32, at: u64, error_code: i16, producer_id: i64) -> Event {
+    let answer = Answer::ProducerId {
+        error_code,
+        producer_id,
+    };
+    Event {
+        broker: NodeId(broker),
+        ..event(client, at, at + 10, Op::InitProducerId, answer)
+    }
+}
+
+/// A create, a Metadata answer, a coordinator answer and a producer id answer, each answered
+/// `error_code`.
 fn answered(error_code: i16) -> Vec<Event> {
     let create = Op::Create {
         name: "a".to_owned(),
@@ -500,6 +515,7 @@ fn answered(error_code: i16) -> Vec<Event> {
         topic_call(0, 100, 110, create, error_code, [0; 16]),
         metadata(1, 100, 110, &["a", "b"], vec![found("a", A, 1), topic]),
         coordinator,
+        producer_id(3, 1, 100, error_code, -1),
     ]
 }
 
@@ -520,6 +536,34 @@ fn the_server_error_checker_refuses_unknown_server_error_in_every_kind_of_answer
             no_unknown_server_errors,
             &history(Vec::new(), vec![event]),
             "no_unknown_server_errors",
+        );
+    }
+}
+
+#[test]
+fn the_producer_id_checker_accepts_ids_given_once_and_errors_without_an_id() {
+    let busy = 14;
+    let events = vec![
+        producer_id(0, 1, 100, 0, 0),
+        producer_id(1, 2, 100, 0, 1000),
+        producer_id(2, 1, 200, 0, 1),
+        producer_id(0, 2, 300, busy, -1),
+        producer_id(1, 1, 300, busy, -1),
+    ];
+    accepts(producer_ids_are_unique, &history(Vec::new(), events));
+}
+
+#[test]
+fn the_producer_id_checker_refuses_an_id_given_twice_by_two_brokers_or_by_one() {
+    for broker in [1, 2] {
+        let events = vec![
+            producer_id(0, 1, 100, 0, 7),
+            producer_id(1, broker, 400, 0, 7),
+        ];
+        refuses(
+            producer_ids_are_unique,
+            &history(Vec::new(), events),
+            "producer_ids_are_unique",
         );
     }
 }

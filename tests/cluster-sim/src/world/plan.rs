@@ -7,6 +7,7 @@ use super::{Action, Ending, Layout, Scripted, Timed};
 use crate::history::Op;
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
+use std::collections::BTreeMap;
 
 /// When the faults may start, and when they all end.
 const FAULTS_FROM_MS: u64 = 4_000;
@@ -42,7 +43,10 @@ pub fn scenario(seed: u64) -> Scenario {
         at_ms: HEAL_MS,
         action: Action::Heal,
     });
-    let script = script(&mut rng, &layout, &nodes);
+    let mut script = script(&mut rng, &layout, &nodes);
+    let calls = producer_id_calls(seed, &script, &nodes);
+    script.extend(calls);
+    script.sort_by_key(|s| (s.client, s.at_ms));
     Scenario {
         layout,
         script,
@@ -176,6 +180,28 @@ fn script(rng: &mut Rng, layout: &Layout, nodes: &[NodeId]) -> Vec<Scripted> {
     }
     script.sort_by_key(|s| (s.client, s.at_ms));
     script
+}
+
+/// Each client asks 2 to 5 brokers for a producer id, through the faults and after them. Drawn
+/// from a stream of its own, so that the rest of a seed stays as it is.
+fn producer_id_calls(seed: u64, script: &[Scripted], nodes: &[NodeId]) -> Vec<Scripted> {
+    let mut rng = Rng::new(derive(seed, 0x7069_6473));
+    let clients: BTreeMap<usize, Option<Zone>> =
+        script.iter().map(|s| (s.client, s.zone.clone())).collect();
+    let mut calls = Vec::new();
+    for (client, zone) in clients {
+        for _ in 0..rng.range(2, 5) {
+            calls.push(Scripted {
+                at_ms: rng.range(FAULTS_FROM_MS, HEAL_MS + 20_000),
+                client,
+                zone: zone.clone(),
+                connect_to: *rng.pick(nodes),
+                op: Op::InitProducerId,
+                by_id: false,
+            });
+        }
+    }
+    calls
 }
 
 fn random_op(rng: &mut Rng) -> (Op, bool) {

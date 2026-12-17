@@ -3,12 +3,15 @@
 use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, Cluster, LiveBrokers, Route};
 use mds_kafka_broker_core::ids::NodeId;
 use mds_kafka_broker_storage::catalog::Catalog;
+use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// What every connection of one run shares. Each run has its own.
 #[derive(Debug)]
 pub struct BrokerState {
     catalog: Catalog,
+    /// The process's producer ids, which every run of it hands out in turn.
+    producer_ids: Arc<ProducerIds>,
     cluster: Cluster,
     /// This run, as it registered.
     this: Broker,
@@ -17,9 +20,16 @@ pub struct BrokerState {
 
 impl BrokerState {
     /// The state of the run `this`, with only itself live as of `now_ms`.
-    pub(crate) fn new(catalog: Catalog, cluster: Cluster, this: Broker, now_ms: u64) -> Self {
+    pub(crate) fn new(
+        catalog: Catalog,
+        producer_ids: Arc<ProducerIds>,
+        cluster: Cluster,
+        this: Broker,
+        now_ms: u64,
+    ) -> Self {
         let state = Self {
             catalog,
+            producer_ids,
             cluster,
             this,
             live: Mutex::default(),
@@ -39,6 +49,10 @@ impl BrokerState {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    pub fn producer_ids(&self) -> &ProducerIds {
+        &self.producer_ids
     }
 
     pub fn cluster(&self) -> &Cluster {

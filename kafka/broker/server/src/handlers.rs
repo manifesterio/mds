@@ -10,6 +10,7 @@ pub mod describe_cluster;
 pub mod describe_configs;
 pub mod find_coordinator;
 pub mod incremental_alter_configs;
+pub mod init_producer_id;
 pub mod metadata;
 
 use mds_kafka_broker_storage::kv::StoreError;
@@ -57,17 +58,17 @@ fn repeated<T, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> BTreeSet<K> {
     repeated
 }
 
-/// The code for a catalog call that pulicat did not complete. `retriable`, which clients retry,
+/// The code for a call to pulicat that did not complete. `retriable`, which clients retry,
 /// when pulicat could not be reached or a write's outcome is unknown; UNKNOWN_SERVER_ERROR, which
 /// they do not retry, when a stored value is corrupt or pulicat refused the call.
 fn store_failure(error: &StoreError, retriable: ErrorCode) -> ErrorCode {
     match error {
         StoreError::Unavailable(_) | StoreError::OutcomeUnknown => {
-            tracing::warn!(%error, "a catalog call did not complete");
+            tracing::warn!(%error, "a call to pulicat did not complete");
             retriable
         }
         StoreError::Corrupt { .. } | StoreError::Rejected(_) => {
-            tracing::error!(%error, "a catalog call failed");
+            tracing::error!(%error, "a call to pulicat failed");
             ErrorCode::UnknownServerError
         }
     }

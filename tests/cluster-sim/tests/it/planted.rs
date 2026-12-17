@@ -118,6 +118,15 @@ fn brokers_that_disagree_about_group_owners_are_caught() {
 }
 
 #[test]
+fn a_producer_id_block_given_out_twice_is_caught() {
+    let bugs = Bugs {
+        reuse_producer_ids: true,
+        ..Bugs::default()
+    };
+    caught("producer ids given twice", bugs, "producer_ids_are_unique");
+}
+
+#[test]
 fn a_catalog_call_refused_by_pulicat_is_caught() {
     let bugs = Bugs {
         refuse_catalog_submits: true,

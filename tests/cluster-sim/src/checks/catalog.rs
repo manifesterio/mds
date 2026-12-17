@@ -532,15 +532,15 @@ pub fn deleted_topics_stay_deleted(history: &History) -> Vec<Violation> {
 /// only when a stored value is corrupt or pulicat refused a call, and neither is expected here.
 ///
 /// Read in the answer of every create, delete and grow, every topic of every Metadata answer,
-/// and every coordinator answer.
+/// every coordinator answer and every producer id answer.
 pub fn no_unknown_server_errors(history: &History) -> Vec<Violation> {
     let failed = code(ErrorCode::UnknownServerError);
     let mut found = Vec::new();
     for event in &history.events {
         let codes = match &event.answer {
-            Answer::Topic { error_code, .. } | Answer::Coordinator { error_code, .. } => {
-                vec![*error_code]
-            }
+            Answer::Topic { error_code, .. }
+            | Answer::Coordinator { error_code, .. }
+            | Answer::ProducerId { error_code, .. } => vec![*error_code],
             Answer::Metadata { topics, .. } => topics.iter().map(|t| t.error_code).collect(),
             Answer::Cluster { .. } | Answer::None(_) => Vec::new(),
         };

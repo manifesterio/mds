@@ -30,11 +30,11 @@ pub struct ApiSupport {
 /// One row per API that Kafka 3.9.1 advertises, sorted by key. Equal to Table 1 of
 /// `docs/kafka/compatibility.md`.
 ///
-/// A document row `Serve 0–N` is `V1::Planned` until a broker serves it. Rows marked No are
+/// A document row `Serve M–N` is `V1::Planned` until a broker serves it. Rows marked No are
 /// `V1::Never`.
 pub const APIS: &[ApiSupport] = &[
-    api(0, "Produce", 0, 11, V1::Planned(v(0, 11))),
-    api(1, "Fetch", 0, 17, V1::Planned(v(0, 17))),
+    api(0, "Produce", 0, 11, V1::Planned(v(3, 11))),
+    api(1, "Fetch", 0, 17, V1::Planned(v(4, 17))),
     api(2, "ListOffsets", 0, 9, V1::Planned(v(0, 9))),
     api(3, "Metadata", 0, 12, V1::Serve(v(0, 12))),
     api(8, "OffsetCommit", 0, 9, V1::Planned(v(1, 9))),
@@ -51,7 +51,7 @@ pub const APIS: &[ApiSupport] = &[
     api(19, "CreateTopics", 0, 7, V1::Serve(v(0, 7))),
     api(20, "DeleteTopics", 0, 6, V1::Serve(v(0, 6))),
     api(21, "DeleteRecords", 0, 2, V1::Planned(v(0, 2))),
-    api(22, "InitProducerId", 0, 5, V1::Planned(v(0, 5))),
+    api(22, "InitProducerId", 0, 5, V1::Serve(v(0, 5))),
     api(23, "OffsetForLeaderEpoch", 0, 4, V1::Never),
     api(24, "AddPartitionsToTxn", 0, 5, V1::Never),
     api(25, "AddOffsetsToTxn", 0, 4, V1::Never),

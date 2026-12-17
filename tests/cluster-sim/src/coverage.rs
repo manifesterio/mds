@@ -39,6 +39,7 @@ pub const REQUIRED: &[&str] = &[
     "delete.by_id",
     "topic.auto_created",
     "topic.recreated",
+    "producer_ids.given",
 ];
 
 /// The counts a history shows.
@@ -98,6 +99,7 @@ fn calls(history: &History, bump: &mut impl FnMut(&'static str, u64)) {
         match (&event.op, &event.answer) {
             (Op::MetadataById { .. }, a) if answered(a) => bump("metadata.by_id", 1),
             (Op::DeleteById { .. }, a) if answered(a) => bump("delete.by_id", 1),
+            (_, Answer::ProducerId { error_code: 0, .. }) => bump("producer_ids.given", 1),
             _ => {}
         }
         if let Answer::Metadata {

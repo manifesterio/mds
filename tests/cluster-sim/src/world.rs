@@ -135,6 +135,9 @@ pub struct Bugs {
     /// of its own, as a pulicat that refuses the call, so that the broker answers
     /// `UNKNOWN_SERVER_ERROR`.
     pub refuse_catalog_submits: bool,
+    /// The proxy writes the producer id counter one block lower when a broker takes a block, so
+    /// that the block is given out again.
+    pub reuse_producer_ids: bool,
 }
 
 /// A simulated cluster.

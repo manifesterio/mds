@@ -18,10 +18,10 @@ fn advertised_yields_only_served_rows() {
     );
     assert_eq!(
         actual,
-        [3, 10, 18, 19, 20, 32, 33, 37, 44, 60],
-        "Metadata, FindCoordinator, ApiVersions, CreateTopics, DeleteTopics, DescribeConfigs, \
-         AlterConfigs, CreatePartitions, IncrementalAlterConfigs and DescribeCluster are served \
-         so far"
+        [3, 10, 18, 19, 20, 22, 32, 33, 37, 44, 60],
+        "Metadata, FindCoordinator, ApiVersions, CreateTopics, DeleteTopics, InitProducerId, \
+         DescribeConfigs, AlterConfigs, CreatePartitions, IncrementalAlterConfigs and \
+         DescribeCluster are served so far"
     );
 }
 

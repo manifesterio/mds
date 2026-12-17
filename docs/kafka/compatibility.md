@@ -12,10 +12,11 @@ settings.
 
 In the v1 column:
 
-- **Serve 0–N**: v1 serves the API, in the full range that Kafka 3.9.1 advertises. Nothing is
-  advertised until the broker serves it; so far the broker serves ApiVersions, Metadata,
-  FindCoordinator, DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions,
-  DescribeConfigs, AlterConfigs and IncrementalAlterConfigs.
+- **Serve M–N**: v1 serves the API in this range, which is the full range that Kafka 3.9.1
+  advertises unless the notes say otherwise. Nothing is advertised until the broker serves it;
+  so far the broker serves ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics,
+  DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs, IncrementalAlterConfigs and
+  InitProducerId.
 - **No**: v1 does not serve the API and never advertises it.
 
 A client that sends a request for an API the broker did not advertise gets its connection closed,
@@ -25,8 +26,8 @@ as with Kafka.
 
 | API | Key | Kafka 3.9.1 | v1 | Notes |
 | --- | --: | --- | --- | --- |
-| Produce | 0 | 0–11 | Serve 0–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
-| Fetch | 1 | 0–17 | Serve 0–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
+| Produce | 0 | 0–11 | Serve 3–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
+| Fetch | 1 | 0–17 | Serve 4–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
 | ListOffsets | 2 | 0–9 | Serve 0–9 |  |
 | Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers. Every partition names one broker in the client's own zone (K53), which the client gives as `mds_az` in its `client.id` (K54); a client that gives none gets one live broker of any zone (K58). |
 | OffsetCommit | 8 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
@@ -185,7 +186,8 @@ there is.
   a non-null `transactional_id` answer TRANSACTIONAL_ID_AUTHORIZATION_FAILED (53), which 3.9.1
   answers when ACLs deny the ID. The Java client, librdkafka and franz-go treat it as fatal, where
   a retriable error would make them retry for 20 to 60 seconds. The transaction APIs are not
-  advertised.
+  advertised. An empty `transactional_id` answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED too, as
+  3.9.1 does when ACLs deny every ID; 3.9.1 without an authorizer answers INVALID_REQUEST.
 - **Auto-creation follows 3.9.1, except internal names (K14).** Metadata with
   `allow_auto_topic_creation` creates an unknown topic with `num.partitions` (1), and a
   cluster-wide setting turns that off. `__consumer_offsets`, `__transaction_state` and
@@ -194,7 +196,15 @@ there is.
   them, and v1 never does. 3.9.1 answers UNKNOWN_TOPIC_OR_PARTITION for `__cluster_metadata`, as
   v1 does. The difference has no conformance case.
 - **Idempotent producers are served.** InitProducerId with a null `transactional_id` hands out a
-  producer ID and epoch, and Produce checks sequence numbers (K2).
+  producer ID that no other call in the cluster gets, at epoch 0, and Produce checks sequence
+  numbers (K2). Each broker takes IDs from pulicat 1,000 at a time, so IDs are not handed out in
+  order across brokers, and the rest of a block is skipped when a broker stops. While pulicat
+  does not answer, InitProducerId answers COORDINATOR_LOAD_IN_PROGRESS, which clients retry, as
+  3.9.1 does while it waits for a block of IDs.
+- **No message format v0 or v1.** Produce v0 to v2 and Fetch v0 to v3 carry the message sets of
+  magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
+  Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0
+  all the same, as Kafka 4.0 does, because librdkafka turns compression off without it.
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
   one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
   `validate_only` works. Explicit replica assignments are accepted and ignored.

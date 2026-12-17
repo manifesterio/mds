@@ -15,7 +15,8 @@ pub mod world;
 pub use checks::{
     catalog_consistent, check_all, dead_brokers_are_left_out, deleted_topics_stay_deleted,
     metadata_answers_the_clients_zone, no_unknown_server_errors, one_create_wins,
-    one_unfenced_run_per_node, partitions_only_grow, topic_numbers_never_reused,
+    one_unfenced_run_per_node, partitions_only_grow, producer_ids_are_unique,
+    topic_numbers_never_reused,
 };
 pub use history::{
     Answer, Commit, Event, History, MembershipChange, Op, PartitionAnswer, RunRecord, TopicAnswer,

@@ -340,8 +340,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 
 **K37. Produce v3–11 and Fetch v4–17: record batches of magic 2 only.**
 - Produce v0–2 and Fetch v0–3 carry message sets of magic 0 and 1, which Kafka 3.9.1 converts to
-  and from magic 2. They are not advertised, as in Kafka 4.0 (KIP-896), and compatibility.md lists
-  this as a difference.
+  and from magic 2. They are not served, as in Kafka 4.0 (KIP-896), and compatibility.md lists this
+  as a difference.
+- ApiVersions still says Produce 0–11, as Kafka 4.0 does (KAFKA-18659): librdkafka (2.11 and older,
+  at least) sends gzip, snappy and lz4 batches uncompressed to a broker that does not advertise
+  Produce v0. A Produce of v0–2 closes the connection.
 - Reason: every client since Kafka 0.11 (Java, librdkafka, franz-go) uses Produce v3+ and Fetch
   v4+. Converters would cost several hundred lines and the compression codecs.
 
@@ -627,11 +630,16 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - A producer moves when its batch reaches another broker. That broker takes it in one `Submit`:
   `Put po/{pid}` @v, and `Put pt/{old run}`. Every file commit checks `pt/{own run}` at the version it
   knows, so a commit the old run sends later aborts. The old run then reads `po/` of the producers in
-  its file, answers NOT_LEADER_OR_FOLLOWER for those it lost, forgets them, and commits the rest.
+  its file, answers NOT_LEADER_OR_FOLLOWER for those it lost, forgets them, and commits the rest. It
+  reads `po/` of every other producer it remembers before it uses it again: `pt/` does not say which
+  producer was taken.
 - After the take, the new owner rebuilds the state from the footers of the files the earlier owners
   committed in the last 5 minutes: longer than the 2 minutes a Java producer retries, and equal to
   librdkafka's. It finds them by name: `w/{run}/{seq}`, counted down from the run's `reserved`. That
-  record lists the batches of the footer that were refused.
+  record lists the batches of the footer that were refused. Footers already read are kept for the next
+  producer taken from the same run, since a broker's producers all move within seconds.
+- A run that does not know how its own commit ended forgets the producers in that file, and rebuilds
+  them the same way from its own files.
 - A duplicate of a batch this run stored is answered from memory. For a rebuilt one the offset is
   looked up: read `i` and the partition's counter at one position, Scan `i/` from the file's `after`,
   and take off the counter what that file and later ones added, then add the batch's `delta`.

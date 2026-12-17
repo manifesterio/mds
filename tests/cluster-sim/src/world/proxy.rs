@@ -10,6 +10,7 @@ use super::Bugs;
 use super::record::{Ending, Recorder, now_ms};
 use crate::rng::Rng;
 use mds_kafka_broker_core::ids::{NodeId, RunId};
+use mds_kafka_broker_storage::producer_ids::BLOCK;
 use mds_kafka_broker_storage::values::{BrokerValue, TopicValue, decode_counter, encode_counter};
 use prost::Message as _;
 use pulicat_proto::v1::kv_client::KvClient;
@@ -66,6 +67,7 @@ enum Kind {
     Create,
     Delete,
     Grow,
+    ProducerIds,
     Other,
 }
 
@@ -280,6 +282,7 @@ fn kind(ops: &[pb::Op]) -> Kind {
         ([t, ..], _) if *t == b"topics" => Kind::Create,
         ([.., td], _) if td.starts_with(b"td/") => Kind::Delete,
         ([t], _) if t.starts_with(b"t/") => Kind::Grow,
+        ([p], _) if *p == b"pid" => Kind::ProducerIds,
         _ => Kind::Other,
     }
 }
@@ -353,6 +356,13 @@ impl Proxy {
             }
             Kind::Registration(_) if bugs.register_skips_fence => {
                 ops.retain(|o| !key(o).starts_with(b"f/"));
+            }
+            Kind::ProducerIds if bugs.reuse_producer_ids => {
+                if let Some(put) = ops.first_mut().and_then(put_of)
+                    && let Ok(n) = decode_counter(&put.value)
+                {
+                    put.value = encode_counter(n.saturating_sub(BLOCK.unsigned_abs()));
+                }
             }
             _ => {}
         }

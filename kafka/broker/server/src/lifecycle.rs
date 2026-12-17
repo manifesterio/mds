@@ -10,6 +10,7 @@ use mds_kafka_broker_core::cluster::{Broker, Cluster, ClusterDefaults};
 use mds_kafka_broker_core::ids::{NodeId, RunId};
 use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::kv::{Kv, StoreError};
+use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
 use mds_kafka_broker_storage::registry::{Registration, Registry};
 use std::fmt;
@@ -25,12 +26,17 @@ use tokio_stream::Stream;
 /// The pause before the cluster record is opened again.
 const READY_PAUSE: Duration = Duration::from_millis(500);
 
+/// The most calls that clients cause, to the catalog and for producer ids, may have in progress
+/// on the connection to pulicat, so that heartbeats and reads of the brokers always find room.
+const CLIENT_CALLS: usize = 48;
+
 /// A broker process that has opened its cluster. [`Process::run`] serves it.
 #[derive(Debug)]
 pub struct Process {
     config: BrokerConfig,
     registry: Registry,
     catalog: Catalog,
+    producer_ids: Arc<ProducerIds>,
     cluster: Cluster,
     env: Env,
 }
@@ -50,7 +56,8 @@ pub enum StartError {
 /// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
 /// corrupt.
 pub async fn start(config: BrokerConfig, kv: Kv, env: Env) -> Result<Process, StartError> {
-    let registry = Registry::new(kv.clone());
+    let clients = kv.sharing(CLIENT_CALLS);
+    let registry = Registry::new(kv);
     let defaults = ClusterDefaults {
         num_partitions: config.num_partitions,
         auto_create: config.auto_create_topics,
@@ -72,7 +79,8 @@ pub async fn start(config: BrokerConfig, kv: Kv, env: Env) -> Result<Process, St
         .map_err(StartError::Store)?;
     Ok(Process {
         config,
-        catalog: Catalog::new(kv),
+        catalog: Catalog::new(clients.clone()),
+        producer_ids: Arc::new(ProducerIds::new(clients)),
         registry,
         cluster,
         env,
@@ -131,7 +139,8 @@ impl Process {
 
     fn state(&self, this: Broker) -> BrokerState {
         let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
-        BrokerState::new(catalog, cluster, this, self.env.wall.now_ms())
+        let ids = Arc::clone(&self.producer_ids);
+        BrokerState::new(catalog, ids, cluster, this, self.env.wall.now_ms())
     }
 
     /// Registers a new run, trying again every heartbeat interval until pulicat takes it.

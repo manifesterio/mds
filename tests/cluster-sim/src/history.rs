@@ -32,6 +32,8 @@ pub enum Op {
     MetadataById {
         topic_ids: Vec<[u8; 16]>,
     },
+    /// `InitProducerId` without a transactional id.
+    InitProducerId,
 }
 
 /// One partition of a Metadata answer: the broker the client should use.
@@ -72,6 +74,10 @@ pub enum Answer {
     },
     Cluster {
         brokers: Vec<NodeId>,
+    },
+    ProducerId {
+        error_code: i16,
+        producer_id: i64,
     },
     /// The call ended without an answer, with the reason.
     None(String),

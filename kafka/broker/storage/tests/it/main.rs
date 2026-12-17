@@ -6,5 +6,6 @@ pub mod common;
 pub mod declared;
 pub mod files;
 pub mod kv;
+pub mod producer_ids;
 pub mod registry;
 pub mod values;

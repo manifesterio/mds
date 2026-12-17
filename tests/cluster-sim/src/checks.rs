@@ -7,6 +7,7 @@
 //! of the log it may have seen follows from when each entry was sent and first seen (see
 //! [`Timeline::window`]).
 mod catalog;
+mod producer_ids;
 mod registry;
 mod routing;
 
@@ -14,6 +15,7 @@ pub use catalog::{
     catalog_consistent, deleted_topics_stay_deleted, no_unknown_server_errors, one_create_wins,
     partitions_only_grow, topic_numbers_never_reused,
 };
+pub use producer_ids::producer_ids_are_unique;
 pub use registry::one_unfenced_run_per_node;
 pub use routing::{
     dead_brokers_are_left_out, dead_checked_calls, metadata_answers_the_clients_zone, settled_calls,
@@ -27,7 +29,7 @@ use std::fmt::Write as _;
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;
 
 /// Every checker, by name.
-pub const ALL: [(&str, Checker); 9] = [
+pub const ALL: [(&str, Checker); 10] = [
     ("catalog_consistent", catalog_consistent),
     ("topic_numbers_never_reused", topic_numbers_never_reused),
     ("one_create_wins", one_create_wins),
@@ -40,6 +42,7 @@ pub const ALL: [(&str, Checker); 9] = [
     ),
     ("dead_brokers_are_left_out", dead_brokers_are_left_out),
     ("no_unknown_server_errors", no_unknown_server_errors),
+    ("producer_ids_are_unique", producer_ids_are_unique),
 ];
 
 /// Every violation every checker finds.
