@@ -1,6 +1,6 @@
 //! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions
 //! and its limit of 100 keys per transactional read, a submit applied at most once per
-//! transaction id, scripted failures, answers that arrive late, slow commits, a switch that cuts
+//! transaction id while the fake remembers it, scripted failures, answers that arrive late, slow commits, a switch that cuts
 //! every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was sent.
 //! The broker server's tests use it too.
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
@@ -38,6 +38,10 @@ pub enum Step {
     Lose,
     /// A submit is applied, then never answered.
     Stall,
+    /// A submit is applied, then answered `UNAVAILABLE`, and its transaction id is forgotten, as
+    /// when the answer was lost and pulicat had moved past the log positions it remembers
+    /// outcomes for by the time the submit came again.
+    Forget,
     /// The call is served as usual.
     Pass,
 }
@@ -346,6 +350,7 @@ impl KvService for Fake {
         request: Request<SubmitRequest>,
     ) -> Result<Response<SubmitResponse>, Status> {
         let request = request.into_inner();
+        let txn_id = request.txn_id.clone();
         {
             let mut inner = self.lock();
             inner.txn_ids.push(request.txn_id.clone());
@@ -367,6 +372,10 @@ impl KvService for Fake {
         sleep(lag).await;
         match step {
             Some(Step::Lose) => return Err(Status::unavailable("the answer was lost")),
+            Some(Step::Forget) => {
+                self.lock().outcomes.remove(&txn_id);
+                return Err(Status::unavailable("the answer was lost"));
+            }
             Some(Step::Stall) => std::future::pending::<()>().await,
             _ => {}
         }

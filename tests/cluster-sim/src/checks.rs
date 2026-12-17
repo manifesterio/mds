@@ -11,8 +11,8 @@ mod registry;
 mod routing;
 
 pub use catalog::{
-    catalog_consistent, deleted_topics_stay_deleted, one_create_wins, partitions_only_grow,
-    topic_numbers_never_reused,
+    catalog_consistent, deleted_topics_stay_deleted, no_unknown_server_errors, one_create_wins,
+    partitions_only_grow, topic_numbers_never_reused,
 };
 pub use registry::one_unfenced_run_per_node;
 pub use routing::{
@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;
 
 /// Every checker, by name.
-pub const ALL: [(&str, Checker); 8] = [
+pub const ALL: [(&str, Checker); 9] = [
     ("catalog_consistent", catalog_consistent),
     ("topic_numbers_never_reused", topic_numbers_never_reused),
     ("one_create_wins", one_create_wins),
@@ -39,6 +39,7 @@ pub const ALL: [(&str, Checker); 8] = [
         metadata_answers_the_clients_zone,
     ),
     ("dead_brokers_are_left_out", dead_brokers_are_left_out),
+    ("no_unknown_server_errors", no_unknown_server_errors),
 ];
 
 /// Every violation every checker finds.

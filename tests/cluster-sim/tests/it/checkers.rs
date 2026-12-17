@@ -3,8 +3,8 @@ use manifester_cluster_sim::table::membership;
 use manifester_cluster_sim::{
     Answer, Commit, Event, History, MembershipChange, Op, PartitionAnswer, RunRecord, TopicAnswer,
     TopicRecord, Violation, Write, catalog_consistent, dead_brokers_are_left_out,
-    deleted_topics_stay_deleted, metadata_answers_the_clients_zone, one_create_wins,
-    one_unfenced_run_per_node, partitions_only_grow, topic_numbers_never_reused,
+    deleted_topics_stay_deleted, metadata_answers_the_clients_zone, no_unknown_server_errors,
+    one_create_wins, one_unfenced_run_per_node, partitions_only_grow, topic_numbers_never_reused,
 };
 use mds_kafka_broker_core::ids::{NodeId, RunId, TopicNum, Zone};
 
@@ -13,6 +13,8 @@ const B: [u8; 16] = [0xb; 16];
 const UNKNOWN_TOPIC: i16 = 3;
 const EXISTS: i16 = 36;
 const INVALID_PARTITIONS: i16 = 37;
+const UNKNOWN_SERVER_ERROR: i16 = -1;
+const TIMED_OUT: i16 = 7;
 
 fn record(name: &str, id: [u8; 16], partitions: u32) -> TopicRecord {
     TopicRecord {
@@ -481,6 +483,47 @@ fn the_delete_checker_refuses_a_name_left_behind_and_a_deleted_id_served() {
     );
 }
 
+/// A create, a Metadata answer and a coordinator answer, each answered `error_code`.
+fn answered(error_code: i16) -> Vec<Event> {
+    let create = Op::Create {
+        name: "a".to_owned(),
+        partitions: 1,
+    };
+    let mut topic = unknown("b");
+    topic.error_code = error_code;
+    let mut coordinator = owner(2, 1, 100, 1);
+    coordinator.answer = Answer::Coordinator {
+        node: NodeId(-1),
+        error_code,
+    };
+    vec![
+        topic_call(0, 100, 110, create, error_code, [0; 16]),
+        metadata(1, 100, 110, &["a", "b"], vec![found("a", A, 1), topic]),
+        coordinator,
+    ]
+}
+
+#[test]
+fn the_server_error_checker_accepts_errors_clients_retry_or_act_on() {
+    for error_code in [0, TIMED_OUT, UNKNOWN_TOPIC, EXISTS] {
+        accepts(
+            no_unknown_server_errors,
+            &history(Vec::new(), answered(error_code)),
+        );
+    }
+}
+
+#[test]
+fn the_server_error_checker_refuses_unknown_server_error_in_every_kind_of_answer() {
+    for event in answered(UNKNOWN_SERVER_ERROR) {
+        refuses(
+            no_unknown_server_errors,
+            &history(Vec::new(), vec![event]),
+            "no_unknown_server_errors",
+        );
+    }
+}
+
 fn register(run: u64, node: i32, heartbeat_ms: u64, fences: Option<u64>) -> Vec<Write> {
     let mut writes = vec![
         Write::Other("runs".to_owned()),
@@ -812,6 +855,40 @@ fn membership_counts_a_stop_from_the_last_heartbeat_and_a_join_from_the_registra
             (0, 10, vec![1, 2]),
             (10_900, 2_000, vec![2]),
             (12_900, 4_000, vec![]),
+        ]
+    );
+}
+
+/// The membership changes of `commits` as `(from_ms, at_ms, live nodes)`, with a clock spread of
+/// 100 ms.
+fn membership_of(commits: &[Commit], runs: &[RunRecord]) -> Vec<(u64, u64, Vec<i32>)> {
+    let changes = membership(commits, runs, 100);
+    changes
+        .iter()
+        .map(|c| (c.from_ms, c.at_ms, c.live.iter().map(|n| n.0).collect()))
+        .collect()
+}
+
+#[test]
+fn membership_counts_a_run_that_only_registers_as_live_until_its_registration_is_9_s_old() {
+    let commits = vec![commit(1, 0, 10, register(1, 1, 0, None))];
+    assert_eq!(
+        membership_of(&commits, &[run_record(1, 1, None)]),
+        vec![(0, 10, vec![1]), (8_900, 10, vec![])]
+    );
+    let commits = vec![
+        commit(1, 0, 10, register(1, 1, 0, None)),
+        commit(2, 2_000, 2_010, beat(1, 1, 2_000)),
+        commit(3, 20_000, 20_010, register(2, 1, 20_000, Some(1))),
+    ];
+    let runs = [run_record(1, 1, None), run_record(2, 1, None)];
+    assert_eq!(
+        membership_of(&commits, &runs),
+        vec![
+            (0, 10, vec![1]),
+            (10_900, 2_000, vec![]),
+            (20_000, 20_010, vec![1]),
+            (28_900, 20_010, vec![]),
         ]
     );
 }

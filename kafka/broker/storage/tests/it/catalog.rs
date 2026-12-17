@@ -174,6 +174,18 @@ async fn a_create_whose_answer_was_lost_commits_once_and_answers_the_topic() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_create_applied_whose_answer_was_lost_and_forgotten_is_unknown() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Pass, Step::Forget]);
+    let outcome = Catalog::new(kv).create(new_topic("orders", 1), false).await;
+    let Err(CreateError::Store(StoreError::OutcomeUnknown)) = outcome else {
+        panic!("expected OutcomeUnknown, got {outcome:?}");
+    };
+    assert_eq!(fake.value(b"tn/orders"), Some(b"1".to_vec()));
+    assert_eq!(fake.value(b"topics"), Some(encode_counter(1)));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_zero_topic_id_is_never_given_out() {
     let calls = Arc::new(AtomicUsize::new(0));
     let random = RandomBytes::from_fn(move |bytes| {
@@ -288,6 +300,20 @@ async fn a_delete_whose_answer_was_lost_commits_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_delete_applied_whose_answer_was_lost_and_forgotten_is_unknown() {
+    let (fake, kv) = start(RETRY_FOR);
+    let catalog = Catalog::new(kv);
+    let topic = created(catalog.create(new_topic("orders", 1), false).await);
+    fake.script([Step::Pass, Step::Pass, Step::Forget]);
+    let outcome = catalog.delete(topic.num).await;
+    let Err(DeleteError::Store(StoreError::OutcomeUnknown)) = outcome else {
+        panic!("expected OutcomeUnknown, got {outcome:?}");
+    };
+    assert_eq!(fake.value(b"t/1"), None);
+    assert!(fake.value(b"td/1").is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_delete_that_races_a_grow_reads_again_and_deletes_the_grown_record() {
     let (fake, kv) = start(RETRY_FOR);
     let catalog = Catalog::new(kv);
@@ -354,6 +380,20 @@ async fn a_grow_whose_answer_was_lost_commits_once() {
     assert_eq!(grown.partitions, 2);
     let ids = fake.txn_ids();
     assert_eq!((ids.len(), &ids[1]), (3, &ids[2]), "one Submit, sent twice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grow_applied_whose_answer_was_lost_and_forgotten_is_unknown() {
+    let (fake, kv) = start(RETRY_FOR);
+    let catalog = Catalog::new(kv);
+    created(catalog.create(new_topic("orders", 1), false).await);
+    fake.script([Step::Pass, Step::Pass, Step::Forget]);
+    let outcome = catalog.grow(&name("orders"), 3, false).await;
+    let Err(GrowError::Store(StoreError::OutcomeUnknown)) = outcome else {
+        panic!("expected OutcomeUnknown, got {outcome:?}");
+    };
+    let topic = catalog.by_name(&name("orders")).await.unwrap().unwrap();
+    assert_eq!(topic.partitions, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -558,6 +598,29 @@ async fn an_alter_whose_answer_was_lost_commits_once() {
     assert_eq!(after.configs.get("retention.ms"), Some("1000"));
     let ids = fake.txn_ids();
     assert_eq!((ids.len(), &ids[1]), (3, &ids[2]), "one Submit, sent twice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_alter_applied_whose_answer_was_lost_and_forgotten_is_unknown_and_not_applied_again() {
+    let (fake, kv) = start(RETRY_FOR);
+    let catalog = Catalog::new(kv);
+    created(catalog.create(new_topic("orders", 1), false).await);
+    fake.script([Step::Pass, Step::Pass, Step::Forget]);
+    let first = catalog.clone();
+    let alter = tokio::spawn(async move {
+        let change = setting(&[("retention.ms", "1000")]);
+        first.alter_configs(&name("orders"), change, false).await
+    });
+    // The other client's change lands while the first alter waits to send its Submit again.
+    sleep(Duration::from_millis(100)).await;
+    let (other, change) = (another(&fake), setting(&[("retention.ms", "2000")]));
+    altered(other.alter_configs(&name("orders"), change, false).await);
+    let outcome = alter.await.unwrap();
+    let Err(AlterError::Store(StoreError::OutcomeUnknown)) = outcome else {
+        panic!("expected OutcomeUnknown, got {outcome:?}");
+    };
+    let topic = catalog.by_name(&name("orders")).await.unwrap().unwrap();
+    assert_eq!(topic.configs.get("retention.ms"), Some("2000"));
 }
 
 #[tokio::test(start_paused = true)]

@@ -111,7 +111,10 @@ pub enum Submitted {
     /// Applied. `version` is the new version of every key the transaction wrote; a later write
     /// to one of them is checked against it.
     Committed { version: Version },
-    /// Nothing was written. `failed_op` is the index of the first op whose condition failed.
+    /// Nothing was written, by this submit or by any earlier attempt of it: an abort that
+    /// answers a resend after an attempt that may have been applied is
+    /// [`StoreError::OutcomeUnknown`] instead. `failed_op` is the index of the first op whose
+    /// condition failed.
     Aborted { failed_op: usize, kind: AbortKind },
 }
 
@@ -121,9 +124,11 @@ pub enum StoreError {
     /// The store could not be reached or could not take the call. A read or an aborted attempt
     /// changed nothing.
     Unavailable(String),
-    /// A submit was sent more than once until its deadline and never answered, so it may or may
-    /// not have been applied. The caller concludes nothing from it: it reads the keys again to
-    /// find out.
+    /// A submit may or may not have been applied: it was sent until its deadline and never
+    /// answered, or a resend was answered with an abort after an earlier attempt that may have
+    /// been applied. Pulicat remembers the outcome of a transaction only for a while, so such an
+    /// abort may be its own earlier attempt having changed the keys. The caller concludes nothing
+    /// from it: it reads the keys again to find out.
     OutcomeUnknown,
     /// A stored value cannot be read as what its key says it holds.
     Corrupt { key: String, problem: String },
@@ -180,22 +185,26 @@ impl Kv {
 
     /// Sends the call `attempt` makes until it is answered, or until `retry_for` has passed when
     /// the answer is one [`is_retriable`] accepts. A call that is not answered within
-    /// `ATTEMPT_TIMEOUT` counts as `DEADLINE_EXCEEDED`.
+    /// `ATTEMPT_TIMEOUT` counts as `DEADLINE_EXCEEDED`. With the answer comes whether an earlier
+    /// attempt may have been carried out: one that ended other than `RESOURCE_EXHAUSTED`, which
+    /// pulicat answers only to a call it did not start.
     async fn retrying<T, F: Future<Output = Result<Response<T>, Status>>>(
         &self,
         attempt: impl Fn(KvClient<Channel>) -> F,
-    ) -> Result<T, Status> {
+    ) -> Result<(T, bool), Status> {
         let started = Instant::now();
+        let mut maybe_applied = false;
         loop {
             let answer = timeout(ATTEMPT_TIMEOUT, attempt(self.client.clone())).await;
             let status = match answer {
-                Ok(Ok(response)) => return Ok(response.into_inner()),
+                Ok(Ok(response)) => return Ok((response.into_inner(), maybe_applied)),
                 Ok(Err(status)) => status,
                 Err(_) => Status::deadline_exceeded("no answer in time"),
             };
             if !is_retriable(&status) || started.elapsed() >= self.retry_for {
                 return Err(status);
             }
+            maybe_applied |= status.code() != Code::ResourceExhausted;
             sleep(RETRY_PAUSE).await;
         }
     }
@@ -205,7 +214,8 @@ impl Kv {
         &self,
         attempt: impl Fn(KvClient<Channel>) -> F,
     ) -> Result<T, StoreError> {
-        self.retrying(attempt).await.map_err(|status| {
+        let answer = self.retrying(attempt).await.map(|(answer, _)| answer);
+        answer.map_err(|status| {
             if is_retriable(&status) {
                 StoreError::Unavailable(status.message().to_owned())
             } else {
@@ -303,6 +313,11 @@ impl Kv {
     /// Applies `ops` atomically with a fresh 16-byte transaction id. When the outcome is unknown
     /// (the status is one [`is_retriable`] accepts) the same request is sent again with the same
     /// transaction id until the retry deadline, so the transaction is applied at most once.
+    ///
+    /// Pulicat answers a resend with the outcome of the first attempt only while it remembers the
+    /// transaction; later it judges the resend afresh, and the first attempt's own writes can make
+    /// it abort. So an abort that answers a resend after an attempt that may have been applied is
+    /// `OutcomeUnknown`. A commit is a commit however late it answers.
     pub async fn submit(&self, ops: Vec<Op>) -> Result<Submitted, StoreError> {
         let mut txn_id = [0_u8; 16];
         self.random(&mut txn_id);
@@ -310,7 +325,7 @@ impl Kv {
             txn_id: txn_id.to_vec(),
             ops,
         };
-        let response = self
+        let (response, maybe_applied) = self
             .retrying(|mut client| {
                 let request = request.clone();
                 async move { client.submit(request).await }
@@ -329,6 +344,9 @@ impl Kv {
                     .version
                     .ok_or_else(|| corrupt(b"", "a commit without a version"))?;
                 Ok(Submitted::Committed { version })
+            }
+            Some(submit_response::Outcome::Aborted(_)) if maybe_applied => {
+                Err(StoreError::OutcomeUnknown)
             }
             Some(submit_response::Outcome::Aborted(aborted)) => {
                 let kind = match aborted.reason.and_then(|r| r.reason) {

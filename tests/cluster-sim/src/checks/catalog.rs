@@ -11,6 +11,7 @@ const NUMBERS: &str = "topic_numbers_never_reused";
 const ONE_CREATE: &str = "one_create_wins";
 const GROW: &str = "partitions_only_grow";
 const DELETED: &str = "deleted_topics_stay_deleted";
+const SERVER_ERRORS: &str = "no_unknown_server_errors";
 
 /// The catalog is consistent, and every read sees it as it stood at one moment of the read.
 ///
@@ -522,6 +523,35 @@ pub fn deleted_topics_stay_deleted(history: &History) -> Vec<Violation> {
                     ),
                 ));
             }
+        }
+    }
+    found
+}
+
+/// No call is answered `UNKNOWN_SERVER_ERROR`, which clients do not retry: a broker answers it
+/// only when a stored value is corrupt or pulicat refused a call, and neither is expected here.
+///
+/// Read in the answer of every create, delete and grow, every topic of every Metadata answer,
+/// and every coordinator answer.
+pub fn no_unknown_server_errors(history: &History) -> Vec<Violation> {
+    let failed = code(ErrorCode::UnknownServerError);
+    let mut found = Vec::new();
+    for event in &history.events {
+        let codes = match &event.answer {
+            Answer::Topic { error_code, .. } | Answer::Coordinator { error_code, .. } => {
+                vec![*error_code]
+            }
+            Answer::Metadata { topics, .. } => topics.iter().map(|t| t.error_code).collect(),
+            Answer::Cluster { .. } | Answer::None(_) => Vec::new(),
+        };
+        if codes.contains(&failed) {
+            found.push(Violation::new(
+                SERVER_ERRORS,
+                format!(
+                    "client {} at {}..{} ms was answered UNKNOWN_SERVER_ERROR by node {} to {:?}",
+                    event.client, event.start_ms, event.end_ms, event.broker.0, event.op
+                ),
+            ));
         }
     }
     found

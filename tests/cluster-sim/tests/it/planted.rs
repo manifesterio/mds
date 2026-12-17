@@ -116,3 +116,12 @@ fn brokers_that_disagree_about_group_owners_are_caught() {
     };
     caught("hidden broker", bugs, "metadata_answers_the_clients_zone");
 }
+
+#[test]
+fn a_catalog_call_refused_by_pulicat_is_caught() {
+    let bugs = Bugs {
+        refuse_catalog_submits: true,
+        ..Bugs::default()
+    };
+    caught("refused catalog Submits", bugs, "no_unknown_server_errors");
+}

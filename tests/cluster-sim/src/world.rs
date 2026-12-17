@@ -131,6 +131,10 @@ pub struct Bugs {
     /// The proxy answers every broker record a scan returns with a heartbeat of the present
     /// moment, so that a dead broker looks live.
     pub fresh_heartbeats: bool,
+    /// The proxy answers some Submits of a create, a delete or a grow with an `INTERNAL` status
+    /// of its own, as a pulicat that refuses the call, so that the broker answers
+    /// `UNKNOWN_SERVER_ERROR`.
+    pub refuse_catalog_submits: bool,
 }
 
 /// A simulated cluster.

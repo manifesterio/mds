@@ -468,6 +468,10 @@ impl Kv for Proxy {
         let mut request = request.into_inner();
         let kind = kind(&request.ops);
         self.note_submit(&request.txn_id, kind);
+        let catalog = matches!(kind, Kind::Create | Kind::Delete | Kind::Grow);
+        if self.setup.bugs.refuse_catalog_submits && catalog && self.chance(30) {
+            return Err(Status::internal("refused by the proxy"));
+        }
         self.plant(&mut request.ops, kind);
         if self.faults.slow_commits.load(Ordering::SeqCst) {
             self.recorder.bump("proxy.slowed_commits");

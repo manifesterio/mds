@@ -276,6 +276,53 @@ async fn a_busy_store_is_asked_again_with_the_same_txn_id() {
     assert_eq!(read.map(|e| e.value), Some(b"v".to_vec()));
 }
 
+fn put_if_absent() -> Vec<pb::Op> {
+    vec![put(b"k".to_vec(), b"v".to_vec(), Cond::Absent)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_of_a_resend_after_an_attempt_that_may_have_been_applied_is_unknown() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Forget]);
+    unknown(&kv.submit(put_if_absent()).await);
+    assert_eq!(fake.value(b"k").as_deref(), Some(&b"v"[..]), "applied once");
+    let ids = fake.txn_ids();
+    assert_eq!((ids.len(), &ids[0]), (2, &ids[1]), "one Submit, sent twice");
+
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"k", b"other");
+    fake.script([Step::Fail(Code::Unavailable)]);
+    unknown(&kv.submit(put_if_absent()).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resend_the_store_remembers_still_commits() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Lose]);
+    let outcome = kv.submit(put_if_absent()).await.unwrap();
+    let Submitted::Committed { .. } = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(fake.txn_ids().len(), 2, "attempts");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_after_only_refusals_of_a_busy_store_or_at_once_is_an_abort() {
+    let key_exists = Submitted::Aborted {
+        failed_op: 0,
+        kind: AbortKind::KeyExists,
+    };
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"k", b"other");
+    assert_eq!(kv.submit(put_if_absent()).await.unwrap(), key_exists);
+    fake.script([
+        Step::Fail(Code::ResourceExhausted),
+        Step::Fail(Code::ResourceExhausted),
+    ]);
+    assert_eq!(kv.submit(put_if_absent()).await.unwrap(), key_exists);
+    assert_eq!(fake.txn_ids().len(), 4, "attempts");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_store_busy_until_the_deadline_is_unavailable() {
     let (fake, kv) = start(RETRY_FOR);

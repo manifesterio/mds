@@ -125,10 +125,10 @@ impl Registry {
     ///
     /// A Submit that aborts, because another broker took the next run number or the record moved,
     /// or whose outcome is unknown, goes back to the read after the same pause. A run this call
-    /// did not see commit is another process's run and is waited out like any other: an outcome
-    /// is given up as unknown only after the client's retry time, so a run it did commit has a
-    /// heartbeat that old by then. A read that fails, a refused Submit or a corrupt record ends
-    /// the call with the error.
+    /// did not see commit is another process's run and is waited out like any other, until its
+    /// registration heartbeat is the dead-after time old; when the outcome was given up after the
+    /// client's retry time, most of that has passed already. A read that fails, a refused Submit
+    /// or a corrupt record ends the call with the error.
     pub async fn register(&self, registration: &Registration) -> Result<Registered, RegisterError> {
         let node = registration.node_id;
         let key = keys::broker(node);
