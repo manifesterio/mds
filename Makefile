@@ -1,4 +1,4 @@
-.PHONY: check check-all sim sim-server sim-cluster compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-java compat-reference
+.PHONY: check check-all sim-pulicat-sm sim-pulicat sim-kafka compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-java compat-reference
 
 FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim -p manifester-cluster-sim
 # The kafka crates, without the simulation. Only the conformance suite pulls in the pulicat server,
@@ -50,16 +50,16 @@ check-all:
 	tools/loc.sh
 	tools/not-built.sh
 
-sim:
+sim-pulicat-sm:
 	SIM_SEEDS=10000 cargo test --release -p pulicat-sim -- --nocapture
 
 # The whole-server simulation over many seeds, in release; prints the coverage table.
-sim-server:
+sim-pulicat:
 	SIM_SEEDS=1000 cargo test --release -p pulicat-server-sim -- --nocapture
 
 # The whole-cluster simulation over many seeds, in release; prints the coverage table. A failure
 # names the seed and how to run it again on its own.
-sim-cluster:
+sim-kafka:
 	CLUSTER_SIM_SEEDS=1000 cargo test --release -p manifester-cluster-sim --test it -- --nocapture
 
 # The external client suites against the broker at BOOTSTRAP_SERVERS, in allow mode: only the tests in

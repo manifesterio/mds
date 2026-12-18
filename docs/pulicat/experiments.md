@@ -59,7 +59,7 @@ Next:            what the next checkpoint would do
 | E11 | Monorepo layout and an extraction-ready pulicat | Haiku, Sonnet | C11-0, C11a, C11b, C11c, C11d | **done**: pulicat under `pulicat/`, server as a library on injected connections, in-process gRPC, `pulicat` CLI, `tracing`, Kafka skeleton and `manifester` binary, monorepo dependency rules (D60); pulicat 5,208 LOC, kafka 176, manifester 303 |
 | E7a | S3 store (`object_store`, SeaweedFS) | Sonnet | C7a-0, C7a-1a, C7a-1b, C7a-2, C7a-3 | **done**: S3 used as a write-ahead log (conditional PUT and GET of exact keys, no listing; D61); `list_from` reads the run on every store (D62); MemStore, DynamoDB, Postgres and S3 pass all 17 checks; the server serves `PULICAT_BACKEND=s3` (D65); `Extend` refuses a loglet the process cannot serve or read (D66); built red-green; pulicat 5,702 LOC |
 | E8 | Snapshots and trim | Sonnet | C8-0, C8a-1, C8a-2, C8a-3, C8b, C8c | **done**, on main at 4cb8c5b: snapshots and trim on every backend, with contract checks (D67–D75); 4 planted bugs caught in simulation |
-| E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-server`; no server bug found; decisions D76–D83 |
+| E9 | Whole-server simulation (turmoil) | Sonnet | C9-0, C9a, C9b, C9c | **done** on branch `exp/E9-turmoil`: server seams, three servers under network, process, store and clock faults, linearizability and reference checkers, snapshot/trim/crash/reload scenarios, `make sim-pulicat`; no server bug found; decisions D76–D83 |
 | E13 | Append and prefix Scan (D84, D85) | Sonnet, Opus | C13-0, C13a, C13b, C13c, C13d | **done**: C13-0 to C13d (decisions D86–D90) |
 | E13b | Append with extra counters and conditional puts (D91) | Sonnet, Opus | C13b-0, C13b-a, C13b-b | **done**: C13b-0 to C13b-b (decision D91); runs before Kafka's E15 |
 
@@ -221,7 +221,7 @@ Later, not planned in detail yet:
 - `ListFrom` returns `Page { items, exhausted }`, and core pages on that flag.
 - The sim fake returns random short pages.
 - A planted bug that ignores the flag must be caught.
-- Full `make sim`, with all previous results unchanged.
+- Full `make sim-pulicat-sm`, with all previous results unchanged.
 **C6a:** the DynamoDB adapter, tested against DynamoDB Local.
 **C6b:** the server driver and gRPC, with an end-to-end smoke test.
 
@@ -283,7 +283,7 @@ Later, not planned in detail yet:
   - A trim inside the chain cache age lets a cut-off server write into a deleted loglet (D82). The minimum grace, lowered from 1 h to 120 s, prevents it.
   - While an Extend is half done (tail sealed, chain not yet written), a server rereads the chain and the loglet in a loop with no pause. Against a real store this is a burst of requests for the length of that window.
   - A crash during Extend or Snapshot can leave the tail sealed with the chain unchanged. Writes wait until an operator repeats the call, which matches having no automatic triggers.
-- Runtimes: `make check` runs 64 seeds; 200 seeds in release take under 2 min; `make sim-server` (1,000 seeds) takes about 7 min (D83).
+- Runtimes: `make check` runs 64 seeds; 200 seeds in release take under 2 min; `make sim-pulicat` (1,000 seeds) takes about 7 min (D83).
 
 ## E10. Store-contract suite (Sonnet)
 
@@ -293,12 +293,12 @@ Later, not planned in detail yet:
 - [x] `check_store_contract` runs 14 checks (D54) and reports every violation.
 - [x] The sim `MemStore` passes it in `make check`, and `DynamoStore` passes it on DynamoDB Local in `make check-all`.
 - [x] `dynamo_local.rs` is gone. Each of its tests is covered by a contract check, except the test of `execute`, which stays on its own.
-- [x] `MemStore` stops listings at the end of the group (D52), and a full `make sim` passes, with every invariant held and every planted bug caught.
+- [x] `MemStore` stops listings at the end of the group (D52), and a full `make sim-pulicat-sm` passes, with every invariant held and every planted bug caught.
 - [x] `StoreValue` is capped at 399 KiB (D53).
 - [x] `check-deps` allows `pulicat-contract` only as a dev-dependency of sim and adapters (D51).
 
 **C10-0:** types only: the contract's types, the list of checks, and how each backend plugs in. Approved with D51–D54.
-**C10a:** the contract crate; the `MemStore` run in `make check`; the core changes (key groups, the `list_from` doc, the value cap); `MemStore` listings stop at the group's end; a full `make sim`.
+**C10a:** the contract crate; the `MemStore` run in `make check`; the core changes (key groups, the `list_from` doc, the value cap); `MemStore` listings stop at the group's end; a full `make sim-pulicat-sm`.
 **C10b:** the DynamoDB run, `dynamo_local.rs` removed, and `make check-all` against DynamoDB Local.
 - Check 10 pages with a limit of 4, not 3. DynamoDB keeps the item that crosses its 1 MB page cap, so three 350 KiB items fill a limit-3 page exactly and no page is short. With limit 4 it returns 3 of 4.
 - Listings are strict: a listing never returns an item outside its start key's group. The approved examples are pinned as exact tests on `MemStore`.
@@ -371,7 +371,7 @@ The order is types, core, backend checks, simulation, gRPC. Each logic checkpoin
 | **C13a** | Types and signatures only, with bodies `unimplemented!`: <br>• `Op::Append { key: CounterKey, value, n: NonZeroU64 }` (`CounterKey` is 1..=1,003 bytes) <br>• `AbortReason::{NotACounter, CounterOverflow}`, `TxnError::AppendOverlap` <br>• `TxnOutcome::Committed { version, counters }` <br>• `ScanPrefix`, `ScanStart::{From, After}`, `ScanLimit`, `MAX_SCAN_BYTES` <br>• `ReplicaRequest::Scan`, `ReplicaResult::Scanned { at, items, cursor }` <br>• snapshot format 2 <br>• the draft proto messages (text in this doc only) <br>• the example tables for decisions 1–5 | `make check` green with no behaviour change; the Committed shape change compiles everywhere |
 | **C13b** | Core: Append apply, the overlap rule, counters in dedup and snapshots (reading formats 1 and 2), Scan behind the read gate. | Red, then green: <br>• KV unit tests from the agreed tables <br>• retry returns the same counters <br>• snapshot round-trip with counters, and a pinned format-1 snapshot still loads <br>• an old entry without Append still decodes <br>• Scan answers under Stale, Linearizable and AtLeast, at one `at` <br>• pages: limit, 1 MiB cut, `after`, prefix edges (empty prefix, a key equal to the prefix, `0xFF` bytes) |
 | **C13c** | Checks on every backend. A shared Append/Scan suite (in `pulicat/contract`, outside the budget) runs the server's replica driver over MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. | Red, then green, on all four: <br>• entries with Appends round-trip through each log, including a near-limit entry <br>• restart replay and snapshot reload give the same counters and Scan results <br>• a retry after a lost answer returns the same counters <br>• Scan issues no store request beyond the consistency gate's tail read (counted on MemStore); the existing no-LIST rule on S3 still holds <br>• 5 runs per backend; only tests that pass 5 of 5 are gated |
-| **C13d** | Simulation. <br>• Core `make sim`: Append in the KV sweep and the replica world; Scan in the reads; `RefModel` learns counters; new checks that each Scan page equals the reference at its `at`, that Linearizable and AtLeast scans are fresh, and that counters are dense and returned once. <br>• Server sim: append and scan clients; the reference replay checks counters and pages. | <br>• 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (counter advanced by 1 rather than n; an Append that overwrites an existing entry; a Scan page that drops the key at its cut) <br>• `make sim` at 10k seeds and `make sim-server` at 1,000 seeds green <br>• per-seed trace hashes for seeds 0..200 replay identically |
+| **C13d** | Simulation. <br>• Core `make sim-pulicat-sm`: Append in the KV sweep and the replica world; Scan in the reads; `RefModel` learns counters; new checks that each Scan page equals the reference at its `at`, that Linearizable and AtLeast scans are fresh, and that counters are dense and returned once. <br>• Server sim: append and scan clients; the reference replay checks counters and pages. | <br>• 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (counter advanced by 1 rather than n; an Append that overwrites an existing entry; a Scan page that drops the key at its cut) <br>• `make sim-pulicat-sm` at 10k seeds and `make sim-pulicat` at 1,000 seeds green <br>• per-seed trace hashes for seeds 0..200 replay identically |
 | **C13e** | gRPC API: <br>• `Op.append = 4` <br>• `Committed.counters` <br>• `rpc Scan` <br>• edge conversions and the status-code table in `kv.proto` <br>• the CLI `decode entry` shows Appends <br>• per-backend e2e through gRPC <br>• docs: D86 onward, status table | Red, then green: <br>• conversion tests (oversize `CounterKey`, `from` outside the prefix, limit 0 or 1,001 → INVALID_ARGUMENT) <br>• e2e on all three backends and in process <br>• `make check` and `make check-all` with all backends |
 
 ### Budget
@@ -386,9 +386,9 @@ The order is types, core, backend checks, simulation, gRPC. Each logic checkpoin
   - Raise once at C13a, and report the actual counts at each checkpoint.
 - **Kill signals:** stop and ask if any of these happens:
   - core goes past +400;
-  - `make sim` takes more than 25 min (about 15 today) or `make sim-server` more than 10;
+  - `make sim-pulicat-sm` takes more than 25 min (about 15 today) or `make sim-pulicat` more than 10;
   - any D-decision other than D84 and D85 needs to change.
-- **Runs:** every build, test and Podman run happens on the Air (rsync from the repo root). `make sim` and the 5-run backend loops run detached under `caffeinate`.
+- **Runs:** every build, test and Podman run happens on the Air (rsync from the repo root). `make sim-pulicat-sm` and the 5-run backend loops run detached under `caffeinate`.
 
 ### Roles
 
@@ -491,7 +491,7 @@ Notation: `k/3` means the key `k/00000000000000000003`. A counter value `3` mean
 - Core sim: a reference model checks Append counters and Scan pages. Append and Scan join the replica-world mix, with coverage counters.
 - Planted bugs: three rare ones (append steps by one, append overwrites an entry, scan drops the page cut) are caught.
 - Server sim: Append and Scan join the workload (about one third of ops), checked against the reference. Two planted bugs (counter off by one, scan drops an item) are caught.
-- Verified on the build machine: `make check` exit 0 (114 s); `make sim` exit 0 (1,224 s, about twice the 545 s before E13); `make sim-server` exit 0 (328 s). Lines: core 3,926 of 3,950, pulicat 8,204 of 8,300.
+- Verified on the build machine: `make check` exit 0 (114 s); `make sim-pulicat-sm` exit 0 (1,224 s, about twice the 545 s before E13); `make sim-pulicat` exit 0 (328 s). Lines: core 3,926 of 3,950, pulicat 8,204 of 8,300.
 - `tools/playground.sh` gained `append`, `scan`, `scanall` and `counters` (a narrated demo), tried against the gRPC server on DynamoDB.
 - Known gap, not fixed: the three older planted KV bugs fire in every seed rather than rarely. The scan planted bug is only in the KV sweep, not in the replica world.
 
@@ -560,7 +560,7 @@ message Committed {
 |---|---|---|
 | **C13b-0** | Types and signatures only, bodies `unimplemented!`: the extended `Op::Append`, `AbortReason` and `TxnError` changes, the `Committed` shape, the draft proto messages, and the example tables above. | `make check` green with no behaviour change |
 | **C13b-a** | Core and contract checks: apply, the overlap rule, counters in dedup and snapshots, entry size bound; the shared suite on MemStore, DynamoDB Local, Postgres 17 and SeaweedFS on the Air. The `also` and `put_if` fields in `kv.proto` and their conversions are built here, not at C13b-b, so that the backend tests run through gRPC. | Red, then green: the tables X1–X10; a retry returns the same counters; a snapshot round-trip; an old entry without `also` still decodes; 5 runs per backend ; conversion tests. |
-| **C13b-b** | The CLI and simulation: the CLI `decode entry`; the KV sweep, the replica world and the server simulation gain the new fields, and `RefModel` learns them. | Red, then green: 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (an `also` counter that skips its add, a `put_if` that ignores the version, an abort that leaves one counter moved); `make sim` and `make sim-server` green; `make check` and `make check-all` |
+| **C13b-b** | The CLI and simulation: the CLI `decode entry`; the KV sweep, the replica world and the server simulation gain the new fields, and `RefModel` learns them. | Red, then green: 3 planted bugs, each firing in at most 5% of seeds and caught within 1,000 (an `also` counter that skips its add, a `put_if` that ignores the version, an abort that leaves one counter moved); `make sim-pulicat-sm` and `make sim-pulicat` green; `make check` and `make check-all` |
 
 **C13b-0 result (approved 2026-12-14):** `Op::Append` gained `also: Vec<(CounterKey, NonZeroU64)>` and `put_if: Vec<PutIf>`, with `PutIf { key, cond, value }`. `Committed` did not change shape. Budgets were raised to pulicat-core 4,100 and pulicat 8,530. The replica-world trace hashes changed because the `Debug` text of an Append now prints the two lists; behaviour is the same and the new hashes are accepted.
 
@@ -569,7 +569,7 @@ message Committed {
 - gRPC: `Append.also` and `Append.put_if` in `kv.proto`, with conversions and conversion tests.
 - Backends: the e2e test and the snapshot-and-trim test for the new fields pass 5 of 5 on DynamoDB Local, Postgres 17 and SeaweedFS.
 - Size: an Append with 288 `also` counters and 288 `put_if` items of 900 bytes commits. One too large for a log entry is refused with INVALID_ARGUMENT.
-- Verified on the build machine: `make check`, `make check-all` with the three backends, `make sim` and `make sim-server` all exit 0. Lines: core 4,046 of 4,100, pulicat 8,341 of 8,530.
+- Verified on the build machine: `make check`, `make check-all` with the three backends, `make sim-pulicat-sm` and `make sim-pulicat` all exit 0. Lines: core 4,046 of 4,100, pulicat 8,341 of 8,530.
 
 **C13b-b result (approved 2026-12-14):**
 - Core simulation: the KV sweep and the replica world generate Appends with `also` and `put_if`, including aborting and refused transactions. The reference model computes both lists with its own code.
@@ -577,10 +577,10 @@ message Committed {
 - Server simulation: the workload sends `also` and `put_if`, checked against the reference. One planted bug (an `also` counter recorded one too high) fires in 23 of 1,000 seeds and is caught at seed 7.
 - CLI: `decode entry` prints `also` and `put_if`. A plain Append prints as before.
 - The core and the reference never disagreed apart from the planted bugs.
-- Verified on the build machine: `make check`, `make check-all` with the three backends, `make sim` (995 s) and `make sim-server` (291 s) all exit 0. Lines: core 4,086 of 4,100, pulicat 8,408 of 8,530.
+- Verified on the build machine: `make check`, `make check-all` with the three backends, `make sim-pulicat-sm` (995 s) and `make sim-pulicat` (291 s) all exit 0. Lines: core 4,086 of 4,100, pulicat 8,408 of 8,530.
 
 **Budget:** pulicat-core +150 and server, proto and cli +80 (about 400 with tests), then raise the budgets at C13b-0 and report the real counts at each checkpoint.
 
-**Kill signals:** stop and ask if core goes past +250; if `make sim` takes more than 25 min; or if any D-decision other than D84, D87 and D90 needs to change.
+**Kill signals:** stop and ask if core goes past +250; if `make sim-pulicat-sm` takes more than 25 min; or if any D-decision other than D84, D87 and D90 needs to change.
 
 **Roles:** as E13. Sonnet writes C13b-a and C13b-b, Opus at high effort changes the `Committed` and `Op::Append` shapes across crates at C13b-0, Haiku does the budget, docs and status-table edits. Every build and test runs on the Air.
