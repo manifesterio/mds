@@ -1,6 +1,7 @@
 //! The Kafka listener: length-prefixed frames on each accepted connection.
-use crate::dispatch::{Answer, dispatch, unsupported_version};
+use crate::dispatch::{dispatch, unsupported_version};
 use crate::gate::{Held, ReadGate};
+use crate::handlers::Answer;
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::advertised::served;
 use mds_kafka_broker_core::cluster::ClientOrigin;

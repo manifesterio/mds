@@ -1,8 +1,8 @@
 //! The objects brokers write to S3: how a file is laid out, and how it is put.
-use crate::values::{FooterBatch, FooterPart, FooterValue, SliceValue};
+use crate::values::{FileRecordValue, FooterBatch, FooterPart, FooterValue, SliceValue};
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
-use mds_kafka_broker_core::ids::{FileName, TopicPartition};
+use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutPayload};
 use prost::Message as _;
@@ -36,6 +36,56 @@ pub struct Slice {
     pub start: u64,
     pub len: u64,
     pub records: u32,
+}
+
+impl SliceValue {
+    pub fn from_slice(slice: &Slice) -> Self {
+        Self {
+            topic: slice.at.topic.0,
+            partition: slice.at.partition,
+            start: slice.start,
+            len: slice.len,
+            records: slice.records,
+        }
+    }
+
+    pub fn into_slice(self) -> Slice {
+        let at = TopicPartition {
+            topic: TopicNum(self.topic),
+            partition: self.partition,
+        };
+        Slice {
+            at,
+            start: self.start,
+            len: self.len,
+            records: self.records,
+        }
+    }
+}
+
+impl FileRecordValue {
+    /// The record of `file`, whose batches are stored in `slices`.
+    pub fn from_slices(file: FileName, slices: &[Slice]) -> Self {
+        Self {
+            run: file.run.0,
+            file: file.seq,
+            slices: slices.iter().map(SliceValue::from_slice).collect(),
+        }
+    }
+
+    pub fn into_slices(self) -> (FileName, Vec<Slice>) {
+        let file = FileName {
+            run: RunId(self.run),
+            seq: self.file,
+        };
+        (
+            file,
+            self.slices
+                .into_iter()
+                .map(SliceValue::into_slice)
+                .collect(),
+        )
+    }
 }
 
 /// A file ready to be put: each partition's batches together, partitions in order, batches in

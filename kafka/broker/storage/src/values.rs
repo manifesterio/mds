@@ -1,11 +1,8 @@
 //! The values of the `cluster` table and the footer of a file: protobuf messages written with
 //! `prost` derives, and the 20-digit counters.
-use crate::files::Slice;
 use mds_kafka_broker_core::cluster::{Broker, Cluster};
 use mds_kafka_broker_core::configs::ConfigOverrides;
-use mds_kafka_broker_core::ids::{
-    FileName, NodeId, RunId, TopicId, TopicName, TopicNum, TopicPartition, Zone,
-};
+use mds_kafka_broker_core::ids::{NodeId, RunId, TopicId, TopicName, TopicNum, Zone};
 use mds_kafka_broker_core::topic::Topic;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -322,56 +319,6 @@ impl BrokerValue {
             zone: self.rack.map(Zone),
             heartbeat_ms: self.heartbeat_ms,
         })
-    }
-}
-
-impl SliceValue {
-    pub fn from_slice(slice: &Slice) -> Self {
-        Self {
-            topic: slice.at.topic.0,
-            partition: slice.at.partition,
-            start: slice.start,
-            len: slice.len,
-            records: slice.records,
-        }
-    }
-
-    pub fn into_slice(self) -> Slice {
-        let at = TopicPartition {
-            topic: TopicNum(self.topic),
-            partition: self.partition,
-        };
-        Slice {
-            at,
-            start: self.start,
-            len: self.len,
-            records: self.records,
-        }
-    }
-}
-
-impl FileRecordValue {
-    /// The record of `file`, whose batches are stored in `slices`.
-    pub fn from_slices(file: FileName, slices: &[Slice]) -> Self {
-        Self {
-            run: file.run.0,
-            file: file.seq,
-            slices: slices.iter().map(SliceValue::from_slice).collect(),
-        }
-    }
-
-    pub fn into_slices(self) -> (FileName, Vec<Slice>) {
-        let file = FileName {
-            run: RunId(self.run),
-            seq: self.file,
-        };
-        (
-            file,
-            self.slices
-                .into_iter()
-                .map(SliceValue::into_slice)
-                .collect(),
-        )
     }
 }
 

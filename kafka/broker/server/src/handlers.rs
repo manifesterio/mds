@@ -15,8 +15,47 @@ pub mod metadata;
 pub mod produce;
 
 use mds_kafka_broker_storage::kv::StoreError;
-use mds_kafka_protocol::ErrorCode;
+use mds_kafka_protocol::{Body, ErrorCode};
 use std::collections::BTreeSet;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+/// A response that is not ready yet.
+pub struct Later(Pin<Box<dyn Future<Output = Body> + Send>>);
+
+impl Later {
+    pub fn new(response: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self(Box::pin(response))
+    }
+
+    /// Waits for the response.
+    pub async fn ready(self) -> Body {
+        self.0.await
+    }
+}
+
+impl fmt::Debug for Later {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Later")
+    }
+}
+
+/// What the connection does with a request.
+#[derive(Debug)]
+pub enum Answer {
+    /// Send this response, encoded at the request's version.
+    Respond(Body),
+    /// Send this response encoded at `api_version`, not the request's.
+    RespondAt { api_version: i16, body: Body },
+    /// Handle the connection's next request now, and send this response in its turn.
+    Later(Later),
+    /// Send nothing: a produce with `acks=0`.
+    Nothing,
+    /// Close the connection: for an API that is not advertised or that has no handler, and for a
+    /// produce with `acks=0` that found an error.
+    Close,
+}
 
 /// What a client may do with the cluster, as Kafka 3.9.1 answers without an authorizer: CREATE,
 /// ALTER, DESCRIBE, CLUSTER_ACTION, DESCRIBE_CONFIGS, ALTER_CONFIGS and IDEMPOTENT_WRITE, one bit

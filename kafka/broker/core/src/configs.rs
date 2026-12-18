@@ -33,7 +33,7 @@ pub enum ConfigKind {
 
 impl ConfigKind {
     /// The kind Kafka names `name`, in capitals, as in `LONG`.
-    pub fn named(name: &str) -> Option<Self> {
+    pub(crate) fn named(name: &str) -> Option<Self> {
         let kinds = [
             Self::Boolean,
             Self::String,
@@ -335,10 +335,6 @@ impl ConfigOverrides {
         self.0
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 

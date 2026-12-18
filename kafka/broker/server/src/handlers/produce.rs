@@ -1,6 +1,5 @@
 //! Produce.
-use super::store_failure;
-use crate::dispatch::{Answer, Later};
+use super::{Answer, Later, store_failure};
 use crate::state::{BrokerState, RequestContext};
 use crate::topics::ProduceTopic;
 use crate::writer::Stored;
