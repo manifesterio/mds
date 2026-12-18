@@ -7,7 +7,7 @@ every claim, and a stop at every checkpoint and every deviation. Before every co
 docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
 compatibility.md.
 
-## Where things stand (2026-12-17)
+## Where things stand (2026-12-18)
 
 - Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
@@ -15,25 +15,26 @@ compatibility.md.
   a Kv request over 256 in progress on its connection, or 1,024 in all, is refused with
   RESOURCE_EXHAUSTED; the broker sends it again under the same transaction id.
 - E12's gates are on `main`: the vendored protocol code, compatibility.md, the conformance suite
-  (78 cases on Kafka 3.9.1), four external suites with empty `manifester` allow-lists, the
-  commit-path model with planted bugs, and `make check` and `make compat-*`.
+  (78 cases on Kafka 3.9.1), four external suites with `manifester` allow-lists, the commit-path
+  model with planted bugs, and `make check` and `make compat-*`.
 - The tables are designed (K18–K36): the `cluster` and `groups` tables in
   [design.md](design.md), and the classic group protocol in [groups.md](groups.md).
 - Compaction is designed (K48–K53, D91): one Append per level-0 file, one split copy into lane
   files, windows, one index object per sealed lane-window, and a central planner. Measured in a
   simulator, not yet built.
-- E14's parts are all built on `exp/E14-topics`: C14a (roles and the listener), C14b (the
-  registry), C14c (the catalog: CreateTopics, DeleteTopics, CreatePartitions and the topics of
-  Metadata), C14d (configs: DescribeConfigs, AlterConfigs and IncrementalAlterConfigs) and C14e:
-  the whole-cluster simulation (`tests/cluster-sim`, `make sim-cluster`, 16 seeds in
-  `make check`), with T1–T5, B1, B2 and a planted bug for each, and the external suites run
-  against `manifester`. Their allow-lists: franz-go 127 (122 of them need no broker),
-  librdkafka 6, kafka-java 18; each suite's FINDINGS.md says why the rest fail.
-  `remote.storage.enable=true` answers INVALID_CONFIG, as in 3.9.1 (K13).
-- Moved to later experiments: everything else in those suites needs Produce and InitProducerId
-  (E15), Fetch and ListOffsets (E16) or groups, `__consumer_offsets` included (E17).
-  librdkafka's `0081_admin` needs ACLs and never passes. api_versions::ranges_equal_the_apis_table and
-  kafka-cli broker_api_versions wait for the last slice, as planned.
+- E14 is on `main` (6924d25): roles and the listener, the registry, the catalog, configs and the
+  whole-cluster simulation.
+- E15 is built on `exp/E15-produce`: C15-0 (the types, keys and file layout), C15a (InitProducerId),
+  C15b (one S3 object and one commit for many partitions), C15c (idempotent producers), C15d
+  (the timestamp configs and the request-memory limit, measured on the Air) and C15e (the
+  simulation of produce and the external suites); see its outcome below. 40 conformance cases are
+  on `manifester.allow`. The suites' allow-lists: franz-go 131, librdkafka 8, kafka-java 30,
+  kafka-cli 8.
+- Open from C15e: librdkafka cannot produce until Fetch is listed (E15's outcome).
+- Moved to later experiments: everything else in those suites needs Fetch and ListOffsets (E16)
+  or groups, `__consumer_offsets` included (E17). librdkafka's `0081_admin` needs ACLs and never
+  passes. api_versions::ranges_equal_the_apis_table and kafka-cli broker_api_versions wait for
+  the last slice, as planned.
 
 ## Roadmap
 
@@ -43,7 +44,7 @@ compatibility.md.
 | **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka |
 | **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 |
 | **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation |
-| **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself |
+| **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists |
 | **E16** | Fetch and ListOffsets | 7 conformance cases on the allow-list; F1–F5 and R3 in the simulation |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation |
 | **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation |
@@ -449,6 +450,45 @@ its count (3,434 lines written against 2,200 planned), so about 3,300:
 start from this total; their own estimates are not corrected yet.
 
 **Who builds it:** Opus 5.5 subagents, reviewed in the main session. Builds and tests run on the Air.
+
+**Outcome (2026-12-18), on `exp/E15-produce`, not yet merged:**
+- The broker serves Produce (served from version 3, listed from 0, as Kafka 4.0 lists it) and
+  InitProducerId. The 10 planned conformance cases pass: produce (8) and init_producer_id (2), 40
+  of 78 in all.
+- The whole-cluster simulation checks O1–O6, P1–P3 and R1–R2 on the real brokers, and three more:
+  an idempotent producer's batches are stored in sequence, an OUT_OF_ORDER_SEQUENCE_NUMBER answer
+  is true, and no call is answered UNKNOWN_SERVER_ERROR. Each of its 22 checkers catches a planted
+  bug. Six scenarios with fixed seeds take the rare paths, among them three loaded brokers that
+  drop to one and return.
+- The external suites against `manifester`, each test three times in a row: franz-go 127 → 131,
+  librdkafka 6 → 8, kafka-java 18 → 30, kafka-cli 8 (none new, as planned). The rest wait for
+  Fetch and ListOffsets or groups; each FINDINGS.md says why, test by test.
+- Measured on the Air with `tests/kafka-conformance/tests/produce_load.rs` (pulicat in memory, S3
+  puts of 20 ms): with a 16 MiB request limit and 64 producers, 38.5 files a second and 323 MB/s
+  stored, produce p50 71 ms and p99 85 ms; with 64 MiB and 256 producers, 156 files a second and
+  1.3 GB/s, p50 63 ms. The kill signal was 4 files a second. With puts failing for 20 s the broker
+  held no more than its limit. A held byte cost about 3.2 bytes of memory at the peak, so the
+  default limit is an eighth of the memory, not a quarter.
+- Changed from the plan: producer state lives in the memory of the broker that owns the
+  producer, and pulicat keeps only who owns it, so a duplicate found in another broker's files
+  answers DUPLICATE_SEQUENCE_NUMBER (K59); a file holds at most 2,000 batches (K40, amended, to be
+  confirmed); a Produce answer waits at least 5 s (compatibility.md).
+- Found by the external suites: librdkafka writes record batches only to a broker that lists
+  Fetch from version 4, so it cannot produce until E16. The message sets of format v0 it sends
+  instead showed that the broker read them as v2 batch headers: it took a transactional bit from
+  a v0 message's key and answered TRANSACTIONAL_ID_AUTHORIZATION_FAILED, closed the connection on
+  a set shorter than a v2 batch header, and logged a bad CRC at ERROR for each. Fixed: a set of
+  format 0 or 1 is read by its magic byte and answered INVALID_RECORD for its partition, as 3.9.1
+  does, and a bad CRC or snappy block logs at DEBUG. See `tools/compat/librdkafka/FINDINGS.md`.
+  Known difference, kept: for up to 2 s after a topic is deleted and created again under the
+  same name, a broker may answer a Produce UNKNOWN_TOPIC_OR_PARTITION; the commit's check of the
+  topic number stores nothing under the deleted topic, the client sends the batch again and it is
+  stored, and a Java client with idempotence off and more than one request in flight may store
+  the batches it sends again in another order, as after any error it retries. See
+  `tools/compat/kafka-java/FINDINGS.md`.
+- Not built: a produce request is copied three times before it is stored
+  (https://github.com/manifesterio/mds-rs/issues/9).
+- Lines: `kafka` 5,933 of 6,900, `manifester` 503 of 600 (`tools/loc.sh`).
 
 ## E16. Fetch and ListOffsets
 

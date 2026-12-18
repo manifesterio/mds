@@ -2,7 +2,7 @@
 //! the codes of the whole request, how long an answer waits, the versions served, the timestamps
 //! a topic asks for, and the topics of a request read together.
 use crate::common::{Conn, EPOCH_MS, Serving, api_versions_request, decode_answer};
-use crate::topics::{create, create_ok, creates, topic, with_configs};
+use crate::topics::{create, create_ok, creates, delete, deletes_by_name, topic, with_configs};
 use bytes::Bytes;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
@@ -111,6 +111,46 @@ async fn pipelined_produces_of_one_connection_go_in_one_file_and_are_answered_in
     assert_eq!(serving.bucket.attempts().len(), 1, "one file");
 }
 
+/// The high watermark of partition 0 of the topic numbered `num`, as stored.
+fn high_watermark(serving: &Serving, num: u64) -> Option<Vec<u8>> {
+    serving.fake.value(format!("d/{num}/0/l").as_bytes())
+}
+
+/// A broker keeps a topic it looked up for 2 s: a produce in that time after the topic was deleted
+/// and created again may still take the deleted one. Its commit finds that topic gone, so it is
+/// answered `UNKNOWN_TOPIC_OR_PARTITION` and stores nothing; sent again, it is stored in the new
+/// topic.
+#[tokio::test(start_paused = true)]
+async fn a_produce_that_takes_a_deleted_topic_is_refused_stores_nothing_and_its_retry_is_stored() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_ok(&mut conn, &["t"], 1).await;
+    let answer = conn.call("app", 11, request(1, "t", &[0], 2)).await;
+    assert_eq!(codes(&answer), [row("t", 0, ErrorCode::None, 0)]);
+    let deleted = delete(&mut conn, 3, deletes_by_name(&["t"], 30_000)).await;
+    assert_eq!(deleted[0].2, 0, "{deleted:?}");
+    create_ok(&mut conn, &["t"], 1).await;
+    let old = high_watermark(&serving, 1);
+    assert!(old.is_some(), "the deleted topic is numbered 1");
+    let refused = conn.call("app", 11, request(1, "t", &[0], 1)).await;
+    assert_eq!(
+        codes(&refused),
+        [row("t", 0, ErrorCode::UnknownTopicOrPartition, -1)]
+    );
+    assert_eq!(
+        high_watermark(&serving, 1),
+        old,
+        "nothing stored in the deleted topic"
+    );
+    assert_eq!(
+        high_watermark(&serving, 2),
+        None,
+        "nothing stored in the new topic"
+    );
+    let again = conn.call("app", 11, request(1, "t", &[0], 1)).await;
+    assert_eq!(codes(&again), [row("t", 0, ErrorCode::None, 0)]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_after_a_produce_is_handled_while_the_produce_waits() {
     let serving = Serving::start().await;
@@ -194,6 +234,198 @@ async fn bad_acks_and_transactions_are_refused_for_every_partition() {
         refused(ErrorCode::TransactionalIdAuthorizationFailed)
     );
     assert!(serving.bucket.attempts().is_empty(), "nothing was stored");
+}
+
+/// An entry of a message set of format `magic`, 0 or 1, at offset `offset`. Its CRC is left at 0:
+/// a broker refuses such a set by its format before it reads the CRC, as Kafka does.
+fn legacy(magic: u8, offset: i64, key: Option<&[u8]>, value: &[u8]) -> Vec<u8> {
+    let length = |bytes: &[u8]| i32::try_from(bytes.len()).unwrap().to_be_bytes();
+    let mut message = vec![0, 0, 0, 0, magic, 0];
+    if magic == 1 {
+        message.extend(0_i64.to_be_bytes());
+    }
+    match key {
+        Some(key) => {
+            message.extend(length(key));
+            message.extend(key);
+        }
+        None => message.extend((-1_i32).to_be_bytes()),
+    }
+    message.extend(length(value));
+    message.extend(value);
+    let mut entry = offset.to_be_bytes().to_vec();
+    entry.extend(length(&message));
+    entry.extend(message);
+    entry
+}
+
+/// Appends `n` as an unsigned varint.
+fn uvarint(out: &mut Vec<u8>, mut n: usize) {
+    while n >= 0x80 {
+        out.push(u8::try_from(n & 0x7f).unwrap() | 0x80);
+        n >>= 7;
+    }
+    out.push(u8::try_from(n).unwrap());
+}
+
+/// A produce request at `version`, 3 to 11, with `acks`, that sends each partition of `topic` its
+/// record set as raw bytes, encoded by hand so that a set may be of any format.
+fn raw_produce(version: i16, acks: i16, topic: &str, sets: &[(i32, Vec<u8>)]) -> Vec<u8> {
+    let flexible = version >= 9;
+    let count = |out: &mut Vec<u8>, n: usize| {
+        if flexible {
+            uvarint(out, n + 1);
+        } else {
+            out.extend(i32::try_from(n).unwrap().to_be_bytes());
+        }
+    };
+    let mut body = Vec::new();
+    body.extend(0_i16.to_be_bytes());
+    body.extend(version.to_be_bytes());
+    body.extend(1_i32.to_be_bytes());
+    body.extend(3_i16.to_be_bytes());
+    body.extend(b"app");
+    if flexible {
+        body.extend([0, 0]);
+    } else {
+        body.extend((-1_i16).to_be_bytes());
+    }
+    body.extend(acks.to_be_bytes());
+    body.extend(30_000_i32.to_be_bytes());
+    count(&mut body, 1);
+    if flexible {
+        uvarint(&mut body, topic.len() + 1);
+    } else {
+        body.extend(i16::try_from(topic.len()).unwrap().to_be_bytes());
+    }
+    body.extend(topic.as_bytes());
+    count(&mut body, sets.len());
+    for (index, set) in sets {
+        body.extend(index.to_be_bytes());
+        count(&mut body, set.len());
+        body.extend(set);
+        if flexible {
+            body.push(0);
+        }
+    }
+    if flexible {
+        body.extend([0, 0]);
+    }
+    let mut frame = i32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend(body);
+    frame
+}
+
+/// The bytes of a batch of `count` records of a producer that is not idempotent.
+fn v2_set(count: i32) -> Vec<u8> {
+    Bytes::from(records(count).batches.remove(0)).to_vec()
+}
+
+/// Message sets of formats 0 and 1, as clients that do not know format 2 send them, by name: one
+/// message of each format, with no key and with a key starting with each byte, of 66 to 75 bytes
+/// and of 36 to 45 bytes (shorter than a format-2 batch header); several messages in a set; and
+/// an old message before a format-2 batch.
+fn legacy_sets() -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    let mut keys: Vec<Option<Vec<u8>>> = vec![None];
+    keys.extend((0..=u8::MAX).map(|first| Some(vec![first])));
+    let one = |value: &[u8]| {
+        let each = |magic| {
+            keys.iter()
+                .map(move |key| legacy(magic, 0, key.as_deref(), value))
+        };
+        each(0).chain(each(1)).collect::<Vec<_>>()
+    };
+    let several = |magic| {
+        let messages = (0..3).map(|offset| legacy(magic, offset, Some(b"t"), b"xxxxxxxxxx"));
+        messages.flatten().collect::<Vec<u8>>()
+    };
+    let mut before_v2 = legacy(0, 0, Some(b"t"), b"xxxxxxxxxx");
+    before_v2.extend(v2_set(1));
+    vec![
+        ("over 61 bytes", one(&[b'x'; 40])),
+        ("under 61 bytes", one(b"xxxxxxxxxx")),
+        ("several", vec![several(0), several(1), before_v2]),
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_format_message_sets_are_invalid_record_and_the_rest_of_the_request_is_stored() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    let sets = legacy_sets();
+    let good = i32::try_from(sets.iter().map(|(_, s)| s.len()).max().unwrap()).unwrap();
+    create_ok(&mut conn, &["t"], good + 1).await;
+    let mut stored = 0;
+    for version in [3, 8, 11] {
+        for acks in [-1, 1] {
+            for (name, legacy) in &sets {
+                let mut sent: Vec<(i32, Vec<u8>)> = (0..).zip(legacy.iter().cloned()).collect();
+                sent.push((good, v2_set(1)));
+                conn.send(&raw_produce(version, acks, "t", &sent)).await;
+                let (_, answer) = read_answer(&mut conn, version).await;
+                let mut expected: Vec<_> = (0..)
+                    .take(legacy.len())
+                    .map(|index| row("t", index, ErrorCode::InvalidRecord, -1))
+                    .collect();
+                expected.push(row("t", good, ErrorCode::None, stored));
+                let answered = codes(&answer);
+                let wrong: Vec<_> = answered.iter().filter(|a| !expected.contains(a)).collect();
+                assert!(
+                    answered.len() == expected.len() && wrong.is_empty(),
+                    "{name}, v{version}, acks {acks}: {} answers, these wrong: {wrong:?}",
+                    answered.len()
+                );
+                stored += 1;
+            }
+        }
+    }
+    let (correlation_id, _) = conn.api_versions(3, 5).await;
+    assert_eq!(correlation_id, 5, "the connection serves the next request");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_old_format_message_set_with_acks_0_closes_the_connection_and_the_rest_is_stored() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_ok(&mut conn, &["t"], 2).await;
+    let short = legacy(0, 0, Some(b"t"), b"xxxxxxxxxx");
+    conn.send(&raw_produce(11, 0, "t", &[(0, short), (1, v2_set(1))]))
+        .await;
+    assert!(closed(&mut conn).await, "the connection stays open");
+    let mut conn = serving.connect().await;
+    let answer = conn.call("app", 11, request(1, "t", &[1], 1)).await;
+    assert_eq!(
+        codes(&answer),
+        [row("t", 1, ErrorCode::None, 1)],
+        "the batch of partition 1 was stored"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_first_batch_of_a_partition_can_make_a_request_transactional() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_ok(&mut conn, &["t"], 2).await;
+    let mut transactional = records(1).batches.remove(0);
+    transactional.attributes |= 16;
+    transactional.crc = transactional.computed_crc();
+    let mut produced = request(1, "t", &[0, 1], 1);
+    let topics = produced.topic_data.as_mut().unwrap();
+    let partition_0 = &mut topics[0].partition_data.as_mut().unwrap()[0];
+    partition_0
+        .records
+        .as_mut()
+        .unwrap()
+        .batches
+        .push(transactional);
+    let answer = conn.call("app", 11, produced).await;
+    assert_eq!(
+        codes(&answer),
+        [
+            row("t", 0, ErrorCode::InvalidRecord, -1),
+            row("t", 1, ErrorCode::None, 0)
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

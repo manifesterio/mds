@@ -13,13 +13,14 @@ use mds_kafka_broker_core::ids::{NodeId, RunId};
 use mds_kafka_broker_storage::producer_ids::BLOCK;
 use mds_kafka_broker_storage::values::{BrokerValue, TopicValue, decode_counter, encode_counter};
 use prost::Message as _;
+use pulicat_proto::v1::condition;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::Kv;
 use pulicat_proto::v1::{self as pb, op, read_consistency, submit_response};
 use pulicat_server_sim::harness::CLIENT_PORT;
 use pulicat_server_sim::harness::EPOCH_MS;
 use pulicat_server_sim::net::{Closing, tracked_channel};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,6 +31,9 @@ use tonic::{Code, Request, Response, Status};
 
 /// How long the proxy waits for a replica before it gives up on it.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How late a file commit reaches pulicat while a broker loses its heartbeats.
+const LATE_COMMITS: Duration = Duration::from_secs(4);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -44,6 +48,10 @@ pub struct Faults {
     pub slow_commits: AtomicBool,
     /// Keep the answer of the next registration, then end the broker this way.
     pub armed: Mutex<Option<Ending>>,
+    /// Keep the answer of the next file commit that is applied, then crash the broker.
+    pub crash_after_commit: AtomicBool,
+    /// Lose every heartbeat, and send file commits late.
+    pub lose_heartbeats: AtomicBool,
 }
 
 /// What the proxy knows of the process it serves.
@@ -68,6 +76,8 @@ enum Kind {
     Delete,
     Grow,
     ProducerIds,
+    /// The commit of a file: its first op puts `w/{run}/{seq}`.
+    FileCommit,
     Other,
 }
 
@@ -127,6 +137,10 @@ pub struct Proxy {
     rng: Mutex<Rng>,
     /// The first answer to each read, for the bug that answers old reads.
     remembered: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// The high watermarks file commits added to, for the bug that resets one.
+    marks: Mutex<BTreeSet<Vec<u8>>>,
+    /// The files whose commit aborted, by their `w/` key, with the path their next commit takes.
+    aborted: Mutex<BTreeMap<Vec<u8>, &'static str>>,
 }
 
 impl Proxy {
@@ -153,6 +167,8 @@ impl Proxy {
             upstream: Mutex::new(upstream),
             rng: Mutex::new(rng),
             remembered: Mutex::default(),
+            marks: Mutex::default(),
+            aborted: Mutex::default(),
         }
     }
 
@@ -197,6 +213,22 @@ impl Proxy {
             return self.lost().await;
         }
         Ok(answer)
+    }
+
+    /// Sends `request` to the current replica after [`LATE_COMMITS`], from a task of its own: once
+    /// sent, it reaches pulicat even when the broker no longer waits for it.
+    async fn late(&self, request: pb::SubmitRequest) -> Result<pb::SubmitResponse, Status> {
+        self.recorder.bump("proxy.late_commits");
+        let (at, mut client) = lock(&self.upstream).client();
+        let sent = tokio::spawn(async move {
+            sleep(LATE_COMMITS).await;
+            timeout(FORWARD_TIMEOUT, client.submit(request)).await
+        });
+        match sent.await {
+            Ok(Ok(Ok(answer))) => Ok(answer.into_inner()),
+            Ok(Ok(Err(status))) => Err(self.failed(at, status)),
+            _ => Err(self.failed(at, Status::unavailable("no answer in time"))),
+        }
     }
 
     /// Counts a fault of the link and notes it for the broker.
@@ -267,6 +299,9 @@ fn number(key: &[u8], prefix: &str) -> Option<u64> {
 
 fn kind(ops: &[pb::Op]) -> Kind {
     let keys: Vec<&[u8]> = ops.iter().map(key).collect();
+    if ops.first().is_some_and(is_put) && keys.first().is_some_and(|k| k.starts_with(b"w/")) {
+        return Kind::FileCommit;
+    }
     if let Some(run) = ops
         .iter()
         .filter(|o| is_put(o))
@@ -364,8 +399,130 @@ impl Proxy {
                     put.value = encode_counter(n.saturating_sub(BLOCK.unsigned_abs()));
                 }
             }
+            Kind::FileCommit => self.plant_in_commit(ops),
             _ => {}
         }
+    }
+
+    /// Plants the bugs that alter a file commit: `put w/, check f/, check pt/, check t/..,
+    /// append i`.
+    fn plant_in_commit(&self, ops: &mut Vec<pb::Op>) {
+        let bugs = self.setup.bugs;
+        let exists = |key: &[u8]| pb::Op {
+            op: Some(op::Op::Check(pb::Check {
+                key: key.to_vec(),
+                cond: Some(pb::Condition {
+                    kind: Some(condition::Kind::Exists(pb::Exists {})),
+                }),
+            })),
+        };
+        if bugs.skip_fence_check && ops.get(1).is_some_and(|o| key(o).starts_with(b"f/")) {
+            ops[1] = exists(b"runs");
+        }
+        if bugs.skip_taken_check && ops.get(2).is_some_and(|o| key(o).starts_with(b"pt/")) {
+            ops[2] = exists(b"cluster");
+        }
+        if bugs.skip_topic_checks {
+            ops.retain(|o| !(matches!(o.op, Some(op::Op::Check(_))) && key(o).starts_with(b"t/")));
+        }
+        let Some(op::Op::Append(append)) = ops.last_mut().and_then(|o| o.op.as_mut()) else {
+            return;
+        };
+        if bugs.count_one_more
+            && let Some(first) = append.also.first_mut()
+        {
+            first.n += 1;
+        }
+        if bugs.hide_producer_owners {
+            append.put_if.clear();
+        }
+        let added: BTreeSet<Vec<u8>> = append.also.iter().map(|a| a.key.clone()).collect();
+        let reset = {
+            let mut marks = lock(&self.marks);
+            let other = marks.iter().find(|k| !added.contains(*k)).cloned();
+            marks.extend(added);
+            other
+        };
+        if bugs.reset_high_watermark
+            && let Some(key) = reset
+            && self.chance(10)
+        {
+            ops.push(pb::Op {
+                op: Some(op::Op::Put(pb::Put {
+                    key,
+                    value: encode_counter(0),
+                    cond: None,
+                })),
+            });
+        }
+    }
+
+    /// For the bug that answers commits it does not send: an answer as pulicat would give it,
+    /// each counter at the count added to it.
+    fn unsent(ops: &[pb::Op]) -> pb::SubmitResponse {
+        let counters = ops.iter().find_map(|o| match &o.op {
+            Some(op::Op::Append(append)) => Some(
+                [append.n]
+                    .into_iter()
+                    .chain(append.also.iter().map(|a| a.n))
+                    .collect(),
+            ),
+            _ => None,
+        });
+        let done = pb::Committed {
+            version: Some(pb::Version { pos: 1, idx: 0 }),
+            counters: counters.unwrap_or_default(),
+        };
+        pb::SubmitResponse {
+            outcome: Some(submit_response::Outcome::Committed(done)),
+        }
+    }
+
+    /// Counts a file commit sent again after its last one aborted.
+    fn note_file_commit(&self, ops: &[pb::Op]) {
+        let file = ops.first().map(key).unwrap_or_default();
+        if let Some(path) = lock(&self.aborted).remove(file) {
+            self.recorder.bump(path);
+        }
+    }
+
+    /// Notes why a file commit aborted: another run took one of its producers, or one of its
+    /// topics is gone.
+    fn note_aborted_commit(&self, ops: &[pb::Op], failed: usize) {
+        let Some(failed) = ops.get(failed).map(key) else {
+            return;
+        };
+        let path = if failed.starts_with(b"pt/") {
+            "commit.repeated_after_producer_moved"
+        } else if failed.starts_with(b"t/") {
+            "commit.repeated_without_deleted_topic"
+        } else {
+            return;
+        };
+        let file = ops.first().map(key).unwrap_or_default().to_vec();
+        lock(&self.aborted).insert(file, path);
+    }
+
+    /// For the bug that commits a file twice: the commit again under another transaction id,
+    /// without its put of `w/` and without claims. Its outcome is not passed on.
+    async fn commit_again(&self, ops: &[pb::Op]) {
+        let claims = ops
+            .iter()
+            .any(|o| matches!(&o.op, Some(op::Op::Append(a)) if !a.put_if.is_empty()));
+        if claims || ops.len() < 2 {
+            return;
+        }
+        let mut txn_id = [0; 16];
+        txn_id[..8].copy_from_slice(&lock(&self.rng).next_u64().to_le_bytes());
+        txn_id[8..].copy_from_slice(&lock(&self.rng).next_u64().to_le_bytes());
+        self.recorder.sent(&txn_id, self.setup.host);
+        let request = pb::SubmitRequest {
+            txn_id: txn_id.to_vec(),
+            ops: ops[1..].to_vec(),
+        };
+        let _ = self
+            .forward(|mut c| async move { c.submit(request).await })
+            .await;
     }
 
     /// What a committed Submit of `kind` changes in what the proxy knows, once its answer is
@@ -454,6 +611,19 @@ impl Proxy {
         }
     }
 
+    /// Crashes the broker, keeping the answer of the file commit just applied, if it was armed to.
+    async fn crash_if_armed(&self) {
+        if !self.faults.crash_after_commit.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.recorder
+            .lock()
+            .fired
+            .push((self.setup.node, Ending::Crash));
+        self.recorder.bump("commit.then_crashed");
+        std::future::pending::<()>().await;
+    }
+
     /// Ends the broker if a registration was armed to, keeping its answer. Whether it did.
     async fn armed_registration(&self) -> bool {
         let Some(ending) = lock(&self.faults.armed).take() else {
@@ -482,20 +652,40 @@ impl Kv for Proxy {
         if self.setup.bugs.refuse_catalog_submits && catalog && self.chance(30) {
             return Err(Status::internal("refused by the proxy"));
         }
+        let file_commit = kind == Kind::FileCommit;
+        if file_commit {
+            self.note_file_commit(&request.ops);
+        }
         self.plant(&mut request.ops, kind);
+        if file_commit && self.setup.bugs.answer_unsent_commits && self.chance(10) {
+            return Ok(Response::new(Self::unsent(&request.ops)));
+        }
+        let ops = file_commit.then(|| request.ops.clone());
+        let losing = self.faults.lose_heartbeats.load(Ordering::SeqCst);
+        if losing && kind == Kind::Heartbeat {
+            self.fault("proxy.lost_heartbeats");
+            return Err(Status::unavailable("the heartbeat was lost"));
+        }
         if self.faults.slow_commits.load(Ordering::SeqCst) {
             self.recorder.bump("proxy.slowed_commits");
             sleep(self.millis(2_100, 3_200)).await;
         }
         let txn_id = request.txn_id.clone();
-        let answer = self
-            .forward(|mut c| async move { c.submit(request).await })
-            .await?;
+        let answer = if losing && file_commit {
+            self.late(request).await?
+        } else {
+            self.forward(|mut c| async move { c.submit(request).await })
+                .await?
+        };
         let committed = match &answer.outcome {
             Some(submit_response::Outcome::Committed(done)) => done.version,
             Some(submit_response::Outcome::Aborted(aborted)) => {
                 if aborted.failed_op == 0 && matches!(kind, Kind::Create | Kind::Registration(_)) {
                     self.recorder.bump("counter.races");
+                }
+                if let Some(ops) = &ops {
+                    let failed = usize::try_from(aborted.failed_op).unwrap_or(usize::MAX);
+                    self.note_aborted_commit(ops, failed);
                 }
                 None
             }
@@ -505,6 +695,12 @@ impl Kv for Proxy {
             self.recorder.saw(version.pos + 1);
             if matches!(kind, Kind::Registration(_)) && self.armed_registration().await {
                 return Err(Status::unavailable("unreachable"));
+            }
+            if let Some(ops) = &ops {
+                self.crash_if_armed().await;
+                if self.setup.bugs.commit_twice {
+                    self.commit_again(ops).await;
+                }
             }
             self.note_committed(&txn_id, kind);
         }
@@ -543,12 +739,39 @@ impl Kv for Proxy {
         if stale && let Some(old) = self.old_answer(&bytes) {
             return Ok(Response::new(old));
         }
-        let answer = self
+        let owners: Vec<bool> = keys.iter().map(|k| k.starts_with(b"po/")).collect();
+        let numbers: Vec<u64> = keys
+            .iter()
+            .map(|k| {
+                let seq = k
+                    .strip_prefix(b"w/")
+                    .and_then(|r| r.rsplit(|b| *b == b'/').next());
+                seq.and_then(|n| std::str::from_utf8(n).ok()?.parse().ok())
+                    .unwrap_or(0)
+            })
+            .collect();
+        let files = keys.iter().all(|k| k.starts_with(b"w/"));
+        let mut answer = self
             .forward(|mut c| async move { c.transact_get(request).await })
             .await?;
         self.recorder.saw(answer.at);
         if stale {
             self.remember(bytes, &answer);
+        }
+        if self.setup.bugs.hide_producer_owners {
+            for (state, owner) in answer.states.iter_mut().zip(owners) {
+                if owner {
+                    *state = pb::KeyState::default();
+                }
+            }
+        }
+        if self.setup.bugs.rebuild_one_file_short && files {
+            let newest = (answer.states.iter_mut().zip(&numbers))
+                .filter(|(state, _)| state.found.is_some())
+                .max_by_key(|(_, seq)| **seq);
+            if let Some((state, _)) = newest {
+                *state = pb::KeyState::default();
+            }
         }
         Ok(Response::new(answer))
     }

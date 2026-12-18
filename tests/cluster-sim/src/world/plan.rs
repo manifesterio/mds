@@ -3,7 +3,7 @@
 //! Faults happen in the first part of a run and end in a heal. Clients work all through it, and
 //! after the heal and the settling of the live set they ask every broker for Metadata and group
 //! owners, so that the settled answers can be compared.
-use super::{Action, Ending, Layout, Scripted, Timed};
+use super::{Action, Ending, Layout, Planned, Producer, Scripted, Stall, Timed};
 use crate::history::Op;
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
@@ -15,6 +15,8 @@ pub const HEAL_MS: u64 = 40_000;
 /// When the clients ask for the settled answers, and how long a run lasts.
 const SETTLED_FROM_MS: u64 = 68_000;
 pub const RUN_MS: u64 = 80_000;
+/// When producers stop sending.
+const PRODUCE_UNTIL_MS: u64 = HEAL_MS + 30_000;
 
 const NAMES: [&str; 4] = ["t0", "t1", "t2", "t3"];
 const GROUPS: [&str; 4] = ["g0", "g1", "g2", "g3"];
@@ -24,6 +26,7 @@ const GROUPS: [&str; 4] = ["g0", "g1", "g2", "g3"];
 pub struct Scenario {
     pub layout: Layout,
     pub script: Vec<Scripted>,
+    pub producers: Vec<Producer>,
     pub plan: Vec<Timed>,
     pub run_ms: u64,
 }
@@ -39,6 +42,16 @@ pub fn scenario(seed: u64) -> Scenario {
     let nodes: Vec<NodeId> = layout.brokers().into_iter().map(|(n, _)| n).collect();
     let mut plan = faults(&mut rng, &nodes, usize::from(layout.replicas));
     plan.extend(slow_commits(seed, &nodes));
+    let producers = producers(seed, &layout, &nodes);
+    let not_idempotent = producers.iter().find(|p| !p.idempotent);
+    let zone = not_idempotent
+        .or(producers.first())
+        .and_then(|p| p.zone.as_ref());
+    let busy: Vec<NodeId> = (layout.brokers().into_iter())
+        .filter(|(_, z)| zone.is_none_or(|zone| zone == z))
+        .map(|(node, _)| node)
+        .collect();
+    plan.extend(write_faults(seed, &nodes, &busy));
     plan.push(Timed {
         at_ms: HEAL_MS,
         action: Action::Heal,
@@ -50,6 +63,7 @@ pub fn scenario(seed: u64) -> Scenario {
     Scenario {
         layout,
         script,
+        producers,
         plan,
         run_ms: RUN_MS,
     }
@@ -123,6 +137,117 @@ fn slow_commits(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
             action: Action::FastCommits(node),
         },
     ]
+}
+
+/// Faults of S3, crashes right after a commit, holds of a broker's link to pulicat longer than a
+/// run lives without a heartbeat, and lost heartbeats with late commits, each in some seeds,
+/// before the heal. Heartbeats are lost on one of the `busy` brokers: those of the zone of a
+/// producer that is not idempotent if there is one, whose late commit a fenced run cannot have
+/// refused for its producers alone. Drawn from a stream of its own, so that the other faults of
+/// a seed stay as they are.
+fn write_faults(seed: u64, nodes: &[NodeId], busy: &[NodeId]) -> Vec<Timed> {
+    let mut rng = Rng::new(derive(seed, 0x7333_6661));
+    let mut plan = Vec::new();
+    let mut at = |at_ms: u64, action: Action| plan.push(Timed { at_ms, action });
+    let window = |rng: &mut Rng, lo: u64, hi: u64| {
+        let start = rng.range(FAULTS_FROM_MS, HEAL_MS - 16_000);
+        (start, (start + rng.range(lo, hi)).min(HEAL_MS - 1))
+    };
+    if rng.percent(35) {
+        let (start, end) = window(&mut rng, 3_000, 15_000);
+        at(start, Action::RefusePuts);
+        at(end, Action::TakePuts);
+    }
+    if rng.percent(35) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 5_000, 20_000);
+        at(start, Action::FlakyPuts(node));
+        at(end, Action::SteadyPuts(node));
+    }
+    if rng.percent(30) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 2_000, 9_000);
+        at(start, Action::HoldPuts(node));
+        at(end, Action::ReleasePuts(node));
+    }
+    if rng.percent(25) {
+        let node = *rng.pick(nodes);
+        at(
+            rng.range(FAULTS_FROM_MS, HEAL_MS - 5_000),
+            Action::CrashAfterCommit(node),
+        );
+    }
+    if rng.percent(25) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 10_000, 14_000);
+        at(start, Action::Hold(node));
+        at(end, Action::Release(node));
+    }
+    if rng.percent(50) && !busy.is_empty() {
+        let node = *rng.pick(busy);
+        let (start, end) = window(&mut rng, 10_000, 14_000);
+        at(start, Action::LoseHeartbeats(node));
+        at(end, Action::KeepHeartbeats(node));
+    }
+    plan
+}
+
+/// 2 to 4 producers, most of them idempotent, each sending a batch every 100 to 400 ms from 2 to
+/// 4 s until 30 s after the heal, to the topics the clients create and delete. One in five
+/// misbehaves once before the heal. Drawn from a stream of its own, so that the rest of a seed
+/// stays as it is.
+fn producers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Producer> {
+    let mut rng = Rng::new(derive(seed, 0x7072_6f64));
+    let zones: Vec<Zone> = layout.zones.iter().map(|(z, _)| z.clone()).collect();
+    let count = usize::try_from(rng.range(2, 4)).unwrap_or(2);
+    (0..count)
+        .map(|index| {
+            let idempotent = rng.percent(70);
+            let acks = if idempotent {
+                -1
+            } else {
+                *rng.pick(&[-1, 1, 0])
+            };
+            let zone = rng.percent(90).then(|| rng.pick(&zones).clone());
+            let every = rng.range(100, 400);
+            let mut batches = Vec::new();
+            let mut at_ms = rng.range(2_000, 4_000);
+            while at_ms < PRODUCE_UNTIL_MS {
+                batches.push(Planned {
+                    at_ms,
+                    topic: (*rng.pick(&NAMES)).to_owned(),
+                    key: u32::try_from(rng.below(3)).unwrap_or(0),
+                    records: u32::try_from(rng.range(1, 3)).unwrap_or(1),
+                    value_bytes: u32::try_from(rng.range(64, 2_048)).unwrap_or(64),
+                });
+                at_ms += rng.range(every / 2, every * 3 / 2);
+            }
+            let stalls = if rng.percent(20) {
+                let stall = if rng.percent(50) {
+                    Stall::MidRequest
+                } else {
+                    Stall::Unread
+                };
+                vec![(rng.range(FAULTS_FROM_MS, HEAL_MS - 12_000), stall)]
+            } else {
+                Vec::new()
+            };
+            let mut bootstrap = nodes.to_vec();
+            let first = usize::try_from(rng.below(nodes.len() as u64)).unwrap_or(0);
+            bootstrap.rotate_left(first);
+            Producer {
+                index,
+                zone,
+                bootstrap,
+                idempotent,
+                acks,
+                elsewhere: 10,
+                batches,
+                stalls,
+                until_ms: PRODUCE_UNTIL_MS,
+            }
+        })
+        .collect()
 }
 
 fn script(rng: &mut Rng, layout: &Layout, nodes: &[NodeId]) -> Vec<Scripted> {

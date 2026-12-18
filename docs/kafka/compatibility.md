@@ -229,7 +229,22 @@ there is.
 - **No message format v0 or v1.** Produce v0 to v2 and Fetch v0 to v3 carry the message sets of
   magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
   Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0
-  all the same, as Kafka 4.0 does, because librdkafka turns compression off without it.
+  all the same, as Kafka 4.0 does, because librdkafka turns compression off without it. Until
+  Fetch is served, librdkafka cannot produce: it writes record batches only to a broker that lists
+  Fetch from v4, and sends message sets of format v0 otherwise. Such a set, of any length, answers
+  INVALID_RECORD (87) for its partition, as 3.9.1 does from Produce v3, and the other partitions
+  of the request are stored.
+- **Records cut short close the connection.** A Produce whose records end inside an entry, or
+  begin with a format-2 entry shorter than 61 bytes, closes the connection, where 3.9.1 (with acks
+  other than 0) keeps it and answers an error, INVALID_RECORD (87) for the partition of a cut
+  entry. An entry whose length field is below 14 closes the connection or answers INVALID_RECORD,
+  where 3.9.1 answers CORRUPT_MESSAGE (2) for every partition.
+- **A topic deleted and created again may refuse one Produce.** For up to 2 s after a topic is
+  deleted and created again under the same name, a broker may still use the deleted topic and
+  answer a Produce UNKNOWN_TOPIC_OR_PARTITION (3); nothing is stored under the deleted topic, the
+  client sends the batch again and it is stored in the new topic, but a Java client with
+  idempotence off and more than one request in flight may store the batches it sends again in
+  another order, as after any error it retries.
 - **A Produce answer waits at least 5 s.** The broker answers once the batches are stored, at most
   the request's `timeout_ms` later, but never sooner than 5 s, whatever `timeout_ms` says: a batch
   waits up to 250 ms for its file to be written, so a request that allows 0 ms would otherwise

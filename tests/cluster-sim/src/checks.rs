@@ -1,24 +1,35 @@
 //! One checker per invariant. Each reads a [`History`] and returns the violations it finds.
 //!
-//! The checkers read three things: the commits of the `cluster` table in their real order, what
-//! the clients were answered, and what the runs did. A call with no answer, or one answered
+//! The checkers read the commits of the `cluster` table in their real order, the objects S3
+//! held at the end, what the clients were answered, and what the runs did; of a broker's memory
+//! only the bytes of requests it held. A call with no answer, or one answered
 //! `REQUEST_TIMED_OUT`, may or may not have been applied, so nothing is concluded from it. When a
 //! read happened is known only to lie between the start and the end of its call; which entries
 //! of the log it may have seen follows from when each entry was sent and first seen (see
 //! [`Timeline::window`]).
 mod catalog;
+mod load;
 mod producer_ids;
 mod registry;
 mod routing;
+mod stored;
 
 pub use catalog::{
     catalog_consistent, deleted_topics_stay_deleted, no_unknown_server_errors, one_create_wins,
     partitions_only_grow, topic_numbers_never_reused,
 };
+pub use load::{SETTLE_MS, held_bytes_stay_within_the_limit, produces_are_answered_after_the_heal};
 pub use producer_ids::producer_ids_are_unique;
 pub use registry::one_unfenced_run_per_node;
 pub use routing::{
     dead_brokers_are_left_out, dead_checked_calls, metadata_answers_the_clients_zone, settled_calls,
+};
+pub(crate) use stored::{Judged, out_of_order_answers, stored_producer_batches, storing_runs};
+pub use stored::{
+    acknowledged_batches_are_stored, deleted_topics_take_no_batches, fenced_runs_commit_nothing,
+    files_commit_once, high_watermarks_never_fall, no_batch_is_stored_twice, offsets_are_dense,
+    out_of_order_refusals_are_true, producers_find_their_batches_in_order,
+    records_point_at_stored_bytes,
 };
 
 use crate::history::{Answer, Event, History};
@@ -29,7 +40,7 @@ use std::fmt::Write as _;
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;
 
 /// Every checker, by name.
-pub const ALL: [(&str, Checker); 10] = [
+pub const ALL: [(&str, Checker); 22] = [
     ("catalog_consistent", catalog_consistent),
     ("topic_numbers_never_reused", topic_numbers_never_reused),
     ("one_create_wins", one_create_wins),
@@ -43,6 +54,39 @@ pub const ALL: [(&str, Checker); 10] = [
     ("dead_brokers_are_left_out", dead_brokers_are_left_out),
     ("no_unknown_server_errors", no_unknown_server_errors),
     ("producer_ids_are_unique", producer_ids_are_unique),
+    ("offsets_are_dense", offsets_are_dense),
+    ("no_batch_is_stored_twice", no_batch_is_stored_twice),
+    (
+        "acknowledged_batches_are_stored",
+        acknowledged_batches_are_stored,
+    ),
+    (
+        "records_point_at_stored_bytes",
+        records_point_at_stored_bytes,
+    ),
+    ("high_watermarks_never_fall", high_watermarks_never_fall),
+    ("files_commit_once", files_commit_once),
+    ("fenced_runs_commit_nothing", fenced_runs_commit_nothing),
+    (
+        "deleted_topics_take_no_batches",
+        deleted_topics_take_no_batches,
+    ),
+    (
+        "producers_find_their_batches_in_order",
+        producers_find_their_batches_in_order,
+    ),
+    (
+        "out_of_order_refusals_are_true",
+        out_of_order_refusals_are_true,
+    ),
+    (
+        "held_bytes_stay_within_the_limit",
+        held_bytes_stay_within_the_limit,
+    ),
+    (
+        "produces_are_answered_after_the_heal",
+        produces_are_answered_after_the_heal,
+    ),
 ];
 
 /// Every violation every checker finds.

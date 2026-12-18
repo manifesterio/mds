@@ -13,20 +13,31 @@ pub mod table;
 pub mod world;
 
 pub use checks::{
-    catalog_consistent, check_all, dead_brokers_are_left_out, deleted_topics_stay_deleted,
-    metadata_answers_the_clients_zone, no_unknown_server_errors, one_create_wins,
-    one_unfenced_run_per_node, partitions_only_grow, producer_ids_are_unique,
+    acknowledged_batches_are_stored, catalog_consistent, check_all, dead_brokers_are_left_out,
+    deleted_topics_stay_deleted, deleted_topics_take_no_batches, fenced_runs_commit_nothing,
+    files_commit_once, held_bytes_stay_within_the_limit, high_watermarks_never_fall,
+    metadata_answers_the_clients_zone, no_batch_is_stored_twice, no_unknown_server_errors,
+    offsets_are_dense, one_create_wins, one_unfenced_run_per_node, out_of_order_refusals_are_true,
+    partitions_only_grow, producer_ids_are_unique, producers_find_their_batches_in_order,
+    produces_are_answered_after_the_heal, records_point_at_stored_bytes,
     topic_numbers_never_reused,
 };
 pub use history::{
-    Answer, Commit, Event, History, MembershipChange, Op, PartitionAnswer, RunRecord, TopicAnswer,
-    TopicRecord, Violation, Write,
+    Answer, Commit, Event, History, MembershipChange, Op, PartitionAnswer, RunRecord, SentBatch,
+    StoredBatch, StoredObject, TopicAnswer, TopicRecord, Violation, Write,
 };
-pub use world::{Action, Bugs, Ending, Layout, Run, Scripted, Timed, World};
+pub use world::{
+    Action, Bugs, Ending, Layout, Planned, Producer, Run, Scripted, Stall, Timed, World,
+};
 
 /// The run of the scenario `seed` draws, with `bugs` planted.
 pub fn run_seed(seed: u64, bugs: Bugs) -> Result<Run, String> {
     let scenario = world::plan::scenario(seed);
     let world = World::new(seed, scenario.layout, bugs);
-    world.run(&scenario.script, &scenario.plan, scenario.run_ms)
+    world.run(
+        &scenario.script,
+        &scenario.producers,
+        &scenario.plan,
+        scenario.run_ms,
+    )
 }

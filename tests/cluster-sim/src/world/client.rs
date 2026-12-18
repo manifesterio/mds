@@ -241,6 +241,7 @@ impl Client {
                     })
             }
             Op::InitProducerId => self.init_producer_id(broker, client_id).await,
+            Op::Produce { .. } => Err("producers send their own batches".to_owned()),
         };
         answer.unwrap_or_else(Answer::None)
     }

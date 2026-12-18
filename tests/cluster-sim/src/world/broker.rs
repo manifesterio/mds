@@ -1,9 +1,10 @@
 //! A broker process on a simulated host, put together as the `manifester` binary puts one
 //! together: `lifecycle::start`, then `Process::run` on the Kafka listener until stopped. Its
 //! connection to pulicat goes through the proxy, which runs on the same host.
-use super::Bugs;
 use super::proxy::{Faults, Process, Proxy, Setup};
 use super::record::{Recorder, now_ms};
+use super::s3::{Bucket, S3};
+use super::{Bugs, request_memory};
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 use mds_kafka_broker_server::config::BrokerConfig;
@@ -11,12 +12,13 @@ use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle;
 use mds_kafka_broker_server::listener::Accepted;
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
-use object_store::ObjectStore;
+use metrics::{Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, SharedString, Unit};
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::KvServer;
 use pulicat_server_sim::Signal;
 use pulicat_server_sim::harness::EPOCH_MS;
 use pulicat_server_sim::net::{self, Closing};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
@@ -48,6 +50,8 @@ pub struct BrokerHost {
     pub faults: Arc<Faults>,
     /// Completing it stops the current process cleanly.
     pub stop: Mutex<Signal>,
+    /// When the current process started.
+    pub started_ms: AtomicU64,
     starts: AtomicU64,
     /// The host's number, for its random streams.
     index: u64,
@@ -64,7 +68,7 @@ pub struct Shared {
     /// The node whose proxy hides another broker's record, and the node it hides.
     pub hiding: Option<(NodeId, NodeId)>,
     /// The bucket every broker of the cluster puts its files in.
-    pub bucket: Arc<dyn ObjectStore>,
+    pub s3: Arc<S3>,
 }
 
 impl BrokerHost {
@@ -85,6 +89,7 @@ impl BrokerHost {
             closing: Arc::default(),
             faults: Arc::default(),
             stop: Mutex::new(Signal::new()),
+            started_ms: AtomicU64::new(0),
             starts: AtomicU64::new(0),
             index,
         }
@@ -101,6 +106,7 @@ impl BrokerHost {
     /// The process this host runs, each time it starts.
     pub async fn serve(self: Arc<Self>, shared: Shared) -> turmoil::Result {
         self.closing.finish();
+        self.started_ms.store(now_ms(), Ordering::SeqCst);
         let incarnation = self.starts.fetch_add(1, Ordering::SeqCst);
         let stop = Signal::new();
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = stop.clone();
@@ -142,8 +148,10 @@ impl BrokerHost {
         );
         let mut config = BrokerConfig::new(self.node, self.host.to_owned(), KAFKA_PORT);
         config.zone = self.zone.clone();
+        let limit = request_memory(shared.bugs, self.node);
+        config.request_memory_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
         let started = loop {
-            let bucket = Arc::clone(&shared.bucket);
+            let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host));
             if let Ok(started) =
                 lifecycle::start(config.clone(), kv.clone(), bucket, env.clone()).await
             {
@@ -268,5 +276,117 @@ impl AsyncWrite for Served {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// A broker process's future, polled with [`Held`] as its recorder of metrics, so that the read
+/// gate it makes reports the bytes it holds to the simulation.
+pub struct Measured<F> {
+    inner: Pin<Box<F>>,
+    held: Held,
+}
+
+impl<F: Future> Measured<F> {
+    pub fn new(inner: F, held: Held) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            held,
+        }
+    }
+}
+
+impl<F: Future> Future for Measured<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let this = self.get_mut();
+        metrics::with_local_recorder(&this.held, || this.inner.as_mut().poll(cx))
+    }
+}
+
+/// The gauge of the bytes a read gate holds; every other metric goes nowhere.
+#[derive(Clone, Debug)]
+pub struct Held {
+    pub node: NodeId,
+    /// The bytes the broker may hold.
+    pub limit: u64,
+    pub recorder: Recorder,
+}
+
+/// How close to its limit a gate's bytes come for the largest request of a producer to wait.
+const LARGEST_REQUEST: u64 = 8 * 1024;
+
+/// One process's bytes held: the value, the most so far, and whether the gate filled since it
+/// last held nothing.
+#[derive(Debug)]
+struct HeldGauge {
+    held: Held,
+    state: Mutex<(f64, u64, bool)>,
+}
+
+impl HeldGauge {
+    /// Notes each new high, and a gate that filled and then held nothing.
+    // The gauge counts whole KiB, far below 2^53, and never below zero.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn change(&self, change: impl FnOnce(f64) -> f64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (value, most, filled) = &mut *state;
+        *value = change(*value);
+        let bytes = value.max(0.0).round() as u64;
+        if bytes > *most {
+            *most = bytes;
+            let now = now_ms();
+            self.held
+                .recorder
+                .lock()
+                .held
+                .push((self.held.node, now, bytes));
+        }
+        if bytes + LARGEST_REQUEST > self.held.limit {
+            *filled = true;
+        } else if bytes == 0 && *filled {
+            *filled = false;
+            self.held.recorder.bump("gate.closed_then_opened");
+        }
+    }
+}
+
+impl GaugeFn for HeldGauge {
+    fn increment(&self, value: f64) {
+        self.change(|v| v + value);
+    }
+
+    fn decrement(&self, value: f64) {
+        self.change(|v| v - value);
+    }
+
+    fn set(&self, value: f64) {
+        self.change(|_| value);
+    }
+}
+
+impl metrics::Recorder for Held {
+    fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
+        Counter::noop()
+    }
+
+    fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
+        if key.name() != "kafka_request_bytes_held" {
+            return Gauge::noop();
+        }
+        Gauge::from_arc(Arc::new(HeldGauge {
+            held: self.clone(),
+            state: Mutex::new((0.0, 0, false)),
+        }))
+    }
+
+    fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+        Histogram::noop()
     }
 }

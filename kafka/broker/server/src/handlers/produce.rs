@@ -37,9 +37,10 @@ enum Pending {
 /// run ended before its commit is answered NOT_LEADER_OR_FOLLOWER.
 ///
 /// `acks` other than -1, 0 and 1 answers INVALID_REQUIRED_ACKS for every partition. A
-/// transactional id, or a transactional batch anywhere in the request, answers
-/// TRANSACTIONAL_ID_AUTHORIZATION_FAILED for every partition. With `acks=0` nothing is answered,
-/// and an error found before queueing closes the connection, as Kafka 3.9.1 does.
+/// transactional id, or a transactional batch first in a partition's records (Kafka 3.9.1 looks no
+/// further), answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED for every partition. With `acks=0`
+/// nothing is answered, and an error found before queueing closes the connection, as Kafka 3.9.1
+/// does.
 pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: ProduceRequest) -> Answer {
     let topics = request.topic_data.unwrap_or_default();
     let acks = request.acks;
@@ -47,7 +48,7 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: ProduceR
         || topics
             .iter()
             .flat_map(|topic| topic.partition_data.iter().flatten())
-            .flat_map(|partition| partition.records.iter().flat_map(|frame| &frame.batches))
+            .filter_map(|partition| partition.records.as_ref()?.batches.first())
             .any(deflated::Batch::is_transactional);
     let refused = match acks {
         -1..=1 if transactional => Some(ErrorCode::TransactionalIdAuthorizationFailed),

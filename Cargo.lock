@@ -2065,10 +2065,14 @@ dependencies = [
 name = "manifester-cluster-sim"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
  "mds-kafka-broker-core",
  "mds-kafka-broker-server",
  "mds-kafka-broker-storage",
  "mds-kafka-protocol",
+ "metrics",
  "object_store",
  "prost",
  "pulicat-proto",

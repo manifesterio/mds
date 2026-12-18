@@ -540,7 +540,8 @@ pub fn no_unknown_server_errors(history: &History) -> Vec<Violation> {
         let codes = match &event.answer {
             Answer::Topic { error_code, .. }
             | Answer::Coordinator { error_code, .. }
-            | Answer::ProducerId { error_code, .. } => vec![*error_code],
+            | Answer::ProducerId { error_code, .. }
+            | Answer::Produced { error_code, .. } => vec![*error_code],
             Answer::Metadata { topics, .. } => topics.iter().map(|t| t.error_code).collect(),
             Answer::Cluster { .. } | Answer::None(_) => Vec::new(),
         };

@@ -118,3 +118,59 @@ unadvertised requests (InitProducerID, JoinGroup, OffsetFetch) anyway, at its ow
 version. The broker closes the connection for an unadvertised API, as Kafka does, and franz-go
 reports "broker closed the connection immediately after a request was issued ... is SASL
 missing?". This goes away once Produce is advertised.
+
+## Against manifester with Produce (2026-12-18)
+
+The broker now serves Produce (versions 3 to 11, listed from 0) and InitProducerId as well; Fetch,
+ListOffsets and the group APIs are still not served. This section replaces the reasons above.
+
+How it was started, on the build machine: pulicat on its `s3` backend in the local SeaweedFS, under
+key prefixes of its own, and the broker's files in the same bucket under the new cluster's id. A
+fresh cluster for every run; nothing to create beforehand:
+
+```
+PULICAT_BACKEND=s3 PULICAT_S3_ENDPOINT=http://localhost:8333 PULICAT_S3_BUCKET=pulicat \
+PULICAT_STATIC_ACCESS_KEY=dummy PULICAT_STATIC_SECRET_KEY=dummysecret \
+PULICAT_META_TABLE=compat-<run>-meta PULICAT_LOGLET_TABLE=compat-<run>-log \
+PULICAT_LISTEN=127.0.0.1:39051 PULICAT_ADMIN_LISTEN=127.0.0.1:39052 \
+MANIFESTER_METRICS_LISTEN=127.0.0.1:39093 \
+MDS_KAFKA_LISTEN=[::]:39092 MDS_KAFKA_ADVERTISED=localhost:39092 MDS_NUM_PARTITIONS=1 \
+MDS_S3_BUCKET=pulicat MDS_S3_ENDPOINT=http://localhost:8333 \
+MDS_STATIC_ACCESS_KEY=dummy MDS_STATIC_SECRET_KEY=dummysecret \
+target/release/manifester serve
+```
+
+Runs (`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling TEST_TIMEOUT=120s`: all 147 names of `reference.pass`; passed 131, failed 16.
+2. The 131 in allow mode: passed 131.
+3. The 131 in allow mode: passed 131.
+
+`tests.allow` holds the 131: the 127 of before and four that produce:
+
+- `TestClient_ProduceLargeMessages`: a record over the client's batch limit fails in the client, and
+  a 10 MB record to a topic with `max.message.bytes` of 50 KB is answered MESSAGE_TOO_LARGE.
+- `TestIssue769`: a record whose context is already canceled fails at once; a record is produced;
+  after the client forgets its producer id, it asks InitProducerId again and the next record is
+  produced.
+- `TestIssueProduceSyncManualPartitionNegativeDoesNotPanic`: one record is produced, then a record
+  for partition -1 fails without a panic.
+- `TestIssue434`: records are produced to two topics and one topic is deleted; the test then
+  checks that the deleted topic is missing from fetch answers. **It passes because Fetch is not
+  served**, so no answer has the topic; the pass says nothing about Fetch.
+
+Why the other 16 fail. Each produced what it needed without an error; none fails in Produce or
+InitProducerId.
+
+- Fetch and ListOffsets, 11 tests that wait for the records they produced:
+  `TestAddRemovePartitions`, `TestConsumeMaxDecompressBatchBytes`, `TestDirectPartitionPurge`,
+  `TestHookPollStart`, `TestIssue325`, `TestIssue337`, `TestIssue865`,
+  `TestIssueFetchLargerThanBrokerMaxReadBytes`, `TestPauseIssue489`, `TestPauseIssueOct2023`,
+  `TestPooling`.
+- Groups, 4: `TestGroupETL`, `TestGroupSimple` and `TestIssue523` (JoinGroup: "broker is too
+  old"), and `TestConsumeRegex` (expects `__consumer_offsets` in Metadata).
+- Time, 1: `TestClient_Produce`. Fifty goroutines produce 20,000 records one at a time to one
+  partition, with at most 5,000 bytes buffered in the client. Each answer waits for its file: 0.27 s
+  on average from a file's first batch to its commit, 250 ms of it the wait for more batches. So the
+  broker stored 18 batches a second: 1,662 in 90 s, at a steady rate. It did not finish within 120 s, nor within 5 minutes
+  (run.sh's default), and it reported no error. On Kafka 3.9.1 it passes.

@@ -1,7 +1,9 @@
 pub mod checkers;
 pub mod common;
 pub mod planted;
+pub mod produce_checkers;
 pub mod replay;
+pub mod scenarios;
 pub mod seeds;
 
 #[test]

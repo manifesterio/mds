@@ -130,3 +130,89 @@ failed" and "1/1 brokers are down" before it connects over IPv4. Tests that fail
 error then fail at random: in two repeat runs `0002_unkpart` failed both times on that error,
 `0063_clusterid` once (no cluster id within 2 s) and `0123_connections_max_idle` twice (no idle
 disconnect seen). That is the test setup, not the broker.
+
+## Against manifester with Produce (2026-12-18)
+
+The broker now serves Produce (versions 3 to 11, listed from 0) and InitProducerId as well; Fetch,
+ListOffsets and the group APIs are still not served. This section replaces the reasons above.
+
+Started as in franz-go's FINDINGS.md (pulicat on its `s3` backend in the local SeaweedFS, a fresh
+cluster for every run), with `MDS_NUM_PARTITIONS=4` and the listener on `[::]:39092`.
+
+Runs (`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling TEST_TIMEOUT=240`: all 77 names of `reference.pass`; passed 8, failed 65, no
+   result 4 (about 8 minutes).
+2. The 8 in allow mode: passed 8.
+3. The 8 in allow mode: passed 8.
+
+`tests.allow` holds the 8: the 6 of before and two more.
+
+- `0001_multiobj`: creates and destroys five producers, each of which produces one message. It
+  checks no delivery, so the pass says nothing about Produce.
+- `0075_retry`: Metadata sent again after a socket delayed by 3 s times out. It produces nothing.
+  It had no result at 240 s on 2026-12-16 and passes in 16 s now; why it hung then is not known.
+- `0068_produce_timeout` still passes: its 10 messages time out behind the delay the test puts on
+  the socket, which is what it checks.
+
+**librdkafka cannot produce to this broker until Fetch is served.** It writes record batches
+(message format v2) only when the broker lists Produce from 3 and Fetch from 4
+(`RD_KAFKA_FEATURE_MSGVER2` in `src/rdkafka_feature.c`, alike in 2.11.0 and 2.16.0). Fetch is not
+listed yet, so it sends Produce v10 with a message set of format v0. Kafka 3.9.1 refuses such a
+request with INVALID_RECORD for each partition (read from its `ProduceRequest`, not run); it never
+gets one from librdkafka, because it lists Fetch. The broker refuses it too, but how depends on the bytes, because it reads them as v2 batch
+headers:
+
+- INVALID_RECORD (87), as 3.9.1 answers: 7 tests (0003, 0008, 0011, 0012, 0054, 0059, 0092).
+- TRANSACTIONAL_ID_AUTHORIZATION_FAILED (53), which librdkafka treats as fatal: 38 tests (0013,
+  0014, 0015, 0017, 0018, 0019, 0020, 0021, 0022, 0026, 0029, 0030, 0031, 0033, 0034, 0036, 0038,
+  0041, 0042, 0044, 0049, 0050, 0051, 0056, 0060, 0076, 0082, 0088, 0089, 0090, 0091, 0093, 0112,
+  0118, 0122, 0125, 0130, 0132). **A bug.** The request has no transactional id, but the broker
+  takes the transactional bit from bytes 21 and 22 of each message, where a v0 message holds the
+  end of its key length and the first byte of its key (`t`, 0x74, has the bit). 3.9.1 never counts
+  a v0 message as transactional.
+- The connection closed: 10 tests (0005, 0007, 0039, 0048, 0057, 0065, 0070, 0073, 0085, 0086).
+  **A bug.** A v0 message shorter than a v2 batch header (61 bytes) cannot be decoded, and the
+  broker closes the connection on a request it cannot decode; 3.9.1 answers INVALID_RECORD.
+- `0127_fetch_queue_backoff` waits 60 s in its first flush and logs no error.
+
+The smallest reproduction, with librdkafka 2.11.0's `examples/rdkafka_performance` (built with the
+same `configure` flags) against a fresh broker:
+
+```
+rdkafka_performance -P -t T -b localhost:39092 -c 1 -z none -X enable.idempotence=false -k t -s 40
+    # TRANSACTIONAL_ID_AUTHORIZATION_FAILED
+... -k a -s 40   # INVALID_RECORD
+... -k t -s 10   # "Disconnected": the broker closed the connection
+```
+
+Each v0 set that the broker reads as a batch also logs `batch.crc=... computed=...` at ERROR from
+the protocol decoder: 82,963 lines in the ceiling run.
+
+**Both bugs and the ERROR lines are fixed since these runs.** The protocol decoder now reads an
+entry of a message set by its magic byte, as 3.9.1's `ByteBufferLogInputStream` does: an entry of
+format 0 or 1 is a batch with no producer and no attributes, whatever its length, so it is never
+transactional and the request decodes; the produce handler, like 3.9.1's
+`RequestUtils.hasTransactionalRecords`, looks only at the first batch of each partition for the
+transactional bit; and the partition answers INVALID_RECORD. A bad CRC and a snappy block that does
+not decompress log at DEBUG. The three commands above, and `-c 10 -k t -s 10` (a set of 10
+messages), against a fresh broker built from the fix: each answered "Broker failed to validate
+record" (INVALID_RECORD), no connection closed, and the broker logged nothing at WARN or ERROR. The
+suite was not run again, so the counts above are those of the runs with the bugs.
+
+Why the rest fail, apart from producing:
+
+- Groups, 10: the 0045 tests (no assignment), 0040, 0069, 0083, 0084 and 0094 (JoinGroup:
+  "Required feature not supported by broker"), 0099 and 0140 (committed offsets).
+- ListOffsets and Fetch, 2: 0067_empty_topic and 0114_sticky_partitioning.
+- `0081_admin` fails at CreateAcls, as before; ACLs are never served.
+
+### Compression with librdkafka 2.11
+
+librdkafka 2.11.0 (commit c56a3e68483ae33622901988ab9c4085f0785c3c, cloned under `target/` and
+built with the same `configure` flags) compresses a batch only when the broker lists Produce from
+version 0 (`rd_kafka_msgset_writer_select_MsgVersion` in `src/rdkafka_msgset_writer.c`). Its ApiVersions log
+against the broker shows `ApiKey Produce (0) Versions 0..11`, and `rdkafka_performance -z gzip`,
+`-z snappy` and `-z lz4` each sent its message set compressed ("Produce MessageSet with 20
+message(s) ... gzip"). No compressed batch was stored, because the sets are of format v0 (see
+above), so the codec of a stored batch could not be read. That check waits for Fetch.

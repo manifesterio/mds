@@ -4,18 +4,20 @@ mod broker;
 mod client;
 mod extract;
 pub mod plan;
+mod producer;
 mod proxy;
 mod record;
+mod s3;
 
 pub use record::Ending;
 
 use crate::history::{History, Op};
 use crate::rng::{Rng, derive};
-use broker::{BrokerHost, Shared};
+use broker::{BrokerHost, Held, Measured, Shared};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
-use object_store::memory::InMemory;
 use pulicat_server_sim::harness::{Action as ReplicaAction, Harness};
 use record::Recorder;
+use s3::S3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -75,6 +77,23 @@ pub enum Action {
     /// it has committed, and then ends the broker that way: a broker that stops or crashes
     /// while its registration has an unknown outcome.
     ArmRegistration(NodeId, Ending),
+    /// Crashes a broker once its next file commit is applied, before the answer reaches it.
+    CrashAfterCommit(NodeId),
+    /// Loses every heartbeat of a broker on its way to pulicat, and sends each of its file
+    /// commits 4 s late, even when the broker no longer waits for it, until
+    /// [`Action::KeepHeartbeats`].
+    LoseHeartbeats(NodeId),
+    KeepHeartbeats(NodeId),
+    /// S3 answers some puts of a broker late, refuses some, and stores some without answering,
+    /// until [`Action::SteadyPuts`].
+    FlakyPuts(NodeId),
+    SteadyPuts(NodeId),
+    /// S3 holds every put of a broker until [`Action::ReleasePuts`], then stores it.
+    HoldPuts(NodeId),
+    ReleasePuts(NodeId),
+    /// S3 refuses every put until [`Action::TakePuts`].
+    RefusePuts,
+    TakePuts,
     /// Ends every fault: repairs and releases the network, restarts what is down, and stops
     /// the second processes.
     Heal,
@@ -139,6 +158,93 @@ pub struct Bugs {
     /// The proxy writes the producer id counter one block lower when a broker takes a block, so
     /// that the block is given out again.
     pub reuse_producer_ids: bool,
+    /// The proxy adds one to the first high watermark a file commit adds to.
+    pub count_one_more: bool,
+    /// The proxy checks that `cluster` exists where a file commit checks `pt/{run}`, so that a
+    /// run commits batches of a producer another run took.
+    pub skip_taken_check: bool,
+    /// The proxy hides every `po/{pid}` a broker reads, and drops the claims of producers from
+    /// file commits, so that a broker stores batches of producers it knows nothing of.
+    pub hide_producer_owners: bool,
+    /// The proxy answers one file commit in ten as committed without sending it.
+    pub answer_unsent_commits: bool,
+    /// S3 answers one put in twenty as stored without storing it.
+    pub lose_puts: bool,
+    /// The proxy adds to one file commit in ten a put of 0 to the high watermark of a partition
+    /// an earlier commit wrote.
+    pub reset_high_watermark: bool,
+    /// The proxy checks that `runs` exists where a file commit checks `f/{run}`.
+    pub skip_fence_check: bool,
+    /// The proxy sends each file commit that claims no producer a second time, without its put of
+    /// `w/{run}/{seq}`.
+    pub commit_twice: bool,
+    /// The proxy drops the checks of `t/{num}` from file commits.
+    pub skip_topic_checks: bool,
+    /// The broker of node 1 may hold 64 times the bytes of requests the others may.
+    pub oversized_gate: bool,
+    /// S3 never answers the first put of each broker once the heal has settled.
+    pub hang_after_heal: bool,
+    /// S3 swaps two neighbouring batches of one producer in each file it stores.
+    pub swap_batches: bool,
+    /// The proxy hides the newest `w/{run}/{seq}` found by each read of file records, so that a
+    /// broker that rebuilds a producer from its files misses the last of them.
+    pub rebuild_one_file_short: bool,
+}
+
+/// A producer client: the batches it makes, and how it sends them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Producer {
+    /// Its number among the producers of a run.
+    pub index: usize,
+    /// The zone it names in its client id; `None` for a producer that names none.
+    pub zone: Option<Zone>,
+    /// The brokers it may connect to before Metadata names one; it asks the first for Metadata.
+    pub bootstrap: Vec<NodeId>,
+    /// An idempotent producer numbers its batches and sends them with acks -1.
+    pub idempotent: bool,
+    pub acks: i16,
+    /// How often, in percent, a batch sent again goes to a broker other than the one Metadata
+    /// names.
+    pub elsewhere: u64,
+    pub batches: Vec<Planned>,
+    /// When it misbehaves, and how.
+    pub stalls: Vec<(u64, Stall)>,
+    /// When it stops sending. What is not answered by then stays so.
+    pub until_ms: u64,
+}
+
+/// A batch a producer makes at a moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    pub at_ms: u64,
+    pub topic: String,
+    /// Picks the partition: the key modulo the partitions Metadata gives.
+    pub key: u32,
+    pub records: u32,
+    /// The bytes of each record's value.
+    pub value_bytes: u32,
+}
+
+/// How a producer misbehaves for 12 s, longer than a broker waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stall {
+    /// It sends the first half of a request and nothing more.
+    MidRequest,
+    /// It reads none of its answers.
+    Unread,
+}
+
+/// The bytes of requests each broker may hold.
+pub const REQUEST_MEMORY: u64 = 32 * 1024;
+
+/// The bytes of requests the broker of `node` may hold: 64 times more for node 1 with the bug
+/// that gives it that.
+fn request_memory(bugs: Bugs, node: NodeId) -> u64 {
+    if bugs.oversized_gate && node == NodeId(1) {
+        64 * REQUEST_MEMORY
+    } else {
+        REQUEST_MEMORY
+    }
 }
 
 /// A simulated cluster.
@@ -164,6 +270,7 @@ const REPLICAS: [&str; 5] = ["r0", "r1", "r2", "r3", "r4"];
 const BROKERS: [&str; 9] = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"];
 const DUPLICATES: [&str; 9] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
 const CLIENTS: [&str; 8] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
+const PRODUCERS: [&str; 4] = ["p0", "p1", "p2", "p3"];
 
 /// The host a node's broker runs on.
 pub fn broker_host(node: NodeId) -> &'static str {
@@ -183,7 +290,13 @@ impl World {
     /// returns what happened. The simulation runs `run_ms` of simulated time, and a little more
     /// for calls still waiting for an answer. The plan should end with an [`Action::Heal`]; its
     /// time is `healed_ms` in the returned [`History`].
-    pub fn run(&self, script: &[Scripted], plan: &[Timed], run_ms: u64) -> Result<Run, String> {
+    pub fn run(
+        &self,
+        script: &[Scripted],
+        producers: &[Producer],
+        plan: &[Timed],
+        run_ms: u64,
+    ) -> Result<Run, String> {
         let mut rng = Rng::new(derive(self.seed, 0x776f_726c));
         let (min_ms, max_ms) = (rng.range(1, 3), rng.range(10, 40));
         let mut harness = Harness::configured(
@@ -210,7 +323,11 @@ impl World {
             zones: self.layout.zones.iter().map(|(z, _)| z.0.clone()).collect(),
             hiding: (self.bugs.hide_broker && brokers.len() > 1)
                 .then(|| (brokers[0].0, brokers[brokers.len() - 1].0)),
-            bucket: Arc::new(InMemory::new()),
+            s3: Arc::new(S3::new(
+                derive(self.seed, 0x7333),
+                self.bugs,
+                recorder.clone(),
+            )),
         };
         let mut cluster = Cluster {
             harness,
@@ -237,6 +354,12 @@ impl World {
                 .harness
                 .sim
                 .client(*name, client::run(index, steps, recorder));
+        }
+        for producer in producers {
+            let name = PRODUCERS.get(producer.index).ok_or("too many producers")?;
+            let seed = derive(self.seed, 0x7072_6f64 + producer.index as u64);
+            let run = producer::run(producer.clone(), seed, recorder.clone());
+            cluster.harness.sim.client(*name, run);
         }
         cluster.drive(plan, run_ms)?;
         extract::run(&cluster, &self.layout)
@@ -276,9 +399,15 @@ impl Cluster<'_> {
         let broker = Arc::new(BrokerHost::new(host, node, zone, skew, duplicate, number));
         self.hosts.insert(host, Arc::clone(&broker));
         let shared = self.shared.clone();
-        self.harness
-            .sim
-            .host(host, move || Arc::clone(&broker).serve(shared.clone()));
+        let held = Held {
+            node,
+            limit: request_memory(self.shared.bugs, node),
+            recorder: self.shared.recorder.clone(),
+        };
+        self.harness.sim.host(host, move || {
+            let serve = Arc::clone(&broker).serve(shared.clone());
+            Measured::new(serve, held.clone())
+        });
     }
 
     fn host(&self, node: NodeId) -> Option<Arc<BrokerHost>> {
@@ -341,6 +470,13 @@ impl Cluster<'_> {
 
     fn crash(&mut self, host: &'static str) {
         if let Some(broker) = self.hosts.get(host) {
+            let started = broker.started_ms.load(Ordering::SeqCst);
+            let now = self.now_ms();
+            self.shared
+                .recorder
+                .lock()
+                .crashes
+                .push((host, started, now));
             broker.closing.begin();
             self.harness.sim.crash(host);
             self.down.insert(host);
@@ -425,6 +561,33 @@ impl Cluster<'_> {
                     self.restart(broker.host);
                 }
             }
+            Action::LoseHeartbeats(node) | Action::KeepHeartbeats(node) => {
+                if let Some(broker) = self.host(node) {
+                    let lose = matches!(action, Action::LoseHeartbeats(_));
+                    if lose {
+                        self.bump("net.lost_heartbeats");
+                    }
+                    broker.faults.lose_heartbeats.store(lose, Ordering::SeqCst);
+                }
+            }
+            Action::CrashAfterCommit(node) => {
+                if let Some(broker) = self.host(node) {
+                    broker
+                        .faults
+                        .crash_after_commit
+                        .store(true, Ordering::SeqCst);
+                }
+            }
+            Action::FlakyPuts(node) | Action::SteadyPuts(node) => {
+                let flaky = matches!(action, Action::FlakyPuts(_));
+                self.shared.s3.flaky(broker_host(node), flaky);
+            }
+            Action::HoldPuts(node) | Action::ReleasePuts(node) => {
+                let holding = matches!(action, Action::HoldPuts(_));
+                self.shared.s3.hold(broker_host(node), holding);
+            }
+            Action::RefusePuts => self.shared.s3.refuse(true),
+            Action::TakePuts => self.shared.s3.refuse(false),
             Action::Heal => self.heal(),
             _ => {}
         }
@@ -451,6 +614,11 @@ impl Cluster<'_> {
             }
             broker.faults.lossy.store(false, Ordering::SeqCst);
             broker.faults.slow_commits.store(false, Ordering::SeqCst);
+            broker
+                .faults
+                .crash_after_commit
+                .store(false, Ordering::SeqCst);
+            broker.faults.lose_heartbeats.store(false, Ordering::SeqCst);
             *broker
                 .faults
                 .armed
@@ -466,6 +634,7 @@ impl Cluster<'_> {
             }
         }
         self.harness.apply(ReplicaAction::Heal);
+        self.shared.s3.heal(self.now_ms());
         self.healed_ms = Some(self.now_ms());
     }
 }
