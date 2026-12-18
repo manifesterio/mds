@@ -2,7 +2,7 @@
 //! record. Every scan prefix ends with `/`.
 use crate::values::{decode_counter, encode_counter};
 use mds_kafka_broker_core::ids::{
-    FileName, IngestSeq, NodeId, RunId, TopicId, TopicName, TopicNum, TopicPartition,
+    FileName, IngestSeq, NodeId, ProducerId, RunId, TopicId, TopicName, TopicNum, TopicPartition,
 };
 
 /// The prefix of every topic record, for listing all topics.
@@ -102,6 +102,16 @@ pub fn file(file: FileName) -> Vec<u8> {
     format!("w/{}/{}", file.run.0, file.seq).into_bytes()
 }
 
+/// The run that owns a producer, and the runs that owned it shortly before.
+pub fn producer_owner(producer: ProducerId) -> Vec<u8> {
+    format!("po/{}", producer.0).into_bytes()
+}
+
+/// Written each time a producer is taken from the run, so that its commits see it.
+pub fn taken(run: RunId) -> Vec<u8> {
+    format!("pt/{}", run.0).into_bytes()
+}
+
 /// A partition's high watermark, as a 20-digit counter.
 pub fn high_watermark(at: TopicPartition) -> Vec<u8> {
     format!("d/{}/{}/l", at.topic.0, at.partition).into_bytes()
@@ -153,5 +163,7 @@ mod tests {
         assert_eq!(ingest(), b"i");
         assert_eq!(super::file(file), b"w/9/120");
         assert_eq!(high_watermark(at), b"d/17/3/l");
+        assert_eq!(producer_owner(ProducerId(48_000)), b"po/48000");
+        assert_eq!(taken(RunId(9)), b"pt/9");
     }
 }

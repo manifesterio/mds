@@ -374,6 +374,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   check per topic), so the 100-op bound rarely applies. The bounds that matter are the file record's
   64 KiB value (about 3,200 partitions) and the 350 KiB entry, which also holds the producer states;
   past them the broker writes more than one file in a flush.
+- Amended on 2026-12-18, to be confirmed: a file holds at most 96 topics (the ops are 4 + topics since
+  K59) and 2,000 batches. Every part of the commit grows with the batches: the slices of the record, the
+  refused batches, the claims of new producers and the counters. At 2,000 the commit stays well under
+  both bounds. A file of 8 MiB has about 500 batches of 16 KB.
 
 **K41. Backpressure stops reading from sockets.**
 - The broker measures its unflushed bytes and unflushed segments, with limits derived from its
@@ -688,7 +692,7 @@ confirmed.**
 **K62. The calls a broker makes for clients share 48 slots. Proposed on 2026-12-17, to be
 confirmed.**
 - Pulicat refuses more than 256 requests in progress on a connection, and 1,024 in all. Topic
-  lookups, configs, producer IDs and duplicate lookups wait in the broker for one of 48 slots. The
+  lookups, configs, producer IDs and producer moves wait in the broker for one of 48 slots. The
   commit, the heartbeat and the registry do not.
 - Reason: 20 brokers with 48 slots and 3 calls of their own make 1,020, so neither limit is met, and
   a flood of Metadata requests cannot crowd out a commit or a heartbeat.

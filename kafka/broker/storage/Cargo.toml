@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 base64 = "0.22"
 bytes = "1"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 mds-kafka-broker-core = { path = "../core" }
 object_store = { version = "0.14.2", default-features = false }
 pulicat-proto = { path = "../../../pulicat/proto" }
@@ -16,7 +17,6 @@ tokio = { version = "1", features = ["time", "sync"] }
 
 [dev-dependencies]
 async-trait = "0.1"
-futures = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt", "macros", "time", "test-util", "net", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 

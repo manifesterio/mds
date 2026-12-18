@@ -109,12 +109,11 @@ fn the_footer_lists_each_partition_with_its_batches_that_have_a_producer() {
         max_timestamp_ms,
         producers,
     };
-    let footer_batch = |first_seq, last_seq, delta| FooterBatch {
+    let footer_batch = |first_seq, last_seq| FooterBatch {
         producer: 7,
         epoch: 2,
         first_seq,
         last_seq,
-        delta,
     };
     let expected = FooterValue {
         parts: vec![
@@ -123,7 +122,7 @@ fn the_footer_lists_each_partition_with_its_batches_that_have_a_producer() {
             part(
                 slice_value(9, 0, 27, 18, 8),
                 500,
-                vec![footer_batch(0, 1, 0), footer_batch(2, 2, 7)],
+                vec![footer_batch(0, 1), footer_batch(2, 2)],
             ),
         ],
     };
@@ -152,23 +151,20 @@ fn the_producer_fields_of_each_batch_are_read_back_from_the_footer() {
     }
     let file = Bytes::from(joined(&FileBody::of(&given)));
     let footer = FileBody::footer(&file).unwrap();
-    let read: Vec<Vec<(Sequenced, u32)>> = footer
+    let read: Vec<Vec<Sequenced>> = footer
         .parts
         .iter()
         .map(|part| {
-            let read = |b: &FooterBatch| {
-                let sequenced = Sequenced {
-                    producer: ProducerId(b.producer),
-                    epoch: i16::try_from(b.epoch).unwrap(),
-                    first_seq: b.first_seq,
-                    last_seq: b.last_seq,
-                };
-                (sequenced, b.delta)
+            let read = |b: &FooterBatch| Sequenced {
+                producer: ProducerId(b.producer),
+                epoch: i16::try_from(b.epoch).unwrap(),
+                first_seq: b.first_seq,
+                last_seq: b.last_seq,
             };
             part.producers.iter().map(read).collect()
         })
         .collect();
-    let expected = [vec![(edges[0], 1), (edges[2], 2)], vec![(edges[1], 0)]];
+    let expected = [vec![edges[0], edges[2]], vec![edges[1]]];
     assert_eq!(read, expected);
     let max_timestamps: Vec<i64> = footer.parts.iter().map(|p| p.max_timestamp_ms).collect();
     assert_eq!(max_timestamps, [10, 10]);
@@ -288,4 +284,62 @@ async fn an_object_an_earlier_attempt_put_counts_as_put() {
     assert_eq!(put_in(&bucket).await.0, Ok(()));
     assert_eq!(put_in(&bucket).await.0, Ok(()));
     assert_eq!(bucket.attempts().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_footer_is_read_from_the_last_16_kib_and_more_only_when_it_is_longer() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), "c1");
+    let body = FileBody::of(&batches());
+    files.put(NAME, &body).await.unwrap();
+    let bytes = u64::try_from(body.payload.content_length()).unwrap();
+    let footer = files.footer(NAME, bytes).await.unwrap();
+    assert_eq!(
+        footer,
+        FileBody::footer(&Bytes::from(joined(&body))).unwrap()
+    );
+    assert_eq!(bucket.reads(), [("c1/wal/9/3".to_owned(), 0..bytes)]);
+
+    let long = FileName { seq: 4, ..NAME };
+    let many: Vec<(TopicPartition, CheckedBatch)> = (0..2_000)
+        .map(|n| {
+            let mut idempotent = batch(b'x', 10, 1, 0);
+            let seq = 1_000_000 + i32::try_from(n).unwrap();
+            idempotent.sequenced = Some(sequenced(n, seq, seq));
+            (at(5, u32::try_from(n % 7).unwrap()), idempotent)
+        })
+        .collect();
+    let body = FileBody::of(&many);
+    files.put(long, &body).await.unwrap();
+    let bytes = u64::try_from(body.payload.content_length()).unwrap();
+    let footer = files.footer(long, bytes).await.unwrap();
+    let producers: usize = footer.parts.iter().map(|part| part.producers.len()).sum();
+    assert_eq!(producers, 2_000);
+    let reads = bucket.reads();
+    let lengths: Vec<u64> = reads[1..].iter().map(|(_, r)| r.end - r.start).collect();
+    assert_eq!(
+        lengths.len(),
+        2,
+        "the last 16 KiB, then the whole footer: {lengths:?}"
+    );
+    assert_eq!(lengths[0], 16 * 1024);
+    assert!(lengths[1] > 16 * 1024 && lengths[1] < bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_footer_that_cannot_be_read_is_an_error() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), "c1");
+    let body = FileBody::of(&batches());
+    files.put(NAME, &body).await.unwrap();
+    let bytes = u64::try_from(body.payload.content_length()).unwrap();
+    bucket.unreadable(true);
+    let read = files.footer(NAME, bytes).await;
+    let Err(FileError::Unavailable(_)) = read else {
+        panic!("expected Unavailable, got {read:?}");
+    };
+    let missing = files.footer(FileName { seq: 99, ..NAME }, bytes).await;
+    let Err(FileError::Unavailable(_)) = missing else {
+        panic!("expected Unavailable for a file never put, got {missing:?}");
+    };
 }

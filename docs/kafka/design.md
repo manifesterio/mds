@@ -266,9 +266,10 @@ One `Submit` per level-0 file (K4, K48):
 | `Check pt/{run}` unchanged | A commit aborts once another broker has taken one of this run's producers (K59). |
 | `Append i` +1, value = the file record, `also` = `d/{t}/{p}/l` +count for every partition in the file, `put_if` = `po/{pid}` absent for each producer not seen before | One op assigns the file's place in the ingest sequence and every partition's offsets, and claims new producers. The response returns the new counter of `i` and of every partition. |
 
-- A `Submit` holds 4 + topics ops, so a file holds at most 96 topics. The other bound is the file
-  record's 64 KiB value (about 3,200 partitions). The broker ends a
-  file before the batch that would pass either, and writes the rest in a second file (K40).
+- A `Submit` holds 4 + topics ops, so a file holds at most 96 topics. It also holds at most 2,000
+  batches, which keeps the file record under its 64 KiB value and the commit, with its claims and
+  counters, under pulicat's 350 KiB entry. The broker ends a file before the batch that would pass
+  either, and writes the rest in a second file (K40).
 
 | the `Submit` aborts at | the broker |
 |---|---|

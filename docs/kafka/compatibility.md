@@ -201,6 +201,15 @@ there is.
   order across brokers, and the rest of a block is skipped when a broker stops. While pulicat
   does not answer, InitProducerId answers COORDINATOR_LOAD_IN_PROGRESS, which clients retry, as
   3.9.1 does while it waits for a block of IDs.
+- **A retry found in another broker's files has no offset (K59).** A producer's state lives in the
+  broker that owns the producer. Another broker that takes the producer over, or the same broker
+  after a commit whose answer was lost, rebuilds the state from the files written in the last 5
+  minutes, which do not hold offsets. A retry of a batch found that way answers
+  DUPLICATE_SEQUENCE_NUMBER (46) with base offset -1, which the Java client, librdkafka and
+  franz-go count as a success without an offset. 3.9.1 answers NONE with the batch's offset,
+  because a new leader has the producer state. A producer that moves after 5 minutes without a
+  batch on a partition is unknown there, so any sequence is accepted, as 3.9.1 does for a producer
+  it has forgotten.
 - **No message format v0 or v1.** Produce v0 to v2 and Fetch v0 to v3 carry the message sets of
   magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
   Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0

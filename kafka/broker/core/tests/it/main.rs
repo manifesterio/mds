@@ -5,4 +5,5 @@ pub mod common;
 pub mod compatibility;
 pub mod configs;
 pub mod declared;
+pub mod producer;
 pub mod topic;

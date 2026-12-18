@@ -2,9 +2,11 @@
 use crate::files::Slice;
 use crate::keys;
 use crate::kv::{AbortKind, Cond, Kv, StoreError, Submitted, append, check, corrupt, put};
+use crate::owners::owned_by;
 use crate::values::{FileRecordValue, FileValue};
-use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicNum, TopicPartition};
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, ProducerId, TopicNum, TopicPartition};
 use prost::Message as _;
+use pulicat_proto::v1::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -18,8 +20,11 @@ pub struct FileCommit {
     pub file: FileName,
     /// The size of its object.
     pub bytes: u64,
-    /// The last file committed that the broker knew of before this commit.
-    pub after: IngestSeq,
+    /// The version of `pt/{run}` the run knows; `None` while it knows of no producer taken from
+    /// it.
+    pub taken: Option<Version>,
+    /// The producers nobody owned, which this commit makes the run's.
+    pub claims: Vec<ProducerId>,
     /// The batches stored, in file order. A partition may have several slices.
     pub slices: Vec<Slice>,
     /// The batches of the footer that are not stored, as `FileValue::refused` counts them.
@@ -39,6 +44,10 @@ pub struct CommittedFile {
 pub enum CommitError {
     /// This run is fenced: it must stop. Nothing was written.
     Fenced,
+    /// Another run took one of this run's producers since `taken`. Nothing was written.
+    Taken,
+    /// Another run owns one of the producers claimed. Nothing was written.
+    Claimed,
     /// The topic was deleted. Nothing was written; the rest of the file may be committed without
     /// it.
     TopicGone(TopicNum),
@@ -61,8 +70,9 @@ impl Commits {
     }
 
     /// One Submit, its ops in this order: put `w/{run}/{seq}` if absent, check `f/{run}` absent,
-    /// check each `t/{num}` exists, and the Append on `i` with the file record as its value and
-    /// every partition's counter beside it.
+    /// check `pt/{run}` at the version known, check each `t/{num}` exists, and the Append on `i`
+    /// with the file record as its value, every partition's counter beside it, and a put of
+    /// `po/{pid}` if absent for each producer claimed.
     ///
     /// While pulicat gives no definite answer the same ops are submitted again, after a short
     /// pause, as a new Submit. Because the put of `w/` comes first, the file is applied at most
@@ -78,12 +88,13 @@ impl Commits {
             bytes: file.bytes,
             created_ms: self.kv.now_ms(),
             dead_ms: None,
-            after: file.after.0,
             refused: file.refused.clone(),
         };
+        let taken = file.taken.map_or(Cond::Absent, Cond::Version);
         let mut ops = vec![
             put(keys::file(file.file), written.encode_to_vec(), Cond::Absent),
             check(keys::fence(run), Cond::Absent),
+            check(keys::taken(run), taken),
         ];
         ops.extend(
             topics
@@ -92,12 +103,18 @@ impl Commits {
         );
         let record = FileRecordValue::from_slices(file.file, &file.slices);
         let also = counts.iter().map(|(&at, &n)| (keys::high_watermark(at), n));
+        let claimed = owned_by(run, None, 0).encode_to_vec();
+        let claims = file.claims.iter().map(|&producer| {
+            let key = keys::producer_owner(producer);
+            (key, claimed.clone(), Cond::Absent)
+        });
         ops.push(append(
             keys::ingest(),
             record.encode_to_vec(),
             also.collect(),
-            Vec::new(),
+            claims.collect(),
         ));
+        let last = ops.len() - 1;
         let topics: Vec<TopicNum> = topics.into_iter().collect();
         loop {
             match self.kv.submit(ops.clone()).await {
@@ -118,7 +135,9 @@ impl Commits {
                     return Err(match failed_op {
                         0 => CommitError::AlreadyCommitted,
                         1 => CommitError::Fenced,
-                        n => match topics.get(n - 2) {
+                        2 => CommitError::Taken,
+                        n if n == last && kind == AbortKind::KeyExists => CommitError::Claimed,
+                        n => match topics.get(n - 3) {
                             Some(&num) if kind == AbortKind::KeyMissing => {
                                 CommitError::TopicGone(num)
                             }

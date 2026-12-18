@@ -1,13 +1,18 @@
 //! Gathers the batches of every connection into files, puts the files to S3 side by side, and
-//! commits them one at a time in the order they were filled. A batch is answered only once its
-//! file is committed.
+//! commits them one at a time in the order they were filled. Just before its commit, the batches
+//! of idempotent producers in a file are checked against the producers' states, which live in the
+//! memory of the run that owns them. A batch is answered only once its file is committed.
 use crate::topics::ProduceTopics;
-use mds_kafka_broker_core::batch::CheckedBatch;
-use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
+use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::producer::Verdict;
 use mds_kafka_broker_storage::commits::{CommitError, Commits, FileCommit};
 use mds_kafka_broker_storage::files::{FileBody, FileError, Files, Slice};
+use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::registry::{Registry, ReserveError};
 use mds_kafka_protocol::ErrorCode;
+use producers::{Place, Producers};
+use pulicat_proto::v1::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::ops::Range;
@@ -17,18 +22,22 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 
+mod producers;
+
 /// A file is closed this long after its first batch.
 const FLUSH_AFTER: Duration = Duration::from_millis(250);
 
 /// A file is closed before the batch that would take it past this size.
 const FLUSH_BYTES: usize = 8 * 1024 * 1024;
 
-/// The most topics in a file. A commit takes 3 ops besides one per topic, of the 100 a Submit
-/// holds, and one more is kept for a check to come.
+/// The most topics in a file. A commit takes 4 ops besides one per topic, of the 100 a Submit
+/// holds.
 const MAX_TOPICS: usize = 96;
 
-/// The most partitions in a file, so that its record stays far below pulicat's 64 KiB value.
-const MAX_PARTITIONS: usize = 1_500;
+/// The most batches in a file. Each batch adds at most a slice to the file record, a counter and
+/// a claim to the commit, so the record stays below pulicat's 64 KiB value and the commit below
+/// its 350 KiB log entry, with a fifth to spare.
+const MAX_BATCHES: usize = 2_000;
 
 /// The most files put or being committed at once.
 const UNDER_WAY: usize = 4;
@@ -36,8 +45,8 @@ const UNDER_WAY: usize = 4;
 /// How many file numbers a run reserves at once.
 const RESERVED_AT_ONCE: u64 = 64;
 
-/// The pause before a reservation pulicat did not take is tried again.
-const RESERVE_PAUSE: Duration = Duration::from_millis(200);
+/// The pause before a call pulicat did not answer is tried again.
+const RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 /// The base offset of a stored batch, or the code its partition is answered with.
 pub type Stored = Result<i64, ErrorCode>;
@@ -48,6 +57,7 @@ pub struct Tools {
     pub run: RunId,
     pub files: Files,
     pub commits: Commits,
+    pub owners: Owners,
     pub registry: Registry,
     /// Told of every topic a commit finds deleted.
     pub topics: Arc<ProduceTopics>,
@@ -91,14 +101,14 @@ struct Filling {
     answers: Vec<oneshot::Sender<Stored>>,
     bytes: usize,
     topics: BTreeSet<TopicNum>,
-    partitions: BTreeSet<TopicPartition>,
 }
 
-/// A closed file: where its batches are, how to answer them, and its put.
+/// A closed file: where its batches are, their producers, how to answer them, and its put.
 struct Closed {
     name: FileName,
     bytes: u64,
     places: Vec<Slice>,
+    sequenced: Vec<Option<Sequenced>>,
     footer_batches: Vec<Option<u32>>,
     answers: Vec<Option<oneshot::Sender<Stored>>>,
     put: JoinHandle<Result<(), FileError>>,
@@ -109,17 +119,15 @@ impl Filling {
     fn fits(&self, queued: &Queued) -> bool {
         let at = queued.at;
         let topics = self.topics.len() + usize::from(!self.topics.contains(&at.topic));
-        let partitions = self.partitions.len() + usize::from(!self.partitions.contains(&at));
         self.batches.is_empty()
             || (self.bytes + queued.batch.bytes.len() <= FLUSH_BYTES
                 && topics <= MAX_TOPICS
-                && partitions <= MAX_PARTITIONS)
+                && self.batches.len() < MAX_BATCHES)
     }
 
     fn push(&mut self, queued: Queued) {
         self.bytes += queued.batch.bytes.len();
         self.topics.insert(queued.at.topic);
-        self.partitions.insert(queued.at);
         self.batches.push((queued.at, queued.batch));
         self.answers.push(queued.answer);
     }
@@ -134,6 +142,7 @@ impl Filling {
             name,
             bytes,
             places,
+            sequenced: self.batches.iter().map(|(_, b)| b.sequenced).collect(),
             footer_batches,
             answers: self.answers.into_iter().map(Some).collect(),
             put: tokio::spawn(async move { files.put(name, &body).await }),
@@ -216,7 +225,7 @@ async fn reserve(tools: &Tools) -> Option<Range<u64>> {
             }
             Err(ReserveError::Store(error)) => {
                 tracing::warn!(%error, "could not reserve file numbers; trying again");
-                sleep(RESERVE_PAUSE).await;
+                sleep(RETRY_PAUSE).await;
             }
         }
     }
@@ -225,7 +234,7 @@ async fn reserve(tools: &Tools) -> Option<Range<u64>> {
 /// Takes the closed files in the order they were filled, waits for each one's put, commits it
 /// and answers its batches. Ends when the run is fenced.
 async fn commit_in_order(tools: &Tools, mut files: mpsc::Receiver<Closed>) {
-    let mut after = IngestSeq::default();
+    let mut producers = Producers::default();
     while let Some(mut file) = files.recv().await {
         let put = (&mut file.put).await;
         let failure = match put {
@@ -238,83 +247,188 @@ async fn commit_in_order(tools: &Tools, mut files: mpsc::Receiver<Closed>) {
             answer_all(&mut file.answers, Err(ErrorCode::KafkaStorageError));
             continue;
         }
-        if !settle(tools, file, &mut after).await {
+        if !settle(tools, &mut producers, file).await {
             return;
         }
     }
 }
 
-/// Commits `file` and answers its batches. A topic found deleted is answered
-/// UNKNOWN_TOPIC_OR_PARTITION and the rest of the file is committed again. `false` when the run
+/// Commits `file` and answers its batches. First this run makes sure it owns every producer in
+/// the file and knows its state; then each batch of a producer gets its verdict, in the order
+/// the batches came, and only those to store are committed. A refusal is answered only once the
+/// run is known to still own the producer: the commit's check of `pt/{run}` shows it, or a read
+/// of it when nothing is stored. When another run took a producer, or a topic is found deleted,
+/// the owners are read again and the rest of the file is committed again. `false` when the run
 /// is fenced.
-async fn settle(tools: &Tools, mut file: Closed, after: &mut IngestSeq) -> bool {
-    let mut kept: Vec<usize> = (0..file.places.len()).collect();
-    let mut refused = Vec::new();
-    while !kept.is_empty() {
+async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> bool {
+    let mut fixed: Vec<Option<ErrorCode>> = vec![None; file.places.len()];
+    loop {
+        producers
+            .own(&tools.owners, tools.run, &file, &mut fixed)
+            .await;
+        let verdicts = producers.verdicts(&file, &fixed);
+        let kept: Vec<usize> = (0..verdicts.len())
+            .filter(|&i| verdicts[i] == Verdict::Store)
+            .collect();
+        let slices = slices(&file.places, &kept);
+        if kept.is_empty() {
+            if !refusals_hold(tools, producers, &verdicts, &fixed).await {
+                continue;
+            }
+            answer_each(&mut file, &verdicts, &[]);
+            return true;
+        }
+        let mut refused: Vec<u32> = (0..verdicts.len())
+            .filter(|&i| verdicts[i] != Verdict::Store)
+            .filter_map(|i| file.footer_batches[i])
+            .collect();
+        refused.sort_unstable();
         let commit = FileCommit {
             file: file.name,
             bytes: file.bytes,
-            after: *after,
-            slices: slices(&file.places, &kept),
-            refused: refused.clone(),
+            taken: producers.taken,
+            claims: producers.claims(&file, &kept),
+            slices,
+            refused,
         };
         let error = match tools.commits.commit(&commit).await {
             Ok(done) => {
-                *after = done.ingest;
-                let mut before: BTreeMap<TopicPartition, u64> = BTreeMap::new();
-                for slice in &commit.slices {
-                    *before.entry(slice.at).or_default() += u64::from(slice.records);
-                }
-                for (at, records) in &mut before {
-                    *records = done
-                        .ends
-                        .get(at)
-                        .map_or(0, |end| end.saturating_sub(*records));
-                }
-                for i in kept {
-                    let Slice { at, records, .. } = file.places[i];
-                    let base = before.get_mut(&at).map_or(0, |base| {
-                        let first = *base;
-                        *base += u64::from(records);
-                        first
-                    });
-                    answer(
-                        &mut file.answers[i],
-                        Ok(i64::try_from(base).unwrap_or(i64::MAX)),
-                    );
-                }
+                let bases = bases(&file.places, &kept, &done.ends);
+                producers.stored(&file, &kept, &bases);
+                answer_each(&mut file, &verdicts, &bases);
                 return true;
             }
+            Err(CommitError::Taken) => {
+                producers.taken_from(taken(tools).await);
+                continue;
+            }
+            Err(CommitError::Claimed) => continue,
             Err(CommitError::TopicGone(num)) => {
                 tools.topics.forget(num);
-                kept.retain(|&i| {
-                    if file.places[i].at.topic != num {
-                        return true;
-                    }
-                    answer(
-                        &mut file.answers[i],
-                        Err(ErrorCode::UnknownTopicOrPartition),
-                    );
-                    refused.extend(file.footer_batches[i]);
-                    false
-                });
-                refused.sort_unstable();
+                let code = ErrorCode::UnknownTopicOrPartition;
+                fix(&mut fixed, &file, |at, _| at.topic == num, code);
                 continue;
+            }
+            Err(CommitError::AlreadyCommitted) => {
+                producers.forget(&file);
+                answer_each(&mut file, &verdicts, &[]);
+                return true;
             }
             Err(error) => error,
         };
         let (code, fenced) = match error {
             CommitError::Fenced => (ErrorCode::NotLeaderOrFollower, true),
-            CommitError::AlreadyCommitted => (ErrorCode::RequestTimedOut, false),
-            CommitError::Store(_) | CommitError::TopicGone(_) => {
-                (ErrorCode::UnknownServerError, false)
-            }
+            _ => (ErrorCode::UnknownServerError, false),
         };
+        // Whether the commit applied is not certain: the next use of its producers rebuilds them
+        // from the files.
+        producers.forget(&file);
         tracing::warn!(?error, file = file.name.seq, "a file was not committed");
         answer_all(&mut file.answers, Err(code));
         return !fenced;
     }
-    true
+}
+
+/// Whether the refusals among `verdicts`, when nothing is stored, may be answered: this run
+/// still owns their producers, since `pt/{run}` is still at the version known. When it is not,
+/// the owners are to be read again.
+async fn refusals_hold(
+    tools: &Tools,
+    producers: &mut Producers,
+    verdicts: &[Verdict<Place>],
+    fixed: &[Option<ErrorCode>],
+) -> bool {
+    let refusing = |(i, verdict): (usize, &Verdict<Place>)| {
+        fixed[i].is_none() && matches!(verdict, Verdict::Refuse(_))
+    };
+    if !verdicts.iter().enumerate().any(refusing) {
+        return true;
+    }
+    let taken = taken(tools).await;
+    if taken == producers.taken {
+        return true;
+    }
+    producers.taken_from(taken);
+    false
+}
+
+/// The version of `pt/{run}`, read again after a pause until pulicat answers: nothing waits on it
+/// but the file being committed, and the end of the run ends the wait.
+async fn taken(tools: &Tools) -> Option<Version> {
+    loop {
+        match tools.owners.taken(tools.run).await {
+            Ok(taken) => return taken,
+            Err(error) => {
+                tracing::warn!(%error, "could not read whether a producer was taken; trying again");
+                sleep(RETRY_PAUSE).await;
+            }
+        }
+    }
+}
+
+/// Answers with `code` each batch of `file` not answered yet whose partition and producer
+/// `which` picks.
+fn fix(
+    fixed: &mut [Option<ErrorCode>],
+    file: &Closed,
+    which: impl Fn(TopicPartition, Option<Sequenced>) -> bool,
+    code: ErrorCode,
+) {
+    for (i, (place, sequenced)) in file.places.iter().zip(&file.sequenced).enumerate() {
+        if which(place.at, *sequenced) {
+            fixed[i].get_or_insert(code);
+        }
+    }
+}
+
+/// The base offset of each batch `kept`, from each partition's high watermark just after the
+/// commit; `None` for the others.
+fn bases(
+    places: &[Slice],
+    kept: &[usize],
+    ends: &BTreeMap<TopicPartition, u64>,
+) -> Vec<Option<i64>> {
+    let mut next: BTreeMap<TopicPartition, u64> = BTreeMap::new();
+    for &i in kept {
+        *next.entry(places[i].at).or_default() += u64::from(places[i].records);
+    }
+    for (at, records) in &mut next {
+        *records = ends.get(at).map_or(0, |end| end.saturating_sub(*records));
+    }
+    let mut bases = vec![None; places.len()];
+    for &i in kept {
+        let Slice { at, records, .. } = places[i];
+        let base = next.get_mut(&at).map_or(0, |base| {
+            let first = *base;
+            *base += u64::from(records);
+            first
+        });
+        bases[i] = Some(i64::try_from(base).unwrap_or(i64::MAX));
+    }
+    bases
+}
+
+/// Answers each batch of `file` by its verdict. `bases` holds the base offset of each batch
+/// stored; a batch stored without one, when the offsets of the commit are not known, is answered
+/// REQUEST_TIMED_OUT.
+fn answer_each(file: &mut Closed, verdicts: &[Verdict<Place>], bases: &[Option<i64>]) {
+    let stored = |i: usize| {
+        bases
+            .get(i)
+            .copied()
+            .flatten()
+            .ok_or(ErrorCode::RequestTimedOut)
+    };
+    for (i, verdict) in verdicts.iter().enumerate() {
+        let stored = match *verdict {
+            Verdict::Store => stored(i),
+            Verdict::Duplicate(Some(Place::InFile(original))) => stored(original),
+            Verdict::Duplicate(Some(Place::Offset(base))) => Ok(base),
+            Verdict::Duplicate(None) => Err(ErrorCode::DuplicateSequenceNumber),
+            Verdict::Refuse(code) => Err(code),
+        };
+        answer(&mut file.answers[i], stored);
+    }
 }
 
 /// The places of the batches `kept`, in file order, neighbours of one partition joined.

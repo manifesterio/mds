@@ -14,6 +14,7 @@ use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::commits::Commits;
 use mds_kafka_broker_storage::files::Files;
 use mds_kafka_broker_storage::kv::{Kv, StoreError};
+use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
 use mds_kafka_broker_storage::registry::{Registration, Registry};
@@ -44,6 +45,7 @@ pub struct Process {
     producer_ids: Arc<ProducerIds>,
     files: Files,
     commits: Commits,
+    owners: Owners,
     cluster: Cluster,
     env: Env,
 }
@@ -71,7 +73,7 @@ pub async fn start(
 ) -> Result<Process, StartError> {
     let clients = kv.sharing(CLIENT_CALLS);
     let commits = Commits::new(kv.clone());
-    let registry = Registry::new(kv);
+    let registry = Registry::new(kv.clone());
     let defaults = ClusterDefaults {
         num_partitions: config.num_partitions,
         auto_create: config.auto_create_topics,
@@ -91,11 +93,13 @@ pub async fn start(
         .await
         .map_err(|_| StartError::NotReady(config.ready_timeout))?
         .map_err(StartError::Store)?;
+    let files = Files::new(store, &cluster.cluster_id);
     Ok(Process {
         config,
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients)),
-        files: Files::new(store, &cluster.cluster_id),
+        owners: Owners::new(kv, files.clone()),
+        files,
         commits,
         registry,
         cluster,
@@ -140,6 +144,7 @@ impl Process {
                 run,
                 files: self.files.clone(),
                 commits: self.commits.clone(),
+                owners: self.owners.clone(),
                 registry: self.registry.clone(),
                 topics: Arc::clone(&topics),
             });

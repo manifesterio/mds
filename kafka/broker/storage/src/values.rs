@@ -167,13 +167,9 @@ pub struct FileValue {
     /// When nothing pointed at the file any more.
     #[prost(uint64, optional, tag = "3")]
     pub dead_ms: Option<u64>,
-    /// The last ingest sequence the broker knew before it sent the commit: the file's record is
-    /// after it.
-    #[prost(uint64, tag = "4")]
-    pub after: u64,
     /// The batches of the footer that were not stored, each the index of its `FooterBatch`
-    /// counted over all parts in order. Normally empty.
-    #[prost(uint32, repeated, tag = "5")]
+    /// counted over all parts in order, ascending. Normally empty.
+    #[prost(uint32, repeated, tag = "4")]
     pub refused: Vec<u32>,
 }
 
@@ -206,9 +202,36 @@ pub struct FooterBatch {
     pub first_seq: i32,
     #[prost(int32, tag = "4")]
     pub last_seq: i32,
-    /// The records of the same partition before this batch in the file.
-    #[prost(uint32, tag = "5")]
-    pub delta: u32,
+}
+
+/// A `po/{pid}` record. The producer id is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OwnerValue {
+    /// The run that owns the producer.
+    #[prost(uint64, tag = "1")]
+    pub run: u64,
+    /// The runs that owned it in the last 5 minutes, oldest first.
+    #[prost(message, repeated, tag = "2")]
+    pub earlier: Vec<EarlierOwner>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EarlierOwner {
+    #[prost(uint64, tag = "1")]
+    pub run: u64,
+    /// When another run took the producer from it.
+    #[prost(uint64, tag = "2")]
+    pub replaced_ms: u64,
+}
+
+/// A `pt/{run}` record: the last time a producer was taken from the run. The run is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TakenValue {
+    #[prost(uint64, tag = "1")]
+    pub taken_ms: u64,
+    /// The run that took it.
+    #[prost(uint64, tag = "2")]
+    pub by_run: u64,
 }
 
 impl ClusterValue {

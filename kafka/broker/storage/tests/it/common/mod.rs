@@ -541,14 +541,18 @@ pub fn start(retry_for: Duration) -> (Fake, Kv) {
 #[derive(Debug, Default)]
 struct BucketState {
     down: bool,
+    unreadable: bool,
+    broken: std::collections::BTreeSet<String>,
+    reads: Vec<(String, std::ops::Range<u64>)>,
     waits: VecDeque<Duration>,
     attempts: Vec<String>,
     under_way: usize,
     most_under_way: usize,
 }
 
-/// An in-memory bucket. A put can be made to take time, or to fail while the bucket is down;
-/// every attempt is recorded. Nothing may list, copy or delete in it.
+/// An in-memory bucket. A put can be made to take time, or to fail while the bucket is down, and
+/// a read to fail; every put attempt and every range read is recorded. Nothing may list, copy or
+/// delete in it.
 #[derive(Clone, Debug, Default)]
 pub struct Bucket {
     objects: Arc<InMemory>,
@@ -572,6 +576,26 @@ impl Bucket {
     /// While `down` is set, every put fails when it is served.
     pub fn down(&self, down: bool) {
         self.state.lock().unwrap().down = down;
+    }
+
+    /// While `unreadable` is set, every read fails.
+    pub fn unreadable(&self, unreadable: bool) {
+        self.state.lock().unwrap().unreadable = unreadable;
+    }
+
+    /// While `broken` is set, every read of the object `name` fails, a second after it starts.
+    pub fn unreadable_object(&self, name: &str, broken: bool) {
+        let mut state = self.state.lock().unwrap();
+        if broken {
+            state.broken.insert(name.to_owned());
+        } else {
+            state.broken.remove(name);
+        }
+    }
+
+    /// The name and byte range of every read, in order.
+    pub fn reads(&self) -> Vec<(String, std::ops::Range<u64>)> {
+        self.state.lock().unwrap().reads.clone()
     }
 
     /// The next puts are served after these waits, one each.
@@ -646,6 +670,25 @@ impl ObjectStore for Bucket {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        let (unreadable, broken) = {
+            let mut state = self.state.lock().unwrap();
+            let range = match &options.range {
+                Some(object_store::GetRange::Bounded(range)) => range.clone(),
+                _ => 0..u64::MAX,
+            };
+            state.reads.push((location.to_string(), range));
+            let broken = state.broken.contains(location.as_ref());
+            (state.unreadable, broken)
+        };
+        if broken {
+            sleep(Duration::from_secs(1)).await;
+        }
+        if unreadable || broken {
+            return Err(object_store::Error::Generic {
+                store: "Bucket",
+                source: "the bucket cannot be read".into(),
+            });
+        }
         self.objects.get_opts(location, options).await
     }
 

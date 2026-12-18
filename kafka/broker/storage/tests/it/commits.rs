@@ -1,11 +1,13 @@
 //! The commit of a file: its ops in order, how each abort ends, and a commit sent again until
 //! pulicat answers it for certain.
 use crate::common::{EPOCH_MS, Fake, Step, counting, start};
-use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::ids::{
+    FileName, IngestSeq, ProducerId, RunId, TopicNum, TopicPartition,
+};
 use mds_kafka_broker_storage::commits::{CommitError, Commits, CommittedFile, FileCommit};
 use mds_kafka_broker_storage::files::Slice;
 use mds_kafka_broker_storage::kv::{Cond, append, check, put};
-use mds_kafka_broker_storage::values::{FileRecordValue, FileValue, encode_counter};
+use mds_kafka_broker_storage::values::{FileRecordValue, FileValue, OwnerValue, encode_counter};
 use prost::Message as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -40,7 +42,8 @@ fn file() -> FileCommit {
     FileCommit {
         file: FILE,
         bytes: 300,
-        after: IngestSeq(4),
+        taken: None,
+        claims: vec![ProducerId(48_000), ProducerId(48_001)],
         slices: vec![
             slice(at(17, 0), 0, 100, 5),
             slice(at(17, 1), 100, 50, 2),
@@ -80,7 +83,7 @@ fn committed(ingest: u64) -> CommittedFile {
 }
 
 #[tokio::test(start_paused = true)]
-async fn one_submit_puts_the_file_checks_the_fence_and_topics_and_appends_its_record() {
+async fn one_submit_puts_the_file_checks_the_fence_takes_and_topics_and_appends_its_record() {
     let fake = cluster();
     let commits = Commits::new(fake.kv(RETRY_FOR, counting()));
     let done = commits.commit(&file()).await.unwrap();
@@ -89,9 +92,17 @@ async fn one_submit_puts_the_file_checks_the_fence_and_topics_and_appends_its_re
         bytes: 300,
         created_ms: EPOCH_MS,
         dead_ms: None,
-        after: 4,
         refused: vec![2],
     };
+    let owned = OwnerValue {
+        run: 9,
+        earlier: Vec::new(),
+    }
+    .encode_to_vec();
+    let claims = vec![
+        (b"po/48000".to_vec(), owned.clone(), Cond::Absent),
+        (b"po/48001".to_vec(), owned.clone(), Cond::Absent),
+    ];
     let also = vec![
         (b"d/17/0/l".to_vec(), 6),
         (b"d/17/1/l".to_vec(), 2),
@@ -100,13 +111,14 @@ async fn one_submit_puts_the_file_checks_the_fence_and_topics_and_appends_its_re
     let expected = vec![
         put(b"w/9/1".to_vec(), record.encode_to_vec(), Cond::Absent),
         check(b"f/9".to_vec(), Cond::Absent),
+        check(b"pt/9".to_vec(), Cond::Absent),
         check(b"t/17".to_vec(), Cond::Exists),
         check(b"t/18".to_vec(), Cond::Exists),
         append(
             b"i".to_vec(),
             FileRecordValue::from_slices(FILE, &file().slices).encode_to_vec(),
             also,
-            Vec::new(),
+            claims,
         ),
     ];
     assert_eq!(
@@ -120,6 +132,47 @@ async fn one_submit_puts_the_file_checks_the_fence_and_topics_and_appends_its_re
         .unwrap()
         .into_slices();
     assert_eq!((name, slices), (FILE, file().slices));
+    assert_eq!(fake.value(b"po/48000"), Some(owned));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_checks_pt_at_the_version_known_and_aborts_once_a_producer_was_taken() {
+    let fake = cluster();
+    fake.put(b"pt/9", b"x");
+    let known = fake.version(b"pt/9");
+    let commits = Commits::new(fake.kv(RETRY_FOR, counting()));
+    let stale = commits.commit(&file()).await;
+    let Err(CommitError::Taken) = stale else {
+        panic!("expected Taken while pt/9 was thought absent, got {stale:?}");
+    };
+    assert_eq!(fake.value(b"w/9/1"), None, "nothing was written");
+    let at_known = FileCommit {
+        taken: known,
+        ..file()
+    };
+    assert_eq!(commits.commit(&at_known).await.unwrap(), committed(5));
+    let ops = &fake.submits()[1];
+    assert_eq!(
+        ops[2],
+        check(b"pt/9".to_vec(), Cond::Version(known.unwrap()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_of_a_producer_owned_already_aborts_the_commit() {
+    let fake = cluster();
+    fake.put(b"po/48001", b"x");
+    let commits = Commits::new(fake.kv(RETRY_FOR, counting()));
+    let claimed = commits.commit(&file()).await;
+    let Err(CommitError::Claimed) = claimed else {
+        panic!("expected Claimed, got {claimed:?}");
+    };
+    assert_eq!(
+        fake.value(b"i"),
+        Some(encode_counter(4)),
+        "nothing was stored"
+    );
+    assert_eq!(fake.value(b"po/48000"), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -219,6 +272,7 @@ async fn a_commit_waits_while_pulicat_does_not_answer() {
     let one = FileCommit {
         slices: vec![slice(at(17, 0), 0, 10, 1)],
         refused: Vec::new(),
+        claims: Vec::new(),
         ..file()
     };
     let committing = tokio::spawn(async move { commits.commit(&one).await });

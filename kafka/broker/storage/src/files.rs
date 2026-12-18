@@ -4,8 +4,9 @@ use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, TopicPartition};
 use object_store::path::Path;
-use object_store::{ObjectStore, PutMode, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutPayload};
 use prost::Message as _;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
@@ -18,6 +19,12 @@ const PUT_PAUSE: Duration = Duration::from_millis(200);
 
 /// How long a file is put again before it is given up.
 const PUT_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// How long one read may take before it counts as failed.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much of the end of a file is read first to find its footer.
+const FOOTER_READ: u64 = 16 * 1024;
 
 /// The last byte of every file: the layout below.
 pub const FILE_FORMAT: u8 = 1;
@@ -75,13 +82,10 @@ impl FileBody {
             let mut slice = SliceValue::from_slice(&places[group[0]]);
             slice.len = group.iter().map(|&i| places[i].len).sum();
             slice.records = group.iter().map(|&i| places[i].records).sum();
-            let (mut max_timestamp_ms, mut delta, mut producers) = (i64::MIN, 0, Vec::new());
+            let (mut max_timestamp_ms, mut producers) = (i64::MIN, Vec::new());
             for batch in group.iter().map(|&i| &batches[i].1) {
                 max_timestamp_ms = max_timestamp_ms.max(batch.max_timestamp_ms);
-                if let Some(sequenced) = batch.sequenced {
-                    producers.push(footer_batch(sequenced, delta));
-                }
-                delta += batch.records;
+                producers.extend(batch.sequenced.map(footer_batch));
             }
             FooterPart {
                 slice: Some(slice),
@@ -106,34 +110,45 @@ impl FileBody {
 
     /// Reads the footer from the end of a file: `tail` is its last bytes, the footer among them.
     pub fn footer(tail: &Bytes) -> Result<FooterValue, FileError> {
-        let refused = |why: String| Err(FileError::Refused(why));
-        let Some((&format, rest)) = tail.split_last() else {
-            return refused("an empty file".to_owned());
-        };
-        if format != FILE_FORMAT {
-            return refused(format!("the format byte is {format}, not {FILE_FORMAT}"));
-        }
-        let Some(at) = rest.len().checked_sub(4) else {
-            return refused(format!("{} bytes hold no footer length", tail.len()));
-        };
-        let footer_len = u32::from_be_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]);
-        let Some(start) = usize::try_from(footer_len)
-            .ok()
-            .and_then(|n| at.checked_sub(n))
-        else {
-            return refused(format!(
-                "a footer of {footer_len} bytes in {} bytes",
+        let held = footer_end(tail)?;
+        let Some(start) = tail.len().checked_sub(held) else {
+            return Err(FileError::Refused(format!(
+                "a footer and its length of {held} bytes in {} bytes",
                 tail.len()
-            ));
+            )));
         };
-        FooterValue::decode(&rest[start..at]).map_err(|e| FileError::Refused(e.to_string()))
+        let footer = &tail[start..tail.len() - 5];
+        FooterValue::decode(footer).map_err(|e| FileError::Refused(e.to_string()))
+    }
+}
+
+/// How many of the last bytes of a file hold its footer, its length and the format byte, read
+/// from `tail`, the file's last bytes.
+fn footer_end(tail: &[u8]) -> Result<usize, FileError> {
+    let refused = |why: String| Err(FileError::Refused(why));
+    let Some((&format, rest)) = tail.split_last() else {
+        return refused("an empty file".to_owned());
+    };
+    if format != FILE_FORMAT {
+        return refused(format!("the format byte is {format}, not {FILE_FORMAT}"));
+    }
+    let Some(at) = rest.len().checked_sub(4) else {
+        return refused(format!("{} bytes hold no footer length", tail.len()));
+    };
+    let footer_len = u32::from_be_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]);
+    match usize::try_from(footer_len)
+        .ok()
+        .and_then(|n| n.checked_add(5))
+    {
+        Some(held) => Ok(held),
+        None => refused(format!("a footer of {footer_len} bytes")),
     }
 }
 
 /// Why a file was not put or read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileError {
-    /// S3 did not take it within the time allowed.
+    /// S3 did not take it, or did not give it, within the time allowed.
     Unavailable(String),
     /// S3 refused it, or it is not a file of this format.
     Refused(String),
@@ -161,10 +176,7 @@ impl Files {
     /// every 200 ms, until 10 s have passed. Only `file`'s run uses the name, always with these
     /// bytes, so an object already there is an earlier attempt of this put.
     pub async fn put(&self, file: FileName, body: &FileBody) -> Result<(), FileError> {
-        let name = Path::from(format!(
-            "{}/wal/{}/{}",
-            self.cluster_id, file.run.0, file.seq
-        ));
+        let name = self.path(file);
         let started = Instant::now();
         loop {
             let attempt = self
@@ -181,14 +193,46 @@ impl Files {
             sleep(PUT_PAUSE).await;
         }
     }
+
+    /// The footer of `file`, whose object holds `bytes`: its last 16 KiB are read, and the rest
+    /// of the footer only when it is longer.
+    pub async fn footer(&self, file: FileName, bytes: u64) -> Result<FooterValue, FileError> {
+        let name = self.path(file);
+        let tail = self
+            .read(&name, bytes.saturating_sub(FOOTER_READ)..bytes)
+            .await?;
+        let held = footer_end(&tail)?;
+        if held <= tail.len() {
+            return FileBody::footer(&tail);
+        }
+        let held = u64::try_from(held).unwrap_or(u64::MAX);
+        let tail = self.read(&name, bytes.saturating_sub(held)..bytes).await?;
+        FileBody::footer(&tail)
+    }
+
+    async fn read(&self, name: &Path, range: Range<u64>) -> Result<Bytes, FileError> {
+        match timeout(READ_TIMEOUT, self.store.get_range(name, range)).await {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(error)) => Err(FileError::Unavailable(error.to_string())),
+            Err(_) => Err(FileError::Unavailable(format!(
+                "no answer in {READ_TIMEOUT:?}"
+            ))),
+        }
+    }
+
+    fn path(&self, file: FileName) -> Path {
+        Path::from(format!(
+            "{}/wal/{}/{}",
+            self.cluster_id, file.run.0, file.seq
+        ))
+    }
 }
 
-fn footer_batch(sequenced: Sequenced, delta: u32) -> FooterBatch {
+fn footer_batch(sequenced: Sequenced) -> FooterBatch {
     FooterBatch {
         producer: sequenced.producer.0,
         epoch: i32::from(sequenced.epoch),
         first_seq: sequenced.first_seq,
         last_seq: sequenced.last_seq,
-        delta,
     }
 }
