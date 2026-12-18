@@ -2,11 +2,14 @@
 use super::store_failure;
 use crate::dispatch::{Answer, Later};
 use crate::state::{BrokerState, RequestContext};
+use crate::topics::ProduceTopic;
 use crate::writer::Stored;
-use mds_kafka_broker_core::batch::CheckedBatch;
+use mds_kafka_broker_core::batch::{CheckedBatch, Refused};
 use mds_kafka_broker_core::ids::{TopicName, TopicPartition};
 use mds_kafka_protocol::produce_request::PartitionProduceData;
-use mds_kafka_protocol::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+use mds_kafka_protocol::produce_response::{
+    BatchIndexAndErrorMessage, PartitionProduceResponse, TopicProduceResponse,
+};
 use mds_kafka_protocol::record::deflated;
 use mds_kafka_protocol::{Body, ErrorCode, ProduceRequest, ProduceResponse};
 use std::time::Duration;
@@ -17,15 +20,17 @@ use tokio::time::{Instant, timeout_at};
 /// to 250 ms before it is even put.
 const LEAST_WAIT: Duration = Duration::from_secs(5);
 
-/// A partition's answer, or the way to wait for it.
+/// A partition's answer, or the way to wait for it with the time a `LogAppendTime` topic stamped.
 enum Pending {
-    Now(ErrorCode),
-    Queued(oneshot::Receiver<Stored>),
+    Now(Refused),
+    Queued(oneshot::Receiver<Stored>, Option<i64>),
 }
 
-/// Checks each partition's batch and queues the good ones, in the order of the request, before
-/// it returns, so that the connection can handle its next request while this one waits for its
-/// commits. One partition's error never affects another's.
+/// Reads the topics of the request together, then checks each partition's batch and queues the
+/// good ones, in the order of the request, before it returns, so that the connection can handle
+/// its next request while this one waits for its commits. One partition's error never affects
+/// another's. Each queued batch takes a share of the request's room in the read gate to the writer,
+/// which keeps it until the batch is stored or refused, even past the answer.
 ///
 /// The answer comes when every partition has one, or when the request's `timeout_ms`, at least
 /// 5 s, has passed, with REQUEST_TIMED_OUT for the partitions still waiting. A partition whose
@@ -64,10 +69,34 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: ProduceR
     }
     let allowed = Duration::from_millis(u64::try_from(request.timeout_ms).unwrap_or(0));
     let deadline = Instant::now() + LEAST_WAIT.max(allowed);
+    let wanted: Vec<Option<(TopicName, u32)>> = topics
+        .iter()
+        .map(|topic| {
+            let name = TopicName::parse(&topic.name).ok()?;
+            let partitions = topic.partition_data.iter().flatten();
+            let highest = partitions.map(|p| p.index).max().unwrap_or(0);
+            Some((name, u32::try_from(highest).unwrap_or(0)))
+        })
+        .collect();
+    let asked: Vec<(TopicName, u32)> = wanted.iter().flatten().cloned().collect();
+    let mut found = match state.topics().find(&asked).await {
+        Ok(found) => Ok(found.into_iter()),
+        Err(error) => Err(store_failure(&error, ErrorCode::KafkaStorageError)),
+    };
+    let now_ms = i64::try_from(state.wall().now_ms()).unwrap_or(i64::MAX);
     let mut pending = Vec::with_capacity(topics.len());
-    for topic in topics {
+    for (topic, wanted) in topics.into_iter().zip(&wanted) {
         let data = topic.partition_data.unwrap_or_default();
-        let partitions = queue(state, ctx, &topic.name, data).await;
+        let this = match (&mut found, wanted) {
+            (_, None) => Ok(None),
+            (Ok(found), Some(_)) => Ok(found.next().flatten()),
+            (Err(code), Some(_)) => Err(*code),
+        };
+        let partitions = match this {
+            Ok(Some(this)) => queue(state, ctx, &this, data, now_ms),
+            Ok(None) => refuse_all(&data, ErrorCode::UnknownTopicOrPartition),
+            Err(code) => refuse_all(&data, code),
+        };
         pending.push((topic.name, partitions));
     }
     if acks != 0 {
@@ -84,29 +113,15 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: ProduceR
     }
 }
 
-/// Checks and queues the batch of each partition of the topic `name`.
-async fn queue(
+/// Checks and queues the batch of each partition of `topic`, stamping at `now_ms` on the broker's
+/// clock.
+fn queue(
     state: &BrokerState,
     ctx: &RequestContext,
-    name: &str,
+    topic: &ProduceTopic,
     data: Vec<PartitionProduceData>,
+    now_ms: i64,
 ) -> Vec<(i32, Pending)> {
-    let highest = data.iter().map(|p| p.index).max().unwrap_or(0);
-    let found = match TopicName::parse(name) {
-        Ok(name) => {
-            let highest = u32::try_from(highest).unwrap_or(0);
-            state.topics().find(&name, highest).await
-        }
-        Err(_) => Ok(None),
-    };
-    let topic = match found {
-        Ok(Some(topic)) => topic,
-        Ok(None) => return refuse_all(&data, ErrorCode::UnknownTopicOrPartition),
-        Err(error) => {
-            let code = store_failure(&error, ErrorCode::KafkaStorageError);
-            return refuse_all(&data, code);
-        }
-    };
     data.into_iter()
         .map(|partition| {
             let index = partition.index;
@@ -118,12 +133,20 @@ async fn queue(
                     partition,
                 })
             else {
-                return (index, Pending::Now(ErrorCode::UnknownTopicOrPartition));
+                return (
+                    index,
+                    Pending::Now(ErrorCode::UnknownTopicOrPartition.into()),
+                );
             };
-            let checked = CheckedBatch::check(partition.records, ctx.api_version, &topic.configs);
+            let version = ctx.api_version;
+            let checked = CheckedBatch::check(partition.records, version, &topic.configs, now_ms);
             let pending = match checked {
-                Ok(batch) => Pending::Queued(state.writer().append(at, batch)),
-                Err(code) => Pending::Now(code),
+                Ok(batch) => {
+                    let stamped = batch.log_append_ms;
+                    let held = ctx.held.clone();
+                    Pending::Queued(state.writer().append(at, batch, held), stamped)
+                }
+                Err(refused) => Pending::Now(refused),
             };
             (index, pending)
         })
@@ -131,7 +154,9 @@ async fn queue(
 }
 
 fn refuse_all(data: &[PartitionProduceData], code: ErrorCode) -> Vec<(i32, Pending)> {
-    data.iter().map(|p| (p.index, Pending::Now(code))).collect()
+    data.iter()
+        .map(|p| (p.index, Pending::Now(code.into())))
+        .collect()
 }
 
 /// The answer, once every partition has one or at `deadline`.
@@ -141,15 +166,18 @@ fn answer(pending: Vec<(String, Vec<(i32, Pending)>)>, deadline: Instant) -> Lat
         for (name, partitions) in pending {
             let mut answered = Vec::with_capacity(partitions.len());
             for (index, pending) in partitions {
-                let stored = match pending {
-                    Pending::Now(code) => Err(code),
-                    Pending::Queued(stored) => match timeout_at(deadline, stored).await {
-                        Ok(Ok(stored)) => stored,
-                        Ok(Err(_)) => Err(ErrorCode::NotLeaderOrFollower),
-                        Err(_) => Err(ErrorCode::RequestTimedOut),
-                    },
+                let (stored, stamped) = match pending {
+                    Pending::Now(refused) => (Err(refused), None),
+                    Pending::Queued(stored, stamped) => {
+                        let stored = match timeout_at(deadline, stored).await {
+                            Ok(Ok(stored)) => stored.map_err(Refused::from),
+                            Ok(Err(_)) => Err(ErrorCode::NotLeaderOrFollower.into()),
+                            Err(_) => Err(ErrorCode::RequestTimedOut.into()),
+                        };
+                        (stored, stamped)
+                    }
                 };
-                answered.push(partition_answer(index, stored));
+                answered.push(partition_answer(index, stored, stamped));
             }
             let topic = TopicProduceResponse::default()
                 .name(name)
@@ -164,16 +192,35 @@ fn answer(pending: Vec<(String, Vec<(i32, Pending)>)>, deadline: Instant) -> Lat
     })
 }
 
-fn partition_answer(index: i32, stored: Stored) -> PartitionProduceResponse {
-    let (code, base_offset, log_start) = match stored {
-        Ok(base_offset) => (ErrorCode::None, base_offset, 0),
-        Err(code) => (code, -1, -1),
+/// A partition's answer. `stamped` is the time a `LogAppendTime` topic stamped its batch.
+fn partition_answer(
+    index: i32,
+    stored: Result<i64, Refused>,
+    stamped: Option<i64>,
+) -> PartitionProduceResponse {
+    let answer = PartitionProduceResponse::default().index(index);
+    let refused = match stored {
+        Ok(base_offset) => {
+            return answer
+                .error_code(ErrorCode::None.into())
+                .base_offset(base_offset)
+                .log_append_time_ms(Some(stamped.unwrap_or(-1)))
+                .log_start_offset(Some(0))
+                .record_errors(Some(Vec::new()));
+        }
+        Err(refused) => refused,
     };
-    PartitionProduceResponse::default()
-        .index(index)
-        .error_code(code.into())
-        .base_offset(base_offset)
+    let message = refused.message();
+    let records = refused.records.into_iter().map(|(batch_index, message)| {
+        BatchIndexAndErrorMessage::default()
+            .batch_index(batch_index)
+            .batch_index_error_message(Some(message))
+    });
+    answer
+        .error_code(refused.code.into())
+        .base_offset(-1)
         .log_append_time_ms(Some(-1))
-        .log_start_offset(Some(log_start))
-        .record_errors(Some(Vec::new()))
+        .log_start_offset(Some(-1))
+        .record_errors(Some(records.collect()))
+        .error_message(message)
 }

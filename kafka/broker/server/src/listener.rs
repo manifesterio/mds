@@ -1,5 +1,6 @@
 //! The Kafka listener: length-prefixed frames on each accepted connection.
 use crate::dispatch::{Answer, dispatch, unsupported_version};
+use crate::gate::{Held, ReadGate};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::advertised::served;
 use mds_kafka_broker_core::cluster::ClientOrigin;
@@ -14,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_stream::{Stream, StreamExt};
 
 /// The largest frame accepted, as Kafka's default `socket.request.max.bytes`.
@@ -32,26 +33,15 @@ const PENDING: usize = 8;
 /// The pause after a failed accept, so that a persistent failure does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
+/// How long a client may send nothing in the middle of a request, or take no byte of an answer,
+/// before its connection is closed, so that a client that stops does not hold its room for ever.
+const STALL: Duration = Duration::from_secs(10);
+
 /// One accepted connection and the address it came from.
 #[derive(Debug)]
 pub struct Accepted<Io> {
     pub io: Io,
     pub peer: IpAddr,
-}
-
-/// What every connection waits on before it reads the next request header. It is how a broker
-/// that is holding too much work slows its clients down. It is always open for now.
-#[derive(Clone, Debug, Default)]
-pub struct ReadGate {}
-
-impl ReadGate {
-    /// A gate that never closes.
-    pub fn always_open() -> Self {
-        Self {}
-    }
-
-    /// Returns when reading is allowed.
-    pub async fn wait(&self) {}
 }
 
 /// Serves every connection `incoming` yields until the stream ends or the future is dropped.
@@ -65,6 +55,10 @@ impl ReadGate {
 /// Dropping the future also closes every connection it accepted, which is how a run that ends
 /// stops answering; `incoming` stays with the caller for the next run.
 ///
+/// Each request holds room in `gate` from just after its size is read until it is answered, and
+/// a produce until its batches are stored or refused as well. While there is no room, no request
+/// is read and no connection is accepted; nothing is refused for it.
+///
 /// An `Err` from `incoming` is a failed accept and nothing else: it is logged, and accepting goes
 /// on after a short pause. A connection's own failures only close that connection. When
 /// `incoming` ends, the connections still open are served until they close.
@@ -76,7 +70,7 @@ where
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            accepted = incoming.next() => match accepted {
+            accepted = async { gate.wait().await; incoming.next().await } => match accepted {
                 Some(Ok(Accepted { io, peer })) => {
                     connections.spawn(connection(io, peer, Arc::clone(&state), gate.clone()));
                 }
@@ -117,8 +111,9 @@ where
     }
 }
 
-/// Reads requests until the client closes, sends a bad frame, or asks for something that is not
-/// served. Ends by dropping the queue, so the worker answers what was read and then stops.
+/// Reads requests until the client closes, stalls in the middle of a request, sends a bad frame,
+/// or asks for something that is not served. Ends by dropping the queue, so the worker answers
+/// what was read and then stops.
 async fn read_requests<R: AsyncRead + Unpin>(
     mut read: R,
     peer: IpAddr,
@@ -126,11 +121,12 @@ async fn read_requests<R: AsyncRead + Unpin>(
     queue: mpsc::Sender<Queued>,
 ) {
     loop {
-        gate.wait().await;
-        let Some(frame) = read_frame(&mut read).await else {
+        let Some((frame, held)) = read_frame(&mut read, &gate).await else {
             return;
         };
-        let Some(queued) = classify(&frame, peer) else {
+        let queued = classify(&frame, peer, held);
+        drop(frame);
+        let Some(queued) = queued else {
             return;
         };
         if queue.send(queued).await.is_err() {
@@ -139,24 +135,33 @@ async fn read_requests<R: AsyncRead + Unpin>(
     }
 }
 
-/// The next frame with its size prefix, or `None` when the connection ended or the size is not
-/// one a request can have. The buffer grows only as bytes arrive.
-async fn read_frame<R: AsyncRead + Unpin>(read: &mut R) -> Option<Vec<u8>> {
+/// The next frame with its size prefix and the room it holds, or `None` when the connection
+/// ended, the size is not one a request can have, or the client sent nothing for `STALL` once the
+/// room was taken.
+async fn read_frame<R: AsyncRead + Unpin>(
+    read: &mut R,
+    gate: &ReadGate,
+) -> Option<(Vec<u8>, Held)> {
     let size = read.read_i32().await.ok()?;
     let size = usize::try_from(size)
         .ok()
         .filter(|size| (MIN_FRAME..=MAX_FRAME).contains(size))?;
-    let mut frame = i32::try_from(size).ok()?.to_be_bytes().to_vec();
-    (&mut *read)
-        .take(size as u64)
-        .read_to_end(&mut frame)
-        .await
-        .ok()?;
-    (frame.len() == 4 + size).then_some(frame)
+    let held = gate.admit(4 + size).await?;
+    let mut frame = vec![0; 4 + size];
+    frame[..4].copy_from_slice(&i32::try_from(size).ok()?.to_be_bytes());
+    let mut filled = 4;
+    while filled < frame.len() {
+        let got = timeout(STALL, read.read(&mut frame[filled..])).await;
+        match got {
+            Ok(Ok(0) | Err(_)) | Err(_) => return None,
+            Ok(Ok(got)) => filled += got,
+        }
+    }
+    Some((frame, held))
 }
 
 /// Looks at the api key and version before the body is decoded. `None` closes the connection.
-fn classify(frame: &[u8], peer: IpAddr) -> Option<Queued> {
+fn classify(frame: &[u8], peer: IpAddr, held: Held) -> Option<Queued> {
     let key = i16::from_be_bytes(frame.get(4..6)?.try_into().ok()?);
     let version = i16::from_be_bytes(frame.get(6..8)?.try_into().ok()?);
     let correlation_id = i32::from_be_bytes(frame.get(8..12)?.try_into().ok()?);
@@ -170,6 +175,7 @@ fn classify(frame: &[u8], peer: IpAddr) -> Option<Queued> {
             client: client(None),
             api_version: version,
             correlation_id,
+            held,
         };
         return match unsupported_version(key) {
             Answer::Close => None,
@@ -185,6 +191,7 @@ fn classify(frame: &[u8], peer: IpAddr) -> Option<Queued> {
         client: client(client_id),
         api_version: version,
         correlation_id,
+        held,
     };
     Some(Queued {
         ctx,
@@ -232,7 +239,7 @@ async fn handle_requests(
 }
 
 /// Sends each answer in turn, waiting for one that comes later, until the answers end, one closes
-/// the connection, or a write fails.
+/// the connection, or a write fails or makes no progress for `STALL`.
 async fn send_answers<W: AsyncWrite + Unpin>(
     mut write: W,
     mut pending: mpsc::Receiver<(RequestContext, Answer)>,
@@ -253,10 +260,22 @@ async fn send_answers<W: AsyncWrite + Unpin>(
             tracing::error!(api_key, "could not encode an answer");
             return;
         };
-        if write.write_all(&bytes).await.is_err() {
+        if !write_moving(&mut write, &bytes).await {
             return;
         }
     }
+}
+
+/// Writes all of `bytes`, as long as each write takes some within `STALL`. `false` when one does
+/// not, or fails.
+async fn write_moving<W: AsyncWrite + Unpin>(write: &mut W, mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        match timeout(STALL, write.write(bytes)).await {
+            Ok(Ok(0) | Err(_)) | Err(_) => return false,
+            Ok(Ok(written)) => bytes = &bytes[written..],
+        }
+    }
+    true
 }
 
 /// Binds `address` and returns the accepted connections as a stream for [`serve`], with the

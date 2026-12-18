@@ -35,36 +35,49 @@ impl ProduceTopics {
         }
     }
 
-    /// The topic `name`, read from the catalog when it was read 2 s ago or more, or when it has
-    /// no partition `partition`. `None` when it does not exist. Concurrent reads of one name may
-    /// each go to the catalog.
+    /// The topics `wanted`, each a name with the highest partition asked of it, in that order,
+    /// `None` for a topic that does not exist. A topic is read from the catalog when it was read
+    /// 2 s ago or more, or when it has no such partition; all those are read together. Concurrent
+    /// reads of one name may each go to the catalog.
     ///
     /// # Errors
     /// The catalog could not be read.
     pub async fn find(
         &self,
-        name: &TopicName,
-        partition: u32,
-    ) -> Result<Option<Arc<ProduceTopic>>, StoreError> {
-        let kept = self.lock().get(name).cloned();
-        if let Some((topic, read)) = kept
-            && read.elapsed() < KEPT_FOR
-            && partition < topic.partitions
-        {
-            return Ok(Some(topic));
-        }
+        wanted: &[(TopicName, u32)],
+    ) -> Result<Vec<Option<Arc<ProduceTopic>>>, StoreError> {
         let read = Instant::now();
-        let Some(topic) = self.catalog.by_name(name).await? else {
-            self.lock().remove(name);
-            return Ok(None);
+        let mut found: Vec<Option<Arc<ProduceTopic>>> = {
+            let known = self.lock();
+            let fresh = |(name, partition): &(TopicName, u32)| {
+                let (topic, at) = known.get(name)?;
+                (at.elapsed() < KEPT_FOR && *partition < topic.partitions)
+                    .then(|| Arc::clone(topic))
+            };
+            wanted.iter().map(fresh).collect()
         };
-        let topic = Arc::new(ProduceTopic {
-            num: topic.num,
-            partitions: topic.partitions,
-            configs: ProduceConfigs::of(&topic.configs),
-        });
-        self.lock().insert(name.clone(), (Arc::clone(&topic), read));
-        Ok(Some(topic))
+        let missing: Vec<usize> = (0..wanted.len()).filter(|&i| found[i].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(found);
+        }
+        let names: Vec<TopicName> = missing.iter().map(|&i| wanted[i].0.clone()).collect();
+        let topics = self.catalog.by_names(&names).await?;
+        let mut known = self.lock();
+        for (i, topic) in missing.into_iter().zip(topics) {
+            let name = &wanted[i].0;
+            let Some(topic) = topic else {
+                known.remove(name);
+                continue;
+            };
+            let topic = Arc::new(ProduceTopic {
+                num: topic.num,
+                partitions: topic.partitions,
+                configs: ProduceConfigs::of(&topic.configs),
+            });
+            known.insert(name.clone(), (Arc::clone(&topic), read));
+            found[i] = Some(topic);
+        }
+        Ok(found)
     }
 
     /// Forgets the topic numbered `num`, which a commit found deleted.

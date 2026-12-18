@@ -54,13 +54,23 @@ pub async fn start_with(
     zone: Option<&str>,
     ready_timeout: Duration,
 ) -> Result<Process, StartError> {
+    let mut config = BrokerConfig::new(NodeId(node), format!("host-{node}"), 9092);
+    config.zone = zone.map(Zone::from);
+    config.ready_timeout = ready_timeout;
+    start_configured(kv, bucket, wall, config).await
+}
+
+/// Starts a broker of `config` on `kv` and `bucket` with the wall clock `wall`.
+async fn start_configured(
+    kv: Kv,
+    bucket: &Bucket,
+    wall: WallClock,
+    config: BrokerConfig,
+) -> Result<Process, StartError> {
     let env = Env {
         wall,
         random: counting(),
     };
-    let mut config = BrokerConfig::new(NodeId(node), format!("host-{node}"), 9092);
-    config.zone = zone.map(Zone::from);
-    config.ready_timeout = ready_timeout;
     start(config, kv, bucket.store(), env).await
 }
 
@@ -120,6 +130,16 @@ impl Serving {
         let ready = Duration::from_secs(30);
         let process = start_with(kv, &bucket, fake.wall(), node, zone, ready).await;
         Self::running(fake, &bucket, process.unwrap())
+    }
+
+    /// Broker 0 on a new fake that holds at most `request_memory_bytes` of requests, running.
+    pub async fn limited(request_memory_bytes: usize) -> Self {
+        let fake = Fake::default();
+        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
+        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
+        config.request_memory_bytes = request_memory_bytes;
+        let process = start_configured(kv, &bucket, fake.wall(), config).await;
+        Self::running(&fake, &bucket, process.unwrap())
     }
 
     /// Broker 0 on `fake` with the wall clock `wall`, running.

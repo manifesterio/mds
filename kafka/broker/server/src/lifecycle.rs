@@ -3,7 +3,8 @@
 //! ends, and the next run starts on the same listener.
 use crate::config::BrokerConfig;
 use crate::env::Env;
-use crate::listener::{Accepted, ReadGate, serve};
+use crate::gate::ReadGate;
+use crate::listener::{Accepted, serve};
 use crate::state::BrokerState;
 use crate::topics::ProduceTopics;
 use crate::writer::{Tools, Writer};
@@ -48,6 +49,7 @@ pub struct Process {
     owners: Owners,
     cluster: Cluster,
     env: Env,
+    gate: ReadGate,
 }
 
 /// Why a broker could not start.
@@ -60,7 +62,8 @@ pub enum StartError {
 
 /// Opens the cluster record, writing it from the configuration if this is the first broker, and
 /// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed. The
-/// broker puts its files in `store`, under the cluster's id.
+/// broker puts its files in `store`, under the cluster's id. The room for the requests it holds,
+/// `config.request_memory_bytes`, is shared by all its runs.
 ///
 /// # Errors
 /// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
@@ -94,7 +97,10 @@ pub async fn start(
         .map_err(|_| StartError::NotReady(config.ready_timeout))?
         .map_err(StartError::Store)?;
     let files = Files::new(store, &cluster.cluster_id);
+    let limit = config.request_memory_bytes;
+    tracing::info!(limit, "the bytes of requests the broker may hold");
     Ok(Process {
+        gate: ReadGate::new(limit),
         config,
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients)),
@@ -153,7 +159,7 @@ impl Process {
             let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;
             tracing::info!(run = run.0, "registered; serving");
             let ended = tokio::select! {
-                () = serve(&mut incoming, Arc::clone(&state), ReadGate::always_open()) => false,
+                () = serve(&mut incoming, Arc::clone(&state), self.gate.clone()) => false,
                 () = self.keep_alive(&state, &mut registered) => true,
                 () = writing => true,
                 () = &mut stop => false,
@@ -171,8 +177,8 @@ impl Process {
     fn state(&self, this: Broker, topics: Arc<ProduceTopics>, writer: Writer) -> BrokerState {
         let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
         let ids = Arc::clone(&self.producer_ids);
-        let now_ms = self.env.wall.now_ms();
-        BrokerState::new(catalog, ids, topics, writer, cluster, this, now_ms)
+        let wall = self.env.wall.clone();
+        BrokerState::new(catalog, ids, topics, writer, cluster, this, wall)
     }
 
     /// Registers a new run, trying again every heartbeat interval until pulicat takes it.

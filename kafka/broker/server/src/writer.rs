@@ -2,6 +2,7 @@
 //! commits them one at a time in the order they were filled. Just before its commit, the batches
 //! of idempotent producers in a file are checked against the producers' states, which live in the
 //! memory of the run that owns them. A batch is answered only once its file is committed.
+use crate::gate::Held;
 use crate::topics::ProduceTopics;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
@@ -11,6 +12,7 @@ use mds_kafka_broker_storage::files::{FileBody, FileError, Files, Slice};
 use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::registry::{Registry, ReserveError};
 use mds_kafka_protocol::ErrorCode;
+use metrics::{counter, gauge, histogram};
 use producers::{Place, Producers};
 use pulicat_proto::v1::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +71,7 @@ struct Queued {
     at: TopicPartition,
     batch: CheckedBatch,
     answer: oneshot::Sender<Stored>,
+    held: Held,
 }
 
 /// The way in for produce handlers. Cheap to clone.
@@ -85,11 +88,22 @@ impl Writer {
         (Self { queue }, write(tools, batches))
     }
 
-    /// Queues a batch for partition `at`. Batches queued one after another are stored in that
-    /// order. The answer is dropped, unsent, when the run ends first.
-    pub fn append(&self, at: TopicPartition, batch: CheckedBatch) -> oneshot::Receiver<Stored> {
+    /// Queues a batch for partition `at`, with the room `held` of its request in the read gate,
+    /// which the writer keeps until the batch is stored or refused. Batches queued one after
+    /// another are stored in that order. The answer is dropped, unsent, when the run ends first.
+    pub fn append(
+        &self,
+        at: TopicPartition,
+        batch: CheckedBatch,
+        held: Held,
+    ) -> oneshot::Receiver<Stored> {
         let (answer, stored) = oneshot::channel();
-        let _ = self.queue.send(Queued { at, batch, answer });
+        let _ = self.queue.send(Queued {
+            at,
+            batch,
+            answer,
+            held,
+        });
         stored
     }
 }
@@ -99,6 +113,7 @@ impl Writer {
 struct Filling {
     batches: Vec<(TopicPartition, CheckedBatch)>,
     answers: Vec<oneshot::Sender<Stored>>,
+    rooms: Vec<Held>,
     bytes: usize,
     topics: BTreeSet<TopicNum>,
 }
@@ -112,6 +127,11 @@ struct Closed {
     footer_batches: Vec<Option<u32>>,
     answers: Vec<Option<oneshot::Sender<Stored>>>,
     put: JoinHandle<Result<(), FileError>>,
+    /// When its first batch joined it.
+    started: Instant,
+    /// The room of its batches' requests, given back when the file is dropped: once it is
+    /// settled or given up, or the writer ends.
+    _rooms: Vec<Held>,
 }
 
 impl Filling {
@@ -130,10 +150,11 @@ impl Filling {
         self.topics.insert(queued.at.topic);
         self.batches.push((queued.at, queued.batch));
         self.answers.push(queued.answer);
+        self.rooms.push(queued.held);
     }
 
     /// Lays the file out and starts its put.
-    fn close(self, name: FileName, files: &Files) -> Closed {
+    fn close(self, name: FileName, files: &Files, started: Instant) -> Closed {
         let body = FileBody::of(&self.batches);
         let files = files.clone();
         let bytes = u64::try_from(body.payload.content_length()).unwrap_or(u64::MAX);
@@ -145,7 +166,15 @@ impl Filling {
             sequenced: self.batches.iter().map(|(_, b)| b.sequenced).collect(),
             footer_batches,
             answers: self.answers.into_iter().map(Some).collect(),
-            put: tokio::spawn(async move { files.put(name, &body).await }),
+            put: tokio::spawn(async move {
+                let putting = gauge!("kafka_files_putting");
+                putting.increment(1);
+                let put = files.put(name, &body).await;
+                putting.decrement(1);
+                put
+            }),
+            started,
+            _rooms: self.rooms,
         }
     }
 }
@@ -179,7 +208,8 @@ async fn fill(
         };
         let mut file = Filling::default();
         file.push(first);
-        let deadline = Instant::now() + FLUSH_AFTER;
+        let started = Instant::now();
+        let deadline = started + FLUSH_AFTER;
         while file.bytes < FLUSH_BYTES {
             let queued = tokio::select! {
                 () = sleep_until(deadline) => break,
@@ -209,7 +239,7 @@ async fn fill(
         let Ok(room) = closed.reserve().await else {
             return;
         };
-        room.send(file.close(name, &tools.files));
+        room.send(file.close(name, &tools.files, started));
     }
 }
 
@@ -293,6 +323,7 @@ async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> b
         };
         let error = match tools.commits.commit(&commit).await {
             Ok(done) => {
+                count_stored(&file, &kept);
                 let bases = bases(&file.places, &kept, &done.ends);
                 producers.stored(&file, &kept, &bases);
                 answer_each(&mut file, &verdicts, &bases);
@@ -327,6 +358,15 @@ async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> b
         answer_all(&mut file.answers, Err(code));
         return !fenced;
     }
+}
+
+/// Counts the file committed and its batches `kept`.
+fn count_stored(file: &Closed, kept: &[usize]) {
+    let bytes: u64 = kept.iter().map(|&i| file.places[i].len).sum();
+    counter!("kafka_files_committed_total").increment(1);
+    counter!("kafka_batches_stored_total").increment(u64::try_from(kept.len()).unwrap_or(0));
+    counter!("kafka_bytes_stored_total").increment(bytes);
+    histogram!("kafka_file_commit_seconds").record(file.started.elapsed());
 }
 
 /// Whether the refusals among `verdicts`, when nothing is stored, may be answered: this run

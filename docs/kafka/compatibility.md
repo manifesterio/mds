@@ -210,6 +210,22 @@ there is.
   because a new leader has the producer state. A producer that moves after 5 minutes without a
   batch on a partition is unknown there, so any sequence is accepted, as 3.9.1 does for a producer
   it has forgotten.
+- **Records are read only for a timestamp bound (K38).** A produced batch is checked by its
+  header and CRC, and its records are stored as sent; 3.9.1 reads every record and refuses, for
+  example, a record whose offset delta is out of order. `message.timestamp.type=LogAppendTime`
+  stamps the batch's header with the broker's clock, as 3.9.1 does, and the answer carries that
+  time in `log_append_time_ms`. A `message.timestamp.before.max.ms`, `after.max.ms` or
+  `difference.max.ms` bound reads the records, decompressed if need be, and a record outside it
+  answers INVALID_TIMESTAMP (32) with the same `record_errors` and `error_message` as 3.9.1. Not
+  checked: a batch whose producer set the `LogAppendTime` attribute itself, which 3.9.1 refuses
+  with INVALID_TIMESTAMP. A duplicate batch on a `LogAppendTime` topic answers the time of the
+  retry, where 3.9.1 answers the time the original was appended.
+- **An overloaded broker stops reading (K41).** A broker holds at most `MDS_REQUEST_MEMORY_BYTES`
+  of requests (an eighth of its memory by default). Past that it reads no request and accepts no
+  connection until some are answered and their batches stored or refused, so clients wait
+  instead of getting an error; 3.9.1 likewise stops reading when `queued.max.requests` are
+  queued. A connection that sends nothing for 10 s in the middle of a request, or takes no byte of
+  an answer for 10 s, is closed.
 - **No message format v0 or v1.** Produce v0 to v2 and Fetch v0 to v3 carry the message sets of
   magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
   Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0

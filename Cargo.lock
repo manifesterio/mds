@@ -2143,6 +2143,8 @@ dependencies = [
  "mds-kafka-broker-core",
  "mds-kafka-broker-storage",
  "mds-kafka-protocol",
+ "metrics",
+ "metrics-exporter-prometheus",
  "object_store",
  "prost",
  "pulicat-proto",
@@ -2173,6 +2175,7 @@ dependencies = [
 name = "mds-kafka-conformance"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "futures",
  "libtest-mimic",
@@ -2180,6 +2183,7 @@ dependencies = [
  "mds-kafka-broker-server",
  "mds-kafka-broker-storage",
  "mds-kafka-protocol",
+ "metrics-exporter-prometheus",
  "object_store",
  "pulicat-proto",
  "pulicat-server",

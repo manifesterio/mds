@@ -3,9 +3,11 @@
 //! are stored once, by one run or by two.
 use crate::common::{Bucket, Fake, Step, counting};
 use bytes::Bytes;
+use futures::FutureExt as _;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::configs::ConfigOverrides;
 use mds_kafka_broker_core::ids::{NodeId, ProducerId, RunId, TopicName, TopicNum, TopicPartition};
+use mds_kafka_broker_server::gate::{Held, ReadGate};
 use mds_kafka_broker_server::topics::ProduceTopics;
 use mds_kafka_broker_server::writer::{Stored, Tools, Writer};
 use mds_kafka_broker_storage::catalog::{Catalog, NewTopic};
@@ -98,6 +100,12 @@ async fn writer_of(
 
 fn at(topic: TopicNum, partition: u32) -> TopicPartition {
     TopicPartition { topic, partition }
+}
+
+/// Room for a batch, from a gate that never fills.
+fn room() -> Held {
+    let admitted = tokio::task::unconstrained(ReadGate::new(1 << 40).admit(1)).now_or_never();
+    admitted.flatten().unwrap()
 }
 
 fn batch(len: usize, records: u32) -> CheckedBatch {
@@ -194,10 +202,10 @@ impl Setup {
 #[tokio::test(start_paused = true)]
 async fn a_file_is_put_250_ms_after_its_first_batch_with_every_batch_that_came_meanwhile() {
     let s = setup().await;
-    let first = s.writer.append(at(s.a, 0), batch(10, 3));
+    let first = s.writer.append(at(s.a, 0), batch(10, 3), room());
     sleep(Duration::from_millis(100)).await;
-    let second = s.writer.append(at(s.a, 1), batch(20, 2));
-    let third = s.writer.append(at(s.a, 0), batch(5, 1));
+    let second = s.writer.append(at(s.a, 1), batch(20, 2), room());
+    let third = s.writer.append(at(s.a, 0), batch(5, 1), room());
     sleep(Duration::from_millis(140)).await;
     assert!(s.bucket.attempts().is_empty(), "put before 250 ms");
     sleep(Duration::from_millis(20)).await;
@@ -208,7 +216,7 @@ async fn a_file_is_put_250_ms_after_its_first_batch_with_every_batch_that_came_m
     let slices = vec![(at(s.a, 0), 15, 4), (at(s.a, 1), 20, 2)];
     assert_eq!(s.record(1), (1, slices));
     assert_eq!(s.high_watermark(at(s.a, 0)), Some(encode_counter(4)));
-    let later = s.writer.append(at(s.a, 0), batch(5, 1));
+    let later = s.writer.append(at(s.a, 0), batch(5, 1), room());
     assert_eq!(answered(later).await, Ok(4));
     assert_eq!(s.bucket.attempts(), [s.name(1), s.name(2)]);
 }
@@ -225,7 +233,7 @@ async fn no_batch_no_file() {
 async fn a_file_closes_before_the_batch_that_would_take_it_past_8_mib() {
     let s = setup().await;
     let answers: Vec<_> = (0..3)
-        .map(|_| s.writer.append(at(s.a, 0), batch(3 * MIB, 1)))
+        .map(|_| s.writer.append(at(s.a, 0), batch(3 * MIB, 1), room()))
         .collect();
     sleep(Duration::from_millis(10)).await;
     assert_eq!(s.bucket.attempts(), [s.name(1)], "the first two, at once");
@@ -236,8 +244,8 @@ async fn a_file_closes_before_the_batch_that_would_take_it_past_8_mib() {
     assert_eq!(offsets, [Ok(0), Ok(1), Ok(2)]);
     assert_eq!(s.record(1).1, [(at(s.a, 0), 6 * MIB as u64, 2)]);
     assert_eq!(s.record(2).1, [(at(s.a, 0), 3 * MIB as u64, 1)]);
-    let large = s.writer.append(at(s.a, 0), batch(9 * MIB, 1));
-    let small = s.writer.append(at(s.a, 1), batch(10, 1));
+    let large = s.writer.append(at(s.a, 0), batch(9 * MIB, 1), room());
+    let small = s.writer.append(at(s.a, 1), batch(10, 1), room());
     sleep(Duration::from_millis(10)).await;
     assert_eq!(
         s.bucket.attempts().len(),
@@ -253,7 +261,10 @@ async fn a_file_closes_before_the_batch_that_would_take_it_past_8_mib() {
 async fn a_file_closes_before_the_batch_of_a_97th_topic() {
     let s = setup().await;
     let answers: Vec<_> = (0..97)
-        .map(|n| s.writer.append(at(TopicNum(1000 + n), 0), batch(10, 1)))
+        .map(|n| {
+            s.writer
+                .append(at(TopicNum(1000 + n), 0), batch(10, 1), room())
+        })
         .collect();
     sleep(Duration::from_millis(10)).await;
     assert_eq!(s.bucket.attempts(), [s.name(1)], "96 topics, at once");
@@ -273,9 +284,9 @@ async fn files_are_put_side_by_side_and_committed_in_the_order_they_were_filled(
     let s = setup().await;
     s.bucket
         .slow_puts([Duration::from_secs(1), Duration::from_millis(10)]);
-    let first = s.writer.append(at(s.a, 0), batch(10, 2));
+    let first = s.writer.append(at(s.a, 0), batch(10, 2), room());
     sleep(Duration::from_millis(300)).await;
-    let mut second = s.writer.append(at(s.a, 0), batch(10, 1));
+    let mut second = s.writer.append(at(s.a, 0), batch(10, 1), room());
     sleep(Duration::from_millis(400)).await;
     assert_eq!(s.bucket.attempts().len(), 2, "both puts started");
     assert!(
@@ -292,35 +303,35 @@ async fn files_are_put_side_by_side_and_committed_in_the_order_they_were_filled(
 async fn s3_down_for_a_while_delays_the_answer_and_for_good_answers_kafka_storage_error() {
     let s = setup().await;
     s.bucket.down(true);
-    let mut delayed = s.writer.append(at(s.a, 0), batch(10, 1));
+    let mut delayed = s.writer.append(at(s.a, 0), batch(10, 1), room());
     sleep(Duration::from_secs(2)).await;
     assert!(!is_answered(&mut delayed));
     s.bucket.down(false);
     assert_eq!(answered(delayed).await, Ok(0));
 
     s.bucket.down(true);
-    let lost = s.writer.append(at(s.a, 0), batch(10, 1));
-    let next = s.writer.append(at(s.a, 1), batch(10, 1));
+    let lost = s.writer.append(at(s.a, 0), batch(10, 1), room());
+    let next = s.writer.append(at(s.a, 1), batch(10, 1), room());
     assert_eq!(answered(lost).await, Err(ErrorCode::KafkaStorageError));
     assert_eq!(answered(next).await, Err(ErrorCode::KafkaStorageError));
     assert_eq!(s.high_watermark(at(s.a, 0)), Some(encode_counter(1)));
     assert_eq!(s.high_watermark(at(s.a, 1)), None, "nothing was stored");
     s.bucket.down(false);
-    let after = s.writer.append(at(s.a, 0), batch(10, 1));
+    let after = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(after).await, Ok(1), "the writer goes on");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_fenced_run_answers_not_leader_or_follower_and_its_writer_ends() {
     let s = setup().await;
-    let stored = s.writer.append(at(s.a, 0), batch(10, 1));
+    let stored = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(stored).await, Ok(0));
     s.fake.put(format!("f/{}", s.run.0).as_bytes(), b"x");
-    let fenced = s.writer.append(at(s.a, 0), batch(10, 1));
+    let fenced = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(fenced).await, Err(ErrorCode::NotLeaderOrFollower));
     sleep(Duration::from_millis(10)).await;
     assert!(s.writing.is_finished(), "the writer ended");
-    let late = s.writer.append(at(s.a, 0), batch(10, 1));
+    let late = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(late).await, Err(ErrorCode::NotLeaderOrFollower));
 }
 
@@ -328,7 +339,7 @@ async fn a_fenced_run_answers_not_leader_or_follower_and_its_writer_ends() {
 async fn a_run_fenced_before_its_first_file_ends_at_the_reservation() {
     let s = setup().await;
     s.fake.put(format!("f/{}", s.run.0).as_bytes(), b"x");
-    let fenced = s.writer.append(at(s.a, 0), batch(10, 1));
+    let fenced = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(fenced).await, Err(ErrorCode::NotLeaderOrFollower));
     sleep(Duration::from_millis(10)).await;
     assert!(s.writing.is_finished(), "the writer ended");
@@ -339,8 +350,8 @@ async fn a_run_fenced_before_its_first_file_ends_at_the_reservation() {
 async fn a_deleted_topic_is_answered_unknown_and_the_rest_of_its_file_committed_again() {
     let s = setup().await;
     s.catalog.delete(s.b).await.unwrap();
-    let live = s.writer.append(at(s.a, 0), batch(10, 2));
-    let gone = s.writer.append(at(s.b, 0), idempotent(20, 1));
+    let live = s.writer.append(at(s.a, 0), batch(10, 2), room());
+    let gone = s.writer.append(at(s.b, 0), idempotent(20, 1), room());
     assert_eq!(
         answered(gone).await,
         Err(ErrorCode::UnknownTopicOrPartition)
@@ -362,7 +373,7 @@ async fn a_deleted_topic_is_answered_unknown_and_the_rest_of_its_file_committed_
 async fn a_file_of_deleted_topics_only_is_not_committed() {
     let s = setup().await;
     s.catalog.delete(s.b).await.unwrap();
-    let gone = s.writer.append(at(s.b, 0), batch(20, 1));
+    let gone = s.writer.append(at(s.b, 0), batch(20, 1), room());
     assert_eq!(
         answered(gone).await,
         Err(ErrorCode::UnknownTopicOrPartition)
@@ -374,32 +385,32 @@ async fn a_file_of_deleted_topics_only_is_not_committed() {
 #[tokio::test(start_paused = true)]
 async fn a_lost_commit_answer_is_given_when_remembered_and_request_timed_out_when_forgotten() {
     let s = setup().await;
-    let first = s.writer.append(at(s.a, 0), batch(10, 1));
+    let first = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(first).await, Ok(0));
     s.fake.script([Step::Lose]);
-    let remembered = s.writer.append(at(s.a, 0), batch(10, 1));
+    let remembered = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(remembered).await, Ok(1));
     s.fake.script([Step::Forget]);
-    let forgotten = s.writer.append(at(s.a, 0), batch(10, 1));
+    let forgotten = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(forgotten).await, Err(ErrorCode::RequestTimedOut));
     assert_eq!(
         s.high_watermark(at(s.a, 0)),
         Some(encode_counter(3)),
         "stored once"
     );
-    let next = s.writer.append(at(s.a, 0), batch(10, 1));
+    let next = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(next).await, Ok(3), "the writer goes on");
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_next_file_commits_only_after_the_first_one_is_definite() {
     let s = setup().await;
-    let first = s.writer.append(at(s.a, 0), batch(10, 1));
+    let first = s.writer.append(at(s.a, 0), batch(10, 1), room());
     assert_eq!(answered(first).await, Ok(0));
     s.fake.cut_off(true);
-    let mut waiting = s.writer.append(at(s.a, 0), batch(10, 1));
+    let mut waiting = s.writer.append(at(s.a, 0), batch(10, 1), room());
     sleep(Duration::from_millis(300)).await;
-    let mut next = s.writer.append(at(s.a, 1), batch(10, 1));
+    let mut next = s.writer.append(at(s.a, 1), batch(10, 1), room());
     sleep(Duration::from_secs(20)).await;
     assert_eq!(s.bucket.attempts().len(), 3, "both files are put");
     let sent = s.commits_sent();
@@ -432,7 +443,7 @@ async fn file_numbers_are_reserved_64_at_a_time() {
         RunValue::decode(record.as_slice()).unwrap().reserved
     };
     for n in 0..65 {
-        let stored = s.writer.append(at(s.a, 0), batch(10, 1));
+        let stored = s.writer.append(at(s.a, 0), batch(10, 1), room());
         assert_eq!(answered(stored).await, Ok(n));
         if n == 0 {
             assert_eq!(reserved(), 64);
@@ -449,7 +460,7 @@ async fn at_most_4_files_are_under_way() {
     s.bucket.slow_puts((0..20).map(|_| Duration::from_secs(3)));
     let mut answers = Vec::new();
     for _ in 0..20 {
-        answers.push(s.writer.append(at(s.a, 0), batch(10, 1)));
+        answers.push(s.writer.append(at(s.a, 0), batch(10, 1), room()));
         sleep(Duration::from_millis(300)).await;
     }
     let mut offsets = Vec::new();
@@ -462,7 +473,7 @@ async fn at_most_4_files_are_under_way() {
 
 /// Sends `batch` to partition `at` through `writer` and waits for its answer.
 async fn send(writer: &Writer, at: TopicPartition, batch: CheckedBatch) -> Stored {
-    answered(writer.append(at, batch)).await
+    answered(writer.append(at, batch, room())).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -487,8 +498,8 @@ async fn a_stalled_file_aborts_once_another_broker_took_its_producer_and_the_res
     let (p, other) = (at(s.a, 0), at(s.a, 1));
     assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
     s.bucket.slow_puts([Duration::from_secs(4)]);
-    let stalled = s.writer.append(p, sent(5, 1));
-    let rest = s.writer.append(other, batch(10, 1));
+    let stalled = s.writer.append(p, sent(5, 1), room());
+    let rest = s.writer.append(other, batch(10, 1), room());
     sleep(Duration::from_millis(300)).await;
     let (_, writer_b, _writing_b) = s.second().await;
     assert_eq!(send(&writer_b, p, sent(5, 1)).await, Ok(1));
@@ -505,8 +516,8 @@ async fn a_producer_taken_by_another_broker_outside_the_aborted_file_is_not_used
     assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
     assert_eq!(send(&s.writer, q, sent(6, 0)).await, Ok(0));
     s.bucket.slow_puts([Duration::from_secs(4)]);
-    let stalled = s.writer.append(p, sent(5, 1));
-    let rest = s.writer.append(other, batch(10, 1));
+    let stalled = s.writer.append(p, sent(5, 1), room());
+    let rest = s.writer.append(other, batch(10, 1), room());
     sleep(Duration::from_millis(300)).await;
     let (_, writer_b, _writing_b) = s.second().await;
     assert_eq!(send(&writer_b, p, sent(5, 1)).await, Ok(1));
@@ -547,7 +558,7 @@ async fn a_first_copy_of_a_commit_held_back_until_after_the_retry_changes_nothin
     let p = at(s.a, 0);
     assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
     s.fake.slow_commits(Duration::from_secs(20));
-    let first = s.writer.append(p, sent(5, 1));
+    let first = s.writer.append(p, sent(5, 1), room());
     sleep(Duration::from_secs(1)).await;
     s.fake.slow_commits(Duration::ZERO);
     assert_eq!(answered(first).await, Ok(1), "a second copy committed it");
@@ -598,8 +609,8 @@ async fn a_batch_that_follows_another_brokers_is_never_refused_alone_or_with_oth
     assert_eq!(send(&s.writer, p, sent(5, 2)).await, Ok(3), "the retry");
     assert_eq!(send(&s.writer, p, sent(6, 1)).await, Ok(4));
     assert_eq!(send(&writer_b, p, sent(6, 2)).await, Ok(5));
-    let joined = s.writer.append(p, sent(6, 3));
-    let company = s.writer.append(other, batch(10, 1));
+    let joined = s.writer.append(p, sent(6, 3), room());
+    let company = s.writer.append(other, batch(10, 1), room());
     assert_eq!(answered(joined).await, Err(ErrorCode::NotLeaderOrFollower));
     assert_eq!(answered(company).await, Ok(0));
     assert_eq!(send(&s.writer, p, sent(6, 3)).await, Ok(6), "the retry");
@@ -635,8 +646,8 @@ async fn after_a_file_s3_refused_the_next_batch_is_out_of_order_until_the_retry_
     s.bucket.down(false);
     let gap = send(&s.writer, p, sent(5, 2)).await;
     assert_eq!(gap, Err(ErrorCode::OutOfOrderSequenceNumber));
-    let first = s.writer.append(p, sent(5, 1));
-    let second = s.writer.append(p, sent(5, 2));
+    let first = s.writer.append(p, sent(5, 1), room());
+    let second = s.writer.append(p, sent(5, 2), room());
     assert_eq!(answered(first).await, Ok(1));
     assert_eq!(answered(second).await, Ok(2));
 }
@@ -668,9 +679,9 @@ async fn a_batch_refused_between_two_stored_ones_leaves_the_offsets_dense() {
     let s = setup().await;
     let p = at(s.a, 0);
     assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
-    let one = s.writer.append(p, sent(5, 1));
-    let gap = s.writer.append(p, sent(5, 9));
-    let two = s.writer.append(p, sent(5, 2));
+    let one = s.writer.append(p, sent(5, 1), room());
+    let gap = s.writer.append(p, sent(5, 9), room());
+    let two = s.writer.append(p, sent(5, 2), room());
     assert_eq!(answered(one).await, Ok(1));
     assert_eq!(
         answered(gap).await,
@@ -691,7 +702,7 @@ async fn a_batch_refused_between_two_stored_ones_leaves_the_offsets_dense() {
 async fn a_file_closes_before_its_2_001st_batch() {
     let s = setup().await;
     let answers: Vec<_> = (0..2_001)
-        .map(|_| s.writer.append(at(s.a, 0), batch(10, 1)))
+        .map(|_| s.writer.append(at(s.a, 0), batch(10, 1), room()))
         .collect();
     sleep(Duration::from_millis(10)).await;
     assert_eq!(s.bucket.attempts(), [s.name(1)], "2,000 batches, at once");
@@ -724,7 +735,7 @@ async fn the_largest_file_commits_well_within_pulicats_limits() {
                 }),
                 ..batch(4_000, 1)
             };
-            s.writer.append(at, new_producer)
+            s.writer.append(at, new_producer, room())
         })
         .collect();
     for answer in answers {
@@ -752,8 +763,8 @@ async fn a_read_of_pt_that_pulicat_does_not_answer_is_tried_until_it_does() {
     let (p, other) = (at(s.a, 0), at(s.a, 1));
     assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
     s.bucket.slow_puts([Duration::from_secs(4)]);
-    let mut stalled = s.writer.append(p, sent(5, 1));
-    let mut rest = s.writer.append(other, batch(10, 1));
+    let mut stalled = s.writer.append(p, sent(5, 1), room());
+    let mut rest = s.writer.append(other, batch(10, 1), room());
     sleep(Duration::from_millis(300)).await;
     let (_, writer_b, _writing_b) = s.second().await;
     assert_eq!(send(&writer_b, p, sent(5, 1)).await, Ok(1));

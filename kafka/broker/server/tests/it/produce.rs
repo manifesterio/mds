@@ -1,7 +1,8 @@
 //! Produce through a connection: pipelined requests in one file and answered in order, acks=0,
-//! the codes of the whole request, how long an answer waits, and the versions served.
-use crate::common::{Conn, Serving, api_versions_request, decode_answer};
-use crate::topics::create_ok;
+//! the codes of the whole request, how long an answer waits, the versions served, the timestamps
+//! a topic asks for, and the topics of a request read together.
+use crate::common::{Conn, EPOCH_MS, Serving, api_versions_request, decode_answer};
+use crate::topics::{create, create_ok, creates, topic, with_configs};
 use bytes::Bytes;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
@@ -239,5 +240,161 @@ async fn produce_is_advertised_from_version_0_and_versions_0_to_2_close_the_conn
     assert!(
         closed(&mut conn).await,
         "a produce of version 2 was answered"
+    );
+}
+
+/// A batch of one record at `timestamp`.
+fn timed(timestamp: i64) -> deflated::Frame {
+    let record = Record::builder().value(Some(Bytes::from_static(b"value")));
+    let batch = inflated::Batch::builder()
+        .base_timestamp(timestamp)
+        .max_timestamp(timestamp)
+        .record(record)
+        .build()
+        .unwrap();
+    deflated::Frame {
+        batches: vec![deflated::Batch::try_from(batch).unwrap()],
+    }
+}
+
+/// A request that sends `records` to partition 0 of `topic`.
+fn sending(topic: &str, records: deflated::Frame) -> ProduceRequest {
+    let mut request = request(1, topic, &[0], 1);
+    let topics = request.topic_data.as_mut().unwrap();
+    topics[0].partition_data.as_mut().unwrap()[0].records = Some(records);
+    request
+}
+
+/// Creates topic `name` of one partition with `configs`.
+async fn create_with(conn: &mut Conn, name: &str, configs: &[(&str, Option<&str>)]) {
+    let created = create(
+        conn,
+        7,
+        creates(
+            vec![with_configs(topic(name, 1, 1), configs)],
+            30_000,
+            false,
+        ),
+    )
+    .await;
+    assert_eq!(created[0].error_code, 0, "creating {name}: {created:?}");
+}
+
+/// The broker's wall clock now, as the fake keeps it.
+fn wall_ms(started: Instant) -> i64 {
+    i64::try_from(EPOCH_MS + u64::try_from(started.elapsed().as_millis()).unwrap()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_log_append_time_topic_answers_the_time_it_stamped() {
+    let started = Instant::now();
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_with(
+        &mut conn,
+        "stamped",
+        &[("message.timestamp.type", Some("LogAppendTime"))],
+    )
+    .await;
+    create_ok(&mut conn, &["created"], 1).await;
+    let before = wall_ms(started);
+    let answer = conn.call("app", 11, sending("stamped", timed(5))).await;
+    let partition = &answer.responses.unwrap()[0]
+        .partition_responses
+        .clone()
+        .unwrap()[0];
+    assert_eq!(partition.error_code, 0);
+    let stamped = partition.log_append_time_ms.unwrap();
+    assert!(
+        (before - 100..before + 300).contains(&stamped),
+        "stamped {stamped}, the clock was {before}"
+    );
+    let answer = conn.call("app", 11, sending("created", timed(5))).await;
+    let partition = &answer.responses.unwrap()[0]
+        .partition_responses
+        .clone()
+        .unwrap()[0];
+    assert_eq!(
+        (partition.error_code, partition.log_append_time_ms),
+        (0, Some(-1))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_out_of_bounds_is_refused_and_named_from_version_8() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_with(
+        &mut conn,
+        "bounded",
+        &[("message.timestamp.after.max.ms", Some("1000"))],
+    )
+    .await;
+    let future = 10_000_000;
+    let answer = conn.call("app", 8, sending("bounded", timed(future))).await;
+    let partition = &answer.responses.unwrap()[0]
+        .partition_responses
+        .clone()
+        .unwrap()[0];
+    assert_eq!(partition.error_code, i16::from(ErrorCode::InvalidTimestamp));
+    let errors = partition.record_errors.clone().unwrap_or_default();
+    let named: Vec<i32> = errors.iter().map(|e| e.batch_index).collect();
+    assert_eq!(named, [0], "{errors:?}");
+    let message = errors[0]
+        .batch_index_error_message
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("Timestamp 10000000 of message with offset 0 is out of range"),
+        "{message}"
+    );
+    assert_eq!(
+        partition.error_message.as_deref(),
+        Some("One or more records have been rejected due to invalid timestamp")
+    );
+    let answer = conn.call("app", 7, sending("bounded", timed(future))).await;
+    let partition = &answer.responses.unwrap()[0]
+        .partition_responses
+        .clone()
+        .unwrap()[0];
+    assert_eq!(partition.error_code, i16::from(ErrorCode::InvalidTimestamp));
+    let errors = partition.record_errors.clone().unwrap_or_default();
+    assert!(
+        errors.is_empty(),
+        "no record errors before version 8: {errors:?}"
+    );
+    assert!(serving.bucket.attempts().is_empty(), "nothing was stored");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_topics_of_a_request_are_read_together_and_queued_in_its_order() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_ok(&mut conn, &["a", "b", "c"], 1).await;
+    let before = serving.fake.transact_reads().len();
+    let mut produced = request(1, "a", &[0], 1);
+    let topics = produced.topic_data.as_mut().unwrap();
+    for name in ["b", "nope", "c"] {
+        let mut more = topics[0].clone();
+        more.name = name.to_owned();
+        topics.push(more);
+    }
+    let answer = conn.call("app", 11, produced).await;
+    let expected = [
+        row("a", 0, ErrorCode::None, 0),
+        row("b", 0, ErrorCode::None, 0),
+        row("nope", 0, ErrorCode::UnknownTopicOrPartition, -1),
+        row("c", 0, ErrorCode::None, 0),
+    ];
+    assert_eq!(codes(&answer), expected);
+    let reads = serving.fake.transact_reads()[before..].to_vec();
+    let catalog = reads
+        .iter()
+        .filter(|keys| keys[0].starts_with(b"tn/") || keys[0].starts_with(b"t/"));
+    let sizes: Vec<usize> = catalog.map(Vec::len).collect();
+    assert_eq!(
+        sizes,
+        [4, 3],
+        "the names, then the records, of all the topics at once"
     );
 }

@@ -1,10 +1,12 @@
 //! What a handler is given besides the request body: the state its run shares and the request's
-//! context. Of this crate it knows only the writer and the topics it holds.
+//! context. Of this crate it knows only the writer, the topics and the room it holds.
+use crate::gate::Held;
 use crate::topics::ProduceTopics;
 use crate::writer::Writer;
 use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, Cluster, LiveBrokers, Route};
 use mds_kafka_broker_core::ids::NodeId;
 use mds_kafka_broker_storage::catalog::Catalog;
+use mds_kafka_broker_storage::kv::WallClock;
 use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -20,10 +22,11 @@ pub struct BrokerState {
     /// This run, as it registered.
     this: Broker,
     live: Mutex<Arc<LiveBrokers>>,
+    wall: WallClock,
 }
 
 impl BrokerState {
-    /// The state of the run `this`, with only itself live as of `now_ms`.
+    /// The state of the run `this`, with only itself live as of now on `wall`.
     pub(crate) fn new(
         catalog: Catalog,
         producer_ids: Arc<ProducerIds>,
@@ -31,7 +34,7 @@ impl BrokerState {
         writer: Writer,
         cluster: Cluster,
         this: Broker,
-        now_ms: u64,
+        wall: WallClock,
     ) -> Self {
         let state = Self {
             catalog,
@@ -41,9 +44,15 @@ impl BrokerState {
             cluster,
             this,
             live: Mutex::default(),
+            wall,
         };
-        state.set_live(Vec::new(), now_ms);
+        state.set_live(Vec::new(), state.wall.now_ms());
         state
+    }
+
+    /// The broker's wall clock, which stamps the batches of `LogAppendTime` topics.
+    pub fn wall(&self) -> &WallClock {
+        &self.wall
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -118,4 +127,6 @@ pub struct RequestContext {
     pub client: ClientOrigin,
     pub api_version: i16,
     pub correlation_id: i32,
+    /// The request's room in the read gate, given back once every clone is dropped.
+    pub held: Held,
 }
