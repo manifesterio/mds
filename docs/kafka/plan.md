@@ -433,7 +433,7 @@ three brokers under load drop to one, then return; R1 holds throughout, and R2 h
 - **C15e: simulation and gates.** The simulation with O1–O6, P1–P3, R1–R2 and their planted bugs;
   the external suites; the allow-lists grown; the docs updated.
 
-**Line budget:** `kafka` goes from 3,600 to 6,900 (proposed on 2026-12-17, to be confirmed). The
+**Line budget:** `kafka` goes from 3,600 to 6,900 (proposed on 2026-12-17, confirmed on 2026-12-18). The
 first estimate was 2,000 lines. Counting the parts again gives about 2,150, and E14 took 1.56 times
 its count (3,434 lines written against 2,200 planned), so about 3,300:
 
@@ -471,7 +471,7 @@ start from this total; their own estimates are not corrected yet.
   default limit is an eighth of the memory, not a quarter.
 - Changed from the plan: producer state lives in the memory of the broker that owns the
   producer, and pulicat keeps only who owns it, so a duplicate found in another broker's files
-  answers DUPLICATE_SEQUENCE_NUMBER (K59); a file holds at most 2,000 batches (K40, amended, to be
+  answers DUPLICATE_SEQUENCE_NUMBER (K59); a file holds at most 2,000 batches (K40, amended and
   confirmed); a Produce answer waits at least 5 s (compatibility.md).
 - Found by the external suites: librdkafka writes record batches only to a broker that lists
   Fetch from version 4, so it cannot produce until E16. The message sets of format v0 it sends

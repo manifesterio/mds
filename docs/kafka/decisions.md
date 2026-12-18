@@ -374,7 +374,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   check per topic), so the 100-op bound rarely applies. The bounds that matter are the file record's
   64 KiB value (about 3,200 partitions) and the 350 KiB entry, which also holds the producer states;
   past them the broker writes more than one file in a flush.
-- Amended on 2026-12-18, to be confirmed: a file holds at most 96 topics (the ops are 4 + topics since
+- Amended and confirmed on 2026-12-18: a file holds at most 96 topics (the ops are 4 + topics since
   K59) and 2,000 batches. Every part of the commit grows with the batches: the slices of the record, the
   refused batches, the claims of new producers and the counters. At 2,000 the commit stays well under
   both bounds. A file of 8 MiB has about 500 batches of 16 KB.
@@ -668,7 +668,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   is given when the commit applies, and a `put_if` value is stored exactly as sent.
 
 **K60. A file record lists slices, and sequences are checked just before the commit. Proposed on
-2026-12-17, to be confirmed.**
+2026-12-17, confirmed on 2026-12-18.**
 - A file is put to S3 with every batch it received. Just before its commit the broker checks the
   idempotent batches, in order, against the producer state it holds in memory (K59). Refused and duplicate batches are left
   out of the file record: a partition may be listed more than once, and its offsets run on from one
@@ -680,8 +680,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   worst moment: when a broker dies and its producers retry elsewhere. A refused batch costs at most
   one more slice, about 20 bytes.
 
-**K61. Files are put side by side and committed one at a time. Proposed on 2026-12-17, to be
-confirmed.**
+**K61. Files are put side by side and committed one at a time. Proposed on 2026-12-17,
+confirmed on 2026-12-18.**
 - A broker puts up to 4 files at once, and commits them in the order they were filled, one `Submit` at
   a time. A busy broker closes files at 8 MiB, so it commits more than the 4 times a second of K3.
 - Reason: a producer's next batch is checked against the state its previous one left, so a later
@@ -689,8 +689,8 @@ confirmed.**
 - A file S3 does not take for 10 s is given up: its batches answer KAFKA_STORAGE_ERROR, which clients
   retry, and nothing was stored.
 
-**K62. The calls a broker makes for clients share 48 slots. Proposed on 2026-12-17, to be
-confirmed.**
+**K62. The calls a broker makes for clients share 48 slots. Proposed on 2026-12-17,
+confirmed on 2026-12-18.**
 - Pulicat refuses more than 256 requests in progress on a connection, and 1,024 in all. Topic
   lookups, configs, producer IDs and producer moves wait in the broker for one of 48 slots. The
   commit, the heartbeat and the registry do not.
