@@ -13,6 +13,7 @@ pub mod declared;
 pub mod fetch;
 pub mod gate;
 pub mod lifecycle;
+pub mod list_offsets;
 pub mod listener;
 pub mod produce;
 pub mod producer_ids;

@@ -1,6 +1,6 @@
 //! Fetch.
-use super::{Answer, Later, store_failure};
-use crate::reader::{ReadError, Reader};
+use super::{Answer, Later, read_failure, store_failure};
+use crate::reader::Reader;
 use crate::state::{BrokerState, RequestContext};
 use crate::topics::ProduceTopic;
 use mds_kafka_broker_core::fetch::pick;
@@ -280,17 +280,6 @@ async fn read_partition(
     })
 }
 
-/// The code a partition is answered with when its bytes could not be read.
-fn read_failure(error: ReadError) -> ErrorCode {
-    match error {
-        ReadError::Store(error) => store_failure(&error, ErrorCode::KafkaStorageError),
-        ReadError::File(error) => {
-            tracing::warn!(?error, "a file could not be read");
-            ErrorCode::KafkaStorageError
-        }
-    }
-}
-
 fn response(topics: Vec<Asked>, got: Got, committed: bool) -> FetchResponse {
     let responses = topics.into_iter().zip(got).map(|(topic, got)| {
         let partitions = got
@@ -308,7 +297,9 @@ fn response(topics: Vec<Asked>, got: Got, committed: bool) -> FetchResponse {
         .responses(Some(responses.collect()))
 }
 
-/// A partition's answer. An error has no records and offsets of -1, as Kafka 3.9.1 sends it.
+/// A partition's answer. An error has no records and offsets of -1, as Kafka 3.9.1 sends it, and
+/// so has a partition that has nothing to return. A topic or partition that is not there lists no
+/// aborted transactions, an empty list; one that is out of range lists none, null.
 fn partition(index: i32, read: Result<Read, ErrorCode>, committed: bool) -> PartitionData {
     let answer = PartitionData::default()
         .partition_index(index)
@@ -317,22 +308,28 @@ fn partition(index: i32, read: Result<Read, ErrorCode>, committed: bool) -> Part
         Ok(read) => {
             let (start, end) = (read.bounds.start, read.bounds.end);
             let offset = |offset: u64| i64::try_from(offset).unwrap_or(i64::MAX);
-            let frame = Frame {
+            let records = (!read.batches.is_empty()).then_some(Frame {
                 batches: read.batches,
-            };
+            });
             answer
                 .error_code(ErrorCode::None.into())
                 .high_watermark(offset(end))
                 .last_stable_offset(Some(offset(end)))
                 .log_start_offset(Some(offset(start)))
                 .aborted_transactions(committed.then(Vec::new))
-                .records(Some(frame))
+                .records(records)
         }
-        Err(code) => answer
-            .error_code(code.into())
-            .high_watermark(-1)
-            .last_stable_offset(Some(-1))
-            .log_start_offset(Some(-1))
-            .records(Some(Frame::default())),
+        Err(code) => {
+            let missing = matches!(
+                code,
+                ErrorCode::UnknownTopicOrPartition | ErrorCode::UnknownTopicId
+            );
+            answer
+                .error_code(code.into())
+                .high_watermark(-1)
+                .last_stable_offset(Some(-1))
+                .log_start_offset(Some(-1))
+                .aborted_transactions(missing.then(Vec::new))
+        }
     }
 }

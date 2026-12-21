@@ -1,4 +1,5 @@
 //! One request in, one answer out: chooses the handler by the kind of request.
+use crate::handlers::list_offsets;
 use crate::handlers::produce;
 use crate::handlers::{Answer, fetch, incremental_alter_configs, init_producer_id, metadata};
 use crate::handlers::{alter_configs, api_versions, create_partitions, create_topics};
@@ -23,6 +24,7 @@ pub async fn dispatch(state: &BrokerState, ctx: &RequestContext, body: Body) -> 
             .await
             .into(),
         Body::InitProducerIdRequest(r) => init_producer_id::handle(state, r).await.into(),
+        Body::ListOffsetsRequest(r) => list_offsets::handle(state, ctx, r).await.into(),
         Body::ProduceRequest(r) => return produce::handle(state, ctx, r).await,
         Body::FetchRequest(r) => return fetch::handle(state, ctx, r).await,
         _ => return Answer::Close,

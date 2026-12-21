@@ -16,6 +16,7 @@ pub mod list_offsets;
 pub mod metadata;
 pub mod produce;
 
+use crate::reader::ReadError;
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_protocol::{Body, ErrorCode};
 use std::collections::BTreeSet;
@@ -112,6 +113,17 @@ fn store_failure(error: &StoreError, retriable: ErrorCode) -> ErrorCode {
         StoreError::Corrupt { .. } | StoreError::Rejected(_) => {
             tracing::error!(%error, "a call to pulicat failed");
             ErrorCode::UnknownServerError
+        }
+    }
+}
+
+/// The code a partition is answered with when its bytes could not be read.
+fn read_failure(error: ReadError) -> ErrorCode {
+    match error {
+        ReadError::Store(error) => store_failure(&error, ErrorCode::KafkaStorageError),
+        ReadError::File(error) => {
+            tracing::warn!(?error, "a file could not be read");
+            ErrorCode::KafkaStorageError
         }
     }
 }

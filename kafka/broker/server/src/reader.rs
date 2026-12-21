@@ -46,6 +46,14 @@ impl Reader {
         &self.watermarks
     }
 
+    /// Each partition's bounds at the newest state of pulicat, not those held.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn newest_bounds(&self, at: &[TopicPartition]) -> Result<Vec<Bounds>, StoreError> {
+        self.logs.bounds(at, Consistency::Linearizable).await
+    }
+
     /// The stored stretch that holds `offset` of `at`, which must lie within `bounds`.
     ///
     /// The file records the broker holds in memory come first. When they hold `offset`, the
