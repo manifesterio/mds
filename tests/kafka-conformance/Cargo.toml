@@ -13,9 +13,12 @@ mds-kafka-protocol = { path = "../../kafka/protocol" }
 tokio = { version = "1", features = ["net", "io-util", "time", "rt-multi-thread"] }
 
 [dev-dependencies]
+async-trait = "0.1"
 libtest-mimic = "0.8"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 mds-kafka-broker-server = { path = "../../kafka/broker/server" }
 mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
+object_store = { version = "0.14.2", default-features = false }
 pulicat-proto = { path = "../../pulicat/proto" }
 pulicat-server = { path = "../../pulicat/server" }
 pulicat-server-sim = { path = "../../pulicat/server-sim" }

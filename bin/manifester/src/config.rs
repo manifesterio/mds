@@ -5,7 +5,7 @@
 //! | `MANIFESTER_ROLES`       | `broker`, `pulicat` or `broker,pulicat`; `--roles=` overrides it | `broker,pulicat`   |
 //! | `PULICAT_*`              | pulicat role: the variables of `pulicat_server::config::Config` and `Listen`, for every table. `PULICAT_VIRTUAL_TABLE` is ignored: the virtual table is the table's name | see there |
 //! | `PULICAT_CLUSTER_*`      | pulicat role: the same for the `cluster` table, over `PULICAT_*`; for example `PULICAT_CLUSTER_META_TABLE`, `PULICAT_CLUSTER_LISTEN` | -  |
-//! | `MANIFESTER_METRICS_LISTEN` | pulicat role: address of the metrics endpoint; read by `manifester serve` | `127.0.0.1:9464` |
+//! | `MANIFESTER_METRICS_LISTEN` | either role: address of the metrics endpoint; read by `manifester serve` | `127.0.0.1:9464` |
 //! | `MDS_BROKER_ID`          | broker role: this broker's node id                               | `0`                |
 //! | `MDS_KAFKA_LISTEN`       | broker role: where the Kafka listener binds                      | `0.0.0.0:9092`     |
 //! | `MDS_KAFKA_ADVERTISED`   | broker role: the `host:port` clients are told to connect to      | `localhost` and the bound port |
@@ -13,19 +13,37 @@
 //! | `MDS_CLUSTER_ADDR`       | broker role: `host:port` of the pulicat server of `cluster`; required when the process has no pulicat role, ignored otherwise | - |
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
+//! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
+//! | `MDS_S3_BUCKET`          | broker role: the bucket the broker puts its files in, under the cluster's id | required |
+//! | `MDS_S3_ENDPOINT`        | broker role: endpoint override, for an S3-compatible server such as SeaweedFS | unset (AWS) |
+//! | `MDS_AWS_REGION`         | broker role: the bucket's AWS region                             | `us-east-1`        |
+//! | `MDS_STATIC_ACCESS_KEY`  | broker role: fixed AWS access key, for local use; needs the secret too | unset (standard chain) |
+//! | `MDS_STATIC_SECRET_KEY`  | broker role: fixed AWS secret key, for local use; needs the access key too | unset   |
 use crate::roles::Roles;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 use mds_kafka_broker_server::config::BrokerConfig;
+use pulicat_adapters::{S3Endpoint, StaticCredentials};
 use pulicat_server::config::{Config as PulicatConfig, Listen};
 use std::fmt::Display;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 /// The virtual tables of the pulicat role, one server each.
 pub const TABLES: &[&str] = &["cluster"];
 
 /// The table the broker keeps its catalog and registry in.
 pub const CLUSTER: &str = "cluster";
+
+/// The memory a process is taken to have when nothing says how much it may use.
+const UNKNOWN_MEMORY: u64 = 1 << 30;
+
+/// The share of its memory a broker lets requests hold: an eighth, because a held byte was
+/// measured to cost about 3.2 bytes of memory at the peak, so a quarter could take 80% of it.
+const REQUEST_SHARE: u64 = 8;
+
+/// The longest one request to the broker's bucket may take.
+const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One pulicat server of the pulicat role.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +62,9 @@ pub struct BrokerRole {
     pub listen: SocketAddr,
     /// `host:port` of the pulicat server of `cluster`, for a process without the pulicat role.
     pub cluster_addr: Option<String>,
+    /// The bucket the broker puts its files in, and how to reach it.
+    pub bucket: String,
+    pub s3: S3Endpoint,
 }
 
 /// What a process runs.
@@ -149,6 +170,10 @@ fn broker(
     }
     broker.auto_create_topics =
         parsed(get, "MDS_AUTO_CREATE_TOPICS")?.unwrap_or(broker.auto_create_topics);
+    broker.request_memory_bytes = match parsed(get, "MDS_REQUEST_MEMORY_BYTES")? {
+        Some(bytes) => bytes,
+        None => request_memory(|path| std::fs::read_to_string(path).ok()),
+    };
     let cluster_addr = get("MDS_CLUSTER_ADDR");
     if cluster_addr.is_none() && !with_pulicat {
         return Err(error(
@@ -156,11 +181,53 @@ fn broker(
             "is not set; a broker without the pulicat role needs it",
         ));
     }
+    let bucket = get("MDS_S3_BUCKET");
+    let bucket = bucket.ok_or_else(|| error("MDS_S3_BUCKET", "is not set"))?;
+    let static_credentials = match (get("MDS_STATIC_ACCESS_KEY"), get("MDS_STATIC_SECRET_KEY")) {
+        (Some(access_key), Some(secret_key)) => Some(StaticCredentials {
+            access_key,
+            secret_key,
+        }),
+        (None, None) => None,
+        (Some(_), None) => return Err(error("MDS_STATIC_SECRET_KEY", "is not set")),
+        (None, Some(_)) => return Err(error("MDS_STATIC_ACCESS_KEY", "is not set")),
+    };
+    let s3 = S3Endpoint {
+        endpoint_url: get("MDS_S3_ENDPOINT"),
+        region: get("MDS_AWS_REGION").unwrap_or_else(|| "us-east-1".to_owned()),
+        request_timeout: S3_REQUEST_TIMEOUT,
+        static_credentials,
+    };
     Ok(BrokerRole {
         broker,
         listen,
         cluster_addr,
+        bucket,
+        s3,
     })
+}
+
+/// An eighth of the memory the process may use, from the files `read` returns by path: the
+/// limit of its cgroup (v2, else v1), no more than the machine's `MemTotal`, else 1 GiB.
+pub fn request_memory(read: impl Fn(&str) -> Option<String>) -> usize {
+    let bytes = |path| read(path)?.trim().parse::<u64>().ok();
+    let cgroup = bytes("/sys/fs/cgroup/memory.max")
+        .or_else(|| bytes("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+    let machine = read("/proc/meminfo").and_then(|text| mem_total(&text));
+    let memory = match (cgroup, machine) {
+        (Some(cgroup), Some(machine)) => cgroup.min(machine),
+        (cgroup, machine) => cgroup.or(machine).unwrap_or(UNKNOWN_MEMORY),
+    };
+    usize::try_from(memory / REQUEST_SHARE).unwrap_or(usize::MAX)
+}
+
+/// The `MemTotal` line of `/proc/meminfo`, in bytes.
+fn mem_total(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kib.checked_mul(1024)
 }
 
 #[cfg(test)]
@@ -179,6 +246,7 @@ mod tests {
         let pulicat = [
             ("PULICAT_META_TABLE", "meta"),
             ("PULICAT_LOGLET_TABLE", "log-a"),
+            ("MDS_S3_BUCKET", "files"),
         ];
         Config::from_lookup(lookup(&[&pulicat[..], extra].concat()))
     }
@@ -194,6 +262,7 @@ mod tests {
         let role = config.broker.unwrap();
         let mut expected = BrokerConfig::new(NodeId(0), "localhost".to_owned(), 9092);
         expected.ready_timeout = role.broker.ready_timeout;
+        expected.request_memory_bytes = role.broker.request_memory_bytes;
         assert_eq!(role.broker, expected);
         assert_eq!(role.listen, "0.0.0.0:9092".parse().unwrap());
         assert_eq!(role.cluster_addr, None);
@@ -224,6 +293,7 @@ mod tests {
             ("MDS_ZONE", "use1-az2"),
             ("MDS_NUM_PARTITIONS", "4"),
             ("MDS_AUTO_CREATE_TOPICS", "false"),
+            ("MDS_S3_BUCKET", "files"),
         ];
         let err = Config::from_lookup(lookup(&broker)).unwrap_err();
         assert_eq!(err.variable, "MDS_CLUSTER_ADDR");
@@ -246,6 +316,47 @@ mod tests {
     }
 
     #[test]
+    fn the_broker_reads_where_its_bucket_is() {
+        let role = with_pulicat(&[]).unwrap().broker.unwrap();
+        let aws = S3Endpoint {
+            endpoint_url: None,
+            region: "us-east-1".to_owned(),
+            request_timeout: Duration::from_secs(5),
+            static_credentials: None,
+        };
+        assert_eq!((role.bucket.as_str(), &role.s3), ("files", &aws));
+        let local = with_pulicat(&[
+            ("MDS_S3_ENDPOINT", "http://localhost:8333"),
+            ("MDS_AWS_REGION", "eu-west-1"),
+            ("MDS_STATIC_ACCESS_KEY", "id"),
+            ("MDS_STATIC_SECRET_KEY", "secret"),
+        ]);
+        let s3 = local.unwrap().broker.unwrap().s3;
+        let keys = StaticCredentials {
+            access_key: "id".to_owned(),
+            secret_key: "secret".to_owned(),
+        };
+        assert_eq!(s3.endpoint_url.as_deref(), Some("http://localhost:8333"));
+        assert_eq!(
+            (s3.region.as_str(), s3.static_credentials),
+            ("eu-west-1", Some(keys))
+        );
+        let no_bucket = [
+            ("PULICAT_META_TABLE", "meta"),
+            ("PULICAT_LOGLET_TABLE", "log-a"),
+        ];
+        let err = Config::from_lookup(lookup(&no_bucket)).unwrap_err();
+        assert_eq!(err.variable, "MDS_S3_BUCKET");
+        for (set, missing) in [
+            ("MDS_STATIC_ACCESS_KEY", "MDS_STATIC_SECRET_KEY"),
+            ("MDS_STATIC_SECRET_KEY", "MDS_STATIC_ACCESS_KEY"),
+        ] {
+            let err = with_pulicat(&[(set, "x")]).unwrap_err();
+            assert_eq!(err.variable, missing);
+        }
+    }
+
+    #[test]
     fn the_advertised_port_defaults_to_the_listen_port() {
         let config = with_pulicat(&[("MDS_KAFKA_LISTEN", "0.0.0.0:9093")]).unwrap();
         let broker = config.broker.unwrap().broker;
@@ -261,6 +372,59 @@ mod tests {
         let config = config.unwrap();
         assert!(config.broker.is_none());
         assert_eq!(config.tables.len(), 1);
+    }
+
+    /// A reader of files that holds these.
+    fn files(found: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        lookup(found)
+    }
+
+    #[test]
+    fn requests_take_an_eighth_of_the_memory_the_process_may_use() {
+        let v2 = "/sys/fs/cgroup/memory.max";
+        let v1 = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
+        let meminfo = "/proc/meminfo";
+        let machine = "MemTotal:       16384000 kB\nMemFree:         1000 kB\n";
+        let cases = [
+            (
+                "cgroup v2",
+                vec![(v2, "4294967296\n"), (meminfo, machine)],
+                1 << 29,
+            ),
+            (
+                "v2 without a limit",
+                vec![(v2, "max\n"), (meminfo, machine)],
+                2_097_152_000,
+            ),
+            (
+                "v2 without a limit, then v1",
+                vec![(v2, "max\n"), (v1, "2147483648\n"), (meminfo, machine)],
+                1 << 28,
+            ),
+            (
+                "v1 without a limit",
+                vec![(v1, "9223372036854771712\n"), (meminfo, machine)],
+                2_097_152_000,
+            ),
+            (
+                "a limit above the machine",
+                vec![(v2, "99999999999999\n"), (meminfo, machine)],
+                2_097_152_000,
+            ),
+            ("the machine alone", vec![(meminfo, machine)], 2_097_152_000),
+            ("nothing known", vec![(meminfo, "MemFree: 5 kB\n")], 1 << 27),
+        ];
+        for (what, found, expected) in cases {
+            assert_eq!(request_memory(files(&found)), expected, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_request_memory_variable_wins() {
+        let set = with_pulicat(&[("MDS_REQUEST_MEMORY_BYTES", "12345")]).unwrap();
+        assert_eq!(set.broker.unwrap().broker.request_memory_bytes, 12345);
+        let err = with_pulicat(&[("MDS_REQUEST_MEMORY_BYTES", "lots")]).unwrap_err();
+        assert_eq!(err.variable, "MDS_REQUEST_MEMORY_BYTES");
     }
 
     #[test]

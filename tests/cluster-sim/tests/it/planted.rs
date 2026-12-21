@@ -116,3 +116,170 @@ fn brokers_that_disagree_about_group_owners_are_caught() {
     };
     caught("hidden broker", bugs, "metadata_answers_the_clients_zone");
 }
+
+#[test]
+fn a_producer_id_block_given_out_twice_is_caught() {
+    let bugs = Bugs {
+        reuse_producer_ids: true,
+        ..Bugs::default()
+    };
+    caught("producer ids given twice", bugs, "producer_ids_are_unique");
+}
+
+#[test]
+fn a_catalog_call_refused_by_pulicat_is_caught() {
+    let bugs = Bugs {
+        refuse_catalog_submits: true,
+        ..Bugs::default()
+    };
+    caught("refused catalog Submits", bugs, "no_unknown_server_errors");
+}
+
+#[test]
+fn a_high_watermark_one_too_high_is_caught() {
+    let bugs = Bugs {
+        count_one_more: true,
+        ..Bugs::default()
+    };
+    caught("one record counted more", bugs, "offsets_are_dense");
+}
+
+#[test]
+fn a_commit_that_ignores_a_taken_producer_is_caught() {
+    let bugs = Bugs {
+        skip_taken_check: true,
+        ..Bugs::default()
+    };
+    caught("taken check skipped", bugs, "no_batch_is_stored_twice");
+}
+
+#[test]
+fn a_broker_that_cannot_see_who_owns_a_producer_is_caught() {
+    let bugs = Bugs {
+        hide_producer_owners: true,
+        ..Bugs::default()
+    };
+    caught("owners hidden", bugs, "no_batch_is_stored_twice");
+}
+
+#[test]
+fn a_commit_answered_without_being_sent_is_caught() {
+    let bugs = Bugs {
+        answer_unsent_commits: true,
+        ..Bugs::default()
+    };
+    caught(
+        "commits answered unsent",
+        bugs,
+        "acknowledged_batches_are_stored",
+    );
+}
+
+#[test]
+fn a_put_that_stores_nothing_is_caught() {
+    let bugs = Bugs {
+        lose_puts: true,
+        ..Bugs::default()
+    };
+    caught("puts lost", bugs, "records_point_at_stored_bytes");
+}
+
+#[test]
+fn a_high_watermark_reset_is_caught() {
+    let bugs = Bugs {
+        reset_high_watermark: true,
+        ..Bugs::default()
+    };
+    caught("high watermark reset", bugs, "high_watermarks_never_fall");
+}
+
+/// Random seeds seldom have a fenced run whose late commit holds no batch of a producer taken
+/// from it, so this bug is planted in the scenario that has one.
+#[test]
+fn a_commit_that_ignores_the_fence_is_caught() {
+    let bugs = Bugs {
+        skip_fence_check: true,
+        ..Bugs::default()
+    };
+    let run = crate::scenarios::heartbeats_lost(bugs);
+    let found = check_all(&run.history);
+    let Some(violation) = found
+        .iter()
+        .find(|v| v.invariant == "fenced_runs_commit_nothing")
+    else {
+        panic!(
+            "fence check skipped: fenced_runs_commit_nothing caught nothing; other findings: {found:#?}"
+        );
+    };
+    println!("fence check skipped: caught: {}", violation.detail);
+}
+
+#[test]
+fn a_file_committed_twice_is_caught() {
+    let bugs = Bugs {
+        commit_twice: true,
+        ..Bugs::default()
+    };
+    caught("commits sent twice", bugs, "files_commit_once");
+}
+
+#[test]
+fn a_commit_that_ignores_deleted_topics_is_caught() {
+    let bugs = Bugs {
+        skip_topic_checks: true,
+        ..Bugs::default()
+    };
+    caught(
+        "topic checks skipped",
+        bugs,
+        "deleted_topics_take_no_batches",
+    );
+}
+
+#[test]
+fn a_broker_that_holds_too_much_is_caught() {
+    let bugs = Bugs {
+        oversized_gate: true,
+        ..Bugs::default()
+    };
+    caught("oversized gate", bugs, "held_bytes_stay_within_the_limit");
+}
+
+#[test]
+fn a_put_that_never_answers_after_the_heal_is_caught() {
+    let bugs = Bugs {
+        hang_after_heal: true,
+        ..Bugs::default()
+    };
+    caught(
+        "put hung after the heal",
+        bugs,
+        "produces_are_answered_after_the_heal",
+    );
+}
+
+#[test]
+fn batches_stored_out_of_order_are_caught() {
+    let bugs = Bugs {
+        swap_batches: true,
+        ..Bugs::default()
+    };
+    caught(
+        "batches swapped",
+        bugs,
+        "producers_find_their_batches_in_order",
+    );
+}
+
+#[test]
+fn a_producer_rebuilt_one_file_short_is_caught() {
+    let bugs = Bugs {
+        rebuild_one_file_short: true,
+        ..Bugs::default()
+    };
+    caught(
+        "rebuilt one file short",
+        bugs,
+        "out_of_order_refusals_are_true",
+    );
+}

@@ -54,6 +54,16 @@ Edited files:
   so every response (and every record batch and varint) wrote a line at INFO. These are the only
   `ret` or `err` attributes and INFO events on the request and response path; `consumer.rs`'s
   `next_action` keeps its INFO `ret` because the broker does not use the consumer state machine.
+- `src/record/deflated.rs` (`TryFrom<Bytes> for Batch`): an entry of a record set whose magic byte
+  is 0 or 1 (a message of format 0 or 1) is read as a batch that holds only its offset, length and
+  magic, with no producer and no attributes, as Kafka 3.9.1 reads one before it refuses it; upstream
+  read it as a format-2 batch, which failed under 61 bytes and otherwise took header fields from the
+  message's bytes. A CRC that does not match is logged at DEBUG, not ERROR. New constant
+  `MAGIC_OFFSET`, new private function `Batch::legacy`.
+- `src/lib.rs` (`snappy_decompress_block`): a snappy block that does not decompress is logged at
+  DEBUG, not ERROR; the `error` import went with it. A client chooses what it sends, so a bad batch
+  must not make the broker log an error each time.
+- `tests/it/batch.rs`: two tests that a bad CRC and a cut snappy block log nothing at WARN or above.
 - `tests/it/main.rs`: removed `mod common;`.
 - `tests/it/*.rs` (`add_partitions_to_txn`, `batch`, `codec`, `consumer`, `create_topics`, `decode`,
   `describe_configs`, `describe_topic_partitions`, `encode`, `fetch`, `fetch_response`,

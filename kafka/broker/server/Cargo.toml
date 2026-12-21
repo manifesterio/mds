@@ -8,16 +8,22 @@ license.workspace = true
 mds-kafka-broker-core = { path = "../core" }
 mds-kafka-broker-storage = { path = "../storage" }
 mds-kafka-protocol = { path = "../../protocol" }
+object_store = { version = "0.14.2", default-features = false }
 pulicat-proto = { path = "../../../pulicat/proto" }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "macros", "net"] }
 tokio-stream = "0.1"
 getrandom = "0.3"
+metrics = "0.25"
 tracing = "0.1"
 
 [dev-dependencies]
+async-trait = "0.1"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt", "macros", "time", "test-util", "io-util"] }
 bytes = "1"
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 prost = "0.14"
 
 [lints]

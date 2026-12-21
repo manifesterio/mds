@@ -19,11 +19,13 @@ pub struct BrokerConfig {
     pub auto_create_topics: bool,
     /// How long a broker that cannot reach pulicat keeps trying to start before it gives up.
     pub ready_timeout: Duration,
+    /// The most bytes of requests the broker holds at once; past them it stops reading.
+    pub request_memory_bytes: usize,
 }
 
 impl BrokerConfig {
-    /// A broker with one partition per auto-created topic, auto-creation on, and 30 seconds to
-    /// reach pulicat.
+    /// A broker with one partition per auto-created topic, auto-creation on, 30 seconds to reach
+    /// pulicat, and 128 MiB of requests.
     pub fn new(node_id: NodeId, advertised_host: String, advertised_port: u16) -> Self {
         Self {
             node_id,
@@ -33,6 +35,7 @@ impl BrokerConfig {
             num_partitions: 1,
             auto_create_topics: true,
             ready_timeout: Duration::from_secs(30),
+            request_memory_bytes: 128 * 1024 * 1024,
         }
     }
 }

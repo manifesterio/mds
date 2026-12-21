@@ -16,7 +16,7 @@ use bytes::Bytes;
 use mds_kafka_protocol::{
     Ack, BatchAttribute, Compression, Frame, Header, ProduceRequest, Result,
     produce_request::{PartitionProduceData, TopicProduceData},
-    record::{Record, inflated},
+    record::{Record, deflated, inflated},
 };
 use tracing::debug;
 
@@ -128,4 +128,72 @@ fn as_records(frame: Frame) -> Vec<Record> {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()
+}
+
+#[derive(Clone, Default)]
+struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|err| std::io::Error::other(err.to_string()))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What is logged at WARN or above while `f` runs.
+fn warnings(f: impl FnOnce()) -> String {
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let written = capture
+        .0
+        .lock()
+        .map(|buffer| buffer.clone())
+        .unwrap_or_default();
+    String::from_utf8_lossy(&written).into_owned()
+}
+
+fn one_record(compression: Compression) -> Result<deflated::Batch> {
+    inflated::Batch::builder()
+        .attributes(BatchAttribute::default().compression(compression).into())
+        .record(Record::builder().value(Some(Bytes::from_static(&[b'x'; 200]))))
+        .build()
+        .and_then(deflated::Batch::try_from)
+}
+
+/// A client decides what a batch holds, so a bad batch must not make the broker log a warning,
+/// let alone an error, each time one comes.
+#[test]
+fn a_batch_with_a_bad_crc_decodes_without_a_warning() -> Result<()> {
+    let mut encoded = Bytes::from(one_record(Compression::None)?).to_vec();
+    encoded[17] ^= 1;
+    let mut decoded = None;
+    let logged = warnings(|| decoded = Some(deflated::Batch::try_from(Bytes::from(encoded))));
+    let batch = decoded.expect("decoded")?;
+    assert_ne!(batch.crc, batch.computed_crc(), "the CRC is wrong");
+    assert_eq!(logged, "");
+    Ok(())
+}
+
+#[test]
+fn a_snappy_batch_cut_short_fails_to_inflate_without_a_warning() -> Result<()> {
+    let mut batch = one_record(Compression::Snappy)?;
+    batch.record_data = batch.record_data.slice(..batch.record_data.len() - 4);
+    let mut inflated = None;
+    let logged = warnings(|| inflated = Some(inflated::Batch::try_from(&batch)));
+    assert!(inflated.expect("ran").is_err(), "a cut batch inflated");
+    assert_eq!(logged, "");
+    Ok(())
 }

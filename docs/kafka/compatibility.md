@@ -12,10 +12,11 @@ settings.
 
 In the v1 column:
 
-- **Serve 0–N**: v1 serves the API, in the full range that Kafka 3.9.1 advertises. Nothing is
-  advertised until the broker serves it; so far the broker serves ApiVersions, Metadata,
-  FindCoordinator, DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions,
-  DescribeConfigs, AlterConfigs and IncrementalAlterConfigs.
+- **Serve M–N**: v1 serves the API in this range, which is the full range that Kafka 3.9.1
+  advertises unless the notes say otherwise. Nothing is advertised until the broker serves it;
+  so far the broker serves Produce, ApiVersions, Metadata, FindCoordinator, DescribeCluster,
+  CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
+  IncrementalAlterConfigs and InitProducerId.
 - **No**: v1 does not serve the API and never advertises it.
 
 A client that sends a request for an API the broker did not advertise gets its connection closed,
@@ -25,8 +26,8 @@ as with Kafka.
 
 | API | Key | Kafka 3.9.1 | v1 | Notes |
 | --- | --: | --- | --- | --- |
-| Produce | 0 | 0–11 | Serve 0–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
-| Fetch | 1 | 0–17 | Serve 0–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
+| Produce | 0 | 0–11 | Serve 3–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
+| Fetch | 1 | 0–17 | Serve 4–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
 | ListOffsets | 2 | 0–9 | Serve 0–9 |  |
 | Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers. Every partition names one broker in the client's own zone (K53), which the client gives as `mds_az` in its `client.id` (K54); a client that gives none gets one live broker of any zone (K58). |
 | OffsetCommit | 8 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
@@ -185,7 +186,8 @@ there is.
   a non-null `transactional_id` answer TRANSACTIONAL_ID_AUTHORIZATION_FAILED (53), which 3.9.1
   answers when ACLs deny the ID. The Java client, librdkafka and franz-go treat it as fatal, where
   a retriable error would make them retry for 20 to 60 seconds. The transaction APIs are not
-  advertised.
+  advertised. An empty `transactional_id` answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED too, as
+  3.9.1 does when ACLs deny every ID; 3.9.1 without an authorizer answers INVALID_REQUEST.
 - **Auto-creation follows 3.9.1, except internal names (K14).** Metadata with
   `allow_auto_topic_creation` creates an unknown topic with `num.partitions` (1), and a
   cluster-wide setting turns that off. `__consumer_offsets`, `__transaction_state` and
@@ -194,7 +196,59 @@ there is.
   them, and v1 never does. 3.9.1 answers UNKNOWN_TOPIC_OR_PARTITION for `__cluster_metadata`, as
   v1 does. The difference has no conformance case.
 - **Idempotent producers are served.** InitProducerId with a null `transactional_id` hands out a
-  producer ID and epoch, and Produce checks sequence numbers (K2).
+  producer ID that no other call in the cluster gets, at epoch 0, and Produce checks sequence
+  numbers (K2). Each broker takes IDs from pulicat 1,000 at a time, so IDs are not handed out in
+  order across brokers, and the rest of a block is skipped when a broker stops. While pulicat
+  does not answer, InitProducerId answers COORDINATOR_LOAD_IN_PROGRESS, which clients retry, as
+  3.9.1 does while it waits for a block of IDs.
+- **A retry found in another broker's files has no offset (K59).** A producer's state lives in the
+  broker that owns the producer. Another broker that takes the producer over, or the same broker
+  after a commit whose answer was lost, rebuilds the state from the files written in the last 5
+  minutes, which do not hold offsets. A retry of a batch found that way answers
+  DUPLICATE_SEQUENCE_NUMBER (46) with base offset -1, which the Java client, librdkafka and
+  franz-go count as a success without an offset. 3.9.1 answers NONE with the batch's offset,
+  because a new leader has the producer state. A producer that moves after 5 minutes without a
+  batch on a partition is unknown there, so any sequence is accepted, as 3.9.1 does for a producer
+  it has forgotten.
+- **Records are read only for a timestamp bound (K38).** A produced batch is checked by its
+  header and CRC, and its records are stored as sent; 3.9.1 reads every record and refuses, for
+  example, a record whose offset delta is out of order. `message.timestamp.type=LogAppendTime`
+  stamps the batch's header with the broker's clock, as 3.9.1 does, and the answer carries that
+  time in `log_append_time_ms`. A `message.timestamp.before.max.ms`, `after.max.ms` or
+  `difference.max.ms` bound reads the records, decompressed if need be, and a record outside it
+  answers INVALID_TIMESTAMP (32) with the same `record_errors` and `error_message` as 3.9.1. Not
+  checked: a batch whose producer set the `LogAppendTime` attribute itself, which 3.9.1 refuses
+  with INVALID_TIMESTAMP. A duplicate batch on a `LogAppendTime` topic answers the time of the
+  retry, where 3.9.1 answers the time the original was appended.
+- **An overloaded broker stops reading (K41).** A broker holds at most `MDS_REQUEST_MEMORY_BYTES`
+  of requests (an eighth of its memory by default). Past that it reads no request and accepts no
+  connection until some are answered and their batches stored or refused, so clients wait
+  instead of getting an error; 3.9.1 likewise stops reading when `queued.max.requests` are
+  queued. A connection that sends nothing for 10 s in the middle of a request, or takes no byte of
+  an answer for 10 s, is closed.
+- **No message format v0 or v1.** Produce v0 to v2 and Fetch v0 to v3 carry the message sets of
+  magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
+  Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0
+  all the same, as Kafka 4.0 does, because librdkafka turns compression off without it. Until
+  Fetch is served, librdkafka cannot produce: it writes record batches only to a broker that lists
+  Fetch from v4, and sends message sets of format v0 otherwise. Such a set, of any length, answers
+  INVALID_RECORD (87) for its partition, as 3.9.1 does from Produce v3, and the other partitions
+  of the request are stored.
+- **Records cut short close the connection.** A Produce whose records end inside an entry, or
+  begin with a format-2 entry shorter than 61 bytes, closes the connection, where 3.9.1 (with acks
+  other than 0) keeps it and answers an error, INVALID_RECORD (87) for the partition of a cut
+  entry. An entry whose length field is below 14 closes the connection or answers INVALID_RECORD,
+  where 3.9.1 answers CORRUPT_MESSAGE (2) for every partition.
+- **A topic deleted and created again may refuse one Produce.** For up to 2 s after a topic is
+  deleted and created again under the same name, a broker may still use the deleted topic and
+  answer a Produce UNKNOWN_TOPIC_OR_PARTITION (3); nothing is stored under the deleted topic, the
+  client sends the batch again and it is stored in the new topic, but a Java client with
+  idempotence off and more than one request in flight may store the batches it sends again in
+  another order, as after any error it retries.
+- **A Produce answer waits at least 5 s.** The broker answers once the batches are stored, at most
+  the request's `timeout_ms` later, but never sooner than 5 s, whatever `timeout_ms` says: a batch
+  waits up to 250 ms for its file to be written, so a request that allows 0 ms would otherwise
+  never succeed. Partitions still waiting then answer REQUEST_TIMED_OUT.
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
   one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
   `validate_only` works. Explicit replica assignments are accepted and ignored.

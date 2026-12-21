@@ -166,6 +166,7 @@ pub async fn pulicat_variables(
         ("PULICAT_ADMIN_LISTEN", "127.0.0.1:0".to_owned()),
         ("MDS_KAFKA_LISTEN", "127.0.0.1:0".to_owned()),
     ];
+    vars.extend(bucket_variables());
     match backend {
         Backend::Postgres => {
             let client = connect_postgres(&PostgresEndpoint {
@@ -232,6 +233,19 @@ pub async fn pulicat_variables(
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
     )
+}
+
+/// The broker's bucket: `S3_BUCKET` (default `pulicat`) at `S3_ENDPOINT`, or, when that is not
+/// set, an address nobody serves, which only a produce would reach.
+pub fn bucket_variables() -> Vec<(&'static str, String)> {
+    let endpoint = std::env::var("S3_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9".to_owned());
+    let bucket = std::env::var("S3_BUCKET").unwrap_or_else(|_| "pulicat".to_owned());
+    vec![
+        ("MDS_S3_BUCKET", bucket),
+        ("MDS_S3_ENDPOINT", endpoint),
+        ("MDS_STATIC_ACCESS_KEY", "dummy".to_owned()),
+        ("MDS_STATIC_SECRET_KEY", "dummysecret".to_owned()),
+    ]
 }
 
 /// A lookup over `vars` followed by `extra`; `extra` wins.

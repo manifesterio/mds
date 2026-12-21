@@ -6,6 +6,7 @@
 //! set; otherwise the test says so and passes.
 pub mod both_roles;
 pub mod common;
+pub mod produce;
 pub mod separate_roles;
 
 use std::collections::BTreeSet;

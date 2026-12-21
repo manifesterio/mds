@@ -43,6 +43,10 @@ pub struct Records {
     pub exited: Vec<&'static str>,
     /// When a broker's call to pulicat met a fault of the link or of a replica.
     pub link_faults: Vec<(NodeId, u64)>,
+    /// Each new high of the bytes of requests a broker process held: node, time, bytes.
+    pub held: Vec<(NodeId, u64, u64)>,
+    /// Each crash of a broker host: the host, when its process started, and when it crashed.
+    pub crashes: Vec<(&'static str, u64, u64)>,
 }
 
 /// The notes of one run, shared by every host.

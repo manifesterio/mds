@@ -1,5 +1,10 @@
 //! What the clients and the brokers did, as data the checkers read.
-use mds_kafka_broker_core::ids::{NodeId, RunId, TopicNum, Zone};
+use mds_kafka_broker_core::batch::Sequenced;
+use mds_kafka_broker_core::ids::{
+    FileName, IngestSeq, NodeId, RunId, TopicNum, TopicPartition, Zone,
+};
+use mds_kafka_broker_storage::files::Slice;
+use std::collections::BTreeMap;
 
 /// A client operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +37,25 @@ pub enum Op {
     MetadataById {
         topic_ids: Vec<[u8; 16]>,
     },
+    /// `InitProducerId` without a transactional id.
+    InitProducerId,
+    /// One batch to one partition, in a Produce request of its own. A batch sent again is sent
+    /// with the same bytes.
+    Produce {
+        topic: String,
+        partition: i32,
+        acks: i16,
+        batch: SentBatch,
+    },
+}
+
+/// What a client sent in a batch: its tag, which every record carries, and its producer fields
+/// when the producer is idempotent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentBatch {
+    pub tag: u64,
+    pub records: u32,
+    pub sequenced: Option<Sequenced>,
 }
 
 /// One partition of a Metadata answer: the broker the client should use.
@@ -72,6 +96,15 @@ pub enum Answer {
     },
     Cluster {
         brokers: Vec<NodeId>,
+    },
+    ProducerId {
+        error_code: i16,
+        producer_id: i64,
+    },
+    /// The partition's answer to a produce; the base offset is -1 with an error.
+    Produced {
+        error_code: i16,
+        base_offset: i64,
     },
     /// The call ended without an answer, with the reason.
     None(String),
@@ -132,6 +165,19 @@ pub enum Write {
     Run { run: RunId, node: NodeId },
     /// A put of `f/{run}`.
     Fence { run: RunId, by: NodeId },
+    /// A put of `w/{run}/{seq}`: the file is committed.
+    File { file: FileName },
+    /// `i/{seq}`: the record of a committed file, with the slices it stores, in file order.
+    FileRecord {
+        ingest: IngestSeq,
+        file: FileName,
+        slices: Vec<Slice>,
+    },
+    /// `d/{topic}/{partition}/l`: a partition's high watermark.
+    HighWatermark {
+        at: TopicPartition,
+        value: Option<u64>,
+    },
     /// Any other key.
     Other(String),
 }
@@ -194,6 +240,31 @@ pub struct History {
     pub link_faults: Vec<(NodeId, u64)>,
     /// When the plan's faults ended, if they did.
     pub healed_ms: Option<u64>,
+    /// Every object S3 held at the end, by the file it is.
+    pub objects: BTreeMap<FileName, StoredObject>,
+    /// Each new high of the bytes of requests a broker process held: its node, when, and how
+    /// many bytes.
+    pub held_bytes: Vec<(NodeId, u64, u64)>,
+    /// The bytes of requests each broker is told it may hold.
+    pub request_memory: u64,
+}
+
+/// A file as S3 held it: its batches in the order of their bytes, up to its footer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredObject {
+    pub batches: Vec<StoredBatch>,
+}
+
+/// One batch of a stored file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredBatch {
+    pub start: u64,
+    pub len: u64,
+    pub records: u32,
+    /// The tag every record carries; `None` when the records carry none, or different ones.
+    pub tag: Option<u64>,
+    /// The producer fields of the batch, when its producer is idempotent.
+    pub producer: Option<Sequenced>,
 }
 
 /// A broken invariant.

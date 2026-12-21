@@ -22,6 +22,7 @@ TestBatchCountsBoundAllocation
 TestBuildAckRanges
 TestBuildPartitionRacks
 TestCanceledProduceRequestNotFailing
+TestClient_ProduceLargeMessages
 TestCompressDecompress
 TestCompressionCodecLZ4WithSpecifiedLevel
 TestConfigHeartbeatExceedsSessionTimeout
@@ -49,9 +50,12 @@ TestIsDecompressErr
 TestIssue1034
 TestIssue1377
 TestIssue1505
+TestIssue434
 TestIssue648
+TestIssue769
 TestIssue810
 TestIssue831
+TestIssueProduceSyncManualPartitionNegativeDoesNotPanic
 TestKip951MoveAfterPurgeReAddNoPanic
 TestLeastBackupPicksLeast
 TestLegacyMessageSetInnerOffsets

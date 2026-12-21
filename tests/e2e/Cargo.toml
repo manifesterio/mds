@@ -6,12 +6,18 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
+bytes = "1"
 manifester = { path = "../../bin/manifester" }
 mds-kafka-broker-core = { path = "../../kafka/broker/core" }
+mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
 mds-kafka-conformance = { path = "../kafka-conformance" }
 mds-kafka-protocol = { path = "../../kafka/protocol" }
+object_store = { version = "0.14.2", default-features = false }
+prost = "0.14"
 pulicat-adapters = { path = "../../pulicat/adapters" }
 pulicat-core = { path = "../../pulicat/core" }
+pulicat-proto = { path = "../../pulicat/proto" }
+tonic = { version = "0.14", default-features = false, features = ["transport"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tokio-postgres = "0.7.18"
 

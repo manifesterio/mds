@@ -10,11 +10,52 @@ pub mod describe_cluster;
 pub mod describe_configs;
 pub mod find_coordinator;
 pub mod incremental_alter_configs;
+pub mod init_producer_id;
 pub mod metadata;
+pub mod produce;
 
 use mds_kafka_broker_storage::kv::StoreError;
-use mds_kafka_protocol::ErrorCode;
+use mds_kafka_protocol::{Body, ErrorCode};
 use std::collections::BTreeSet;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+/// A response that is not ready yet.
+pub struct Later(Pin<Box<dyn Future<Output = Body> + Send>>);
+
+impl Later {
+    pub fn new(response: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self(Box::pin(response))
+    }
+
+    /// Waits for the response.
+    pub async fn ready(self) -> Body {
+        self.0.await
+    }
+}
+
+impl fmt::Debug for Later {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Later")
+    }
+}
+
+/// What the connection does with a request.
+#[derive(Debug)]
+pub enum Answer {
+    /// Send this response, encoded at the request's version.
+    Respond(Body),
+    /// Send this response encoded at `api_version`, not the request's.
+    RespondAt { api_version: i16, body: Body },
+    /// Handle the connection's next request now, and send this response in its turn.
+    Later(Later),
+    /// Send nothing: a produce with `acks=0`.
+    Nothing,
+    /// Close the connection: for an API that is not advertised or that has no handler, and for a
+    /// produce with `acks=0` that found an error.
+    Close,
+}
 
 /// What a client may do with the cluster, as Kafka 3.9.1 answers without an authorizer: CREATE,
 /// ALTER, DESCRIBE, CLUSTER_ACTION, DESCRIBE_CONFIGS, ALTER_CONFIGS and IDEMPOTENT_WRITE, one bit
@@ -57,17 +98,17 @@ fn repeated<T, K: Ord>(items: &[T], key: impl Fn(&T) -> K) -> BTreeSet<K> {
     repeated
 }
 
-/// The code for a catalog call that pulicat did not complete. `retriable`, which clients retry,
+/// The code for a call to pulicat that did not complete. `retriable`, which clients retry,
 /// when pulicat could not be reached or a write's outcome is unknown; UNKNOWN_SERVER_ERROR, which
 /// they do not retry, when a stored value is corrupt or pulicat refused the call.
 fn store_failure(error: &StoreError, retriable: ErrorCode) -> ErrorCode {
     match error {
         StoreError::Unavailable(_) | StoreError::OutcomeUnknown => {
-            tracing::warn!(%error, "a catalog call did not complete");
+            tracing::warn!(%error, "a call to pulicat did not complete");
             retriable
         }
         StoreError::Corrupt { .. } | StoreError::Rejected(_) => {
-            tracing::error!(%error, "a catalog call failed");
+            tracing::error!(%error, "a call to pulicat failed");
             ErrorCode::UnknownServerError
         }
     }

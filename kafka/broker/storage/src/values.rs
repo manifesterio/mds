@@ -1,5 +1,5 @@
-//! The values of the `cluster` table: protobuf messages written with `prost` derives, and the
-//! 20-digit counters.
+//! The values of the `cluster` table and the footer of a file: protobuf messages written with
+//! `prost` derives, and the 20-digit counters.
 use mds_kafka_broker_core::cluster::{Broker, Cluster};
 use mds_kafka_broker_core::configs::ConfigOverrides;
 use mds_kafka_broker_core::ids::{NodeId, RunId, TopicId, TopicName, TopicNum, Zone};
@@ -126,6 +126,109 @@ pub struct FenceValue {
     /// The node whose registration or whose scan fenced the run.
     #[prost(int32, tag = "2")]
     pub by_node: i32,
+}
+
+/// An `i/{seq}` record: one committed file.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileRecordValue {
+    #[prost(uint64, tag = "1")]
+    pub run: u64,
+    #[prost(uint64, tag = "2")]
+    pub file: u64,
+    /// In file order. A partition may be listed more than once; its offsets run on.
+    #[prost(message, repeated, tag = "3")]
+    pub slices: Vec<SliceValue>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SliceValue {
+    #[prost(uint64, tag = "1")]
+    pub topic: u64,
+    #[prost(uint32, tag = "2")]
+    pub partition: u32,
+    #[prost(uint64, tag = "3")]
+    pub start: u64,
+    #[prost(uint64, tag = "4")]
+    pub len: u64,
+    #[prost(uint32, tag = "5")]
+    pub records: u32,
+}
+
+/// A `w/{run}/{seq}` record.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FileValue {
+    #[prost(uint64, tag = "1")]
+    pub bytes: u64,
+    #[prost(uint64, tag = "2")]
+    pub created_ms: u64,
+    /// When nothing pointed at the file any more.
+    #[prost(uint64, optional, tag = "3")]
+    pub dead_ms: Option<u64>,
+    /// The batches of the footer that were not stored, each the index of its `FooterBatch`
+    /// counted over all parts in order, ascending. Normally empty.
+    #[prost(uint32, repeated, tag = "4")]
+    pub refused: Vec<u32>,
+}
+
+/// The footer of a file: everything in it, whether it was committed or not.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FooterValue {
+    #[prost(message, repeated, tag = "1")]
+    pub parts: Vec<FooterPart>,
+}
+
+/// One partition's batches. Only those with a producer are listed in `producers`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FooterPart {
+    #[prost(message, optional, tag = "1")]
+    pub slice: Option<SliceValue>,
+    #[prost(int64, tag = "2")]
+    pub max_timestamp_ms: i64,
+    #[prost(message, repeated, tag = "3")]
+    pub producers: Vec<FooterBatch>,
+}
+
+/// One batch with a producer.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct FooterBatch {
+    #[prost(int64, tag = "1")]
+    pub producer: i64,
+    #[prost(int32, tag = "2")]
+    pub epoch: i32,
+    #[prost(int32, tag = "3")]
+    pub first_seq: i32,
+    #[prost(int32, tag = "4")]
+    pub last_seq: i32,
+}
+
+/// A `po/{pid}` record. The producer id is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OwnerValue {
+    /// The run that owns the producer.
+    #[prost(uint64, tag = "1")]
+    pub run: u64,
+    /// The runs that owned it in the last 5 minutes, oldest first.
+    #[prost(message, repeated, tag = "2")]
+    pub earlier: Vec<EarlierOwner>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EarlierOwner {
+    #[prost(uint64, tag = "1")]
+    pub run: u64,
+    /// When another run took the producer from it.
+    #[prost(uint64, tag = "2")]
+    pub replaced_ms: u64,
+}
+
+/// A `pt/{run}` record: the last time a producer was taken from the run. The run is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct TakenValue {
+    #[prost(uint64, tag = "1")]
+    pub taken_ms: u64,
+    /// The run that took it.
+    #[prost(uint64, tag = "2")]
+    pub by_run: u64,
 }
 
 impl ClusterValue {

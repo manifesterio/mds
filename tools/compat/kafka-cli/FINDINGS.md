@@ -49,3 +49,25 @@ Failures on the reference: none.
 
 Five full reference runs on 2026-12-08 on the build machine, each against a fresh Kafka 3.9.1, `MODE=reference`.
 Every run took 87 s and passed the same 17 tests, all of them in `reference.pass`. No test passed in some runs only.
+
+## Against manifester (2026-12-18)
+
+The broker serves Produce (versions 3 to 11, listed from 0), InitProducerId, Metadata, the topic and
+config APIs; Fetch, ListOffsets, DeleteRecords and the group APIs are not served yet.
+
+The tools run in the Podman VM, where `localhost` is the VM and not the host, so the broker ran on
+the host with `MDS_KAFKA_LISTEN=[::]:39092` and `MDS_KAFKA_ADVERTISED=host.containers.internal:39092`
+(otherwise started as in franz-go's FINDINGS.md), and the run used
+`CLI_BOOTSTRAP=host.containers.internal:39092 BROKER_ID=0`. Every scenario ran once
+(MODE=reference, from a copy of this folder so that `reference.pass` stays as it is): passed 8,
+failed 9. The 8 are those of `tests.allow`; nothing new passes, as planned.
+
+Why the other 9 fail:
+
+- `console_roundtrip_keyed`, `console_consumer_partitioned_keys` and
+  `console_consumer_group_resumes`: the console producer stores its records, and the console
+  consumer, which uses a group, reads none.
+- `groups_list_describe`, `groups_reset_offsets`, `groups_delete_offsets` and `groups_delete`: no
+  group APIs.
+- `delete_records`: no DeleteRecords.
+- `broker_api_versions`: Fetch and the other APIs of later slices are not listed yet.

@@ -219,7 +219,9 @@ pub fn run_lives(commits: &[Commit]) -> BTreeMap<RunId, RunLife> {
 /// moment the run stopped. A run stopped when its broker record was removed or given to another
 /// run, or at the start of its last committed heartbeat, whichever came first: from then the
 /// other brokers find its heartbeat 9 s old within 9 s, give or take the clock spread. A change
-/// may take effect from `from_ms`; it happened by `at_ms`.
+/// may take effect from `from_ms`; it happened by `at_ms`. A stop is never counted before the
+/// join of its run: a run whose only heartbeat is its registration took it before the
+/// registration was seen, so its stop happens by the join's `at_ms` instead.
 pub fn membership(
     commits: &[Commit],
     runs: &[RunRecord],
@@ -235,7 +237,8 @@ pub fn membership(
         let Some(joined) = timeline.times_of(first) else {
             continue;
         };
-        changes.push((joined.earliest, joined.latest.unwrap_or(u64::MAX), node, 1));
+        let joined_at = joined.latest.unwrap_or(u64::MAX);
+        changes.push((joined.earliest, joined_at, node, 1));
         let offset = offsets.get(&run).copied().unwrap_or_default();
         let last = life
             .heartbeats
@@ -246,9 +249,10 @@ pub fn membership(
             from = from.min(removed.earliest);
             at = at.min(removed.latest.unwrap_or(u64::MAX));
         }
-        changes.push((from, at, node, -1));
+        changes.push((from, at.max(joined_at), node, -1));
     }
-    changes.sort_by_key(|(from, at, node, delta)| (*at, *from, *node, *delta));
+    // At one `at_ms`, joins come before stops, so that no run stops before it joined.
+    changes.sort_by_key(|(from, at, node, delta)| (*at, -*delta, *from, *node));
     let mut count: BTreeMap<NodeId, i64> = BTreeMap::new();
     changes
         .into_iter()

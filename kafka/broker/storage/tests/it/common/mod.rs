@@ -1,9 +1,19 @@
-//! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions
-//! and its limit of 100 keys per transactional read, a submit applied at most once per
-//! transaction id, scripted failures, answers that arrive late, slow commits, a switch that cuts
-//! every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was sent.
-//! The broker server's tests use it too.
+//! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions,
+//! Appends and its limit of 100 keys per transactional read, a submit applied at most once per
+//! transaction id while the fake remembers it, scripted failures, answers that arrive late, slow
+//! commits, a switch that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a
+//! record of what it was sent. Beside it, an in-memory bucket whose puts can fail or take time.
+//! The broker server's tests use them too.
+use bytes::Bytes;
+use futures::stream::BoxStream;
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
+use mds_kafka_broker_storage::values::{decode_counter, encode_counter};
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use prost::Message as _;
 use pulicat_proto::in_process;
 use pulicat_proto::v1::abort_reason::Reason;
@@ -11,12 +21,13 @@ use pulicat_proto::v1::condition::Kind;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::{Kv as KvService, KvServer};
 use pulicat_proto::v1::{
-    AbortReason, Aborted, Committed, Condition, Found, GetRequest, GetResponse, KeyExists,
-    KeyMissing, KeyState, Op, ScanItem, ScanRequest, ScanResponse, SubmitRequest, SubmitResponse,
-    TransactGetRequest, TransactGetResponse, Version, VersionMismatch, op, scan_request,
-    submit_response,
+    AbortReason, Aborted, Append, Committed, Condition, CounterOverflow, Found, GetRequest,
+    GetResponse, KeyExists, KeyMissing, KeyState, NotACounter, Op, ScanItem, ScanRequest,
+    ScanResponse, SubmitRequest, SubmitResponse, TransactGetRequest, TransactGetResponse, Version,
+    VersionMismatch, op, scan_request, submit_response,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,6 +49,10 @@ pub enum Step {
     Lose,
     /// A submit is applied, then never answered.
     Stall,
+    /// A submit is applied, then answered `UNAVAILABLE`, and its transaction id is forgotten, as
+    /// when the answer was lost and pulicat had moved past the log positions it remembers
+    /// outcomes for by the time the submit came again.
+    Forget,
     /// The call is served as usual.
     Pass,
 }
@@ -59,8 +74,11 @@ struct Inner {
     scans: usize,
 }
 
+/// A key and its new value, or `None` for a delete.
+type Write = (Vec<u8>, Option<Vec<u8>>);
+
 impl Inner {
-    fn write(&mut self, writes: Vec<(Vec<u8>, Option<Vec<u8>>)>) -> Version {
+    fn write(&mut self, writes: Vec<Write>) -> Version {
         self.pos += 1;
         let version = Version {
             pos: self.pos,
@@ -89,9 +107,48 @@ impl Inner {
         }
     }
 
+    /// The counter at `key` after adding `n`, or why it cannot be added to.
+    fn counter(&self, key: &[u8], n: u64) -> Result<u64, Reason> {
+        let old = match self.data.get(key) {
+            None => 0,
+            Some((_, text)) => {
+                decode_counter(text).map_err(|_| Reason::NotACounter(NotACounter {}))?
+            }
+        };
+        old.checked_add(n)
+            .ok_or(Reason::CounterOverflow(CounterOverflow {}))
+    }
+
+    /// The writes and new counters of an Append, checked as pulicat checks it: its own counter
+    /// and entry, then each `also` counter, then each `put_if` condition.
+    fn append(&self, append: &Append) -> Result<(Vec<Write>, Vec<u64>), Reason> {
+        let own = self.counter(&append.key, append.n)?;
+        let entry = [&append.key[..], b"/", &encode_counter(own)].concat();
+        if self.data.contains_key(&entry) {
+            return Err(Reason::KeyExists(KeyExists {}));
+        }
+        let mut writes = vec![
+            (append.key.clone(), Some(encode_counter(own))),
+            (entry, Some(append.value.clone())),
+        ];
+        let mut counters = vec![own];
+        for also in &append.also {
+            let next = self.counter(&also.key, also.n)?;
+            writes.push((also.key.clone(), Some(encode_counter(next))));
+            counters.push(next);
+        }
+        for put in &append.put_if {
+            if let Some(reason) = self.failure(&put.key, put.cond.as_ref()) {
+                return Err(reason);
+            }
+            writes.push((put.key.clone(), Some(put.value.clone())));
+        }
+        Ok((writes, counters))
+    }
+
     /// Applies `ops` if every condition holds against the state before them.
     fn submit(&mut self, ops: &[Op]) -> submit_response::Outcome {
-        let mut writes = Vec::new();
+        let (mut writes, mut counters) = (Vec::new(), Vec::new());
         for (index, operation) in ops.iter().enumerate() {
             let (key, cond, value) = match &operation.op {
                 Some(op::Op::Put(put)) => (&put.key, put.cond.as_ref(), Some(put.value.clone())),
@@ -103,7 +160,15 @@ impl Inner {
                     }
                     continue;
                 }
-                other => panic!("the fake does not serve {other:?}"),
+                Some(op::Op::Append(append)) => match self.append(append) {
+                    Ok((more, added)) => {
+                        writes.extend(more);
+                        counters.extend(added);
+                        continue;
+                    }
+                    Err(reason) => return aborted(index, reason),
+                },
+                None => panic!("the fake does not serve an op without a kind"),
             };
             if let Some(reason) = self.failure(key, cond) {
                 return aborted(index, reason);
@@ -112,7 +177,7 @@ impl Inner {
         }
         submit_response::Outcome::Committed(Committed {
             version: Some(self.write(writes)),
-            counters: vec![],
+            counters,
         })
     }
 }
@@ -346,6 +411,7 @@ impl KvService for Fake {
         request: Request<SubmitRequest>,
     ) -> Result<Response<SubmitResponse>, Status> {
         let request = request.into_inner();
+        let txn_id = request.txn_id.clone();
         {
             let mut inner = self.lock();
             inner.txn_ids.push(request.txn_id.clone());
@@ -367,6 +433,10 @@ impl KvService for Fake {
         sleep(lag).await;
         match step {
             Some(Step::Lose) => return Err(Status::unavailable("the answer was lost")),
+            Some(Step::Forget) => {
+                self.lock().outcomes.remove(&txn_id);
+                return Err(Status::unavailable("the answer was lost"));
+            }
             Some(Step::Stall) => std::future::pending::<()>().await,
             _ => {}
         }
@@ -466,4 +536,183 @@ pub fn start_with(retry_for: Duration, random: RandomBytes) -> (Fake, Kv) {
 /// A `Kv` whose random bytes differ at every call.
 pub fn start(retry_for: Duration) -> (Fake, Kv) {
     start_with(retry_for, counting())
+}
+
+#[derive(Debug, Default)]
+struct BucketState {
+    down: bool,
+    unreadable: bool,
+    broken: std::collections::BTreeSet<String>,
+    reads: Vec<(String, std::ops::Range<u64>)>,
+    waits: VecDeque<Duration>,
+    attempts: Vec<String>,
+    under_way: usize,
+    most_under_way: usize,
+}
+
+/// An in-memory bucket. A put can be made to take time, or to fail while the bucket is down, and
+/// a read to fail; every put attempt and every range read is recorded. Nothing may list, copy or
+/// delete in it.
+#[derive(Clone, Debug, Default)]
+pub struct Bucket {
+    objects: Arc<InMemory>,
+    state: Arc<Mutex<BucketState>>,
+}
+
+/// Counts a put as under way until it is dropped, answered or not.
+struct UnderWay(Arc<Mutex<BucketState>>);
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().under_way -= 1;
+    }
+}
+
+impl Bucket {
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::new(self.clone())
+    }
+
+    /// While `down` is set, every put fails when it is served.
+    pub fn down(&self, down: bool) {
+        self.state.lock().unwrap().down = down;
+    }
+
+    /// While `unreadable` is set, every read fails.
+    pub fn unreadable(&self, unreadable: bool) {
+        self.state.lock().unwrap().unreadable = unreadable;
+    }
+
+    /// While `broken` is set, every read of the object `name` fails, a second after it starts.
+    pub fn unreadable_object(&self, name: &str, broken: bool) {
+        let mut state = self.state.lock().unwrap();
+        if broken {
+            state.broken.insert(name.to_owned());
+        } else {
+            state.broken.remove(name);
+        }
+    }
+
+    /// The name and byte range of every read, in order.
+    pub fn reads(&self) -> Vec<(String, std::ops::Range<u64>)> {
+        self.state.lock().unwrap().reads.clone()
+    }
+
+    /// The next puts are served after these waits, one each.
+    pub fn slow_puts(&self, waits: impl IntoIterator<Item = Duration>) {
+        self.state.lock().unwrap().waits.extend(waits);
+    }
+
+    /// The name of every put attempt, in order.
+    pub fn attempts(&self) -> Vec<String> {
+        self.state.lock().unwrap().attempts.clone()
+    }
+
+    /// The most puts that were in progress at once.
+    pub fn most_under_way(&self) -> usize {
+        self.state.lock().unwrap().most_under_way
+    }
+
+    /// The object at `name`, if it was put.
+    pub async fn object(&self, name: &str) -> Option<Bytes> {
+        let path = Path::from(name);
+        let got = self.objects.get_opts(&path, GetOptions::default()).await;
+        Some(got.ok()?.bytes().await.unwrap())
+    }
+}
+
+impl fmt::Display for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bucket")
+    }
+}
+
+fn refused<T>(what: &str) -> T {
+    panic!("the files of a broker are never {what}")
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Bucket {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let wait = {
+            let mut state = self.state.lock().unwrap();
+            state.attempts.push(location.to_string());
+            state.under_way += 1;
+            state.most_under_way = state.most_under_way.max(state.under_way);
+            state.waits.pop_front().unwrap_or_default()
+        };
+        let _under_way = UnderWay(Arc::clone(&self.state));
+        sleep(wait).await;
+        if self.state.lock().unwrap().down {
+            return Err(object_store::Error::Generic {
+                store: "Bucket",
+                source: "the bucket is down".into(),
+            });
+        }
+        self.objects.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        refused("written in parts")
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let (unreadable, broken) = {
+            let mut state = self.state.lock().unwrap();
+            let range = match &options.range {
+                Some(object_store::GetRange::Bounded(range)) => range.clone(),
+                _ => 0..u64::MAX,
+            };
+            state.reads.push((location.to_string(), range));
+            let broken = state.broken.contains(location.as_ref());
+            (state.unreadable, broken)
+        };
+        if broken {
+            sleep(Duration::from_secs(1)).await;
+        }
+        if unreadable || broken {
+            return Err(object_store::Error::Generic {
+                store: "Bucket",
+                source: "the bucket cannot be read".into(),
+            });
+        }
+        self.objects.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        _: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        refused("deleted")
+    }
+
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        refused("listed")
+    }
+
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        refused("listed")
+    }
+
+    async fn copy_opts(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        refused("copied")
+    }
 }

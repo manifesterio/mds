@@ -1,11 +1,13 @@
 //! A pulicat server of the `cluster` table and a broker, both in this process on localhost TCP
 //! ports, for a `manifester` run without `KAFKA_BOOTSTRAP`. The pulicat server runs on in-memory
-//! stores, so the suite needs no database; the broker dials it over TCP as in production.
+//! stores and the broker puts its files in an in-memory bucket, so the suite needs no database;
+//! the broker dials pulicat over TCP as in production.
 use std::{error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
 use mds_kafka_broker_core::ids::NodeId;
 use mds_kafka_broker_server::{config::BrokerConfig, env::Env as BrokerEnv, lifecycle, listener};
 use mds_kafka_broker_storage::kv::Kv;
+use object_store::memory::InMemory;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_server::{
     config::{Config, Listen},
@@ -67,7 +69,7 @@ pub fn start(runtime: &tokio::runtime::Runtime) -> Result<Local, BoxError> {
         );
         let (incoming, addr) = listener::bind(localhost).await?;
         let config = BrokerConfig::new(NodeId(0), addr.ip().to_string(), addr.port());
-        let process = lifecycle::start(config, kv, env).await?;
+        let process = lifecycle::start(config, kv, Arc::new(InMemory::new()), env).await?;
         let broker = tokio::spawn(process.run(incoming, std::future::pending()));
         Ok(Local {
             bootstrap: addr.to_string(),

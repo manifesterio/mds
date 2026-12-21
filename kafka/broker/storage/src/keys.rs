@@ -1,11 +1,18 @@
-//! The keys of the `cluster` table. Numbers are plain decimal. Every scan prefix ends with `/`.
-use mds_kafka_broker_core::ids::{NodeId, RunId, TopicId, TopicName, TopicNum};
+//! The keys of the `cluster` table. Numbers are plain decimal, except the 20-digit place of a file
+//! record. Every scan prefix ends with `/`.
+use crate::values::{decode_counter, encode_counter};
+use mds_kafka_broker_core::ids::{
+    FileName, IngestSeq, NodeId, ProducerId, RunId, TopicId, TopicName, TopicNum, TopicPartition,
+};
 
 /// The prefix of every topic record, for listing all topics.
 pub const TOPICS_PREFIX: &[u8] = b"t/";
 
 /// The prefix of every broker record, for listing the registered brokers.
 pub const BROKERS_PREFIX: &[u8] = b"b/";
+
+/// The prefix of every file record, for reading the files committed after one.
+pub const INGEST_PREFIX: &[u8] = b"i/";
 
 /// The cluster-wide settings.
 pub fn cluster() -> Vec<u8> {
@@ -67,4 +74,96 @@ pub fn broker_node(key: &[u8]) -> Option<NodeId> {
 /// Present once a run is fenced.
 pub fn fence(run: RunId) -> Vec<u8> {
     format!("f/{}", run.0).into_bytes()
+}
+
+/// The next producer id not given out, as a 20-digit counter.
+pub fn producer_ids() -> Vec<u8> {
+    b"pid".to_vec()
+}
+
+/// The number of files committed; each file's record is under it, at its 20-digit place.
+pub fn ingest() -> Vec<u8> {
+    b"i".to_vec()
+}
+
+/// The record of the file committed at `seq`.
+pub fn file_record(seq: IngestSeq) -> Vec<u8> {
+    [INGEST_PREFIX, &encode_counter(seq.0)].concat()
+}
+
+/// The place in the key of a file record; `None` when the key is not one.
+pub fn ingest_seq(key: &[u8]) -> Option<IngestSeq> {
+    let place = decode_counter(key.strip_prefix(INGEST_PREFIX)?);
+    place.ok().map(IngestSeq)
+}
+
+/// The record that a file is committed, kept until its object is deleted.
+pub fn file(file: FileName) -> Vec<u8> {
+    format!("w/{}/{}", file.run.0, file.seq).into_bytes()
+}
+
+/// The run that owns a producer, and the runs that owned it shortly before.
+pub fn producer_owner(producer: ProducerId) -> Vec<u8> {
+    format!("po/{}", producer.0).into_bytes()
+}
+
+/// Written each time a producer is taken from the run, so that its commits see it.
+pub fn taken(run: RunId) -> Vec<u8> {
+    format!("pt/{}", run.0).into_bytes()
+}
+
+/// A partition's high watermark, as a 20-digit counter.
+pub fn high_watermark(at: TopicPartition) -> Vec<u8> {
+    format!("d/{}/{}/l", at.topic.0, at.partition).into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_record_is_under_the_ingest_counter_at_its_20_digit_place() {
+        let key = file_record(IngestSeq(42));
+        assert_eq!(key, b"i/00000000000000000042");
+        assert!(key.starts_with(INGEST_PREFIX));
+        for seq in [0, 1, 42, u64::MAX] {
+            assert_eq!(
+                ingest_seq(&file_record(IngestSeq(seq))),
+                Some(IngestSeq(seq))
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_file_record_has_no_place() {
+        for key in [
+            &b"i"[..],
+            b"i/",
+            b"i/42",
+            b"i/0000000000000000004x",
+            b"i/000000000000000000042",
+            b"t/00000000000000000042",
+            b"x/00000000000000000042",
+        ] {
+            assert_eq!(ingest_seq(key), None, "{:?}", String::from_utf8_lossy(key));
+        }
+    }
+
+    #[test]
+    fn the_keys_of_produce() {
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        let file = FileName {
+            run: RunId(9),
+            seq: 120,
+        };
+        assert_eq!(producer_ids(), b"pid");
+        assert_eq!(ingest(), b"i");
+        assert_eq!(super::file(file), b"w/9/120");
+        assert_eq!(high_watermark(at), b"d/17/3/l");
+        assert_eq!(producer_owner(ProducerId(48_000)), b"po/48000");
+        assert_eq!(taken(RunId(9)), b"pt/9");
+    }
 }

@@ -152,7 +152,7 @@ use std::{
     sync::{Arc, OnceLock, PoisonError},
     time::{Duration, SystemTime, SystemTimeError},
 };
-use tracing::{debug, error, instrument, warn};
+use tracing::{debug, instrument, warn};
 
 /// The null topic identifier.
 pub const NULL_TOPIC_ID: [u8; 16] = [0; 16];
@@ -1877,7 +1877,7 @@ fn snappy_decompress_block(block: &[u8], limit: usize, decompressed: &mut Vec<u8
         .decompress(block, &mut decompressed[start..])
         .map(|written| decompressed.truncate(start + written))
         .map_err(Into::into)
-        .inspect_err(|err| error!(?err))
+        .inspect_err(|err| debug!(?err))
 }
 
 impl Compression {

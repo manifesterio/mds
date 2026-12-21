@@ -1,10 +1,11 @@
 # Operating pulicat: what can go wrong, and how to see it
 
 A pulicat server records metrics about itself; `pulicat serve` serves them in the Prometheus text
-format on `PULICAT_METRICS_LISTEN`, and `manifester serve` on `MANIFESTER_METRICS_LISTEN` when it
-runs the pulicat role (a broker-only process serves none). Both default to `127.0.0.1:9464`,
-like the admin service's loopback default; the container image (`deploy/Containerfile`) sets
-`0.0.0.0:9464` and exposes the port. Two processes on one host need two addresses.
+format on `PULICAT_METRICS_LISTEN`, and `manifester serve` on `MANIFESTER_METRICS_LISTEN` with
+either role; a broker's own metrics, without labels, are the `kafka_` ones at the end of the
+table below. Both default to `127.0.0.1:9464`, like the admin service's loopback default; the
+container image (`deploy/Containerfile`) sets `0.0.0.0:9464` and exposes the port. Two processes
+on one host need two addresses.
 
 Every metric of a server carries its `virtual_table` label, so one process may run several
 servers. Only `pulicat_dynamo_throttles_total` (one DynamoDB client serves the whole process) and
@@ -236,6 +237,13 @@ Alarm: any failure.
 | `pulicat_entries_since_snapshot` | gauge | `virtual_table` | log entries applied after the published snapshot |
 | `pulicat_keys` | gauge | `virtual_table` | keys in the table |
 | `pulicat_process_resident_bytes` | gauge | none | the process's resident memory (Linux only) |
+| `kafka_request_bytes_held` | gauge | none | bytes of the requests a broker holds: read and not yet answered, or with batches not yet stored or refused |
+| `kafka_request_bytes_limit` | gauge | none | the most bytes of requests the broker holds (`MDS_REQUEST_MEMORY_BYTES`); at it, the broker reads no request and accepts no connection |
+| `kafka_files_putting` | gauge | none | files being put to S3 |
+| `kafka_files_committed_total` | counter | none | files committed |
+| `kafka_batches_stored_total` | counter | none | produced batches stored |
+| `kafka_bytes_stored_total` | counter | none | bytes of the produced batches stored |
+| `kafka_file_commit_seconds` | histogram | none | time from a file's first batch to its commit |
 
 A store call's result is `timed_out` when it failed after the whole request timeout; a write that
 timed out may still have landed, and is read back.

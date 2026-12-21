@@ -105,8 +105,9 @@ impl Catalog {
     /// only if each is absent. A counter that moved is read again and the Submit repeated. The
     /// name key being present answers `AlreadyExists`. The topic number and a random topic id are
     /// chosen here, and the creation time is the store's wall clock. All of it commits or none.
-    /// After `StoreError::OutcomeUnknown` the caller may conclude nothing: the topic may or may
-    /// not exist, and it reads the name again to find out.
+    /// After `StoreError::OutcomeUnknown`, which also answers a Submit that pulicat may have
+    /// applied but no longer remembers, the caller may conclude nothing: the topic may or may not
+    /// exist, and it reads the name again to find out.
     ///
     /// With `validate_only` it checks that the name is free and makes no Submit, and the topic it
     /// returns has number 0, which no topic is given.

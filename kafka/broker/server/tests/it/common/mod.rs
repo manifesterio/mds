@@ -27,7 +27,7 @@ use tokio_stream::wrappers::ReceiverStream;
 #[path = "../../../../storage/tests/it/common/mod.rs"]
 mod store;
 
-pub use store::{EPOCH_MS, Fake, Step, counting};
+pub use store::{Bucket, EPOCH_MS, Fake, Step, counting};
 
 /// How long a broker's `Kv` sends a write again while its outcome is unknown.
 const RETRY_FOR: Duration = Duration::from_secs(1);
@@ -40,26 +40,38 @@ pub async fn start_as(
     ready_timeout: Duration,
 ) -> Result<Process, StartError> {
     let kv = fake.kv(RETRY_FOR, counting());
-    start_with(kv, fake.wall(), node, zone, ready_timeout).await
+    let bucket = Bucket::default();
+    start_with(kv, &bucket, fake.wall(), node, zone, ready_timeout).await
 }
 
-/// Starts broker `node` of `zone` on `kv` with the wall clock `wall`, with `ready_timeout` to
-/// reach pulicat.
+/// Starts broker `node` of `zone` on `kv` and `bucket` with the wall clock `wall`, with
+/// `ready_timeout` to reach pulicat.
 pub async fn start_with(
     kv: Kv,
+    bucket: &Bucket,
     wall: WallClock,
     node: i32,
     zone: Option<&str>,
     ready_timeout: Duration,
 ) -> Result<Process, StartError> {
+    let mut config = BrokerConfig::new(NodeId(node), format!("host-{node}"), 9092);
+    config.zone = zone.map(Zone::from);
+    config.ready_timeout = ready_timeout;
+    start_configured(kv, bucket, wall, config).await
+}
+
+/// Starts a broker of `config` on `kv` and `bucket` with the wall clock `wall`.
+async fn start_configured(
+    kv: Kv,
+    bucket: &Bucket,
+    wall: WallClock,
+    config: BrokerConfig,
+) -> Result<Process, StartError> {
     let env = Env {
         wall,
         random: counting(),
     };
-    let mut config = BrokerConfig::new(NodeId(node), format!("host-{node}"), 9092);
-    config.zone = zone.map(Zone::from);
-    config.ready_timeout = ready_timeout;
-    start(config, kv, env).await
+    start(config, kv, bucket.store(), env).await
 }
 
 /// A `Kv` of broker 0 on `fake` that connects through `channel`.
@@ -101,6 +113,7 @@ pub async fn cluster(zone_0: Option<&str>, others: &[(i32, Option<&str>)]) -> Se
 pub struct Serving {
     pub task: JoinHandle<()>,
     pub fake: Fake,
+    pub bucket: Bucket,
     feed: mpsc::Sender<io::Result<Accepted<ServerEnd>>>,
     stop: oneshot::Sender<()>,
 }
@@ -113,22 +126,34 @@ impl Serving {
 
     /// Broker `node` of `zone` on `fake`, running.
     pub async fn on(fake: &Fake, node: i32, zone: Option<&str>) -> Self {
-        let process = start_as(fake, node, zone, Duration::from_secs(30))
-            .await
-            .unwrap();
-        Self::running(fake, process)
+        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
+        let ready = Duration::from_secs(30);
+        let process = start_with(kv, &bucket, fake.wall(), node, zone, ready).await;
+        Self::running(fake, &bucket, process.unwrap())
+    }
+
+    /// Broker 0 on a new fake that holds at most `request_memory_bytes` of requests, running.
+    pub async fn limited(request_memory_bytes: usize) -> Self {
+        let fake = Fake::default();
+        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
+        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
+        config.request_memory_bytes = request_memory_bytes;
+        let process = start_configured(kv, &bucket, fake.wall(), config).await;
+        Self::running(&fake, &bucket, process.unwrap())
     }
 
     /// Broker 0 on `fake` with the wall clock `wall`, running.
     pub async fn with_wall(fake: &Fake, wall: WallClock) -> Self {
-        let kv = fake.kv_at(RETRY_FOR, counting(), wall.clone());
-        let process = start_with(kv, wall, 0, None, Duration::from_secs(30))
-            .await
-            .unwrap();
-        Self::running(fake, process)
+        let (kv, bucket) = (
+            fake.kv_at(RETRY_FOR, counting(), wall.clone()),
+            Bucket::default(),
+        );
+        let ready = Duration::from_secs(30);
+        let process = start_with(kv, &bucket, wall, 0, None, ready).await;
+        Self::running(fake, &bucket, process.unwrap())
     }
 
-    fn running(fake: &Fake, process: Process) -> Self {
+    fn running(fake: &Fake, bucket: &Bucket, process: Process) -> Self {
         let (feed, accepted) = mpsc::channel(8);
         let (stop, stopped) = oneshot::channel::<()>();
         let stopped = async {
@@ -138,6 +163,7 @@ impl Serving {
         Self {
             task,
             fake: fake.clone(),
+            bucket: bucket.clone(),
             feed,
             stop,
         }

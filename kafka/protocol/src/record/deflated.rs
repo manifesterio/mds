@@ -25,7 +25,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, Visitor},
 };
-use tracing::{debug, error, instrument};
+use tracing::{debug, instrument};
 
 use crate::{
     BatchAttribute, ByteSize, Compression, Decode as _, Encode, Error, ErrorCode, Result,
@@ -75,6 +75,11 @@ pub const BATCH_OVERHEAD: usize =
     + FIXED_BATCH_LENGTH;
 
 const _: () = assert!(BATCH_OVERHEAD == 61);
+
+/// Where the magic byte of an entry of a record set is, whatever its format: after the offset, the
+/// length, and the partition leader epoch of format 2 or the CRC of formats 0 and 1. Kafka's
+/// `Records.MAGIC_OFFSET`.
+const MAGIC_OFFSET: usize = 16;
 
 impl TryFrom<crate::record::inflated::Frame> for Frame {
     type Error = Error;
@@ -160,6 +165,13 @@ impl TryFrom<Bytes> for Batch {
     type Error = Error;
 
     fn try_from(encoded: Bytes) -> result::Result<Self, Self::Error> {
+        if encoded
+            .get(MAGIC_OFFSET)
+            .is_some_and(|&magic| i8::from_be_bytes([magic]) < 2)
+        {
+            return Self::legacy(&encoded);
+        }
+
         let mut batch = Self::try_from_header(&encoded)?;
 
         debug!(batch.base_offset, batch.batch_length);
@@ -186,8 +198,9 @@ impl TryFrom<Bytes> for Batch {
             digest.finalize() as u32
         };
 
+        // A client sends the CRC: a wrong one is the client's error, not the broker's.
         if computed != batch.crc {
-            error!(batch.crc, computed);
+            debug!(batch.crc, computed);
         }
 
         batch.record_data = encoded.slice(BATCH_OVERHEAD..end);
@@ -197,6 +210,25 @@ impl TryFrom<Bytes> for Batch {
 }
 
 impl Batch {
+    /// An entry of a message set of format 0 or 1, read as Kafka 3.9.1 reads one before it refuses
+    /// it: only its offset, length and magic, with no producer and no attributes, so that it is
+    /// neither idempotent nor transactional. Its message is not kept, so the batch cannot be
+    /// encoded again.
+    fn legacy(mut encoded: &[u8]) -> Result<Self> {
+        let base_offset = encoded.try_get_i64()?;
+        let batch_length = encoded.try_get_i32()?;
+        encoded.advance(MAGIC_OFFSET - size_of::<i64>() - size_of::<i32>());
+        Ok(Self {
+            base_offset,
+            batch_length,
+            magic: encoded.try_get_i8()?,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            ..Self::default()
+        })
+    }
+
     /// Returns the batch whose encoding starts with `encoded`, with the fields of its header and
     /// no record data. `encoded` needs to hold only the batch's first [`BATCH_OVERHEAD`] bytes, so
     /// a reader can read a batch's header without downloading its records.

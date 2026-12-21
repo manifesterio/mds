@@ -1,6 +1,6 @@
 use crate::common::{Fake, Step, counting, start};
 use mds_kafka_broker_storage::kv::{
-    AbortKind, Cond, Consistency, Kv, StoreError, Submitted, check, delete, put,
+    AbortKind, Cond, Consistency, Kv, StoreError, Submitted, append, check, delete, put,
 };
 use pulicat_proto::v1::abort_reason::Reason;
 use pulicat_proto::v1::condition::Kind;
@@ -216,7 +216,7 @@ async fn a_submit_cut_off_by_a_graceful_stop_is_sent_again_with_the_same_txn_id(
         RETRY_FOR,
     );
     let outcome = kv.submit(one_put()).await.unwrap();
-    let Submitted::Committed { version } = outcome else {
+    let Submitted::Committed { version, .. } = outcome else {
         panic!("expected a commit, got {outcome:?}");
     };
     assert_eq!(fake.version(b"k"), Some(version), "applied once");
@@ -274,6 +274,53 @@ async fn a_busy_store_is_asked_again_with_the_same_txn_id() {
     fake.script([Step::Fail(Code::ResourceExhausted)]);
     let read = kv.get(b"k", Consistency::Linearizable).await.unwrap();
     assert_eq!(read.map(|e| e.value), Some(b"v".to_vec()));
+}
+
+fn put_if_absent() -> Vec<pb::Op> {
+    vec![put(b"k".to_vec(), b"v".to_vec(), Cond::Absent)]
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_of_a_resend_after_an_attempt_that_may_have_been_applied_is_unknown() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Forget]);
+    unknown(&kv.submit(put_if_absent()).await);
+    assert_eq!(fake.value(b"k").as_deref(), Some(&b"v"[..]), "applied once");
+    let ids = fake.txn_ids();
+    assert_eq!((ids.len(), &ids[0]), (2, &ids[1]), "one Submit, sent twice");
+
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"k", b"other");
+    fake.script([Step::Fail(Code::Unavailable)]);
+    unknown(&kv.submit(put_if_absent()).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resend_the_store_remembers_still_commits() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Lose]);
+    let outcome = kv.submit(put_if_absent()).await.unwrap();
+    let Submitted::Committed { .. } = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(fake.txn_ids().len(), 2, "attempts");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_after_only_refusals_of_a_busy_store_or_at_once_is_an_abort() {
+    let key_exists = Submitted::Aborted {
+        failed_op: 0,
+        kind: AbortKind::KeyExists,
+    };
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"k", b"other");
+    assert_eq!(kv.submit(put_if_absent()).await.unwrap(), key_exists);
+    fake.script([
+        Step::Fail(Code::ResourceExhausted),
+        Step::Fail(Code::ResourceExhausted),
+    ]);
+    assert_eq!(kv.submit(put_if_absent()).await.unwrap(), key_exists);
+    assert_eq!(fake.txn_ids().len(), 4, "attempts");
 }
 
 #[tokio::test(start_paused = true)]
@@ -485,7 +532,7 @@ async fn a_submit_applied_before_its_connection_breaks_commits_once() {
         .await
         .unwrap()
         .unwrap();
-    let Ok(Submitted::Committed { version }) = outcome else {
+    let Ok(Submitted::Committed { version, .. }) = outcome else {
         panic!("expected a commit, got {outcome:?}");
     };
     assert_eq!(fake.version(b"k"), Some(version), "applied once");
@@ -512,4 +559,180 @@ async fn a_read_whose_connection_breaks_is_sent_again() {
         .unwrap();
     let found = read.expect("the read is answered once sent again");
     assert_eq!(found.map(|e| e.value), Some(b"v".to_vec()));
+}
+
+#[test]
+fn an_append_is_the_op_of_the_wire_and_adds_one() {
+    let version = Version { pos: 7, idx: 1 };
+    let op = append(
+        b"i".to_vec(),
+        b"record".to_vec(),
+        vec![(b"d/1/0/l".to_vec(), 3), (b"d/2/5/l".to_vec(), 40)],
+        vec![
+            (b"d/1/0/p/9".to_vec(), b"a".to_vec(), Cond::Absent),
+            (b"d/2/5/p/9".to_vec(), b"b".to_vec(), Cond::Version(version)),
+        ],
+    );
+    let condition = |kind| Some(pb::Condition { kind: Some(kind) });
+    let expected = pb::Op {
+        op: Some(pb::op::Op::Append(pb::Append {
+            key: b"i".to_vec(),
+            value: b"record".to_vec(),
+            n: 1,
+            also: vec![
+                pb::AlsoCounter {
+                    key: b"d/1/0/l".to_vec(),
+                    n: 3,
+                },
+                pb::AlsoCounter {
+                    key: b"d/2/5/l".to_vec(),
+                    n: 40,
+                },
+            ],
+            put_if: vec![
+                pb::PutIf {
+                    key: b"d/1/0/p/9".to_vec(),
+                    cond: condition(Kind::NotExists(pb::NotExists {})),
+                    value: b"a".to_vec(),
+                },
+                pb::PutIf {
+                    key: b"d/2/5/p/9".to_vec(),
+                    cond: condition(Kind::VersionEq(version)),
+                    value: b"b".to_vec(),
+                },
+            ],
+        })),
+    };
+    assert_eq!(op, expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_answers_the_new_counters_of_its_appends_in_op_order() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"i", b"00000000000000000041");
+    fake.put(b"h/b", b"00000000000000000100");
+    let ops = vec![
+        put(b"w/1/1".to_vec(), vec![], Cond::Absent),
+        append(
+            b"i".to_vec(),
+            b"one".to_vec(),
+            vec![(b"h/a".to_vec(), 3), (b"h/b".to_vec(), 5)],
+            vec![(b"p".to_vec(), b"state".to_vec(), Cond::Absent)],
+        ),
+        append(b"j".to_vec(), b"two".to_vec(), vec![], vec![]),
+    ];
+    let outcome = kv.submit(ops).await.unwrap();
+    let Submitted::Committed { version, counters } = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(counters, [42, 3, 105, 1]);
+    for (key, value) in [
+        (&b"i"[..], &b"00000000000000000042"[..]),
+        (b"i/00000000000000000042", b"one"),
+        (b"h/a", b"00000000000000000003"),
+        (b"h/b", b"00000000000000000105"),
+        (b"p", b"state"),
+        (b"j/00000000000000000001", b"two"),
+    ] {
+        let key_text = String::from_utf8_lossy(key);
+        assert_eq!(fake.value(key).as_deref(), Some(value), "{key_text}");
+        assert_eq!(fake.version(key), Some(version), "{key_text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_append_whose_condition_fails_writes_nothing() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"p", b"other");
+    let ops = vec![
+        put(b"w/1/1".to_vec(), vec![], Cond::Absent),
+        append(
+            b"i".to_vec(),
+            b"one".to_vec(),
+            vec![(b"h/a".to_vec(), 3)],
+            vec![(b"p".to_vec(), b"state".to_vec(), Cond::Absent)],
+        ),
+    ];
+    let outcome = kv.submit(ops).await.unwrap();
+    let key_exists = Submitted::Aborted {
+        failed_op: 1,
+        kind: AbortKind::KeyExists,
+    };
+    assert_eq!(outcome, key_exists);
+    for key in [&b"w/1/1"[..], b"i", b"i/00000000000000000001", b"h/a"] {
+        assert_eq!(fake.value(key), None, "{}", String::from_utf8_lossy(key));
+    }
+    assert_eq!(fake.value(b"p").as_deref(), Some(&b"other"[..]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scan_after_a_key_reads_the_later_keys_in_pages() {
+    let (fake, kv) = start(RETRY_FOR);
+    for n in 0..2_500 {
+        fake.put(format!("p/{n:05}").as_bytes(), b"x");
+    }
+    fake.put(b"q/00001", b"x");
+    let entries = kv
+        .scan_after(b"p/", b"p/00699".to_vec(), Consistency::Stale)
+        .await
+        .unwrap();
+    let keys: Vec<&[u8]> = entries.iter().map(|e| e.key.as_slice()).collect();
+    assert_eq!(keys.len(), 1_800);
+    assert_eq!((keys[0], keys[1_799]), (&b"p/00700"[..], &b"p/02499"[..]));
+    assert!(
+        keys.windows(2).all(|pair| pair[0] < pair[1]),
+        "keys are not in order"
+    );
+    assert_eq!(fake.scans(), 2, "pages read");
+}
+
+/// When the gets made one through each of `clients`, all started together, were answered: the
+/// time since they started, earliest first.
+async fn answered_at(clients: Vec<Kv>) -> Vec<Duration> {
+    let started = Instant::now();
+    let calls = clients.into_iter().map(|kv| {
+        tokio::spawn(async move {
+            kv.get(b"k", Consistency::Stale).await.unwrap();
+            started.elapsed()
+        })
+    });
+    let mut times = Vec::new();
+    for call in calls.collect::<Vec<_>>() {
+        times.push(call.await.unwrap());
+    }
+    times.sort();
+    times
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_through_a_sharing_client_wait_for_a_slot_and_the_original_does_not() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.lag(Duration::from_secs(1));
+    let shared = kv.sharing(2);
+    let clones = vec![shared.clone(), shared.clone(), shared.clone(), shared];
+    let secs = |s: &[u64]| {
+        s.iter()
+            .map(|&s| Duration::from_secs(s))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(answered_at(clones).await, secs(&[1, 1, 2, 2]));
+    let originals = vec![kv.clone(), kv.clone(), kv.clone(), kv];
+    assert_eq!(answered_at(originals).await, secs(&[1, 1, 1, 1]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_holds_its_slot_while_it_is_sent_again() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.lag(Duration::from_secs(1));
+    fake.script([Step::Fail(Code::Unavailable)]);
+    let shared = kv.sharing(1);
+    let ms = |m: &[u64]| {
+        m.iter()
+            .map(|&m| Duration::from_millis(m))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        answered_at(vec![shared.clone(), shared]).await,
+        ms(&[1_200, 2_200])
+    );
 }

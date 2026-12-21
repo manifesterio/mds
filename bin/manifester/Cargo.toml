@@ -9,11 +9,13 @@ name = "manifester"
 path = "src/main.rs"
 
 [dependencies]
+pulicat-adapters = { path = "../../pulicat/adapters" }
 pulicat-server = { path = "../../pulicat/server" }
 pulicat-proto = { path = "../../pulicat/proto" }
 mds-kafka-broker-core = { path = "../../kafka/broker/core" }
 mds-kafka-broker-server = { path = "../../kafka/broker/server" }
 mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 tracing = "0.1"

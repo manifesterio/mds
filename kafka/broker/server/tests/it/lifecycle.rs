@@ -1,9 +1,10 @@
 use crate::common::{
-    Conn, EPOCH_MS, Fake, Serving, Step, api_versions_request, kv_over, start_on, start_with,
+    Bucket, Conn, EPOCH_MS, Fake, Serving, Step, api_versions_request, kv_over, start_on,
+    start_with,
 };
 use mds_kafka_broker_storage::kv::WallClock;
 use mds_kafka_broker_storage::values::{BrokerValue, FenceValue};
-use mds_kafka_protocol::DescribeClusterRequest;
+use mds_kafka_protocol::{DescribeClusterRequest, MetadataRequest};
 use prost::Message as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -127,7 +128,8 @@ async fn a_refusal_ends_start_at_once() {
 async fn start_goes_on_when_pulicat_stops_gracefully_under_its_first_call() {
     let fake = Fake::default();
     let kv = kv_over(&fake, fake.going_away());
-    let started = start_with(kv, fake.wall(), 0, None, Duration::from_secs(30)).await;
+    let bucket = Bucket::default();
+    let started = start_with(kv, &bucket, fake.wall(), 0, None, Duration::from_secs(30)).await;
     let process = started.unwrap_or_else(|e| panic!("start ended: {e}"));
     assert_eq!(process.cluster().cluster_id.len(), 22);
     let ids = fake.txn_ids();
@@ -154,6 +156,50 @@ async fn stop_closes_the_connections_then_deregisters() {
     );
     assert_eq!(holder(&fake, 0), None);
     assert!(fenced(&fake, 1), "a clean stop fences its own run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_calls_hold_at_most_48_calls_to_pulicat_and_heartbeats_go_straight_through() {
+    let serving = Serving::start().await;
+    assert_eq!(described(&serving).await, [0]);
+    serving.fake.lag(Duration::from_secs(1));
+    let mut conns = Vec::new();
+    for _ in 0..300 {
+        conns.push(serving.connect().await);
+    }
+    let beat = heartbeat_of(&serving.fake, 0);
+    let started = Instant::now();
+    let calls: Vec<_> = conns
+        .into_iter()
+        .map(|mut conn| {
+            tokio::spawn(async move {
+                let every_topic = MetadataRequest::default()
+                    .allow_auto_topic_creation(Some(false))
+                    .include_topic_authorized_operations(Some(false));
+                conn.call("app", 12, every_topic).await;
+                started.elapsed()
+            })
+        })
+        .collect();
+    sleep(Duration::from_millis(3_500)).await;
+    assert_ne!(
+        heartbeat_of(&serving.fake, 0),
+        beat,
+        "no heartbeat was written while the client calls waited"
+    );
+    let mut answered = Vec::new();
+    for call in calls {
+        answered.push(call.await.unwrap());
+    }
+    let first = answered
+        .iter()
+        .filter(|t| **t < Duration::from_millis(1_500));
+    assert_eq!(first.count(), 48, "calls answered in the first second");
+    let last = answered.iter().max().unwrap();
+    assert!(
+        (Duration::from_secs(7)..Duration::from_millis(7_500)).contains(last),
+        "the last of 300 one-second calls, 48 at a time, answered at {last:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

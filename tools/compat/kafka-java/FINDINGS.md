@@ -201,3 +201,81 @@ A failing class fails fast here (most in 4 to 20 s); `PlaintextProducerSendTest`
 `RemoteTopicCrudTest` (65 s) wait out the 90 s test timeout in some methods, so MODE=allow, which
 runs whole classes, stays well inside `CLASS_TIMEOUT`. The last MODE=allow run, with the 18 names on
 a fresh broker, took 586 s and exited 0.
+
+## Against manifester with Produce (2026-12-18)
+
+The broker now serves Produce (versions 3 to 11, listed from 0) and InitProducerId as well; Fetch,
+ListOffsets and the group APIs are still not served. This section replaces the reasons above.
+
+Started as in franz-go's FINDINGS.md (pulicat on its `s3` backend in the local SeaweedFS, a fresh
+cluster for every run), with `MDS_NUM_PARTITIONS=1`, the Podman VM running and the Gradle heap at
+1g.
+
+Runs (`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling`: the 15 classes of `reference.pass` (1,255 s). 30 of its 117 names passed: the
+   18 of before and 12 more. No name outside `reference.pass` passed.
+2. `run.sh` in allow mode with the 30 names (it runs their 6 classes whole, 92 methods): exit 0.
+   One name outside the list passed as well: `testClose` (see below).
+3. The same: exit 0.
+
+`tests.allow` holds the 30. The 12 new ones produce and check the answer:
+
+- `PlaintextProducerSendTest`: `testAutoCreateTopic` (the first record of an auto-created topic is
+  at offset 0), `testSendOffset` (offsets 0, 1, 2, ... in the callbacks),
+  `testSendCompressedMessageWithCreateTime` (gzip) and `testSendNonCompressedMessageWithCreateTime`
+  (offsets and CreateTime timestamps), `testBatchSizeZeroNoPartitionNoRecordKey`,
+  `testNonBlockingProducer`, `testSendRecordBatchWithMaxRequestSizeAndHigher` (a batch of exactly
+  the default `max.message.bytes` is stored; a record one byte larger fails with
+  RecordTooLargeException) and `testSendWithInvalidBeforeAndAfterTimestamp` (INVALID_TIMESTAMP
+  outside `message.timestamp.before.max.ms` or `after.max.ms`).
+- `ProducerFailureHandlingTest`: `testPartitionTooLargeForReplicationWithAckAll` and
+  `testResponseTooLargeForReplicationWithAckAll` (a record just within the topic's
+  `max.message.bytes` is stored with acks all), `testSendAfterClosed`
+  (a record is stored, then a closed producer refuses to send) and `testTooLargeRecordWithAckZero`
+  (with acks 0 the send completes without an offset).
+
+`testFlush`, `testValidBeforeAndAfterTimestampsAtThreshold` and
+`testValidBeforeAndAfterTimestampsWithinThreshold` now pass with their records stored, not because
+each send fails at once.
+
+Why the other 87 of `reference.pass` fail:
+
+- Groups, 63: JoinGroup (31), OffsetFetch (20) and OffsetCommit (3) are not served; 7
+  `PlaintextConsumerAssignorsTest` and `PlaintextConsumerPollTest` methods get no assignment;
+  `PlaintextConsumerTest.testListTopics` and `ProducerFailureHandlingTest.testCannotSendToInternalTopic`
+  expect `__consumer_offsets` in Metadata.
+- ListOffsets and Fetch, 22: 11 consume tests time out waiting for the records they produced, and
+  11 get "The node does not support LIST_OFFSETS" or an UnsupportedVersionException where they
+  expect another exception (`testPositionRespectsTimeout`, `testPositionRespectsWakeup`,
+  `testFetchInvalidOffset`, `testNoOffsetForPartitionExceptionOnPollZero` among them).
+- **A known difference in Produce, 2**: `PlaintextProducerSendTest.testBatchSizeZero` ("expected: <0> but was:
+  <7>": the first record's offset) and `testClose` (the last of 101 records at offset 0, not 100).
+  Each test deletes the topic `topic`, creates it again through the same broker, waits until
+  Metadata shows it, and sends at once with a producer that is not idempotent
+  (`enable.idempotence = false`, 5 requests in flight). The broker keeps a topic it looked up for a
+  produce 2 s (`kafka/broker/server/src/topics.rs`), so the first requests go to the deleted topic,
+  whose commit finds it gone, and are answered UNKNOWN_TOPIC_OR_PARTITION. The Java client puts
+  each refused batch back at the front of its queue (`RecordAccumulator.reenqueue`, `addFirst` for
+  a producer without idempotence), so it sends them again in reverse order, and they are stored in
+  that order in the new topic: the batch of records 1 and 2 lands at offset 7. Kafka 3.9.1 passes
+  both in all five reference runs; from its code, a broker's Produce and Metadata read one metadata
+  cache, so it produces to the topic its Metadata showed.
+  Here `testBatchSizeZero` failed in all three runs and `testClose` in runs 1 and 3; whether a test
+  meets the kept topic depends on how soon it starts after the test before it. The chain was traced
+  on the broker and the client for `testBatchSizeZero`; that `testClose` fails the same way is not
+  traced. This is a known difference, not a bug: for up to 2 s after a topic is deleted and
+  created again under the same name, a broker may answer a Produce UNKNOWN_TOPIC_OR_PARTITION,
+  nothing is stored under the deleted topic, and the client's retry is stored; a Java client with
+  idempotence off and more than one request in flight may store its retries in another order, as
+  after any error. So `testBatchSizeZero` and `testClose` stay off the allow-list.
+
+  The smallest reproduction, on a fresh broker:
+
+  ```
+  gradlew :core:test --tests '*.PlaintextProducerSendTest.testBatchSizeZeroNoPartitionNoRecordKey' \
+      --tests '*.PlaintextProducerSendTest.testBatchSizeZero' --tests '*.PlaintextProducerSendTest.testClose'
+  ```
+
+  `testBatchSizeZero` fails with "expected: <0> but was: <7>" when it runs after another test
+  produced to `topic`; alone it passes.

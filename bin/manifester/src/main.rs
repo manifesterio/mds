@@ -7,9 +7,9 @@
 //! servers or its broker can no longer serve, it exits with code 1 without a graceful stop, so a
 //! supervisor can restart it.
 //!
-//! With the pulicat role it serves pulicat's metrics in the Prometheus text format over HTTP on
+//! It serves the metrics of its roles in the Prometheus text format over HTTP on
 //! `MANIFESTER_METRICS_LISTEN` (default `127.0.0.1:9464`); `docs/pulicat/operations.md` lists
-//! them. A broker-only process serves none, so it can share a host with a pulicat process.
+//! pulicat's. A broker and a pulicat process on one host need different addresses.
 use manifester::{Config, Roles, start};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use pulicat_server::telemetry::SECONDS_BUCKETS;
@@ -56,9 +56,7 @@ async fn serve_command(
         ("MANIFESTER_ROLES", Some(flag)) => Some(flag.clone()),
         _ => std::env::var(name).ok(),
     })?;
-    if !config.tables.is_empty() {
-        install_metrics()?;
-    }
+    install_metrics()?;
     let mut running = start(config).await?;
     let cluster_id = running.cluster().map(|cluster| cluster.cluster_id.as_str());
     tracing::info!(kafka = ?running.kafka_addr(), cluster_id, "running");

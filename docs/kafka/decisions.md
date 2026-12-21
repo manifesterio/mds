@@ -225,7 +225,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   partition, so IDs must be unique in the cluster; they need not be dense. Kafka 3.9.1 hands out
   blocks of 1,000 the same way, and also abandons a block on restart.
 
-**K26. A duplicate batch is found through a locator in producer state.**
+**K26. A duplicate batch is found through a locator in producer state.** (Replaced by K59.)
 - For each of its last 5 batches to a partition, producer state keeps the segment (run, seq), the
   records before the batch in its range, and the high watermark the broker knew before the
   commit. A duplicate is answered by scanning entries from that high watermark to the segment's
@@ -340,8 +340,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 
 **K37. Produce v3–11 and Fetch v4–17: record batches of magic 2 only.**
 - Produce v0–2 and Fetch v0–3 carry message sets of magic 0 and 1, which Kafka 3.9.1 converts to
-  and from magic 2. They are not advertised, as in Kafka 4.0 (KIP-896), and compatibility.md lists
-  this as a difference.
+  and from magic 2. They are not served, as in Kafka 4.0 (KIP-896), and compatibility.md lists this
+  as a difference.
+- ApiVersions still says Produce 0–11, as Kafka 4.0 does (KAFKA-18659): librdkafka (2.11 and older,
+  at least) sends gzip, snappy and lz4 batches uncompressed to a broker that does not advertise
+  Produce v0. A Produce of v0–2 closes the connection.
 - Reason: every client since Kafka 0.11 (Java, librdkafka, franz-go) uses Produce v3+ and Fetch
   v4+. Converters would cost several hundred lines and the compression codecs.
 
@@ -371,6 +374,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   check per topic), so the 100-op bound rarely applies. The bounds that matter are the file record's
   64 KiB value (about 3,200 partitions) and the 350 KiB entry, which also holds the producer states;
   past them the broker writes more than one file in a flush.
+- Amended and confirmed on 2026-12-18: a file holds at most 96 topics (the ops are 4 + topics since
+  K59) and 2,000 batches. Every part of the commit grows with the batches: the slices of the record, the
+  refused batches, the claims of new producers and the counters. At 2,000 the commit stays well under
+  both bounds. A file of 8 MiB has about 500 batches of 16 KB.
 
 **K41. Backpressure stops reading from sockets.**
 - The broker measures its unflushed bytes and unflushed segments, with limits derived from its
@@ -456,6 +463,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Reason: at the 1 GB/s benchmark (6 brokers, 288 partitions) the old commit needed 579 ops and 6
   `Submit`s per file, which breaks K4. One Append keeps K4 whatever the partition count (D91).
 - K26's locators point at the ingest sequence of the file record instead of an entry.
+- Amended on 2026-12-17 by K59 and K60: `put_if` no longer holds producer state, only the claim of a
+  producer not seen before, and a partition may have several slices in a file record.
 
 **K49. Recent data is read from the `i/` records, kept in memory.**
 - Brokers follow `i/` with a Scan from the last sequence they saw and keep the file records of data
@@ -614,3 +623,79 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   even choice over guessing: the same broker from every broker, with such clients spread over all
   brokers. Counting the client as in the zone of the broker it asked made it move to another zone
   whenever it asked a broker of another zone (the gap of K54). Decided on 2026-12-17.
+
+**K59. A broker keeps its producers' state in memory, and pulicat keeps only who owns each producer.**
+- Decided on 2026-12-17. It replaces K26's producer state in pulicat, and K48's `put_if` of it.
+- The working state, the last 5 batches of each producer on each partition with their offsets, is in
+  the memory of the one broker that owns the producer. A producer is owned; partitions are not.
+- `po/{pid}` names the run that owns the producer, and the runs that owned it before, from the first
+  one replaced in the last 5 minutes on.
+  A producer not seen before is claimed in the file's own commit, as a `put_if` absent. It is written
+  again only when the producer moves.
+- A producer moves when its batch reaches another broker. That broker takes it in one `Submit`:
+  `Put po/{pid}` @v, and `Put pt/{old run}`. Every file commit checks `pt/{own run}` at the version it
+  knows, so a commit the old run sends later aborts. The old run then reads `po/` of the producers in
+  its file, answers NOT_LEADER_OR_FOLLOWER for those it lost, forgets them, and commits the rest. It
+  reads `po/` of every other producer it remembers before it uses it again: `pt/` does not say which
+  producer was taken.
+- After the take, the new owner rebuilds the state from the footers of the files the earlier owners
+  committed, from the first file of the last 5 minutes on: longer than the 2 minutes a Java producer
+  retries, and equal to librdkafka's. Time only picks that first file. Every file after it in the log
+  is read whatever its own time says, because each file's time comes from the clock of the broker that
+  committed it, and clocks differ: a cut by time alone could keep a file and drop a later one. It finds them by name: `w/{run}/{seq}`, counted down from the run's `reserved`. That
+  record lists the batches of the footer that were refused. Footers already read are kept for the next
+  producer taken from the same run, since a broker's producers all move within seconds.
+  Files are put in order by the log position at which their `w/` record was written, since a producer can
+  move away from a run and back.
+- A commit whose outcome is unknown is sent again until pulicat gives a definite answer. Its first op
+  is `Put w/{run}/{seq}` if absent, so it applies at most once, and a late copy aborts. Going on without
+  knowing would let that copy store a batch whose retry is already in another file. When the answer is
+  that the file was committed, the run forgets the producers in it and rebuilds them from its own files.
+- A batch is refused only while the run still owns its producer: the commit's check of `pt/{own run}`
+  shows that, or a read of it when the file has nothing to commit. Otherwise the memory may be out of
+  date, and a wrong OUT_OF_ORDER_SEQUENCE_NUMBER can end a producer.
+- A duplicate of a batch this run stored is answered from memory, with its offset. A rebuilt state does
+  not know offsets, so a duplicate found in it answers DUPLICATE_SEQUENCE_NUMBER. Kafka has this code for
+  a broker that knows the batch is stored and no longer knows where: the Java client, librdkafka and
+  franz-go report success without an offset. Looking the offset up would mean reading every file record
+  since that file, at the moment a broker has died and all its producers retry.
+- Limit: a producer that moves after 5 quiet minutes on a partition is unknown there, so any sequence
+  is accepted, as Kafka 3.9.1 does for a producer it has forgotten.
+- Reason: at 1 GB/s of 16 KB batches the state would add up to 12 MB a second to pulicat's log,
+  against about 0.65 MB for the rest of the commits (calculated), and one DynamoDB partition key takes
+  about 1 MB a second. Clients stay with one broker (K53, K58), so a producer moves only when a broker
+  stops, is declared dead or joins. Memory alone is not enough: the retry after a broker's death
+  reaches a broker that has never seen the batch, and a stalled broker can wake and commit a batch
+  that was already stored through another one.
+- Also found: the state could not have held its own file's ingest sequence, as K48 had it. That number
+  is given when the commit applies, and a `put_if` value is stored exactly as sent.
+
+**K60. A file record lists slices, and sequences are checked just before the commit. Proposed on
+2026-12-17, confirmed on 2026-12-18.**
+- A file is put to S3 with every batch it received. Just before its commit the broker checks the
+  idempotent batches, in order, against the producer state it holds in memory (K59). Refused and duplicate batches are left
+  out of the file record: a partition may be listed more than once, and its offsets run on from one
+  slice to the next. Bytes in no slice are never read.
+- So the file record, not the footer, says which bytes count. A split reads the record.
+- Reason: checking before the put would need a guess at the result of every file still on its way,
+  and a producer can be taken by another broker until the commit.
+  Writing the file again after a refusal would cost a second put inside the commit order, at the
+  worst moment: when a broker dies and its producers retry elsewhere. A refused batch costs at most
+  one more slice, about 20 bytes.
+
+**K61. Files are put side by side and committed one at a time. Proposed on 2026-12-17,
+confirmed on 2026-12-18.**
+- A broker puts up to 4 files at once, and commits them in the order they were filled, one `Submit` at
+  a time. A busy broker closes files at 8 MiB, so it commits more than the 4 times a second of K3.
+- Reason: a producer's next batch is checked against the state its previous one left, so a later
+  file cannot commit first. The put is the slow part, and it needs no order.
+- A file S3 does not take for 10 s is given up: its batches answer KAFKA_STORAGE_ERROR, which clients
+  retry, and nothing was stored.
+
+**K62. The calls a broker makes for clients share 48 slots. Proposed on 2026-12-17,
+confirmed on 2026-12-18.**
+- Pulicat refuses more than 256 requests in progress on a connection, and 1,024 in all. Topic
+  lookups, configs, producer IDs and producer moves wait in the broker for one of 48 slots. The
+  commit, the heartbeat and the registry do not.
+- Reason: 20 brokers with 48 slots and 3 calls of their own make 1,020, so neither limit is met, and
+  a flood of Metadata requests cannot crowd out a commit or a heartbeat.

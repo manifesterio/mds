@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use mds_kafka_broker_core::advertised::{APIS, V1, advertised};
+use mds_kafka_broker_core::advertised::{APIS, V1, Versions, advertised, served};
 
 use crate::common::table_rows;
 
@@ -18,10 +18,26 @@ fn advertised_yields_only_served_rows() {
     );
     assert_eq!(
         actual,
-        [3, 10, 18, 19, 20, 32, 33, 37, 44, 60],
-        "Metadata, FindCoordinator, ApiVersions, CreateTopics, DeleteTopics, DescribeConfigs, \
-         AlterConfigs, CreatePartitions, IncrementalAlterConfigs and DescribeCluster are served \
-         so far"
+        [0, 3, 10, 18, 19, 20, 22, 32, 33, 37, 44, 60],
+        "Produce, Metadata, FindCoordinator, ApiVersions, CreateTopics, DeleteTopics, \
+         InitProducerId, DescribeConfigs, AlterConfigs, CreatePartitions, \
+         IncrementalAlterConfigs and DescribeCluster are served so far"
+    );
+}
+
+#[test]
+fn produce_is_served_from_version_3_and_advertised_from_version_0() {
+    let produce = |ranges: Vec<(i16, Versions)>| ranges.into_iter().find(|(key, _)| *key == 0);
+    let range = |min, max| Some((0, Versions { min, max }));
+    assert_eq!(produce(served().collect()), range(3, 11), "served");
+    assert_eq!(produce(advertised().collect()), range(0, 11), "advertised");
+    let others = |ranges: Vec<(i16, Versions)>| -> Vec<(i16, Versions)> {
+        ranges.into_iter().filter(|(key, _)| *key != 0).collect()
+    };
+    assert_eq!(
+        others(served().collect()),
+        others(advertised().collect()),
+        "every other API is advertised as served"
     );
 }
 

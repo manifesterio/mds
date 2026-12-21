@@ -1,10 +1,14 @@
 //! How often a run took each path the checkers depend on, read from its history. The world adds
 //! what its hosts counted as they went.
-use crate::checks::{dead_checked_calls, settled_calls};
-use crate::history::{Answer, History, Op, Write};
+use crate::checks::{
+    Judged, dead_checked_calls, out_of_order_answers, settled_calls, stored_producer_batches,
+    storing_runs,
+};
+use crate::history::{Answer, Event, History, Op, Write};
 use crate::table::run_lives;
-use mds_kafka_broker_core::ids::NodeId;
-use std::collections::BTreeMap;
+use mds_kafka_broker_core::batch::Sequenced;
+use mds_kafka_broker_core::ids::{NodeId, TopicNum, TopicPartition};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Every path a run of the fixed seed set must reach at least once.
 pub const REQUIRED: &[&str] = &[
@@ -39,6 +43,14 @@ pub const REQUIRED: &[&str] = &[
     "delete.by_id",
     "topic.auto_created",
     "topic.recreated",
+    "producer_ids.given",
+    "produce.duplicate_from_another_broker",
+    "commit.repeated_after_producer_moved",
+    "commit.repeated_without_deleted_topic",
+    "s3.file_refused",
+    "crash.between_put_and_commit",
+    "gate.closed_then_opened",
+    "file.partition_in_several_slices",
 ];
 
 /// The counts a history shows.
@@ -86,6 +98,17 @@ pub fn of(history: &History) -> BTreeMap<&'static str, u64> {
     let auto = made.keys().filter(|n| n.starts_with("auto")).count();
     bump("topic.auto_created", auto as u64);
     calls(history, &mut bump);
+    let records = history.commits.iter().flat_map(|c| &c.writes);
+    let split = records.filter(|w| match w {
+        Write::FileRecord { slices, .. } => {
+            let partitions: BTreeSet<_> = slices.iter().map(|s| s.at).collect();
+            partitions.len() < slices.len()
+        }
+        _ => false,
+    });
+    bump("file.partition_in_several_slices", split.count() as u64);
+    duplicates(history, &mut bump);
+    out_of_order(history, &mut bump);
     bump("settled.answers", settled_calls(history));
     bump("dead.checked_answers", dead_checked_calls(history));
     counts
@@ -98,6 +121,8 @@ fn calls(history: &History, bump: &mut impl FnMut(&'static str, u64)) {
         match (&event.op, &event.answer) {
             (Op::MetadataById { .. }, a) if answered(a) => bump("metadata.by_id", 1),
             (Op::DeleteById { .. }, a) if answered(a) => bump("delete.by_id", 1),
+            (_, Answer::ProducerId { error_code: 0, .. }) => bump("producer_ids.given", 1),
+
             _ => {}
         }
         if let Answer::Metadata {
@@ -139,4 +164,177 @@ fn calls(history: &History, bump: &mut impl FnMut(&'static str, u64)) {
             .any(|b| a.0 == b.0 && a.1 != b.1 && a.2 < b.3 && b.2 < a.3)
     });
     bump("create.raced", raced.count() as u64);
+}
+
+/// Batches answered `DUPLICATE_SEQUENCE_NUMBER` by a run that did not store them: recognised from
+/// the files of another run.
+fn duplicates(history: &History, bump: &mut impl FnMut(&'static str, u64)) {
+    let duplicate = |e: &&Event| matches!(e.answer, Answer::Produced { error_code: 46, .. });
+    let answered: Vec<&Event> = history.events.iter().filter(duplicate).collect();
+    if answered.is_empty() {
+        return;
+    }
+    let runs = storing_runs(history);
+    let elsewhere = answered.iter().filter(|e| {
+        let Op::Produce { batch, .. } = &e.op else {
+            return false;
+        };
+        let stored = runs.get(&batch.tag);
+        e.run
+            .is_some_and(|run| stored.is_some_and(|s| !s.contains(&run)))
+    });
+    bump(
+        "produce.duplicate_from_another_broker",
+        elsewhere.count() as u64,
+    );
+}
+
+/// The `OUT_OF_ORDER_SEQUENCE_NUMBER` answers: how many, how many the log settles and how, and for
+/// those on the oldest batch the producer had open on the partition, how the log settles them
+/// and what the history shows of why (see [`Batches::cause`]).
+fn out_of_order(history: &History, bump: &mut impl FnMut(&'static str, u64)) {
+    let answers = out_of_order_answers(history);
+    bump("produce.out_of_order", answers.len() as u64);
+    if answers.is_empty() {
+        return;
+    }
+    let batches = Batches::of(history);
+    for (i, judged) in answers {
+        let (all, oldest) = match judged {
+            Judged::Unknown => (
+                "produce.out_of_order_unjudged",
+                "produce.out_of_order_oldest_judged.unjudged",
+            ),
+            Judged::True => (
+                "produce.out_of_order_true",
+                "produce.out_of_order_oldest_judged.true",
+            ),
+            Judged::False => (
+                "produce.out_of_order_false",
+                "produce.out_of_order_oldest_judged.false",
+            ),
+        };
+        bump(all, 1);
+        if let Some(cause) = batches.cause(history, &history.events[i]) {
+            bump(oldest, 1);
+            bump(cause, 1);
+        }
+    }
+}
+
+/// What the history holds of produced batches: when each tag was first acknowledged, every batch
+/// of an idempotent producer the log stores, and the name of each topic number.
+struct Batches<'a> {
+    acknowledged: BTreeMap<u64, u64>,
+    stored: Vec<(usize, TopicPartition, Sequenced)>,
+    names: BTreeMap<TopicNum, &'a str>,
+}
+
+impl<'a> Batches<'a> {
+    fn of(history: &'a History) -> Self {
+        let mut acknowledged: BTreeMap<u64, u64> = BTreeMap::new();
+        for event in &history.events {
+            if let (
+                Op::Produce { batch, .. },
+                Answer::Produced {
+                    error_code: 0 | 46, ..
+                },
+            ) = (&event.op, &event.answer)
+            {
+                let end = acknowledged.entry(batch.tag).or_insert(event.end_ms);
+                *end = (*end).min(event.end_ms);
+            }
+        }
+        let names = (history.commits.iter())
+            .flat_map(|c| &c.writes)
+            .filter_map(|w| match w {
+                Write::Topic {
+                    num,
+                    topic: Some(t),
+                } => Some((*num, t.name.as_str())),
+                _ => None,
+            })
+            .collect();
+        Self {
+            acknowledged,
+            stored: stored_producer_batches(history),
+            names,
+        }
+    }
+
+    /// For a refused batch that was the oldest its producer had open on the partition (every
+    /// batch with a lower sequence acknowledged before it was sent), why the history shows:
+    /// the topic was created or deleted since the batch was first sent; the batch just before it
+    /// was never stored; a later batch of the producer was stored in the partition before the
+    /// answer; or none of these. `None` for any other batch.
+    fn cause(&self, history: &History, event: &Event) -> Option<&'static str> {
+        let Op::Produce {
+            topic,
+            partition,
+            batch,
+            ..
+        } = &event.op
+        else {
+            return None;
+        };
+        let sent = batch.sequenced?;
+        let earlier = |e: &&Event| match &e.op {
+            Op::Produce {
+                topic: t,
+                partition: p,
+                batch: b,
+                ..
+            } => {
+                t == topic
+                    && p == partition
+                    && b.sequenced.is_some_and(|s| {
+                        s.producer == sent.producer && s.first_seq < sent.first_seq
+                    })
+            }
+            _ => false,
+        };
+        let open = history.events.iter().filter(earlier).any(|e| {
+            let Op::Produce { batch: b, .. } = &e.op else {
+                return false;
+            };
+            (self.acknowledged.get(&b.tag)).is_none_or(|at| *at > event.start_ms)
+        });
+        if open {
+            return None;
+        }
+        let first_sent = (history.events.iter())
+            .filter(|e| matches!(&e.op, Op::Produce { batch: b, .. } if b.tag == batch.tag))
+            .map(|e| e.start_ms)
+            .min()
+            .unwrap_or(event.start_ms);
+        let names_topic = |w: &Write| match w {
+            Write::Topic { topic: Some(t), .. } | Write::Deleted { topic: Some(t), .. } => {
+                t.name == *topic
+            }
+            _ => false,
+        };
+        let recreated = history.commits.iter().any(|c| {
+            (first_sent..=event.end_ms).contains(&c.sent_ms) && c.writes.iter().any(names_topic)
+        });
+        let ours = |p: &Sequenced| p.producer == sent.producer && p.epoch == sent.epoch;
+        let before = sent.first_seq.checked_sub(1).unwrap_or(i32::MAX);
+        let never_stored = sent.first_seq != 0
+            && !(self.stored.iter()).any(|(_, _, p)| ours(p) && p.last_seq == before);
+        let later_first = self.stored.iter().any(|(commit, at, p)| {
+            ours(p)
+                && p.first_seq > sent.last_seq
+                && i64::from(at.partition) == i64::from(*partition)
+                && self.names.get(&at.topic) == Some(&topic.as_str())
+                && history.commits[*commit].sent_ms <= event.end_ms
+        });
+        Some(if recreated {
+            "produce.out_of_order_oldest.topic_created_again"
+        } else if never_stored {
+            "produce.out_of_order_oldest.earlier_never_stored"
+        } else if later_first {
+            "produce.out_of_order_oldest.later_batch_stored_first"
+        } else {
+            "produce.out_of_order_oldest.other"
+        })
+    }
 }

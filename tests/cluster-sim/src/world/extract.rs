@@ -3,13 +3,15 @@
 use super::{Cluster, Layout, Run};
 use crate::history::{Commit, History, RunRecord, TopicRecord, Write};
 use crate::table::membership;
-use mds_kafka_broker_core::ids::{NodeId, RunId, TopicNum};
+use mds_kafka_broker_core::ids::{FileName, NodeId, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_storage::keys::ingest_seq;
 use mds_kafka_broker_storage::values::{
-    BrokerValue, DeletedTopicValue, FenceValue, RunValue, TopicValue, decode_counter,
+    BrokerValue, DeletedTopicValue, FenceValue, FileRecordValue, RunValue, TopicValue,
+    decode_counter,
 };
 use prost::Message as _;
 use pulicat_server_sim::reference::applied;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String> {
     let world = &cluster.harness.world;
@@ -81,8 +83,15 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         clock_spread_ms,
         link_faults: records.link_faults.clone(),
         healed_ms: cluster.healed_ms,
+        objects: cluster.shared.s3.objects(),
+        held_bytes: records.held.clone(),
+        request_memory: super::REQUEST_MEMORY,
     };
     let mut counters = records.counters.clone();
+    counters.insert("s3.file_refused", cluster.shared.s3.refused_files());
+    let between =
+        crashed_between_put_and_commit(&history, &records.crashes, &cluster.shared.s3.puts());
+    counters.insert("crash.between_put_and_commit", between);
     drop(records);
     for (name, count) in world.counters.all() {
         *counters.entry(name).or_default() += count;
@@ -96,6 +105,29 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         counters,
         trace_hash,
     })
+}
+
+/// How many files a broker put and never committed because its process crashed in between: the
+/// object was put by the process that crashed, and no commit holds the file.
+fn crashed_between_put_and_commit(
+    history: &History,
+    crashes: &[(&'static str, u64, u64)],
+    puts: &[(FileName, &'static str, u64)],
+) -> u64 {
+    let committed: BTreeSet<FileName> = (history.commits.iter())
+        .flat_map(|c| &c.writes)
+        .filter_map(|w| match w {
+            Write::File { file } => Some(*file),
+            _ => None,
+        })
+        .collect();
+    let between = puts.iter().filter(|(file, host, at)| {
+        !committed.contains(file)
+            && crashes
+                .iter()
+                .any(|(crashed, started, crash)| crashed == host && started <= at && at < crash)
+    });
+    between.count() as u64
 }
 
 /// FNV-1a over the history, the counters and the stores' own hash.
@@ -173,6 +205,35 @@ fn decode(key: &[u8], value: Option<&[u8]>) -> Write {
             run: RunId(run),
             node,
         })
+    } else if let Some(rest) = text.strip_prefix("w/") {
+        let mut parts = rest.split('/');
+        let run = parts.next().and_then(number);
+        let seq = parts.next().and_then(number);
+        run.zip(seq).map(|(run, seq)| Write::File {
+            file: FileName {
+                run: RunId(run),
+                seq,
+            },
+        })
+    } else if let (Some(ingest), Some(v)) = (ingest_seq(key), value) {
+        FileRecordValue::decode(v).ok().map(|record| {
+            let (file, slices) = record.into_slices();
+            Write::FileRecord {
+                ingest,
+                file,
+                slices,
+            }
+        })
+    } else if let Some(rest) = text.strip_prefix("d/").and_then(|r| r.strip_suffix("/l")) {
+        let mut parts = rest.split('/');
+        let topic = parts.next().and_then(number).map(TopicNum);
+        let partition = parts.next().and_then(|p| p.parse().ok());
+        topic
+            .zip(partition)
+            .map(|(topic, partition)| Write::HighWatermark {
+                at: TopicPartition { topic, partition },
+                value: value.and_then(|v| decode_counter(v).ok()),
+            })
     } else if let (Some(rest), Some(v)) = (text.strip_prefix("f/"), value) {
         let by = FenceValue::decode(v).ok().map(|f| NodeId(f.by_node));
         number(rest).zip(by).map(|(run, by)| Write::Fence {

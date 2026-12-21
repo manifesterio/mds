@@ -148,7 +148,7 @@ async fn lookup(conn: &mut Conn, names: &[&str]) -> Vec<(String, i16, usize)> {
     listed(&metadata(conn, "app", 12, asking(Some(named(names)), false)).await)
 }
 
-fn deletes_by_name(names: &[&str], timeout_ms: i32) -> DeleteTopicsRequest {
+pub fn deletes_by_name(names: &[&str], timeout_ms: i32) -> DeleteTopicsRequest {
     let names = names.iter().map(|name| (*name).to_owned()).collect();
     let mut request = DeleteTopicsRequest::default().topic_names(Some(names));
     request.timeout_ms = timeout_ms;
@@ -168,7 +168,7 @@ fn deletes(states: &[(Option<&str>, [u8; 16])], timeout_ms: i32) -> DeleteTopics
 }
 
 /// (name, topic id, error code, error message) of each result.
-async fn delete(
+pub async fn delete(
     conn: &mut Conn,
     version: i16,
     request: DeleteTopicsRequest,

@@ -11,8 +11,8 @@ use mds_kafka_protocol::delete_topics_request::DeleteTopicState;
 use mds_kafka_protocol::metadata_request::MetadataRequestTopic;
 use mds_kafka_protocol::{
     ApiKey, CreatePartitionsRequest, CreateTopicsRequest, DeleteTopicsRequest,
-    DescribeClusterRequest, FindCoordinatorRequest, Frame, Header, MetadataRequest,
-    MetadataResponse, Request,
+    DescribeClusterRequest, FindCoordinatorRequest, Frame, Header, InitProducerIdRequest,
+    MetadataRequest, MetadataResponse, Request,
 };
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -240,8 +240,25 @@ impl Client {
                             .collect(),
                     })
             }
+            Op::InitProducerId => self.init_producer_id(broker, client_id).await,
+            Op::Produce { .. } => Err("producers send their own batches".to_owned()),
         };
         answer.unwrap_or_else(Answer::None)
+    }
+
+    /// An `InitProducerId` without a transactional id.
+    async fn init_producer_id(
+        &mut self,
+        broker: NodeId,
+        client_id: &str,
+    ) -> Result<Answer, String> {
+        let mut request = InitProducerIdRequest::default();
+        (request.producer_id, request.producer_epoch) = (Some(-1), Some(-1));
+        let answer = self.send(broker, client_id, 5, request).await?;
+        Ok(Answer::ProducerId {
+            error_code: answer.error_code,
+            producer_id: answer.producer_id,
+        })
     }
 
     /// Writes one request frame and reads its answer frame.

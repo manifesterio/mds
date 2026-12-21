@@ -3,15 +3,23 @@
 //! ends, and the next run starts on the same listener.
 use crate::config::BrokerConfig;
 use crate::env::Env;
-use crate::listener::{Accepted, ReadGate, serve};
+use crate::gate::ReadGate;
+use crate::listener::{Accepted, serve};
 use crate::state::BrokerState;
+use crate::topics::ProduceTopics;
+use crate::writer::{Tools, Writer};
 use mds_kafka_broker_core::cluster::{BROKER_DEAD_AFTER, HEARTBEAT_INTERVAL};
 use mds_kafka_broker_core::cluster::{Broker, Cluster, ClusterDefaults};
 use mds_kafka_broker_core::ids::{NodeId, RunId};
 use mds_kafka_broker_storage::catalog::Catalog;
+use mds_kafka_broker_storage::commits::Commits;
+use mds_kafka_broker_storage::files::Files;
 use mds_kafka_broker_storage::kv::{Kv, StoreError};
+use mds_kafka_broker_storage::owners::Owners;
+use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
 use mds_kafka_broker_storage::registry::{Registration, Registry};
+use object_store::ObjectStore;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -25,14 +33,23 @@ use tokio_stream::Stream;
 /// The pause before the cluster record is opened again.
 const READY_PAUSE: Duration = Duration::from_millis(500);
 
+/// The most calls that clients cause, to the catalog and for producer ids, may have in progress
+/// on the connection to pulicat, so that heartbeats and reads of the brokers always find room.
+const CLIENT_CALLS: usize = 48;
+
 /// A broker process that has opened its cluster. [`Process::run`] serves it.
 #[derive(Debug)]
 pub struct Process {
     config: BrokerConfig,
     registry: Registry,
     catalog: Catalog,
+    producer_ids: Arc<ProducerIds>,
+    files: Files,
+    commits: Commits,
+    owners: Owners,
     cluster: Cluster,
     env: Env,
+    gate: ReadGate,
 }
 
 /// Why a broker could not start.
@@ -44,12 +61,21 @@ pub enum StartError {
 }
 
 /// Opens the cluster record, writing it from the configuration if this is the first broker, and
-/// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed.
+/// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed. The
+/// broker puts its files in `store`, under the cluster's id. The room for the requests it holds,
+/// `config.request_memory_bytes`, is shared by all its runs.
 ///
 /// # Errors
 /// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
 /// corrupt.
-pub async fn start(config: BrokerConfig, kv: Kv, env: Env) -> Result<Process, StartError> {
+pub async fn start(
+    config: BrokerConfig,
+    kv: Kv,
+    store: Arc<dyn ObjectStore>,
+    env: Env,
+) -> Result<Process, StartError> {
+    let clients = kv.sharing(CLIENT_CALLS);
+    let commits = Commits::new(kv.clone());
     let registry = Registry::new(kv.clone());
     let defaults = ClusterDefaults {
         num_partitions: config.num_partitions,
@@ -70,9 +96,17 @@ pub async fn start(config: BrokerConfig, kv: Kv, env: Env) -> Result<Process, St
         .await
         .map_err(|_| StartError::NotReady(config.ready_timeout))?
         .map_err(StartError::Store)?;
+    let files = Files::new(store, &cluster.cluster_id);
+    let limit = config.request_memory_bytes;
+    tracing::info!(limit, "the bytes of requests the broker may hold");
     Ok(Process {
+        gate: ReadGate::new(limit),
         config,
-        catalog: Catalog::new(kv),
+        catalog: Catalog::new(clients.clone()),
+        producer_ids: Arc::new(ProducerIds::new(clients)),
+        owners: Owners::new(kv, files.clone()),
+        files,
+        commits,
         registry,
         cluster,
         env,
@@ -87,13 +121,13 @@ impl Process {
     /// Serves the connections `incoming` yields, run after run, until `stop` completes.
     ///
     /// Each run registers as soon as pulicat answers (fencing the run before it), reads the live
-    /// brokers, and serves with a state of its own. Every 2 s it heartbeats; beside that, every
-    /// 2 s it reads the live brokers again and hands those whose heartbeat is 9 s old to be
-    /// fenced, so that how fresh the live brokers are does not depend on how long a commit takes.
-    /// A run ends when its heartbeat answers that it was fenced, or when 9 s have passed since
-    /// the start of its last heartbeat that succeeded (its registration counts as the first):
-    /// then every connection is closed and the next run registers and serves on the same
-    /// `incoming`. Other errors are logged and tried again at the next beat.
+    /// brokers, and serves with a state and a writer of its own. Every 2 s it heartbeats; beside
+    /// that, every 2 s it reads the live brokers again and hands those whose heartbeat is 9 s old
+    /// to be fenced, so that how fresh the live brokers are does not depend on how long a commit
+    /// takes. A run ends when its heartbeat or its writer finds that it was fenced, or when 9 s
+    /// have passed since the start of its last heartbeat that succeeded (its registration counts
+    /// as the first): then every connection is closed and the next run registers and serves on
+    /// the same `incoming`. Other errors are logged and tried again at the next beat.
     ///
     /// When `stop` completes, or `incoming` ends, the run stops serving and deregisters, so that
     /// a restart does not wait.
@@ -111,12 +145,23 @@ impl Process {
             };
             let run = registered.broker.run;
             replaces = Some(run);
-            let state = Arc::new(self.state(registered.broker.clone()));
+            let topics = Arc::new(ProduceTopics::new(self.catalog.clone()));
+            let (writer, writing) = Writer::new(Tools {
+                run,
+                files: self.files.clone(),
+                commits: self.commits.clone(),
+                owners: self.owners.clone(),
+                registry: self.registry.clone(),
+                topics: Arc::clone(&topics),
+            });
+            let writing = Box::pin(writing);
+            let state = Arc::new(self.state(registered.broker.clone(), topics, writer));
             let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;
             tracing::info!(run = run.0, "registered; serving");
             let ended = tokio::select! {
-                () = serve(&mut incoming, Arc::clone(&state), ReadGate::always_open()) => false,
+                () = serve(&mut incoming, Arc::clone(&state), self.gate.clone()) => false,
                 () = self.keep_alive(&state, &mut registered) => true,
+                () = writing => true,
                 () = &mut stop => false,
             };
             if !ended {
@@ -129,9 +174,11 @@ impl Process {
         }
     }
 
-    fn state(&self, this: Broker) -> BrokerState {
+    fn state(&self, this: Broker, topics: Arc<ProduceTopics>, writer: Writer) -> BrokerState {
         let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
-        BrokerState::new(catalog, cluster, this, self.env.wall.now_ms())
+        let ids = Arc::clone(&self.producer_ids);
+        let wall = self.env.wall.clone();
+        BrokerState::new(catalog, ids, topics, writer, cluster, this, wall)
     }
 
     /// Registers a new run, trying again every heartbeat interval until pulicat takes it.
