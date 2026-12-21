@@ -3,7 +3,7 @@ name = "mds-kafka-protocol-model"
 description = "Kafka JSON protocol definitions, bootstrapping Nisshi sans I/O"
 license = "Apache-2.0"
 edition = "2024"
-version = "0.1.0"
+version = "0.2.0"
 publish = false
 
 [lints.clippy]
