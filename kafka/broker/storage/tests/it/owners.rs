@@ -186,3 +186,31 @@ async fn a_producer_found_owned_by_nobody_when_read_again_is_put_if_absent() {
     assert_eq!(taken, [(ProducerId(1), vec![])]);
     assert_eq!(owner_of(&fake, 1), (9, vec![]));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_take_keeps_every_earlier_owner_from_the_first_replaced_in_the_last_5_minutes_on() {
+    let fake = Fake::default();
+    sleep(Duration::from_mins(10)).await;
+    let now_ms = EPOCH_MS + 10 * MINUTE_MS;
+    let edge = now_ms - 5 * MINUTE_MS;
+    // Run 5 was replaced after run 2, by a run whose clock was behind, so its time looks older.
+    // Leaving run 5 out while run 2 stays would rebuild the producer without its newer files.
+    fake.put(
+        &po(1),
+        &owned(
+            3,
+            &[(1, edge - MINUTE_MS), (2, edge + 200), (5, edge - 150)],
+        ),
+    );
+    let owners = owners(&fake);
+    let read = owners.read(&[ProducerId(1)]).await.unwrap();
+    let taken = owners
+        .take(RunId(9), vec![(ProducerId(1), read[0].clone())])
+        .await
+        .unwrap();
+    assert_eq!(taken, [(ProducerId(1), vec![RunId(2), RunId(5), RunId(3)])]);
+    assert_eq!(
+        owner_of(&fake, 1),
+        (9, vec![(2, edge + 200), (5, edge - 150), (3, now_ms)])
+    );
+}

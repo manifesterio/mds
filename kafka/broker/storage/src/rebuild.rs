@@ -1,5 +1,9 @@
-//! The state of producers rebuilt from the footers of the files their owners committed in the
-//! last 5 minutes, for a run that took them from others or forgot them.
+//! The state of producers rebuilt from the footers of the files their owners committed, for a run
+//! that took them from others or forgot them. Time only chooses where a producer's files start:
+//! at the first one committed in the last 5 minutes, by the clock of the run that committed it.
+//! From there on, every file of the producer's runs is replayed in the order of the log, however
+//! old its own time looks, since the clocks of runs differ: a file may look older than one
+//! committed before it.
 use crate::files::FileError;
 use crate::keys;
 use crate::kv::{Consistency, StoreError, corrupt};
@@ -46,8 +50,16 @@ impl From<FileError> for RebuildError {
 /// The states of producers on partitions.
 pub type States<P> = HashMap<(ProducerId, TopicPartition), ProducerState<P>>;
 
+/// The position in the log of the commit of a file, from the version of its `w/` record.
+type Position = (u64, u32);
+
+/// A file looked up and not read yet: its name, the version of its `w/` record, and the record.
+type Unread = (FileName, Version, FileValue);
+
 /// The footers read so far, per run, so that the next producer taken from a run reads only the
-/// files not seen yet. A run's are dropped once unused for 5 minutes.
+/// files not seen yet. Once a rebuild is done, the files of a run older than 5 minutes are dropped;
+/// a later rebuild that starts before them reads them again. A run's are dropped once unused for
+/// 5 minutes.
 #[derive(Debug, Default)]
 pub struct Footers {
     runs: HashMap<RunId, RunFiles>,
@@ -57,8 +69,9 @@ pub struct Footers {
 struct RunFiles {
     /// The committed files read, by number.
     files: BTreeMap<u64, SeenFile>,
-    /// Every file at or below this number is older than 5 minutes.
-    floor: u64,
+    /// The newest file found older than 5 minutes, by number, and its position: every file at
+    /// or below it is older too.
+    floor: Option<(u64, Position)>,
     used: Instant,
 }
 
@@ -79,44 +92,79 @@ impl Footers {
             .retain(|_, run| now.duration_since(run.used) < KEPT_UNUSED);
     }
 
-    /// The state of each of `producers` on each partition, from the files that `runs` committed
-    /// in the last 5 minutes, in the order they were committed. A batch the record of its file
-    /// lists as refused was not stored. Places are not known.
+    /// The state of each of `producers` on each partition, from the files of its own runs given
+    /// with it: the first of them committed in the last 5 minutes and every one committed after
+    /// it, in the order they were committed. A producer none of whose runs committed a file in
+    /// the last 5 minutes has no state. A batch the record of its file lists as refused was not
+    /// stored. Places are not known.
     ///
     /// Each run's `reserved` is read, then its `w/` records from there down, a hundred at a time,
     /// until a file older than 5 minutes or number 1; a number without one was never committed,
-    /// and is read again next time. Then the footer of each file not seen yet, 32 at once, each
-    /// kept as it arrives: a rebuild that fails at one footer does not read the others again.
+    /// and is read again next time. A run whose older files a producer still needs is then read
+    /// on down until a file committed before that producer's first. Then the footer of each file
+    /// not seen yet, 32 at once, each kept as it arrives: a rebuild that fails at one footer does
+    /// not read the others again.
     pub async fn rebuild<P: Copy>(
         &mut self,
         owners: &Owners,
-        runs: &BTreeSet<RunId>,
-        producers: &BTreeSet<ProducerId>,
+        producers: &BTreeMap<ProducerId, BTreeSet<RunId>>,
     ) -> Result<States<P>, RebuildError> {
         let now = Instant::now();
         let since_ms = owners.kv.now_ms().saturating_sub(HISTORY_MS);
-        for &run in runs {
+        let runs: BTreeSet<RunId> = producers.values().flatten().copied().collect();
+        for &run in &runs {
             let seen = self.runs.entry(run).or_insert_with(|| RunFiles {
                 files: BTreeMap::new(),
-                floor: 0,
+                floor: None,
                 used: now,
             });
             seen.used = now;
-            seen.read(owners, run, since_ms).await?;
+            seen.read_recent(owners, run, since_ms).await?;
         }
-        let mut files: Vec<&SeenFile> = runs
+        let starts: HashMap<ProducerId, Position> = producers
             .iter()
-            .filter_map(|run| self.runs.get(run))
-            .flat_map(|run| run.files.values())
+            .filter_map(|(&producer, runs)| {
+                let firsts = runs
+                    .iter()
+                    .filter_map(|run| self.runs.get(run)?.first_recent());
+                firsts.min().map(|start| (producer, start))
+            })
             .collect();
-        files.sort_by_key(|file| (file.version.pos, file.version.idx));
+        let mut cuts: BTreeMap<RunId, Position> = BTreeMap::new();
+        for (producer, &start) in &starts {
+            for &run in &producers[producer] {
+                let cut = cuts.entry(run).or_insert(start);
+                *cut = (*cut).min(start);
+            }
+        }
+        for (run, cut) in cuts {
+            if let Some(seen) = self.runs.get_mut(&run) {
+                seen.read_older(owners, run, cut).await?;
+            }
+        }
+        let mut files: Vec<(RunId, &SeenFile)> = runs
+            .iter()
+            .filter_map(|&run| Some((run, self.runs.get(&run)?)))
+            .flat_map(|(run, seen)| seen.files.values().map(move |file| (run, file)))
+            .collect();
+        files.sort_by_key(|(_, file)| position(&file.version));
         let mut states = States::new();
-        for file in files {
+        for (run, file) in files {
+            let at_or_after = |producer| {
+                let start = starts.get(&producer);
+                start.is_some_and(|&start| position(&file.version) >= start)
+                    && producers[&producer].contains(&run)
+            };
             for (at, batch) in &file.batches {
-                if producers.contains(&batch.producer) {
+                if at_or_after(batch.producer) {
                     let state = states.entry((batch.producer, *at)).or_default();
                     state.record(batch, None);
                 }
+            }
+        }
+        for run in &runs {
+            if let Some(seen) = self.runs.get_mut(run) {
+                seen.files = seen.files.split_off(&(seen.above() + 1));
             }
         }
         Ok(states)
@@ -124,8 +172,21 @@ impl Footers {
 }
 
 impl RunFiles {
-    /// Reads the files of `run` committed since `since_ms` that were not seen yet.
-    async fn read(
+    /// The number above which files are kept: that of the floor, or 0.
+    fn above(&self) -> u64 {
+        self.floor.map_or(0, |(seq, _)| seq)
+    }
+
+    /// The position of the first file kept above the floor: all of those were committed in the
+    /// last 5 minutes.
+    fn first_recent(&self) -> Option<Position> {
+        let mut recent = self.files.range(self.above() + 1..);
+        recent.next().map(|(_, file)| position(&file.version))
+    }
+
+    /// Reads the files of `run` committed since `since_ms` that were not seen yet, from its
+    /// `reserved` down to the floor, and raises the floor to the newest older file found.
+    async fn read_recent(
         &mut self,
         owners: &Owners,
         run: RunId,
@@ -136,12 +197,51 @@ impl RunFiles {
             return Ok(());
         };
         let record = RunValue::decode(entry.value.as_slice()).map_err(|e| corrupt(&key, e))?;
-        let (mut next, mut found) = (record.reserved, Vec::new());
-        while next > self.floor {
+        let older = |created_ms: u64, _: Position| created_ms < since_ms;
+        let (stop, found) = self
+            .look_up(owners, run, record.reserved, self.above(), older)
+            .await?;
+        self.floor = stop.or(self.floor);
+        self.read_footers(owners, found).await
+    }
+
+    /// Reads the files of `run` at or below the floor committed at or after `cut`, not seen yet.
+    async fn read_older(
+        &mut self,
+        owners: &Owners,
+        run: RunId,
+        cut: Position,
+    ) -> Result<(), RebuildError> {
+        let Some((seq, at)) = self.floor else {
+            return Ok(());
+        };
+        if at < cut {
+            return Ok(());
+        }
+        let before = |_: u64, at: Position| at < cut;
+        let (_, found) = self.look_up(owners, run, seq, 0, before).await?;
+        self.read_footers(owners, found).await
+    }
+
+    /// Looks up the files of `run` from number `next` down to just above `above`, those not seen
+    /// yet a hundred at a time, until the first for which `stops` holds of its time and position.
+    /// Returns that one's number and position, and the files not seen yet before it.
+    async fn look_up(
+        &self,
+        owners: &Owners,
+        run: RunId,
+        mut next: u64,
+        above: u64,
+        stops: impl Fn(u64, Position) -> bool,
+    ) -> Result<(Option<(u64, Position)>, Vec<Unread>), RebuildError> {
+        let (mut stop, mut found) = (None, Vec::new());
+        while stop.is_none() && next > above {
             let mut numbers = Vec::new();
-            while next > self.floor && numbers.len() < FILES_AT_ONCE {
+            while stop.is_none() && next > above && numbers.len() < FILES_AT_ONCE {
                 match self.files.get(&next) {
-                    Some(seen) if seen.created_ms < since_ms => self.floor = next,
+                    Some(seen) if stops(seen.created_ms, position(&seen.version)) => {
+                        stop = Some((next, position(&seen.version)));
+                    }
                     Some(_) => {}
                     None => numbers.push(next),
                 }
@@ -160,14 +260,23 @@ impl RunFiles {
                 let Some(entry) = entry else { continue };
                 let value = FileValue::decode(entry.value.as_slice())
                     .map_err(|e| corrupt(&entry.key, e))?;
-                if value.created_ms < since_ms {
-                    self.floor = self.floor.max(name.seq);
+                let at = position(&entry.version);
+                if stops(value.created_ms, at) {
+                    stop = Some((name.seq, at));
                     break;
                 }
                 found.push((name, entry.version, value));
             }
         }
-        self.files = self.files.split_off(&(self.floor + 1));
+        Ok((stop, found))
+    }
+
+    /// Reads the footer of each of `found`, 32 at once, keeping each as it arrives.
+    async fn read_footers(
+        &mut self,
+        owners: &Owners,
+        found: Vec<Unread>,
+    ) -> Result<(), RebuildError> {
         let mut read = stream::iter(found)
             .map(|(name, version, value)| async move {
                 let footer = owners.files.footer(name, value.bytes).await?;
@@ -186,6 +295,10 @@ impl RunFiles {
         }
         Ok(())
     }
+}
+
+fn position(version: &Version) -> Position {
+    (version.pos, version.idx)
 }
 
 /// The batches with a producer that `footer` lists, in order, without those whose index is in

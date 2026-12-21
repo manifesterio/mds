@@ -8,7 +8,7 @@ use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::rebuild::Footers;
 use mds_kafka_protocol::ErrorCode;
 use pulicat_proto::v1::Version;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -88,16 +88,15 @@ impl Producers {
                 return answer(fixed, file, &unsure, ErrorCode::KafkaStorageError);
             }
         };
-        let (mut takes, mut lost, mut rebuilt, mut runs) =
-            (Vec::new(), Vec::new(), BTreeSet::new(), BTreeSet::new());
+        let (mut takes, mut lost, mut rebuilt) = (Vec::new(), Vec::new(), BTreeMap::new());
         for (producer, owner) in unsure.into_iter().zip(read) {
             let ours = owner.as_ref().map(|owner| owner.run == run);
             match (ours, self.remembered.get_mut(&producer)) {
                 (Some(true), Some(remembered)) => remembered.verified = true,
                 (Some(true), None) => {
                     let earlier = owner.iter().flat_map(|o| &o.earlier);
-                    runs.extend(earlier.map(|&(earlier, _)| earlier).chain([run]));
-                    rebuilt.insert(producer);
+                    let runs = earlier.map(|&(earlier, _)| earlier).chain([run]);
+                    rebuilt.insert(producer, runs.collect());
                 }
                 (Some(false), None) => takes.push((producer, owner)),
                 (Some(false), Some(_)) => lost.push(producer),
@@ -113,8 +112,7 @@ impl Producers {
             match owners.take(run, takes).await {
                 Ok(owned) => {
                     for (producer, earlier) in owned {
-                        runs.extend(earlier);
-                        rebuilt.insert(producer);
+                        rebuilt.insert(producer, earlier.into_iter().collect());
                     }
                 }
                 Err(error) => {
@@ -126,9 +124,9 @@ impl Producers {
         if rebuilt.is_empty() {
             return;
         }
-        match self.footers.rebuild(owners, &runs, &rebuilt).await {
+        match self.footers.rebuild(owners, &rebuilt).await {
             Ok(states) => {
-                for &producer in &rebuilt {
+                for &producer in rebuilt.keys() {
                     let remembered = Remembered {
                         verified: true,
                         used: now,
@@ -144,7 +142,7 @@ impl Producers {
             }
             Err(error) => {
                 tracing::warn!(?error, "could not rebuild producers");
-                let rebuilt: Vec<ProducerId> = rebuilt.into_iter().collect();
+                let rebuilt: Vec<ProducerId> = rebuilt.into_keys().collect();
                 answer(fixed, file, &rebuilt, ErrorCode::KafkaStorageError);
             }
         }

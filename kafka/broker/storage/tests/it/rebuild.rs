@@ -1,16 +1,17 @@
-//! Producers rebuilt from the footers of the files their owners committed in the last 5 minutes:
-//! in the order of their commits, without the batches refused, and each footer read once.
+//! Producers rebuilt from the footers of the files their owners committed, from the first file of
+//! the last 5 minutes on: in the order of their commits, without the batches refused, each from
+//! its own runs only, and each footer read once.
 use crate::common::{Bucket, Fake, counting};
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId, TopicNum, TopicPartition};
-use mds_kafka_broker_core::producer::ProducerState;
+use mds_kafka_broker_core::producer::{ProducerState, Verdict};
 use mds_kafka_broker_storage::files::{FileBody, Files};
 use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::rebuild::{Footers, RebuildError, States};
 use mds_kafka_broker_storage::values::{FileValue, RunValue};
 use prost::Message as _;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -36,15 +37,22 @@ fn seq(producer: i64, first_seq: i32, last_seq: i32) -> Sequenced {
     }
 }
 
-/// A fake pulicat and a bucket with the committed files of runs.
+/// A fake pulicat and a bucket with the committed files of runs, and how far ahead of the
+/// rebuilding broker's clock the clock of each run that commits is.
 struct Cluster {
     fake: Fake,
     bucket: Bucket,
     owners: Owners,
+    ahead_ms: HashMap<RunId, u64>,
 }
 
 impl Cluster {
     fn new() -> Self {
+        Self::with_clock_ahead(A, 0)
+    }
+
+    /// The clock of `run` is `ahead_ms` ahead of the others.
+    fn with_clock_ahead(run: RunId, ahead_ms: u64) -> Self {
         let (fake, bucket) = (Fake::default(), Bucket::default());
         let files = Files::new(bucket.store(), "c1");
         let owners = Owners::new(fake.kv(RETRY_FOR, counting()), files);
@@ -52,6 +60,7 @@ impl Cluster {
             fake,
             bucket,
             owners,
+            ahead_ms: HashMap::from([(run, ahead_ms)]),
         }
     }
 
@@ -65,8 +74,8 @@ impl Cluster {
             .put(format!("r/{}", run.0).as_bytes(), &record.encode_to_vec());
     }
 
-    /// Puts file `seq` of `run` holding `batches`, and commits it now with the batches of its
-    /// footer at the indexes `refused` left out.
+    /// Puts file `seq` of `run` holding `batches`, and commits it now, by the clock of `run`, with
+    /// the batches of its footer at the indexes `refused` left out.
     async fn commit(&self, run: RunId, seq: u64, batches: &[(u32, Sequenced)], refused: &[u32]) {
         let batches: Vec<(TopicPartition, CheckedBatch)> = batches
             .iter()
@@ -87,7 +96,7 @@ impl Cluster {
         files.put(name, &body).await.unwrap();
         let record = FileValue {
             bytes: u64::try_from(body.payload.content_length()).unwrap(),
-            created_ms: self.fake.wall().now_ms(),
+            created_ms: self.fake.wall().now_ms() + self.ahead_ms.get(&run).copied().unwrap_or(0),
             dead_ms: None,
             refused: refused.to_vec(),
         };
@@ -95,15 +104,28 @@ impl Cluster {
         self.fake.put(key.as_bytes(), &record.encode_to_vec());
     }
 
+    /// Rebuilds each of `producers` from the files of all of `runs`.
     async fn rebuild(
         &self,
         footers: &mut Footers,
         runs: &[RunId],
         producers: &[i64],
     ) -> Result<States<()>, RebuildError> {
-        let runs: BTreeSet<RunId> = runs.iter().copied().collect();
-        let producers = producers.iter().map(|&p| ProducerId(p)).collect();
-        footers.rebuild(&self.owners, &runs, &producers).await
+        let each: Vec<(i64, &[RunId])> = producers.iter().map(|&p| (p, runs)).collect();
+        self.rebuild_each(footers, &each).await
+    }
+
+    /// Rebuilds each producer from the files of its own runs.
+    async fn rebuild_each(
+        &self,
+        footers: &mut Footers,
+        producers: &[(i64, &[RunId])],
+    ) -> Result<States<()>, RebuildError> {
+        let producers: BTreeMap<_, _> = producers
+            .iter()
+            .map(|&(p, runs)| (ProducerId(p), runs.iter().copied().collect()))
+            .collect();
+        footers.rebuild(&self.owners, &producers).await
     }
 
     /// The names of the files whose footers were read, in order.
@@ -262,4 +284,91 @@ async fn footers_read_before_one_fails_are_kept_and_the_next_rebuild_reads_only_
     assert_eq!(c.footers_read()[before..], ["c1/wal/3/3"]);
     let all: Vec<Sequenced> = (0..5).map(|n| seq(7, n, n)).collect();
     assert_eq!(states[&(ProducerId(7), at(0))], state(&all));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_producer_is_rebuilt_only_from_the_files_of_its_own_runs() {
+    let c = Cluster::new();
+    c.reserved(A, 1);
+    c.reserved(B, 1);
+    c.commit(A, 1, &[(0, seq(7, 0, 0)), (0, seq(8, 0, 0))], &[])
+        .await;
+    c.commit(B, 1, &[(0, seq(7, 1, 1)), (0, seq(8, 1, 1))], &[])
+        .await;
+    let states = c
+        .rebuild_each(&mut Footers::default(), &[(7, &[A]), (8, &[A, B])])
+        .await
+        .unwrap();
+    assert_eq!(states[&(ProducerId(7), at(0))], state(&[seq(7, 0, 0)]));
+    assert_eq!(
+        states[&(ProducerId(8), at(0))],
+        state(&[seq(8, 0, 0), seq(8, 1, 1)])
+    );
+}
+
+/// Producer 7's batch 0 is committed by run A, whose clock is `a_ahead_ms` ahead of the others,
+/// and 100 ms later its batch 1 by run B. `after_ms` after A's commit, a broker on B's clock
+/// rebuilds producer 7 from both runs. Returns the rebuilt state, the verdict on a retry of batch
+/// 1, and the verdict on batch 2.
+async fn rebuilt_near_the_edge(
+    a_ahead_ms: u64,
+    after_ms: u64,
+) -> (ProducerState<()>, Verdict<()>, Verdict<()>) {
+    let c = Cluster::with_clock_ahead(A, a_ahead_ms);
+    c.reserved(A, 1);
+    c.reserved(B, 1);
+    c.commit(A, 1, &[(0, seq(7, 0, 0))], &[]).await;
+    sleep(Duration::from_millis(100)).await;
+    c.commit(B, 1, &[(0, seq(7, 1, 1))], &[]).await;
+    sleep(Duration::from_millis(after_ms - 100)).await;
+    let states = c
+        .rebuild(&mut Footers::default(), &[A, B], &[7])
+        .await
+        .unwrap();
+    let rebuilt = states
+        .get(&(ProducerId(7), at(0)))
+        .cloned()
+        .unwrap_or_default();
+    let retry = rebuilt.verdict(&seq(7, 1, 1));
+    let next = rebuilt.verdict(&seq(7, 2, 2));
+    (rebuilt, retry, next)
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_clocks_in_step_a_file_older_than_5_minutes_is_left_out() {
+    let (rebuilt, retry, next) = rebuilt_near_the_edge(0, 300_050).await;
+    assert_eq!(rebuilt, state(&[seq(7, 1, 1)]));
+    assert_eq!(retry, Verdict::Duplicate(None));
+    assert_eq!(next, Verdict::Store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_clocks_apart_every_file_committed_after_the_first_recent_one_is_replayed() {
+    // By B's clock, A's file is recent and B's own later file is older than 5 minutes. Leaving
+    // B's file out would store a retry of batch 1 again and refuse batch 2.
+    let (rebuilt, retry, next) = rebuilt_near_the_edge(400, 300_250).await;
+    assert_eq!(rebuilt, state(&[seq(7, 0, 0), seq(7, 1, 1)]));
+    assert_eq!(retry, Verdict::Duplicate(None));
+    assert_eq!(next, Verdict::Store);
+}
+
+#[tokio::test(start_paused = true)]
+async fn files_a_rebuild_found_old_are_read_again_when_a_later_rebuild_starts_before_them() {
+    let c = Cluster::with_clock_ahead(A, 400);
+    c.reserved(A, 1);
+    c.reserved(B, 1);
+    c.commit(A, 1, &[(0, seq(7, 0, 0))], &[]).await;
+    sleep(Duration::from_millis(100)).await;
+    c.commit(B, 1, &[(0, seq(7, 1, 1)), (0, seq(8, 0, 0))], &[])
+        .await;
+    let mut footers = Footers::default();
+    c.rebuild(&mut footers, &[B], &[8]).await.unwrap();
+    sleep(Duration::from_millis(300_150)).await;
+    let states = c.rebuild(&mut footers, &[B], &[8]).await.unwrap();
+    assert!(states.is_empty(), "B's file is older than 5 minutes");
+    let states = c.rebuild(&mut footers, &[A, B], &[7]).await.unwrap();
+    assert_eq!(
+        states[&(ProducerId(7), at(0))],
+        state(&[seq(7, 0, 0), seq(7, 1, 1)])
+    );
 }

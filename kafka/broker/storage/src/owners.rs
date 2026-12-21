@@ -1,6 +1,7 @@
-//! Who owns each idempotent producer: `po/{pid}` names the run, and the runs that owned it in the
-//! last 5 minutes; `pt/{run}` changes each time a producer is taken from the run, so that the
-//! run's next commit aborts. The state of a producer lives only in the memory of its owner.
+//! Who owns each idempotent producer: `po/{pid}` names the run, and the runs that owned it before,
+//! from the first one replaced in the last 5 minutes on; `pt/{run}` changes each time a producer is
+//! taken from the run, so that the run's next commit aborts. The state of a producer lives only in
+//! the memory of its owner.
 use crate::files::Files;
 use crate::keys;
 use crate::kv::{Cond, Consistency, Kv, StoreError, Submitted, corrupt, put};
@@ -10,8 +11,8 @@ use prost::Message as _;
 use pulicat_proto::v1::Version;
 use std::collections::BTreeSet;
 
-/// How long a run stays among the earlier owners of a producer after it was replaced, and how
-/// far back the files of a producer's earlier owners are read: longer than the 2 minutes a Java
+/// How long a run stays at least among the earlier owners of a producer after it was replaced, and
+/// how far back the first file of a producer is looked for: longer than the 2 minutes a Java
 /// producer retries, and as long as librdkafka's.
 pub const HISTORY_MS: u64 = 5 * 60 * 1000;
 
@@ -69,12 +70,12 @@ impl Owners {
 
     /// Makes run `by` the owner of each of `producers`, found owned by the runs given. Each
     /// Submit puts `po/{pid}` checked against the version read, and `pt/{old run}` for each run
-    /// a producer is taken from, at most 100 ops in all. Its earlier owners are those of the last
-    /// 5 minutes and the run it is taken from. When a Submit aborts or its outcome is unknown,
-    /// its producers are read again, and those not owned by `by` are taken again; one found
-    /// owned by nobody is put if absent.
+    /// a producer is taken from, at most 100 ops in all. Its earlier owners are those from the
+    /// first replaced in the last 5 minutes on, and the run it is taken from. When a Submit
+    /// aborts or its outcome is unknown, its producers are read again, and those not owned by
+    /// `by` are taken again; one found owned by nobody is put if absent.
     ///
-    /// Returns, for each producer, the runs that owned it in the last 5 minutes.
+    /// Returns, for each producer, its earlier owners as written.
     pub async fn take(
         &self,
         by: RunId,
@@ -145,12 +146,14 @@ impl Owners {
 }
 
 /// The record of a producer owned by `by`, taken from `owner` at `now_ms`, or claimed when nobody
-/// owned it.
+/// owned it. Only the earlier owners replaced more than 5 minutes ago before the first one
+/// replaced since are left out: each was replaced by the clock of the run that took the producer,
+/// so a later one can look older.
 pub(crate) fn owned_by(by: RunId, owner: Option<&Owner>, now_ms: u64) -> OwnerValue {
-    let recent = |&&(_, replaced_ms): &&(RunId, u64)| replaced_ms + HISTORY_MS >= now_ms;
+    let old = |&&(_, replaced_ms): &&(RunId, u64)| replaced_ms + HISTORY_MS < now_ms;
     let mut earlier: Vec<EarlierOwner> = owner
         .iter()
-        .flat_map(|owner| owner.earlier.iter().filter(recent))
+        .flat_map(|owner| owner.earlier.iter().skip_while(old))
         .map(|&(run, replaced_ms)| EarlierOwner {
             run: run.0,
             replaced_ms,
