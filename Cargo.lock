@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "manifester"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mds-kafka-broker-core",
  "mds-kafka-broker-server",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "manifester-cluster-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mds-kafka-broker-core",
  "mds-kafka-broker-server",
@@ -2078,7 +2078,7 @@ dependencies = [
 
 [[package]]
 name = "manifester-e2e"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "manifester",
  "mds-kafka-broker-core",
@@ -2117,11 +2117,11 @@ dependencies = [
 
 [[package]]
 name = "mds-kafka-broker-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mds-kafka-broker-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "getrandom 0.3.4",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "mds-kafka-broker-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "mds-kafka-broker-core",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "mds-kafka-conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "futures",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "mds-kafka-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arbitrary",
  "bytes",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "mds-kafka-protocol-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "convert_case",
  "lazy_static",
@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "mds-kafka-sim"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "memchr"
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-adapters"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2819,7 +2819,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "metrics-exporter-prometheus",
  "object_store",
@@ -2835,14 +2835,14 @@ dependencies = [
 
 [[package]]
 name = "pulicat-contract"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pulicat-core",
 ]
 
 [[package]]
 name = "pulicat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc-fast",
  "postcard",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hyper-util",
  "prost",
@@ -2867,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.3.4",
  "metrics",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-server-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hyper-util",
  "pulicat-adapters",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pulicat-contract",
  "pulicat-core",
@@ -2911,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "pulicat-stress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pulicat-proto",
  "serde_json",

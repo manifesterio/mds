@@ -67,7 +67,7 @@ Edited files:
 - `benches/decode_bench.rs`: `nisshi_sans_io` renamed to `mds_kafka_protocol`.
 - All edited Rust files: reformatted by `cargo fmt` (import order after the renames, blank lines left
   by deleted lines).
-- `Cargo.toml` (`mds-kafka-protocol`): package name, `license = "Apache-2.0"`, `version = "0.1.0"`,
+- `Cargo.toml` (`mds-kafka-protocol`): package name, `license = "Apache-2.0"`, `version = "0.2.0"`,
   `edition = "2024"`, `publish = false`; `.workspace = true` entries replaced by explicit versions
   (the versions in upstream's `Cargo.lock`); the dependency on the model crate is
   `mds-kafka-protocol-model` by path; removed `rama`, `clap` and `tracing-subscriber` from
