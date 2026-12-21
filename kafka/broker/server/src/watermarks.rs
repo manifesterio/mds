@@ -3,47 +3,161 @@ use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
 use mds_kafka_broker_storage::log::{Bounds, Logs};
 use mds_kafka_broker_storage::recent::{Lookup, Recent};
+use metrics::{Counter, counter};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::sync::Notify;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-/// How long `moved` waits between two reads of the bounds.
+/// How long the task waits between two reads of the bounds.
 const POLL: Duration = Duration::from_millis(50);
 
-/// Each fetched partition's bounds as last polled, and the file records followed with them. Cheap to
-/// clone.
+/// How old bounds may be when a fetch asks about their partition before the next poll reads it
+/// again.
+const STALE_AFTER: Duration = Duration::from_secs(1);
+
+/// How long a partition nobody asked about is kept.
+const FORGET_AFTER: Duration = Duration::from_secs(300);
+
+/// Each fetched partition's bounds as last read, and the file records followed with them. Cheap
+/// to clone.
 #[derive(Clone, Debug)]
 pub struct Watermarks {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
     logs: Logs,
-    recent: Arc<Mutex<Recent>>,
+    held: Mutex<Held>,
+    /// Woken after each poll that had partitions to read.
+    polled: Notify,
+    polls: Counter,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    recent: Recent,
+    ends: HashMap<TopicPartition, Kept>,
+    /// The partitions some fetch reached the end of since the last poll.
+    reached: BTreeSet<TopicPartition>,
+}
+
+/// A partition's bounds, when they were read, and when a fetch last asked about the partition.
+#[derive(Debug)]
+struct Kept {
+    bounds: Bounds,
+    read_at: Instant,
+    asked: Instant,
+}
+
+impl Kept {
+    /// Takes `read`, made at `now`, in place of the bounds held unless it was read before them.
+    /// The end never goes back, and neither does the start, which can move with no new file
+    /// record.
+    fn update(&mut self, read: Bounds, now: Instant) {
+        if read.as_of >= self.bounds.as_of {
+            let start = read.start.max(self.bounds.start);
+            self.bounds = Bounds { start, ..read };
+            self.read_at = now;
+        }
+    }
+}
+
+impl Held {
+    /// Holds `read` for `at` when nothing is held or it was not read before what is. Returns what
+    /// is held.
+    fn hold(&mut self, at: TopicPartition, read: Bounds, asked: Instant) -> Bounds {
+        let kept = self.ends.entry(at).or_insert(Kept {
+            bounds: read,
+            read_at: asked,
+            asked,
+        });
+        kept.asked = asked;
+        kept.update(read, asked);
+        kept.bounds
+    }
 }
 
 impl Watermarks {
-    /// The view, and the work behind it. The work ends at once: the bounds are read when asked.
+    /// The view, and the work behind it: every 50 ms it reads the bounds of the partitions that
+    /// fetches reached the end of since the last read, in one call, and wakes the fetches waiting.
+    /// It reads nothing when there are none.
     pub fn new(logs: Logs) -> (Self, impl Future<Output = ()> + Send + 'static) {
-        let recent = Arc::new(Mutex::new(Recent::starting_after(IngestSeq(0))));
-        (Self { logs, recent }, async {})
+        let held = Mutex::new(Held {
+            recent: Recent::starting_after(IngestSeq(0)),
+            ..Held::default()
+        });
+        let polled = Notify::new();
+        let polls = counter!("kafka_bounds_polls_total");
+        let shared = Arc::new(Shared {
+            logs,
+            held,
+            polled,
+            polls,
+        });
+        let view = Self { shared };
+        (view.clone(), view.poll_always())
     }
 
-    /// Each partition's bounds, read as they are, with the file records they were read after.
+    /// Each partition's bounds, as last read. A partition not held is read at once and kept. A
+    /// partition whose bounds were read more than a second ago is answered from them and is read
+    /// by the next poll.
     ///
     /// # Errors
     /// Pulicat could not be read.
     pub async fn bounds(&self, at: &[TopicPartition]) -> Result<Vec<Bounds>, StoreError> {
-        let bounds = self.logs.bounds(at, Consistency::Stale).await?;
-        if let Some(newest) = bounds.iter().map(|b| b.as_of).max() {
-            self.catch_up(newest).await?;
+        let now = Instant::now();
+        let missing: Vec<TopicPartition> = {
+            let mut held = self.lock();
+            let mut old = Vec::new();
+            let mut missing = Vec::new();
+            for &partition in at {
+                match held.ends.get_mut(&partition) {
+                    Some(kept) => {
+                        kept.asked = now;
+                        if now.duration_since(kept.read_at) > STALE_AFTER {
+                            old.push(partition);
+                        }
+                    }
+                    None => missing.push(partition),
+                }
+            }
+            held.reached.extend(old);
+            missing
+        };
+        let read = if missing.is_empty() {
+            Vec::new()
+        } else {
+            self.shared
+                .logs
+                .bounds(&missing, Consistency::Stale)
+                .await?
+        };
+        let mut held = self.lock();
+        for (&partition, read) in missing.iter().zip(read) {
+            held.hold(partition, read, now);
         }
-        Ok(bounds)
+        Ok(at
+            .iter()
+            .map(|partition| held.ends[partition].bounds)
+            .collect())
     }
 
-    /// One partition's bounds at the newest state of pulicat.
+    /// One partition's bounds at the newest state of pulicat, which are held too when they are
+    /// the latest read.
     ///
     /// # Errors
     /// Pulicat could not be read.
     pub async fn fresh(&self, at: TopicPartition) -> Result<Bounds, StoreError> {
-        let read = self.logs.bounds(&[at], Consistency::Linearizable).await?;
+        let read = self
+            .shared
+            .logs
+            .bounds(&[at], Consistency::Linearizable)
+            .await?;
+        self.lock().hold(at, read[0], Instant::now());
         Ok(read[0])
     }
 
@@ -54,45 +168,108 @@ impl Watermarks {
     /// Pulicat could not be read.
     pub async fn catch_up(&self, upto: IngestSeq) -> Result<(), StoreError> {
         for consistency in [Consistency::Stale, Consistency::Linearizable] {
-            let through = self.lock().through();
+            let through = self.lock().recent.through();
             if through >= upto {
                 break;
             }
-            let records = self.logs.records_after(through, consistency).await?;
-            let mut recent = self.lock();
+            let records = self.shared.logs.records_after(through, consistency).await?;
+            let mut held = self.lock();
             for record in records {
                 // A record that another call added meanwhile is held already.
-                let _ = recent.push(record);
+                let _ = held.recent.push(record);
             }
         }
         Ok(())
     }
 
-    /// Returns once a read of the bounds, every 50 ms, sees one of these partitions end past the
-    /// offset given with it.
+    /// Says that a fetch reached the end of these partitions, so that the next poll reads them.
+    pub fn reached(&self, at: &[TopicPartition]) {
+        let now = Instant::now();
+        let mut held = self.lock();
+        for &partition in at {
+            if let Some(kept) = held.ends.get_mut(&partition) {
+                kept.asked = now;
+                held.reached.insert(partition);
+            }
+        }
+    }
+
+    /// Returns once the bounds held show one of these partitions end past the offset given with
+    /// it. The partitions are read at each poll while this waits. Reads nothing itself.
     pub async fn moved(&self, at: &[(TopicPartition, u64)]) {
         let partitions: Vec<TopicPartition> = at.iter().map(|&(partition, _)| partition).collect();
         loop {
-            sleep(POLL).await;
-            let Ok(bounds) = self.logs.bounds(&partitions, Consistency::Stale).await else {
-                continue;
+            let polled = self.shared.polled.notified();
+            let past = |held: &Held| {
+                at.iter().any(|&(partition, offset)| {
+                    let kept = held.ends.get(&partition);
+                    kept.is_some_and(|kept| kept.bounds.end > offset)
+                })
             };
-            if bounds
-                .iter()
-                .zip(at)
-                .any(|(bounds, &(_, offset))| bounds.end > offset)
-            {
+            if past(&self.lock()) {
                 return;
             }
+            self.reached(&partitions);
+            polled.await;
         }
     }
 
     /// Where `offset` of `at` lies among the file records followed.
     pub fn find(&self, at: TopicPartition, offset: u64, bounds: Bounds) -> Lookup {
-        self.lock().find(at, offset, bounds)
+        self.lock().recent.find(at, offset, bounds)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Recent> {
-        self.recent.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Reads, every 50 ms, the partitions fetches reached the end of since the last read.
+    async fn poll_always(self) {
+        let mut ticks = interval_at(Instant::now() + POLL, POLL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let wanted = self.take_reached(Instant::now());
+            if wanted.is_empty() {
+                continue;
+            }
+            self.shared.polls.increment(1);
+            if let Err(error) = self.poll(&wanted).await {
+                tracing::warn!(%error, "could not read the ends of the logs");
+            }
+            self.shared.polled.notify_waiters();
+        }
+    }
+
+    /// The partitions reached since the last call, after dropping those nobody asked about
+    /// lately.
+    fn take_reached(&self, now: Instant) -> Vec<TopicPartition> {
+        let mut held = self.lock();
+        held.ends
+            .retain(|_, kept| now.duration_since(kept.asked) < FORGET_AFTER);
+        let reached = std::mem::take(&mut held.reached);
+        reached
+            .into_iter()
+            .filter(|partition| held.ends.contains_key(partition))
+            .collect()
+    }
+
+    /// Reads the bounds of `wanted`, catches the file records up to the newest of them, and then
+    /// holds the bounds that were read after the ones held.
+    async fn poll(&self, wanted: &[TopicPartition]) -> Result<(), StoreError> {
+        let read = self.shared.logs.bounds(wanted, Consistency::Stale).await?;
+        if let Some(newest) = read.iter().map(|bounds| bounds.as_of).max() {
+            self.catch_up(newest).await?;
+        }
+        let (now, mut held) = (Instant::now(), self.lock());
+        for (partition, read) in wanted.iter().zip(read) {
+            if let Some(kept) = held.ends.get_mut(partition) {
+                kept.update(read, now);
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        self.shared
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }

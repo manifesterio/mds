@@ -8,6 +8,7 @@ use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::configs::ConfigOverrides;
 use mds_kafka_broker_core::ids::{NodeId, ProducerId, RunId, TopicName, TopicNum, TopicPartition};
 use mds_kafka_broker_server::gate::{Held, ReadGate};
+use mds_kafka_broker_server::segments::Segments;
 use mds_kafka_broker_server::topics::ProduceTopics;
 use mds_kafka_broker_server::writer::{Stored, Tools, Writer};
 use mds_kafka_broker_storage::catalog::{Catalog, NewTopic};
@@ -90,6 +91,7 @@ async fn writer_of(
     let (writer, writing) = Writer::new(Tools {
         run,
         files: files.clone(),
+        segments: Segments::new(files.clone(), 1 << 20),
         commits: Commits::new(kv.clone()),
         owners: Owners::new(kv, files),
         registry,

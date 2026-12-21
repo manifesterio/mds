@@ -11,6 +11,7 @@ use mds_kafka_broker_server::listener::Accepted;
 use mds_kafka_broker_storage::kv::{Kv, WallClock};
 use mds_kafka_broker_storage::values::BrokerValue;
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, ApiVersionsResponse, Frame, Header, Request};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use prost::Message as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -31,6 +32,22 @@ pub use store::{Bucket, EPOCH_MS, Fake, Step, counting};
 
 /// How long a broker's `Kv` sends a write again while its outcome is unknown.
 const RETRY_FOR: Duration = Duration::from_secs(1);
+
+/// A recorder for this test's thread, and the way to read it.
+pub fn recorder() -> (PrometheusRecorder, PrometheusHandle) {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    (recorder, handle)
+}
+
+/// The value of the metric `name` without labels, 0 when it was never recorded.
+pub fn value(metrics: &PrometheusHandle, name: &str) -> f64 {
+    let text = metrics.render();
+    let found = text
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+    found.map_or(0.0, |v| v.parse().unwrap())
+}
 
 /// Starts broker `node` of `zone` on `fake`, with `ready_timeout` to reach it.
 pub async fn start_as(
@@ -138,6 +155,16 @@ impl Serving {
         let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
         let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
         config.request_memory_bytes = request_memory_bytes;
+        let process = start_configured(kv, &bucket, fake.wall(), config).await;
+        Self::running(&fake, &bucket, process.unwrap())
+    }
+
+    /// Broker 0 on a new fake that keeps at most `segment_cache_bytes` of files for reads, running.
+    pub async fn caching(segment_cache_bytes: usize) -> Self {
+        let fake = Fake::default();
+        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
+        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
+        config.segment_cache_bytes = segment_cache_bytes;
         let process = start_configured(kv, &bucket, fake.wall(), config).await;
         Self::running(&fake, &bucket, process.unwrap())
     }

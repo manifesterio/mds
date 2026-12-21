@@ -1,7 +1,7 @@
 //! Fetch through a connection: what a consumer reads of what Produce stored, the limits on its
 //! size, how long it waits, the codes of offsets and partitions that cannot be read, entries, and
 //! a second broker on the same stores.
-use crate::common::{Bucket, Conn, Serving};
+use crate::common::{Bucket, Conn, Serving, recorder, value};
 use crate::produce::{records_of, request};
 use crate::topics::create_ok;
 use bytes::Bytes;
@@ -10,10 +10,12 @@ use mds_kafka_protocol::fetch_request::{FetchPartition, FetchTopic};
 use mds_kafka_protocol::fetch_response::PartitionData;
 use mds_kafka_protocol::record::deflated;
 use mds_kafka_protocol::{ErrorCode, FetchRequest, FetchResponse};
+use metrics_exporter_prometheus::PrometheusHandle;
 use object_store::path::Path;
 use object_store::{ObjectStore as _, PutMode, PutPayload};
 use prost::Message as _;
 use std::time::Duration;
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
 /// What a fetch asks of one topic: its name and id, and each partition's `(index, offset,
@@ -540,20 +542,28 @@ async fn an_error_carries_no_records_and_offsets_of_minus_1() {
     }
 }
 
+/// How many times the bounds of partitions were read from pulicat.
+fn bounds_reads(serving: &Serving) -> usize {
+    let reads = serving.fake.transact_reads();
+    reads.iter().filter(|keys| keys[0] == b"i").count()
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_offset_past_the_end_is_checked_against_a_new_read_of_the_bounds() {
     let (serving, mut conn, id) = with_topic().await;
     produce(&mut conn, "t", 0, 3).await;
-    let reads = |serving: &Serving| {
-        let reads = serving.fake.transact_reads();
-        reads.iter().filter(|keys| keys[0] == b"i").count()
-    };
-    let before = reads(&serving);
+    let before = bounds_reads(&serving);
     fetch(&mut conn, 17, ("t", id), &[(0, 1, ROOM)], ROOMY).await;
-    let inside = reads(&serving) - before;
+    let first = bounds_reads(&serving) - before;
+    fetch(&mut conn, 17, ("t", id), &[(0, 1, ROOM)], ROOMY).await;
+    let inside = bounds_reads(&serving) - before - first;
     fetch(&mut conn, 17, ("t", id), &[(0, 50, ROOM)], ROOMY).await;
-    let past = reads(&serving) - before - inside;
-    assert_eq!((inside, past), (1, 2), "reads of the bounds");
+    let past = bounds_reads(&serving) - before - first - inside;
+    assert_eq!(
+        (first, inside, past),
+        (1, 0, 1),
+        "reads of the bounds: of a partition not held, inside the end held, past it"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -566,8 +576,9 @@ async fn a_partition_whose_file_cannot_be_read_is_answered_on_its_own() {
     let files = serving.bucket.attempts();
     assert_eq!(files.len(), 2, "one file each: {files:?}");
     serving.bucket.unreadable_object(&files[0], true);
+    let (_second, mut reader) = reader_beside(&serving).await;
     let asked = [(0, 0, ROOM), (1, 0, ROOM)];
-    let (answer, took) = timed(fetch(&mut conn, 17, ("t", id), &asked, ROOMY)).await;
+    let (answer, took) = timed(fetch(&mut reader, 17, ("t", id), &asked, ROOMY)).await;
     let storage = code(ErrorCode::KafkaStorageError);
     assert_eq!(codes(&answer), [(0, storage), (1, 0)]);
     let found = partitions(&answer);
@@ -691,10 +702,479 @@ async fn a_second_broker_on_the_same_stores_reads_what_the_first_produced() {
     assert_eq!(bases(found), [0]);
     assert_eq!(as_sent(&batches(found)[0]), sent);
     produce(&mut conn, "t", 0, 3).await;
-    let answer = fetch(&mut other, 11, ("t", id), &[(0, 2, ROOM)], ROOMY).await;
+    let waiting = Limits {
+        max_wait_ms: 200,
+        ..ROOMY
+    };
+    let answer = fetch(&mut other, 11, ("t", id), &[(0, 2, ROOM)], waiting).await;
     assert_eq!(codes(&answer), [(0, 0)]);
     assert_eq!(bases(partitions(&answer)[0]), [2]);
     let at_end = fetch(&mut other, 17, ("t", id), &[(0, 5, ROOM)], ROOMY).await;
     assert_eq!(codes(&at_end), [(0, 0)], "the new end is not out of range");
     assert_eq!(partitions(&at_end)[0].high_watermark, 5);
+}
+
+/// The value of the counter `name`, which counts whole numbers.
+fn count(metrics: &PrometheusHandle, name: &str) -> u32 {
+    format!("{:.0}", value(metrics, name)).parse().unwrap()
+}
+
+/// The GETs of whole files so far.
+fn gets(metrics: &PrometheusHandle) -> u32 {
+    count(metrics, "kafka_file_gets_total")
+}
+
+/// The reads of a file that were answered from memory so far.
+fn hits(metrics: &PrometheusHandle) -> u32 {
+    count(metrics, "kafka_file_cache_hits_total")
+}
+
+/// The polls of the bounds of the partitions fetches wait at, so far.
+fn polls(metrics: &PrometheusHandle) -> u32 {
+    count(metrics, "kafka_bounds_polls_total")
+}
+
+/// The names of the files put to the bucket, in order.
+fn files_put(serving: &Serving) -> Vec<String> {
+    serving.bucket.attempts()
+}
+
+/// A broker that did not write what `first` wrote, on the same stores, and a connection to it.
+async fn reader_beside(first: &Serving) -> (Serving, Conn) {
+    let second = first.beside(1).await;
+    let conn = second.connect().await;
+    (second, conn)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_read_a_second_time_costs_no_get() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (first, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let (_second, mut other) = reader_beside(&first).await;
+    for step in ["first", "second"] {
+        let answer = fetch(&mut other, 17, ("t", id), &[(0, 0, ROOM)], ROOMY).await;
+        assert_eq!(bases(partitions(&answer)[0]), [0], "{step} read");
+    }
+    assert_eq!((gets(&metrics), hits(&metrics)), (1, 1));
+    assert_eq!(first.bucket.reads().len(), 1, "{:?}", first.bucket.reads());
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_slices_of_one_file_cost_one_get() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    let id = create_ok(&mut conn, &["t"], 2).await[0];
+    let both = request(1, "t", &[0, 1], 2);
+    let answer = conn.call("app", 11, both).await;
+    let stored = answer.responses.unwrap();
+    let stored = stored[0].partition_responses.as_ref().unwrap();
+    assert_eq!(
+        stored.iter().map(|s| s.error_code).collect::<Vec<_>>(),
+        [0, 0]
+    );
+    assert_eq!(files_put(&serving).len(), 1, "one file holds both");
+    let (_second, mut other) = reader_beside(&serving).await;
+    for partition in [0, 1] {
+        let ask = [(partition, 0, ROOM)];
+        let answer = fetch(&mut other, 17, ("t", id), &ask, ROOMY).await;
+        assert_eq!(bases(partitions(&answer)[0]), [0], "partition {partition}");
+    }
+    assert_eq!(gets(&metrics), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_reads_of_a_file_not_kept_at_the_same_moment_make_one_get() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (first, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let (second, _) = reader_beside(&first).await;
+    first.bucket.slow_reads(Duration::from_millis(500));
+    let mut readers = JoinSet::new();
+    for _ in 0..20 {
+        let mut other = second.connect().await;
+        readers.spawn(async move {
+            let ask = [(0, 0, ROOM)];
+            let answer = fetch(&mut other, 17, ("t", id), &ask, ROOMY).await;
+            bases(partitions(&answer)[0])
+        });
+    }
+    while let Some(found) = readers.join_next().await {
+        assert_eq!(found.unwrap(), [0]);
+    }
+    assert_eq!(gets(&metrics), 1);
+    assert_eq!(first.bucket.reads().len(), 1, "{:?}", first.bucket.reads());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broker_reads_a_file_it_wrote_with_no_get() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (serving, mut conn, id) = with_topic().await;
+    let (_, sent) = produce(&mut conn, "t", 0, 2).await;
+    let answer = fetch(&mut conn, 17, ("t", id), &[(0, 0, ROOM)], ROOMY).await;
+    assert_eq!(as_sent(&batches(partitions(&answer)[0])[0]), sent);
+    assert_eq!((gets(&metrics), hits(&metrics)), (0, 1));
+    assert!(
+        serving.bucket.reads().is_empty(),
+        "{:?}",
+        serving.bucket.reads()
+    );
+}
+
+/// The size of the file one produce of 2 records to a new topic puts.
+async fn file_size() -> usize {
+    let (serving, mut conn, _) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let name = files_put(&serving).remove(0);
+    serving.bucket.object(&name).await.unwrap().len()
+}
+
+#[tokio::test(start_paused = true)]
+async fn past_the_limit_the_least_recently_used_file_is_dropped() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let size = file_size().await;
+    let serving = Serving::caching(2 * size + size / 2).await;
+    let mut conn = serving.connect().await;
+    let id = create_ok(&mut conn, &["t"], 1).await[0];
+    for _ in 0..3 {
+        produce(&mut conn, "t", 0, 2).await;
+    }
+    // The files hold the offsets 0 and 1, 2 and 3, 4 and 5. The first was dropped when the third
+    // was kept.
+    let steps = [
+        ("the first was dropped", 0, 1),
+        ("the third is kept", 4, 1),
+        ("the second was dropped when the first was read again", 2, 2),
+    ];
+    for (step, offset, gets_so_far) in steps {
+        let answer = fetch(&mut conn, 17, ("t", id), &[(0, offset, 1)], ROOMY).await;
+        assert_eq!(bases(partitions(&answer)[0]), [offset], "{step}");
+        assert_eq!(gets(&metrics), gets_so_far, "{step}: GETs");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_get_that_fails_is_not_kept() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (first, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let (_second, mut other) = reader_beside(&first).await;
+    first.bucket.unreadable(true);
+    let answer = fetch(&mut other, 17, ("t", id), &[(0, 0, ROOM)], ROOMY).await;
+    assert_eq!(codes(&answer), [(0, code(ErrorCode::KafkaStorageError))]);
+    assert_eq!(gets(&metrics), 1);
+    first.bucket.unreadable(false);
+    for step in ["tried again", "kept"] {
+        let answer = fetch(&mut other, 17, ("t", id), &[(0, 0, ROOM)], ROOMY).await;
+        assert_eq!(codes(&answer), [(0, 0)], "{step}");
+        assert_eq!(bases(partitions(&answer)[0]), [0], "{step}");
+    }
+    assert_eq!(gets(&metrics), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bytes_of_one_file_are_never_answered_for_another() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    let id = create_ok(&mut conn, &["t"], 2).await[0];
+    let (_, first_sent) = produce(&mut conn, "t", 0, 2).await;
+    let (_, second_sent) = produce(&mut conn, "t", 1, 5).await;
+    assert_ne!(first_sent, second_sent);
+    let (second, _) = reader_beside(&serving).await;
+    serving.bucket.slow_reads(Duration::from_millis(200));
+    let mut readers = JoinSet::new();
+    for (partition, sent) in [(0, first_sent), (1, second_sent)] {
+        let mut other = second.connect().await;
+        readers.spawn(async move {
+            let ask = [(partition, 0, ROOM)];
+            let answer = fetch(&mut other, 17, ("t", id), &ask, ROOMY).await;
+            (as_sent(&batches(partitions(&answer)[0])[0]), sent)
+        });
+    }
+    while let Some(found) = readers.join_next().await {
+        let (read, sent) = found.unwrap();
+        assert_eq!(read, sent);
+    }
+    assert_eq!(gets(&metrics), 2, "one GET for each file");
+}
+
+/// Counts the reads of the bounds while `wait` runs: the reads made of pulicat, and the polls
+/// the broker counts.
+async fn reads_while<T>(
+    serving: &Serving,
+    metrics: &PrometheusHandle,
+    wait: impl Future<Output = T>,
+) -> (T, usize, u32) {
+    let (reads, polled) = (bounds_reads(serving), polls(metrics));
+    let done = wait.await;
+    let reads = bounds_reads(serving) - reads;
+    (done, reads, polls(metrics) - polled)
+}
+
+#[tokio::test(start_paused = true)]
+async fn fifty_fetches_waiting_on_the_same_partition_cost_one_read_per_poll() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (serving, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    fetch(&mut conn, 17, ("t", id), &[(0, 2, ROOM)], ROOMY).await;
+    let waiting = Limits {
+        max_wait_ms: 1000,
+        ..ROOMY
+    };
+    let mut fetches = JoinSet::new();
+    for _ in 0..50 {
+        let mut other = serving.connect().await;
+        fetches.spawn(async move {
+            let answer = fetch(&mut other, 17, ("t", id), &[(0, 2, ROOM)], waiting).await;
+            codes(&answer)
+        });
+    }
+    let all = async {
+        while let Some(codes) = fetches.join_next().await {
+            assert_eq!(codes.unwrap(), [(0, 0)]);
+        }
+    };
+    let ((), reads, polled) = reads_while(&serving, &metrics, all).await;
+    assert!((19..=21).contains(&reads), "{reads} reads in 1000 ms");
+    // The last poll may have begun when the fetches were answered.
+    assert!(reads.abs_diff(usize::try_from(polled).unwrap()) <= 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fetches_waiting_on_120_partitions_cost_3_reads_per_poll() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    let id = create_ok(&mut conn, &["t"], 120).await[0];
+    let asked: Vec<(i32, i64, i32)> = (0..120).map(|p| (p, 0, ROOM)).collect();
+    fetch(&mut conn, 17, ("t", id), &asked, ROOMY).await;
+    let waiting = Limits {
+        max_wait_ms: 500,
+        ..ROOMY
+    };
+    let wait = fetch(&mut conn, 17, ("t", id), &asked, waiting);
+    let (answer, reads, polled) = reads_while(&serving, &metrics, wait).await;
+    assert_eq!(partitions(&answer).len(), 120);
+    assert!(polled >= 9, "{polled} polls in 500 ms");
+    assert_eq!(reads, 3 * usize::try_from(polled).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_no_fetch_and_with_bounds_read_lately_pulicat_is_not_read() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (serving, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    produce(&mut conn, "t", 0, 2).await;
+    let first = fetch(&mut conn, 17, ("t", id), &[(0, 0, 1)], ROOMY).await;
+    assert_eq!(bases(partitions(&first)[0]), [0], "one batch of the two");
+    sleep(Duration::from_millis(200)).await;
+    let below = fetch(&mut conn, 17, ("t", id), &[(0, 0, 1)], ROOMY);
+    let (answer, reads, polled) = reads_while(&serving, &metrics, below).await;
+    assert_eq!(bases(partitions(&answer)[0]), [0]);
+    assert_eq!(
+        (reads, polled),
+        (0, 0),
+        "a fetch below the end, bounds read lately"
+    );
+    let ((), reads, polled) = reads_while(&serving, &metrics, sleep(Duration::from_secs(3))).await;
+    assert_eq!((reads, polled), (0, 0), "no fetch");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_newer_log_start_read_at_the_same_file_record_is_taken() {
+    let (serving, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 3).await;
+    let held = fetch(&mut conn, 17, ("t", id), &[(0, 3, ROOM)], ROOMY).await;
+    assert_eq!(partitions(&held)[0].log_start_offset, Some(0));
+    serving.fake.put(b"d/1/0/s", &encode_counter(1));
+    fetch(&mut conn, 17, ("t", id), &[(0, 3, ROOM)], ROOMY).await;
+    sleep(Duration::from_millis(200)).await;
+    let answer = fetch(&mut conn, 17, ("t", id), &[(0, 3, ROOM)], ROOMY).await;
+    assert_eq!(partitions(&answer)[0].log_start_offset, Some(1));
+    assert_eq!(partitions(&answer)[0].high_watermark, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consumer_far_behind_is_told_an_end_at_most_about_a_second_old_for_one_read_a_second() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let (serving, mut conn, id) = with_topic().await;
+    for _ in 0..3 {
+        produce(&mut conn, "t", 0, 2).await;
+    }
+    let mut other = serving.connect().await;
+    let commits = std::sync::Mutex::new(Vec::new());
+    let producing = async {
+        for _ in 0..12 {
+            sleep(Duration::from_millis(300)).await;
+            let (base, _) = produce(&mut other, "t", 0, 2).await;
+            commits.lock().unwrap().push((Instant::now(), base + 2));
+        }
+    };
+    let told = std::sync::Mutex::new(Vec::new());
+    let consuming = async {
+        for _ in 0..60 {
+            let answer = fetch(&mut conn, 17, ("t", id), &[(0, 0, 1)], ROOMY).await;
+            let end = partitions(&answer)[0].high_watermark;
+            told.lock().unwrap().push((Instant::now(), end));
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::join!(producing, consuming);
+    let reads = polls(&metrics);
+    let commits = commits.into_inner().unwrap();
+    let mut oldest = Duration::ZERO;
+    for (at, end) in told.into_inner().unwrap() {
+        let newer = commits.iter().find(|&&(_, e)| e > end);
+        if let Some(&(since, _)) = newer {
+            oldest = oldest.max(at.saturating_duration_since(since));
+        }
+    }
+    assert!(
+        oldest <= Duration::from_millis(1200),
+        "told an end {oldest:?} old"
+    );
+    assert!(reads <= 7, "{reads} polls in 6 s");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partition_that_may_take_nothing_is_not_read() {
+    let (recorder, metrics) = recorder();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    let id = create_ok(&mut conn, &["t"], 2).await[0];
+    produce(&mut conn, "t", 0, 1).await;
+    produce(&mut conn, "t", 1, 1).await;
+    let (_second, mut other) = reader_beside(&serving).await;
+    let limits = Limits {
+        max_bytes: 10,
+        ..ROOMY
+    };
+    let asked = [(0, 0, ROOM), (1, 0, ROOM)];
+    let answer = fetch(&mut other, 17, ("t", id), &asked, limits).await;
+    let with_batches: Vec<i32> = partitions(&answer)
+        .iter()
+        .filter(|p| !batches(p).is_empty())
+        .map(|p| p.partition_index)
+        .collect();
+    assert_eq!(with_batches, [0]);
+    assert_eq!(
+        gets(&metrics),
+        1,
+        "the file of the second partition is not read"
+    );
+}
+
+/// Consumer on `other` fetches at the end of `t` every 10 ms with no wait until it gets a record
+/// of offset 2 or later; a producer of `first` sends one after 300 ms. Returns how long after
+/// the produce was answered the consumer had the record.
+async fn lag_after_a_produce(
+    first: &mut Conn,
+    other: &mut Conn,
+    id: [u8; 16],
+    limits: Limits,
+) -> Duration {
+    let consuming = async {
+        loop {
+            let answer = fetch(other, 17, ("t", id), &[(0, 2, ROOM)], limits).await;
+            if !batches(partitions(&answer)[0]).is_empty() {
+                return Instant::now();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let producing = async {
+        sleep(Duration::from_millis(300)).await;
+        produce(first, "t", 0, 3).await;
+        Instant::now()
+    };
+    let (seen, produced) = tokio::join!(consuming, producing);
+    seen.saturating_duration_since(produced)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_fetching_at_the_end_again_and_again_sees_a_record_within_two_polls() {
+    let (first, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let (_second, mut other) = reader_beside(&first).await;
+    let lag = lag_after_a_produce(&mut conn, &mut other, id, ROOMY).await;
+    assert!(lag <= Duration::from_millis(100), "seen after {lag:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_fetch_is_answered_within_one_poll_of_the_commit() {
+    let (first, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let (_second, mut other) = reader_beside(&first).await;
+    let waiting = Limits {
+        max_wait_ms: 20_000,
+        ..ROOMY
+    };
+    let lag = lag_after_a_produce(&mut conn, &mut other, id, waiting).await;
+    assert!(lag <= Duration::from_millis(50), "answered after {lag:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_a_broker_reports_never_goes_back() {
+    let (serving, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 3).await;
+    let answer = fetch(&mut conn, 17, ("t", id), &[(0, 3, ROOM)], ROOMY).await;
+    assert_eq!(partitions(&answer)[0].high_watermark, 3);
+    // A later read of pulicat that is older than the one held: fewer records, and an earlier
+    // file record.
+    serving.fake.put(b"i", &encode_counter(0));
+    serving.fake.put(b"d/1/0/l", &encode_counter(1));
+    sleep(Duration::from_millis(200)).await;
+    let answer = fetch(&mut conn, 17, ("t", id), &[(0, 3, ROOM)], ROOMY).await;
+    assert_eq!(codes(&answer), [(0, 0)]);
+    assert_eq!(partitions(&answer)[0].high_watermark, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn while_pulicat_cannot_be_read_a_waiting_fetch_answers_empty_and_works_again_after() {
+    let (serving, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    fetch(&mut conn, 17, ("t", id), &[(0, 2, ROOM)], ROOMY).await;
+    serving.fake.cut_off(true);
+    let waiting = Limits {
+        max_wait_ms: 500,
+        ..ROOMY
+    };
+    let ask = [(0, 2, ROOM)];
+    let (answer, took) = timed(fetch(&mut conn, 17, ("t", id), &ask, waiting)).await;
+    assert_eq!(codes(&answer), [(0, 0)]);
+    assert_eq!(bases(partitions(&answer)[0]), Vec::<i64>::new());
+    assert!(
+        took >= Duration::from_millis(500),
+        "answered after {took:?}"
+    );
+    assert!(took < Duration::from_millis(700), "answered after {took:?}");
+    serving.fake.cut_off(false);
+    let mut other = serving.connect().await;
+    let waiting = Limits {
+        max_wait_ms: 30_000,
+        ..ROOMY
+    };
+    let fetching = timed(fetch(&mut conn, 17, ("t", id), &ask, waiting));
+    let producing = async {
+        sleep(Duration::from_millis(200)).await;
+        produce(&mut other, "t", 0, 3).await.0
+    };
+    let ((answer, took), base) = tokio::join!(fetching, producing);
+    assert_eq!(base, 2);
+    assert_eq!(bases(partitions(&answer)[0]), [2]);
+    assert!(took < Duration::from_secs(10), "answered after {took:?}");
 }

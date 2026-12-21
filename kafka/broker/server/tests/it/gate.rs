@@ -1,12 +1,12 @@
 //! The read gate: a broker holds at most its limit of request bytes. Past it, connections wait
 //! before they read the next request and new connections wait to be accepted; nothing is refused.
-use crate::common::{Conn, Serving, api_versions_request};
+use crate::common::{Conn, Serving, api_versions_request, recorder, value};
 use crate::topics::{create, creates, topic, with_configs};
 use bytes::Bytes;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{Frame, Header, ProduceRequest, ProduceResponse};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
+use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,22 +22,6 @@ const LIMIT: usize = 4 * MIB;
 /// `n` bytes, as a metric counts them.
 fn bytes(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap())
-}
-
-/// A recorder for this test's thread, and the way to read it.
-fn recorder() -> (PrometheusRecorder, PrometheusHandle) {
-    let recorder = PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    (recorder, handle)
-}
-
-/// The value of the metric `name` without labels, 0 when it was never recorded.
-fn value(metrics: &PrometheusHandle, name: &str) -> f64 {
-    let text = metrics.render();
-    let found = text
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
-    found.map_or(0.0, |v| v.parse().unwrap())
 }
 
 /// A broker with the gate, and topic `t` that takes batches of up to 8 MiB.

@@ -6,6 +6,7 @@ use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutPayload};
 use prost::Message as _;
+use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
@@ -204,6 +205,17 @@ pub enum FileError {
     /// S3 refused it, or it is not a file of this format.
     Refused(String),
 }
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(why) => write!(f, "the object store did not answer: {why}"),
+            Self::Refused(why) => write!(f, "the object store refused: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for FileError {}
 
 /// The bucket, for the files of one cluster. Cheap to clone. Objects are put and read by exact
 /// name; nothing is listed.

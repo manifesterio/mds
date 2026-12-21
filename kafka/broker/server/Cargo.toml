@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bytes = "1"
+foyer-memory = "0.22.6"
 mds-kafka-broker-core = { path = "../core" }
 mds-kafka-broker-storage = { path = "../storage" }
 mds-kafka-protocol = { path = "../../protocol" }

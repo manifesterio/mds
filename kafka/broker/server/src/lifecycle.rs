@@ -145,13 +145,14 @@ impl Process {
         tokio::pin!(stop);
         let (watermarks, polling) = Watermarks::new(self.logs.clone());
         let segments = Segments::new(self.files.clone(), self.config.segment_cache_bytes);
-        let reader = Reader::new(watermarks, self.logs.clone(), segments, self.files.clone());
+        let (logs, files) = (self.logs.clone(), self.files.clone());
+        let reader = Reader::new(watermarks, logs, segments.clone(), files);
         // The work of the watermarks lasts as long as the process serves.
         let polling = async {
             polling.await;
             std::future::pending::<()>().await;
         };
-        tokio::pin!(polling);
+        let mut polling = Box::pin(polling);
         let mut replaces = None;
         loop {
             let mut registered = tokio::select! {
@@ -164,6 +165,7 @@ impl Process {
             let (writer, writing) = Writer::new(Tools {
                 run,
                 files: self.files.clone(),
+                segments: segments.clone(),
                 commits: self.commits.clone(),
                 owners: self.owners.clone(),
                 registry: self.registry.clone(),

@@ -168,16 +168,19 @@ async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
                 .filter_map(|(_, read)| read.as_ref().ok())
         };
         let failed = got.iter().flatten().any(|(_, read)| read.is_err());
+        let ends: Vec<(TopicPartition, u64)> = reads()
+            .filter(|read| read.next >= read.bounds.end)
+            .map(|read| (read.at, read.bounds.end))
+            .collect();
+        // A fetch that reached the end of a partition says so, whether it waits or not.
+        let at_end: Vec<TopicPartition> = ends.iter().map(|&(at, _)| at).collect();
+        reader.watermarks().reached(&at_end);
         if failed
             || reads().map(|r| r.bytes).sum::<usize>() >= due.min_bytes
             || Instant::now() >= due.by
         {
             return got;
         }
-        let ends: Vec<(TopicPartition, u64)> = reads()
-            .filter(|read| read.next >= read.bounds.end)
-            .map(|read| (read.at, read.bounds.end))
-            .collect();
         if ends.is_empty() {
             sleep_until(due.by).await;
         } else {
@@ -247,8 +250,12 @@ async fn read_partition(
     let limit = room.min(ask.max_bytes);
     let (mut batches, mut bytes, mut next) = (Vec::new(), 0, offset);
     while next < bounds.end {
-        let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
         let left = limit.saturating_sub(bytes);
+        // With no room left, only the first partition with data may still take one batch.
+        if left == 0 && !(first && bytes == 0) {
+            break;
+        }
+        let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
         let picked = pick(
             &stretch.bytes,
             stretch.base,

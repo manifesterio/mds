@@ -3,7 +3,9 @@
 //! of idempotent producers in a file are checked against the producers' states, which live in the
 //! memory of the run that owns them. A batch is answered only once its file is committed.
 use crate::gate::Held;
+use crate::segments::Segments;
 use crate::topics::ProduceTopics;
+use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_core::producer::Verdict;
@@ -58,6 +60,8 @@ pub type Stored = Result<i64, ErrorCode>;
 pub struct Tools {
     pub run: RunId,
     pub files: Files,
+    /// Where each file put is kept for the reads that follow.
+    pub segments: Segments,
     pub commits: Commits,
     pub owners: Owners,
     pub registry: Registry,
@@ -154,9 +158,9 @@ impl Filling {
     }
 
     /// Lays the file out and starts its put.
-    fn close(self, name: FileName, files: &Files, started: Instant) -> Closed {
+    fn close(self, name: FileName, tools: &Tools, started: Instant) -> Closed {
         let body = FileBody::of(&self.batches);
-        let files = files.clone();
+        let (files, segments) = (tools.files.clone(), tools.segments.clone());
         let bytes = u64::try_from(body.payload.content_length()).unwrap_or(u64::MAX);
         let (places, footer_batches) = (body.places.clone(), body.footer_batches.clone());
         Closed {
@@ -171,6 +175,10 @@ impl Filling {
                 putting.increment(1);
                 let put = files.put(name, &body).await;
                 putting.decrement(1);
+                if put.is_ok() {
+                    // The file's batches lie apart: one copy joins them.
+                    segments.keep(name, Bytes::from(body.payload));
+                }
                 put
             }),
             started,
@@ -239,7 +247,7 @@ async fn fill(
         let Ok(room) = closed.reserve().await else {
             return;
         };
-        room.send(file.close(name, &tools.files, started));
+        room.send(file.close(name, tools, started));
     }
 }
 

@@ -119,7 +119,9 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
   each partition are kept in the memory of the broker that owns the producer; another broker that
   gets one of its batches takes the producer and rebuilds that state from the footers of the
   files of the last 5 minutes. A broker holds at most `MDS_REQUEST_MEMORY_BYTES` of requests, an
-  eighth of its memory by default. Nothing reads the files back yet, and nothing deletes them.
+  eighth of its memory by default, and keeps at most `MDS_SEGMENT_CACHE_BYTES` of files in memory
+  for reads, a quarter of its memory by default. Fetch reads the files back, and nothing deletes
+  them yet.
 - A produce request is copied three times before its batches are stored, so a held byte costs
   about 3.2 bytes of memory at the peak (https://github.com/manifesterio/mds-rs/issues/9). The
   default request-memory limit is an eighth of the memory for that reason.

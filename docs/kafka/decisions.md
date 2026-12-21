@@ -410,6 +410,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-21: when the GET of a partition's file fails or takes 5 s, that partition is
   answered KAFKA_STORAGE_ERROR, as Kafka 3.9.1 answers a failed read of a local log. The broker
   makes one attempt; the other partitions of the request are answered as usual.
+- Amended on 2026-12-21: the cache is the `foyer-memory` crate, in memory only, with no disk tier.
+  Its limit is `MDS_SEGMENT_CACHE_BYTES`, by default a quarter of the memory the process may use.
 
 **K43. Waiting fetches poll high watermarks every 50 ms.**
 - One poller per broker reads the counters `d/{t}/{p}/l` of the partitions that waiting fetches
@@ -417,6 +419,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   partitions moved. The interval is fixed; there is no adaptive polling.
 - Reason: consumer latency is the flush (up to 250 ms) plus up to 50 ms, and the reads are served
   from a replica's memory.
+- Amended on 2026-12-21: the poller reads the partitions that a fetch reached the end of since the
+  last poll, whether the fetch waits or not, and reads nothing when there are none. A partition
+  not held is read at once. Bounds held are replaced only by ones read at a later file record, so an
+  end held never goes back. Bounds read more than 1 s ago are read again by the next poll when a
+  fetch asks about the partition.
 
 **K44. Fetch has its own backpressure, gated like produce.**
 - The broker counts in-flight fetch bytes (responses being built and sent), with a limit derived
