@@ -24,7 +24,7 @@ compatibility.md.
   simulator, not yet built.
 - E14 is on `main` (6924d25): roles and the listener, the registry, the catalog, configs and the
   whole-cluster simulation.
-- E15 is built on `exp/E15-produce`: C15-0 (the types, keys and file layout), C15a (InitProducerId),
+- E15 is on `main` (7ac6d78): C15-0 (the types, keys and file layout), C15a (InitProducerId),
   C15b (one S3 object and one commit for many partitions), C15c (idempotent producers), C15d
   (the timestamp configs and the request-memory limit, measured on the Air) and C15e (the
   simulation of produce and the external suites); see its outcome below. 40 conformance cases are
@@ -451,7 +451,7 @@ start from this total; their own estimates are not corrected yet.
 
 **Who builds it:** Opus 5.5 subagents, reviewed in the main session. Builds and tests run on the Air.
 
-**Outcome (2026-12-18), on `exp/E15-produce`, not yet merged:**
+**Outcome (2026-12-18), merged to `main` as 7ac6d78 on 2026-12-21:**
 - The broker serves Produce (served from version 3, listed from 0, as Kafka 4.0 lists it) and
   InitProducerId. The 10 planned conformance cases pass: produce (8) and init_producer_id (2), 40
   of 78 in all.
@@ -511,9 +511,12 @@ committed.
 
 **Scope:**
 - In:
-  - Fetch v4–17: entries scanned from `d/{t}/{p}/l/{X+1}` (changed by E19: when none is found, the
-    `i/` records give the file and byte range, K49); each batch's base offset written into
-    its header, outside the CRC; a fetch at an offset inside a batch returns the whole batch;
+  - Fetch v4–17: the file records in memory are tried first (K49). Otherwise entries are scanned
+    from `d/{t}/{p}/l/{X+1}` (changed by E19: when none is found, the `i/` records give the file and
+    byte range, K49). A slice's base offset comes from `i` read with the counters (K63). Topics come
+    from the 2 s cache Produce uses (K55 as amended). A partition whose file GET fails or takes 5 s
+    answers KAFKA_STORAGE_ERROR (K42 as amended). Each batch's base offset written into its header,
+    outside the CRC; a fetch at an offset inside a batch returns the whole batch;
     KIP-74 (only the first non-empty partition may pass `max_bytes`); `max_wait` and
     `min_bytes`; OFFSET_OUT_OF_RANGE outside [log start, high watermark]; topic IDs from v13.
   - Fetch sessions (KIP-227) are not kept: the answer always carries session 0, so clients send
@@ -528,8 +531,8 @@ committed.
   - Fetch backpressure (K44).
 - Out: DeleteRecords and retention (E18); consumer groups (E17).
 
-**Tables and keys:** reads only, from `cluster`: `d/{t}/{p}/l` and its entries, `i/` (changed by
-E19), `d/{t}/{p}/s`, `t/{num}`, `ti/{topic_id}`. S3: GETs of `wal/{run}/{seq}`.
+**Tables and keys:** reads only, from `cluster`: `d/{t}/{p}/l` and its entries, `i` and `i/`
+(changed by E19), `d/{t}/{p}/s`, `t/{num}`, `ti/{topic_id}`. S3: GETs of `wal/{run}/{seq}`.
 
 **Allow-list tests it turns on:**
 - Conformance, 7 cases: fetch (4) and list_offsets (3), plus any produce case that E15 moved here

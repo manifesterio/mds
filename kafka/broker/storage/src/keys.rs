@@ -117,6 +117,34 @@ pub fn high_watermark(at: TopicPartition) -> Vec<u8> {
     format!("d/{}/{}/l", at.topic.0, at.partition).into_bytes()
 }
 
+/// A partition's first offset, as a 20-digit counter; absent while it is 0.
+pub fn log_start(at: TopicPartition) -> Vec<u8> {
+    format!("d/{}/{}/s", at.topic.0, at.partition).into_bytes()
+}
+
+/// The prefix of a partition's entries: the runs of its records in objects that are not files.
+pub fn entries(at: TopicPartition) -> Vec<u8> {
+    format!("d/{}/{}/l/", at.topic.0, at.partition).into_bytes()
+}
+
+/// The entry of a partition whose last record is just before offset `end`, at its 20-digit place.
+pub fn entry(at: TopicPartition, end: u64) -> Vec<u8> {
+    [entries(at), encode_counter(end)].concat()
+}
+
+/// The `end` in the key of an entry; `None` when the key is not one.
+pub fn entry_end(key: &[u8]) -> Option<u64> {
+    let (head, place) = key.split_at(key.len().checked_sub(20)?);
+    let head = std::str::from_utf8(head).ok()?;
+    let (topic, partition) = head
+        .strip_prefix("d/")?
+        .strip_suffix("/l/")?
+        .split_once('/')?;
+    topic.parse::<u64>().ok()?;
+    partition.parse::<u32>().ok()?;
+    decode_counter(place).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +193,42 @@ mod tests {
         assert_eq!(high_watermark(at), b"d/17/3/l");
         assert_eq!(producer_owner(ProducerId(48_000)), b"po/48000");
         assert_eq!(taken(RunId(9)), b"pt/9");
+    }
+
+    #[test]
+    fn the_keys_of_fetch() {
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        assert_eq!(log_start(at), b"d/17/3/s");
+        assert_eq!(entries(at), b"d/17/3/l/");
+        assert_eq!(entry(at, 1250), b"d/17/3/l/00000000000000001250");
+        assert!(entry(at, 1250).starts_with(&entries(at)));
+        assert!(!high_watermark(at).starts_with(&entries(at)));
+    }
+
+    #[test]
+    fn an_entry_key_gives_its_end_and_other_keys_give_none() {
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        for end in [0, 1, 1250, u64::MAX] {
+            assert_eq!(entry_end(&entry(at, end)), Some(end));
+        }
+        for key in [
+            &b"d/17/3/l"[..],
+            b"d/17/3/s",
+            b"d/17/3/l/",
+            b"d/17/3/l/1250",
+            b"d/17/3/l/0000000000000000125x",
+            b"d/17/3/l/000000000000000001250",
+            b"d/17/l/00000000000000001250",
+            b"d/x/3/l/00000000000000001250",
+            b"i/00000000000000001250",
+        ] {
+            assert_eq!(entry_end(key), None, "{:?}", String::from_utf8_lossy(key));
+        }
     }
 }

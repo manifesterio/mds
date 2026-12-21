@@ -1,7 +1,7 @@
 //! The topics produce requests name, kept for a short time. A commit checks that its topics still
 //! exist, so a topic kept too long can delay a change but never store data for a deleted topic.
 use mds_kafka_broker_core::batch::ProduceConfigs;
-use mds_kafka_broker_core::ids::{TopicName, TopicNum};
+use mds_kafka_broker_core::ids::{TopicId, TopicName, TopicNum};
 use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::kv::StoreError;
 use std::collections::HashMap;
@@ -78,6 +78,18 @@ impl ProduceTopics {
             found[i] = Some(topic);
         }
         Ok(found)
+    }
+
+    /// The topics with these ids, in that order, `None` for a topic that does not exist, kept
+    /// and read as [`ProduceTopics::find`] does by name.
+    ///
+    /// # Errors
+    /// The catalog could not be read.
+    pub async fn by_ids(
+        &self,
+        ids: &[TopicId],
+    ) -> Result<Vec<Option<Arc<ProduceTopic>>>, StoreError> {
+        todo!()
     }
 
     /// Forgets the topic numbered `num`, which a commit found deleted.

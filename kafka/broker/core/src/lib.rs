@@ -12,6 +12,7 @@ pub mod batch;
 pub mod broker_configs;
 pub mod cluster;
 pub mod configs;
+pub mod fetch;
 pub mod ids;
 pub mod producer;
 pub mod topic;

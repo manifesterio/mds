@@ -89,7 +89,7 @@ Conventions (K20, K21):
 | AlterConfigs v0–2, IncrementalAlterConfigs v0–1 | `Get t/{num}` (Linearizable), then `Submit[Put t/{num} @v]`; on a version mismatch, read again, reapply and retry | One `Submit` per resource. Broker resources make no call (K17). |
 | DescribeConfigs v0–4 | `Get t/{num}` | Defaults filled in. |
 | Metadata for all topics | `Scan t/`, in pages of up to 1,000 keys or 1 MiB | Each page is read at one position. |
-| Lookups by name (Metadata, Produce, ListOffsets, DeleteRecords) or by ID (Fetch v13+, DeleteTopics v6) | `Get tn/{name}` or `Get ti/{id}`, then `Get t/{num}` | Linearizable, with no cache (K55). E15 adds a cache for Produce, whose commit checks that the topic exists. |
+| Lookups by name (Metadata, Produce, ListOffsets, DeleteRecords) or by ID (Fetch v13+, DeleteTopics v6) | `Get tn/{name}` or `Get ti/{id}`, then `Get t/{num}` | Linearizable, with no cache (K55). E15 adds a 2 s cache for Produce, whose commit checks that the topic exists; Fetch uses the same cache (K55 as amended). |
 | DescribeCluster v0–1 | `Get cluster` | |
 | A broker's first start | `Submit[Put cluster if absent]`, then `Get cluster` | |
 
@@ -190,7 +190,7 @@ level-0 file), `ln/{lane}/{window}/{n}` (a lane file) and `ix/{lane}/{window}` (
 
 | request | calls on `cluster` | consistency |
 |---|---|---|
-| Fetch v0–17 | `TransactGet[d/{t}/{p}/l, d/{t}/{p}/s]` and `Scan d/{t}/{p}/l/ From(d/{t}/{p}/l/{X+1})`. An entry or window record found that contains X: read through it. None, or one whose base is past X (a later split committed first): X is in data not yet split, and the `i/` records the broker holds give the file and byte range (K49). | Stale (K27): the broker caches each partition's high watermark, recent entries and the `i/` records of data not yet split, and refreshes them with one poll per partition, shared by every fetch waiting on it. |
+| Fetch v0–17 | The file records in memory first. `TransactGet[i, d/{t}/{p}/l, d/{t}/{p}/s]` (the poll) gives the bounds and the record they were read at (K63). Only when memory does not hold X, `Scan d/{t}/{p}/l/ From(d/{t}/{p}/l/{X+1})`: an entry or window record found that contains X is read through; none, or one whose base is past X (a later split committed first), means X is in data not yet split, and the `i/` records are read again from the watermark (K49). | Stale (K27): the broker caches each partition's high watermark, recent entries and the `i/` records of data not yet split, and refreshes them with one poll per partition, shared by every fetch waiting on it. Topics come from the 2 s cache Produce uses (K55 as amended). |
 | A broker follows the ingest sequence | `Scan i/ From(i/{last seen + 1})`, Stale, kept in memory until the planner's watermark passes it. On a cache miss (a restart): `Get pl/wm`, then `Scan i/ From(i/{wm + 1})`. | Stale. |
 | ListOffsets v0–9 | EARLIEST is `s`, LATEST is `l`. A timestamp T scans entries from `s` for the first with max_ts_ms ≥ T (a window record gives the index object to read), then reads that range from S3 for the exact offset. | Linearizable: clients list offsets right after producing. |
 | DeleteRecords v0–2 | `TransactGet[d/{t}/{p}/l, d/{t}/{p}/s]` (Linearizable), then `Submit[Put d/{t}/{p}/s = o @v (or if absent)]` | Answers low_watermark o. A job deletes the entries below it. |
@@ -295,7 +295,7 @@ answer KAFKA_STORAGE_ERROR.
 | S3 | after S1, run 42 died before it answered | the producer retries seq 50–99 through broker 7 (run 45) | Run 45 takes producer 48000 (`po/48000` → 45, `pt/42` changed), reads the footer of 42/17 and finds the batch. A duplicate: it answers DUPLICATE_SEQUENCE_NUMBER, which clients count as success without an offset; nothing is stored. |
 | S4 | last_seq 99 | seq 150 arrives | OUT_OF_ORDER_SEQUENCE_NUMBER; no `Submit`. |
 | S5 | run 42 stalls with a file that holds seq 100–149 of producer 48000, not yet committed | the producer retries through run 45, which takes it and commits the batch; then run 42 wakes | Run 42's commit aborts at `Check pt/42`. It answers NOT_LEADER_OR_FOLLOWER for producer 48000, forgets it, and commits the rest of the file. |
-| F1 | high watermark 1280, not yet split | Fetch at 1210 | No entry found. The `i/` records in the broker's memory give file 42/17, byte range of `orders`-3 at base 1200: returns from the batch that contains 1210, with base offsets written in. |
+| F1 | high watermark 1280, not yet split | Fetch at 1210 | No entry found. The `i/` records in the broker's memory give file 42/17, byte range of `orders`-3 at base 1200 (`i` = 9001 was read with the counter 1250, and record 9001 holds 50 records of the partition): returns from the batch that contains 1210, with base offsets written in. |
 | F2 | start 1000, high watermark 1280 | Fetch at 900 or 1300 | OFFSET_OUT_OF_RANGE. |
 | F3 | after the split of file 42/17 | Fetch at 1210 | Entry `…1250` points at a lane file range: read through it. |
 

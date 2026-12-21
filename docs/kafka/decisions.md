@@ -250,6 +250,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   one poll later.
 - Amended on 2026-12-14 by K49: for data not yet split, the broker also follows `i/` and keeps the
   file records of the last few seconds in memory.
+- Amended on 2026-12-21 by K63: the poll reads `i` with each partition's counters.
 
 **K28. Replaced on 2026-12-14 by K50 to K52.**
 - It said: segments are compacted like an LSM tree, 2048-style per run, into multi-partition files,
@@ -402,6 +403,9 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-14 by K49: a fetch of data not yet split finds its file and byte range in the
   `i/` records, and reads the byte range from the cached file or by range GET. After the split, a
   fetch reads a lane file range of about 14 MB at the benchmark; ranges are range GETs.
+- Amended on 2026-12-21: when the GET of a partition's file fails or takes 5 s, that partition is
+  answered KAFKA_STORAGE_ERROR, as Kafka 3.9.1 answers a failed read of a local log. The broker
+  makes one attempt; the other partitions of the request are answered as usual.
 
 **K43. Waiting fetches poll high watermarks every 50 ms.**
 - One poller per broker reads the counters `d/{t}/{p}/l` of the partitions that waiting fetches
@@ -479,6 +483,9 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   an entry found past X is not enough.
 - Reason: with no entry row per partition at commit (K48), the file record is the only locator for
   the last few seconds. The split's entries take over after that.
+- Amended on 2026-12-21: a fetch looks in the file records in memory first. It Scans
+  `d/{t}/{p}/l/` only when they do not hold X; then an entry that contains X is read through, and
+  otherwise the file records are read again from the watermark. A slice's offsets come from K63.
 
 **K50. Compaction copies each byte once: split into lane files, in windows.**
 - This replaces K28. It is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13)
@@ -592,6 +599,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Reason: a cache that is read again only on a miss would keep answering a topic that another broker
   deleted or grew. Metadata requests are rare. Produce gets a cache in E15, where each commit checks
   that its topics exist (K22). Decided on 2026-12-15.
+- Amended on 2026-12-21: Fetch uses the cache Produce uses, kept 2 s, by name and by topic ID. A
+  deleted topic can be fetched for up to 2 s.
 
 **K56. A broker that cannot heartbeat for 9 s stops answering.**
 - The time runs from the moment the last heartbeat that succeeded was started. At 9 s the broker
@@ -699,3 +708,16 @@ confirmed on 2026-12-18.**
   commit, the heartbeat and the registry do not.
 - Reason: 20 brokers with 48 slots and 3 calls of their own make 1,020, so neither limit is met, and
   a flood of Metadata requests cannot crowd out a commit or a heartbeat.
+
+**K63. A slice's base offset comes from `i` read together with the partition's counter. Decided on
+2026-12-21.**
+- A file record holds no offsets, and a Scan of `i/` returns only the record. A broker reads `i`,
+  `d/{t}/{p}/l` and `d/{t}/{p}/s` in one TransactGet: just after record `i` the partition ended at
+  `l`. Counting the partition's records back through the file records it holds gives each slice's
+  end, and its base is its end minus its count.
+- Example: `i` = 9001 and `d/17/3/l` = 1250, and record 9001 holds 50 records of `orders`-3: that
+  slice holds offsets 1200 to 1249.
+- The poller (K43) reads `i` in the same TransactGet as the counters, so it costs no extra call.
+- Reason: counting forward from the first record works only while a broker holds every record since
+  the first, which ends when the planner's watermark trims them (K51). Returning the counters from
+  a Scan would change D91.

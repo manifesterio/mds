@@ -7,6 +7,7 @@ pub mod common;
 pub mod declared;
 pub mod files;
 pub mod kv;
+pub mod log;
 pub mod owners;
 pub mod producer_ids;
 pub mod rebuild;

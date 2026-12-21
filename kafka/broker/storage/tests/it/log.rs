@@ -1,0 +1,209 @@
+//! What a broker reads of the partitions' logs, after files were committed through `Commits`.
+use crate::common::{Fake, counting};
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_storage::commits::{Commits, FileCommit};
+use mds_kafka_broker_storage::files::Slice;
+use mds_kafka_broker_storage::kv::{Consistency, StoreError};
+use mds_kafka_broker_storage::log::{Bounds, FileRecord, Logs, SplitEntry};
+use mds_kafka_broker_storage::values::{EntryValue, encode_counter};
+use prost::Message as _;
+use std::time::Duration;
+
+const RETRY_FOR: Duration = Duration::from_secs(1);
+
+fn at(topic: u64, partition: u32) -> TopicPartition {
+    TopicPartition {
+        topic: TopicNum(topic),
+        partition,
+    }
+}
+
+fn slice(at: TopicPartition, start: u64, len: u64, records: u32) -> Slice {
+    Slice {
+        at,
+        start,
+        len,
+        records,
+    }
+}
+
+fn name(seq: u64) -> FileName {
+    FileName { run: RunId(9), seq }
+}
+
+/// A fake with topics 17 and 18 and three files committed: 17-0 holds 5, then 3 and 4 records,
+/// 17-1 holds 2 in the first.
+async fn committed() -> (Fake, Logs, Vec<Vec<Slice>>) {
+    let fake = Fake::default();
+    fake.put(b"t/17", b"x");
+    fake.put(b"t/18", b"x");
+    let kv = fake.kv(RETRY_FOR, counting());
+    let commits = Commits::new(kv.clone());
+    let files = vec![
+        vec![slice(at(17, 0), 0, 100, 5), slice(at(17, 1), 100, 40, 2)],
+        vec![slice(at(17, 0), 0, 60, 3)],
+        vec![slice(at(17, 0), 0, 80, 4), slice(at(18, 0), 80, 10, 1)],
+    ];
+    for (n, slices) in (1..).zip(&files) {
+        let file = FileCommit {
+            file: name(n),
+            bytes: 200,
+            taken: None,
+            claims: Vec::new(),
+            slices: slices.clone(),
+            refused: Vec::new(),
+        };
+        commits.commit(&file).await.unwrap();
+    }
+    (fake, Logs::new(kv), files)
+}
+
+#[track_caller]
+fn corrupt<T: std::fmt::Debug>(read: &Result<T, StoreError>) {
+    let Err(StoreError::Corrupt { .. }) = read else {
+        panic!("expected Corrupt, got {read:?}");
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bounds_of_partitions_come_from_one_read_in_the_order_asked() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"d/17/1/s", &encode_counter(1));
+    let asked = [at(17, 1), at(18, 0), at(17, 0), at(18, 7)];
+    let bounds = logs.bounds(&asked, Consistency::Linearizable).await;
+    let bounds_of = |start, end| Bounds {
+        start,
+        end,
+        as_of: IngestSeq(3),
+    };
+    let expected = [
+        bounds_of(1, 2),
+        bounds_of(0, 1),
+        bounds_of(0, 12),
+        bounds_of(0, 0),
+    ];
+    assert_eq!(bounds.unwrap(), expected);
+    let reads = fake.transact_reads();
+    assert_eq!(reads.len(), 1, "TransactGets");
+    assert_eq!(reads[0].len(), 9, "keys: i, then l and s of each partition");
+    assert_eq!(reads[0][0], b"i");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bounds_of_a_log_nothing_was_committed_to_are_zero() {
+    let fake = Fake::default();
+    let logs = Logs::new(fake.kv(RETRY_FOR, counting()));
+    let bounds = logs.bounds(&[at(1, 0)], Consistency::Stale).await.unwrap();
+    let expected = Bounds {
+        start: 0,
+        end: 0,
+        as_of: IngestSeq(0),
+    };
+    assert_eq!(bounds, [expected]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn more_than_49_partitions_are_read_in_more_than_one_transact_get() {
+    let (fake, logs, _) = committed().await;
+    let asked: Vec<TopicPartition> = (0..60).map(|n| at(17, n)).collect();
+    let bounds = logs.bounds(&asked, Consistency::Stale).await.unwrap();
+    assert_eq!(bounds.len(), 60);
+    assert_eq!((bounds[0].end, bounds[1].end, bounds[59].end), (12, 2, 0));
+    let mut sizes: Vec<usize> = fake.transact_reads().iter().map(Vec::len).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [23, 99], "keys of the two reads");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_counter_that_is_not_20_digits_is_corrupt() {
+    for key in [&b"d/17/0/l"[..], b"d/17/0/s", b"i"] {
+        let (fake, logs, _) = committed().await;
+        fake.put(key, b"12");
+        let read = logs.bounds(&[at(17, 0)], Consistency::Stale).await;
+        corrupt(&read);
+    }
+}
+
+fn entry(object: &str, start: u64, len: u64, records: u32) -> Vec<u8> {
+    EntryValue {
+        object: object.to_owned(),
+        start,
+        len,
+        records,
+        max_timestamp_ms: 77,
+    }
+    .encode_to_vec()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_entry_after_an_offset_is_the_first_that_ends_past_it() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"d/17/0/l/00000000000000000100", &entry("a", 10, 5, 40));
+    fake.put(b"d/17/0/l/00000000000000000200", &entry("b", 0, 9, 50));
+    fake.put(b"d/17/1/l/00000000000000000150", &entry("other", 0, 9, 50));
+    let after = |offset| logs.entry_after(at(17, 0), offset, Consistency::Linearizable);
+    let expected = |base, end, object: &str, range| SplitEntry {
+        base,
+        end,
+        object: object.to_owned(),
+        range,
+        max_timestamp_ms: 77,
+    };
+    assert_eq!(
+        after(70).await.unwrap(),
+        Some(expected(60, 100, "a", 10..15))
+    );
+    assert_eq!(
+        after(99).await.unwrap(),
+        Some(expected(60, 100, "a", 10..15))
+    );
+    assert_eq!(
+        after(100).await.unwrap(),
+        Some(expected(150, 200, "b", 0..9))
+    );
+    assert_eq!(
+        after(199).await.unwrap(),
+        Some(expected(150, 200, "b", 0..9))
+    );
+    assert_eq!(after(200).await.unwrap(), None);
+    assert_eq!(
+        after(0).await.unwrap(),
+        Some(expected(60, 100, "a", 10..15))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_cannot_be_read_is_corrupt() {
+    for value in [
+        b"\xff".to_vec(),
+        entry("a", 0, 5, 101),
+        entry("a", u64::MAX, 2, 1),
+    ] {
+        let (fake, logs, _) = committed().await;
+        fake.put(b"d/17/0/l/00000000000000000100", &value);
+        let read = logs.entry_after(at(17, 0), 5, Consistency::Stale).await;
+        corrupt(&read);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_file_records_after_a_place_are_read_in_order() {
+    let (_, logs, files) = committed().await;
+    let record = |n: u64| FileRecord {
+        seq: IngestSeq(n),
+        file: name(n),
+        slices: files[usize::try_from(n).unwrap() - 1].clone(),
+    };
+    let after = |n| logs.records_after(IngestSeq(n), Consistency::Linearizable);
+    assert_eq!(after(0).await.unwrap(), [record(1), record(2), record(3)]);
+    assert_eq!(after(1).await.unwrap(), [record(2), record(3)]);
+    assert_eq!(after(3).await.unwrap(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_record_that_cannot_be_read_is_corrupt() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"i/00000000000000000004", b"\xff");
+    let read = logs.records_after(IngestSeq(2), Consistency::Stale).await;
+    corrupt(&read);
+}
