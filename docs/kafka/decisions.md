@@ -628,7 +628,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Decided on 2026-12-17. It replaces K26's producer state in pulicat, and K48's `put_if` of it.
 - The working state, the last 5 batches of each producer on each partition with their offsets, is in
   the memory of the one broker that owns the producer. A producer is owned; partitions are not.
-- `po/{pid}` names the run that owns the producer, and the runs that owned it in the last 5 minutes.
+- `po/{pid}` names the run that owns the producer, and the runs that owned it before, from the first
+  one replaced in the last 5 minutes on.
   A producer not seen before is claimed in the file's own commit, as a `put_if` absent. It is written
   again only when the producer moves.
 - A producer moves when its batch reaches another broker. That broker takes it in one `Submit`:
@@ -638,8 +639,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   reads `po/` of every other producer it remembers before it uses it again: `pt/` does not say which
   producer was taken.
 - After the take, the new owner rebuilds the state from the footers of the files the earlier owners
-  committed in the last 5 minutes: longer than the 2 minutes a Java producer retries, and equal to
-  librdkafka's. It finds them by name: `w/{run}/{seq}`, counted down from the run's `reserved`. That
+  committed, from the first file of the last 5 minutes on: longer than the 2 minutes a Java producer
+  retries, and equal to librdkafka's. Time only picks that first file. Every file after it in the log
+  is read whatever its own time says, because each file's time comes from the clock of the broker that
+  committed it, and clocks differ: a cut by time alone could keep a file and drop a later one. It finds them by name: `w/{run}/{seq}`, counted down from the run's `reserved`. That
   record lists the batches of the footer that were refused. Footers already read are kept for the next
   producer taken from the same run, since a broker's producers all move within seconds.
   Files are put in order by the log position at which their `w/` record was written, since a producer can

@@ -159,7 +159,7 @@ here; cleanup deletes `r/{N}` and `f/{N}` once every segment of a fenced run is 
 | `d/{t}/{p}/l` | the high watermark (an Append counter, moved by the file's `also`) | `d/17/3/l` → `00000000000000001250` |
 | `d/{t}/{p}/l/{end}` | an entry written by a split: lane file, byte_start, byte_len, count, max_ts_ms; or, after sealing, a window record: index object, position | `d/17/3/l/00000000000000001250` → `ln/f3/…/7`, 14680064, 14680064, 12000, 1764979261234 |
 | `d/{t}/{p}/s` | log_start_offset (missing means 0) | `d/17/3/s` → 1000 |
-| `po/{pid}` | the run that owns the producer, and the runs that owned it in the last 5 minutes, each with when it stopped (K59) | `po/48000` → 42 |
+| `po/{pid}` | the run that owns the producer, and the runs that owned it before, from the first one replaced in the last 5 minutes on, each with when it stopped (K59) | `po/48000` → 42 |
 | `pt/{run}` | changed each time another broker takes a producer from this run | `pt/42` → 1764979261234 |
 | `pl/wm` | the complete-sequence watermark: every file record up to it is split | `pl/wm` → `00000000000000008700` |
 | `la/{t}/{p}` | the partition's lane class (fast or slow), its lane, and the rate that decided it | `la/17/3` → fast, f9, 4800000 |
@@ -185,7 +185,8 @@ level-0 file), `ln/{lane}/{window}/{n}` (a lane file) and `ix/{lane}/{window}` (
   with its original offset; a batch that skips a sequence number or carries an old epoch is refused.
   Under KIP-360 an idempotent producer bumps its own epoch, so the epoch is tracked per partition.
 - A broker that receives a batch of a producer owned by another run takes the producer, then rebuilds
-  its state from the footers of the files the earlier owners committed in the last 5 minutes.
+  its state from the footers of the files the earlier owners committed, from the first file of the
+  last 5 minutes on in the order of the log.
 
 | request | calls on `cluster` | consistency |
 |---|---|---|

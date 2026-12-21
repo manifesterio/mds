@@ -486,9 +486,16 @@ start from this total; their own estimates are not corrected yet.
   stored, and a Java client with idempotence off and more than one request in flight may store
   the batches it sends again in another order, as after any error it retries. See
   `tools/compat/kafka-java/FINDINGS.md`.
+- Found after the outcome by model checking the commit path (2026-12-20) and fixed: the rebuild of
+  a producer's state cut each run's files by time, on the clocks of different brokers, and then
+  read them in log order. With clocks 200 ms apart it could keep a file and drop a later one, so
+  the producer's next batch was refused OUT_OF_ORDER_SEQUENCE_NUMBER and a retry of its newest
+  batch would have been stored again. Now time only picks the first file, every later file of the
+  producer's own runs is read, and an earlier owner is dropped only from the old end of the list
+  (K59). The simulation cannot reach this: its runs last 80 s and the window is 5 minutes.
 - Not built: a produce request is copied three times before it is stored
   (https://github.com/manifesterio/mds-rs/issues/9).
-- Lines: `kafka` 5,933 of 6,900, `manifester` 503 of 600 (`tools/loc.sh`).
+- Lines: `kafka` 6,008 of 6,900, `manifester` 503 of 600 (`tools/loc.sh`).
 
 ## E16. Fetch and ListOffsets
 
@@ -768,6 +775,10 @@ lease expiry, two planners and a restarted broker.
     makes a partition fast or slow, the complete-sequence watermark.
   - The split (K50): reading level-0 files once, lane files by multipart upload, entries in several
     `Submit`s, the last advancing the watermark and queuing the level-0 files in `gc/`.
+    Marking a level-0 file dead writes its `w/` record again, which changes the record's version,
+    and the rebuild of a producer's state (E15) puts files in order by that version. The split
+    must keep that order: for example, the record keeps the log position of its commit and the
+    rebuild sorts by it. A test rebuilds a producer across a file marked dead.
   - Windows, tier merges of slow lanes on the K schedule, and the closeout.
   - Sealing and the index object, and the newest-first swap of rows (K52).
   - Retention by whole windows, and GC with the read grace and the reservation TTL (K51).
