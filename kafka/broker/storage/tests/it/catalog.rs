@@ -439,6 +439,25 @@ async fn lookups_by_name_read_past_100_keys_in_the_order_asked() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lookups_by_id_answer_in_the_order_asked_with_none_for_an_id_that_does_not_exist() {
+    let (fake, kv) = start(RETRY_FOR);
+    let catalog = Catalog::new(kv);
+    let topics = create_all(&catalog, ["a".to_owned(), "b".to_owned()]).await;
+    let asked = [topics[1].id, TopicId([9; 16]), topics[0].id];
+    let before = fake.transact_reads().len();
+    let found = catalog.by_ids(&asked).await.unwrap();
+    assert_eq!(
+        found,
+        [Some(topics[1].clone()), None, Some(topics[0].clone())]
+    );
+    assert_eq!(
+        fake.transact_reads().len() - before,
+        2,
+        "the ids, then the records"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_name_whose_record_is_gone_is_absent_but_a_record_of_another_topic_is_corrupt() {
     let (fake, kv) = start(RETRY_FOR);
     let catalog = Catalog::new(kv);

@@ -522,8 +522,9 @@ committed.
   - Fetch sessions (KIP-227) are not kept: the answer always carries session 0, so clients send
     full fetches. `read_committed` reads like `read_uncommitted`, since there are no transactions.
   - The read path: the segment LRU (K42), range GETs for files above level 0, the high
-    watermark poller (K43), and the follower of `i/` (a Scan from the last sequence seen; on a cache
-    miss, a Scan from the planner's watermark, K49).
+    watermark poller (K43), and the follower of `i/` (a Scan from the last sequence seen, from the
+    first record on a new broker; the planner's watermark is read from E19 on, K49). An offset past
+    the cached high watermark is read again, Linearizable, before OFFSET_OUT_OF_RANGE (K27).
   - ListOffsets v0–9: EARLIEST from `d/{t}/{p}/s` (0 while it is missing; E18 writes it), LATEST
     from `d/{t}/{p}/l`; by timestamp, scan entries from `s` for the first with `max_ts_ms ≥ T`,
     then read that range from S3 for the exact offset; MAX_TIMESTAMP and the v8–9 special values

@@ -5,8 +5,11 @@ use crate::config::BrokerConfig;
 use crate::env::Env;
 use crate::gate::ReadGate;
 use crate::listener::{Accepted, serve};
+use crate::reader::Reader;
+use crate::segments::Segments;
 use crate::state::BrokerState;
 use crate::topics::ProduceTopics;
+use crate::watermarks::Watermarks;
 use crate::writer::{Tools, Writer};
 use mds_kafka_broker_core::cluster::{BROKER_DEAD_AFTER, HEARTBEAT_INTERVAL};
 use mds_kafka_broker_core::cluster::{Broker, Cluster, ClusterDefaults};
@@ -15,6 +18,7 @@ use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::commits::Commits;
 use mds_kafka_broker_storage::files::Files;
 use mds_kafka_broker_storage::kv::{Kv, StoreError};
+use mds_kafka_broker_storage::log::Logs;
 use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
@@ -45,6 +49,7 @@ pub struct Process {
     catalog: Catalog,
     producer_ids: Arc<ProducerIds>,
     files: Files,
+    logs: Logs,
     commits: Commits,
     owners: Owners,
     cluster: Cluster,
@@ -103,7 +108,8 @@ pub async fn start(
         gate: ReadGate::new(limit),
         config,
         catalog: Catalog::new(clients.clone()),
-        producer_ids: Arc::new(ProducerIds::new(clients)),
+        producer_ids: Arc::new(ProducerIds::new(clients.clone())),
+        logs: Logs::new(clients),
         owners: Owners::new(kv, files.clone()),
         files,
         commits,
@@ -137,6 +143,15 @@ impl Process {
         Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         tokio::pin!(stop);
+        let (watermarks, polling) = Watermarks::new(self.logs.clone());
+        let segments = Segments::new(self.files.clone(), self.config.segment_cache_bytes);
+        let reader = Reader::new(watermarks, self.logs.clone(), segments, self.files.clone());
+        // The work of the watermarks lasts as long as the process serves.
+        let polling = async {
+            polling.await;
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(polling);
         let mut replaces = None;
         loop {
             let mut registered = tokio::select! {
@@ -155,13 +170,15 @@ impl Process {
                 topics: Arc::clone(&topics),
             });
             let writing = Box::pin(writing);
-            let state = Arc::new(self.state(registered.broker.clone(), topics, writer));
+            let this = registered.broker.clone();
+            let state = Arc::new(self.state(this, topics, writer, reader.clone()));
             let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;
             tracing::info!(run = run.0, "registered; serving");
             let ended = tokio::select! {
                 () = serve(&mut incoming, Arc::clone(&state), self.gate.clone()) => false,
                 () = self.keep_alive(&state, &mut registered) => true,
                 () = writing => true,
+                () = &mut polling => false,
                 () = &mut stop => false,
             };
             if !ended {
@@ -174,11 +191,17 @@ impl Process {
         }
     }
 
-    fn state(&self, this: Broker, topics: Arc<ProduceTopics>, writer: Writer) -> BrokerState {
+    fn state(
+        &self,
+        this: Broker,
+        topics: Arc<ProduceTopics>,
+        writer: Writer,
+        reader: Reader,
+    ) -> BrokerState {
         let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
         let ids = Arc::clone(&self.producer_ids);
         let wall = self.env.wall.clone();
-        BrokerState::new(catalog, ids, topics, writer, cluster, this, wall)
+        BrokerState::new(catalog, ids, topics, writer, reader, cluster, this, wall)
     }
 
     /// Registers a new run, trying again every heartbeat interval until pulicat takes it.

@@ -1,7 +1,60 @@
 //! Fetch.
-use super::Answer;
+use super::{Answer, Later, store_failure};
+use crate::reader::{ReadError, Reader};
 use crate::state::{BrokerState, RequestContext};
-use mds_kafka_protocol::FetchRequest;
+use crate::topics::ProduceTopic;
+use mds_kafka_broker_core::fetch::pick;
+use mds_kafka_broker_core::ids::{TopicId, TopicName, TopicPartition};
+use mds_kafka_broker_storage::log::Bounds;
+use mds_kafka_protocol::fetch_request::FetchTopic;
+use mds_kafka_protocol::fetch_response::{FetchableTopicResponse, PartitionData};
+use mds_kafka_protocol::record::deflated::{Batch, Frame};
+use mds_kafka_protocol::{Body, ErrorCode, FetchRequest, FetchResponse};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{Instant, sleep_until, timeout_at};
+
+/// The first version that names topics by id.
+const FIRST_BY_ID: i16 = 13;
+
+/// The isolation level that reads only committed records.
+const READ_COMMITTED: i8 = 1;
+
+/// A partition of the request.
+struct Ask {
+    index: i32,
+    offset: i64,
+    max_bytes: usize,
+    place: Result<TopicPartition, ErrorCode>,
+}
+
+/// A topic of the request, as the answer names it.
+struct Asked {
+    name: Option<String>,
+    id: Option<[u8; 16]>,
+    asks: Vec<Ask>,
+}
+
+/// What was read of a partition.
+struct Read {
+    at: TopicPartition,
+    bounds: Bounds,
+    batches: Vec<Batch>,
+    bytes: usize,
+    /// The offset after the last record read, or the one asked when none was.
+    next: u64,
+}
+
+/// The answer for each partition of a request, in order: its index and what was read.
+type Got = Vec<Vec<(i32, Result<Read, ErrorCode>)>>;
+
+/// When an answer is due: the room it has, the bytes it waits for, and the time it waits to.
+#[derive(Clone, Copy)]
+struct Due {
+    room: usize,
+    min_bytes: usize,
+    by: Instant,
+}
 
 /// Answers the partitions of the request in the order it names them, as Kafka 3.9.1 does for
 /// versions 4 to 17: topics are named by name up to version 12 and by id from 13. A fetch at an
@@ -9,13 +62,270 @@ use mds_kafka_protocol::FetchRequest;
 /// the request's `max_bytes`, and each partition stops at its `partition_max_bytes` the same way.
 ///
 /// The answer comes at once when `min_bytes` are there, else when they arrive or `max_wait_ms`
-/// passes. An offset outside `start..=end` answers OFFSET_OUT_OF_RANGE; an unknown topic or
-/// partition answers UNKNOWN_TOPIC_OR_PARTITION, and an unknown topic id UNKNOWN_TOPIC_ID. A
-/// partition whose file cannot be read answers KAFKA_STORAGE_ERROR and the others are answered as
-/// usual. No sessions are kept: the session id is always 0. `read_committed` reads like
-/// `read_uncommitted`.
+/// passes. An offset outside `start..=end` answers OFFSET_OUT_OF_RANGE, after a new read of the
+/// bounds when it is past the end held; an unknown topic or partition answers
+/// UNKNOWN_TOPIC_OR_PARTITION, and an unknown topic id UNKNOWN_TOPIC_ID. A partition whose file
+/// cannot be read answers KAFKA_STORAGE_ERROR and the others are answered as usual. No sessions
+/// are kept: the session id is always 0. `read_committed` reads like `read_uncommitted`.
 ///
 /// The answer is `Answer::Later`, so the connection handles its next request meanwhile.
 pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: FetchRequest) -> Answer {
-    todo!()
+    let topics = request.topics.unwrap_or_default();
+    let found = lookup(state, &topics, ctx.api_version >= FIRST_BY_ID).await;
+    let asked: Vec<Asked> = topics.into_iter().zip(found).map(asked).collect();
+    let size = |bytes: i32| usize::try_from(bytes).unwrap_or(0);
+    let wait = Duration::from_millis(u64::try_from(request.max_wait_ms).unwrap_or(0));
+    let due = Due {
+        room: request.max_bytes.map_or(usize::MAX, size),
+        min_bytes: size(request.min_bytes),
+        by: Instant::now() + wait,
+    };
+    let committed = request.isolation_level == Some(READ_COMMITTED);
+    let reader = state.reader().clone();
+    Answer::Later(Later::new(async move {
+        let got = gather_until_due(&reader, &asked, due).await;
+        Body::from(response(asked, got, committed))
+    }))
+}
+
+/// The topic of each requested one, or the code it is answered with.
+async fn lookup(
+    state: &BrokerState,
+    topics: &[FetchTopic],
+    by_id: bool,
+) -> Vec<Result<Arc<ProduceTopic>, ErrorCode>> {
+    let highest = |topic: &FetchTopic| {
+        let partitions = topic.partitions.iter().flatten();
+        let highest = partitions.map(|p| p.partition).max().unwrap_or(0);
+        u32::try_from(highest).unwrap_or(0)
+    };
+    let found = if by_id {
+        let wanted: Vec<(TopicId, u32)> = topics
+            .iter()
+            .map(|t| (TopicId(t.topic_id.unwrap_or_default()), highest(t)))
+            .collect();
+        state.topics().by_ids(&wanted).await
+    } else {
+        let wanted: Vec<Option<(TopicName, u32)>> = topics
+            .iter()
+            .map(|t| Some((TopicName::parse(t.topic.as_ref()?).ok()?, highest(t))))
+            .collect();
+        let asked: Vec<(TopicName, u32)> = wanted.iter().flatten().cloned().collect();
+        state.topics().find(&asked).await.map(|found| {
+            let mut found = found.into_iter();
+            wanted
+                .iter()
+                .map(|w| w.as_ref().and_then(|_| found.next().flatten()))
+                .collect()
+        })
+    };
+    let unknown = if by_id {
+        ErrorCode::UnknownTopicId
+    } else {
+        ErrorCode::UnknownTopicOrPartition
+    };
+    match found {
+        Ok(found) => found.into_iter().map(|t| t.ok_or(unknown)).collect(),
+        Err(error) => {
+            let code = store_failure(&error, ErrorCode::KafkaStorageError);
+            topics.iter().map(|_| Err(code)).collect()
+        }
+    }
+}
+
+/// The partitions of a requested topic, each with where it is or the code it is answered with.
+fn asked((topic, found): (FetchTopic, Result<Arc<ProduceTopic>, ErrorCode>)) -> Asked {
+    let place = |index: i32| {
+        let topic = found.as_ref().map_err(|&code| code)?;
+        let partition = u32::try_from(index).ok().filter(|&p| p < topic.partitions);
+        let partition = partition.ok_or(ErrorCode::UnknownTopicOrPartition)?;
+        Ok(TopicPartition {
+            topic: topic.num,
+            partition,
+        })
+    };
+    let asks = topic.partitions.iter().flatten().map(|p| Ask {
+        index: p.partition,
+        offset: p.fetch_offset,
+        max_bytes: usize::try_from(p.partition_max_bytes).unwrap_or(0),
+        place: place(p.partition),
+    });
+    Asked {
+        name: topic.topic.clone(),
+        id: topic.topic_id,
+        asks: asks.collect(),
+    }
+}
+
+/// Reads the partitions, and again after the ends move until the answer is due: when a partition
+/// has an error, when `min_bytes` are read, or at the time it waits to.
+async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
+    loop {
+        let got = gather(reader, topics, due.room).await;
+        let reads = || {
+            got.iter()
+                .flatten()
+                .filter_map(|(_, read)| read.as_ref().ok())
+        };
+        let failed = got.iter().flatten().any(|(_, read)| read.is_err());
+        if failed
+            || reads().map(|r| r.bytes).sum::<usize>() >= due.min_bytes
+            || Instant::now() >= due.by
+        {
+            return got;
+        }
+        let ends: Vec<(TopicPartition, u64)> = reads()
+            .filter(|read| read.next >= read.bounds.end)
+            .map(|read| (read.at, read.bounds.end))
+            .collect();
+        if ends.is_empty() {
+            sleep_until(due.by).await;
+        } else {
+            let _ = timeout_at(due.by, reader.watermarks().moved(&ends)).await;
+        }
+    }
+}
+
+/// One read of every partition, in order, sharing `room`.
+async fn gather(reader: &Reader, topics: &[Asked], mut room: usize) -> Got {
+    let places: Vec<TopicPartition> = topics
+        .iter()
+        .flat_map(|topic| &topic.asks)
+        .filter_map(|ask| ask.place.ok())
+        .collect();
+    let mut bounds = match reader.watermarks().bounds(&places).await {
+        Ok(found) => found.into_iter().map(Ok).collect(),
+        Err(error) => {
+            let code = store_failure(&error, ErrorCode::KafkaStorageError);
+            places.iter().map(|_| Err(code)).collect::<Vec<_>>()
+        }
+    }
+    .into_iter();
+    let mut first = true;
+    let mut got = Vec::with_capacity(topics.len());
+    for topic in topics {
+        let mut partitions = Vec::with_capacity(topic.asks.len());
+        for ask in &topic.asks {
+            let read = match ask.place {
+                Ok(at) => {
+                    let found = bounds.next().unwrap_or(Err(ErrorCode::UnknownServerError));
+                    read_partition(reader, ask, (at, found), room, first).await
+                }
+                Err(code) => Err(code),
+            };
+            if let Ok(read) = &read {
+                room = room.saturating_sub(read.bytes);
+                first &= read.bytes == 0;
+            }
+            partitions.push((ask.index, read));
+        }
+        got.push(partitions);
+    }
+    got
+}
+
+/// Reads one partition from its offset, over as many stretches as there is room for. `first`
+/// says that no partition has returned anything yet, so that this one may pass `room`, and its
+/// own limit, with its first batch.
+async fn read_partition(
+    reader: &Reader,
+    ask: &Ask,
+    (at, found): (TopicPartition, Result<Bounds, ErrorCode>),
+    room: usize,
+    first: bool,
+) -> Result<Read, ErrorCode> {
+    let mut bounds = found?;
+    let offset = u64::try_from(ask.offset).map_err(|_| ErrorCode::OffsetOutOfRange)?;
+    if offset > bounds.end {
+        // The bounds held may be old, and a consumer told OFFSET_OUT_OF_RANGE resets its position.
+        let fresh = reader.watermarks().fresh(at).await;
+        bounds = fresh.map_err(|e| store_failure(&e, ErrorCode::KafkaStorageError))?;
+    }
+    if offset < bounds.start || offset > bounds.end {
+        return Err(ErrorCode::OffsetOutOfRange);
+    }
+    let limit = room.min(ask.max_bytes);
+    let (mut batches, mut bytes, mut next) = (Vec::new(), 0, offset);
+    while next < bounds.end {
+        let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
+        let left = limit.saturating_sub(bytes);
+        let picked = pick(
+            &stretch.bytes,
+            stretch.base,
+            next,
+            left,
+            first && bytes == 0,
+        );
+        let picked = picked.map_err(|_| ErrorCode::UnknownServerError)?;
+        if picked.batches.is_empty() {
+            break;
+        }
+        bytes += picked.bytes;
+        next = picked.next_offset;
+        batches.extend(picked.batches);
+    }
+    Ok(Read {
+        at,
+        bounds,
+        batches,
+        bytes,
+        next,
+    })
+}
+
+/// The code a partition is answered with when its bytes could not be read.
+fn read_failure(error: ReadError) -> ErrorCode {
+    match error {
+        ReadError::Store(error) => store_failure(&error, ErrorCode::KafkaStorageError),
+        ReadError::File(error) => {
+            tracing::warn!(?error, "a file could not be read");
+            ErrorCode::KafkaStorageError
+        }
+    }
+}
+
+fn response(topics: Vec<Asked>, got: Got, committed: bool) -> FetchResponse {
+    let responses = topics.into_iter().zip(got).map(|(topic, got)| {
+        let partitions = got
+            .into_iter()
+            .map(|(index, read)| partition(index, read, committed));
+        FetchableTopicResponse::default()
+            .topic(topic.name)
+            .topic_id(topic.id)
+            .partitions(Some(partitions.collect()))
+    });
+    FetchResponse::default()
+        .throttle_time_ms(Some(0))
+        .error_code(Some(0))
+        .session_id(Some(0))
+        .responses(Some(responses.collect()))
+}
+
+/// A partition's answer. An error has no records and offsets of -1, as Kafka 3.9.1 sends it.
+fn partition(index: i32, read: Result<Read, ErrorCode>, committed: bool) -> PartitionData {
+    let answer = PartitionData::default()
+        .partition_index(index)
+        .preferred_read_replica(Some(-1));
+    match read {
+        Ok(read) => {
+            let (start, end) = (read.bounds.start, read.bounds.end);
+            let offset = |offset: u64| i64::try_from(offset).unwrap_or(i64::MAX);
+            let frame = Frame {
+                batches: read.batches,
+            };
+            answer
+                .error_code(ErrorCode::None.into())
+                .high_watermark(offset(end))
+                .last_stable_offset(Some(offset(end)))
+                .log_start_offset(Some(offset(start)))
+                .aborted_transactions(committed.then(Vec::new))
+                .records(Some(frame))
+        }
+        Err(code) => answer
+            .error_code(code.into())
+            .high_watermark(-1)
+            .last_stable_offset(Some(-1))
+            .log_start_offset(Some(-1))
+            .records(Some(Frame::default())),
+    }
 }

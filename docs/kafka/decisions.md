@@ -251,6 +251,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-14 by K49: for data not yet split, the broker also follows `i/` and keeps the
   file records of the last few seconds in memory.
 - Amended on 2026-12-21 by K63: the poll reads `i` with each partition's counters.
+- Amended on 2026-12-21: a fetch at an offset past the cached high watermark reads the partition's
+  counters again, Linearizable, before it answers OFFSET_OUT_OF_RANGE. A consumer that is told so
+  resets its position, and the cache may be one poll old. The file records are read Linearizable
+  too when a Stale read does not reach the record the counters were read at.
 
 **K28. Replaced on 2026-12-14 by K50 to K52.**
 - It said: segments are compacted like an LSM tree, 2048-style per run, into multi-partition files,
@@ -486,6 +490,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-21: a fetch looks in the file records in memory first. It Scans
   `d/{t}/{p}/l/` only when they do not hold X; then an entry that contains X is read through, and
   otherwise the file records are read again from the watermark. A slice's offsets come from K63.
+- Amended on 2026-12-21: the read of `pl/wm` comes with E19, which writes it. Until then a broker
+  follows `i/` from the first record and keeps every record.
 
 **K50. Compaction copies each byte once: split into lane files, in windows.**
 - This replaces K28. It is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13)

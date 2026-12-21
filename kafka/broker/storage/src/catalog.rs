@@ -377,14 +377,26 @@ impl Catalog {
 
     /// The topic with this id.
     pub async fn by_id(&self, id: TopicId) -> Result<Option<Topic>, StoreError> {
-        let found = self.through(&[keys::topic_id(id)]).await?.pop().flatten();
-        match found {
-            Some((topic, _)) if topic.id != id => Err(corrupt(
-                &keys::topic(topic.num),
-                format!("its id is not {id}"),
-            )),
-            found => Ok(found.map(|(topic, _)| topic)),
+        Ok(self.by_ids(&[id]).await?.pop().flatten())
+    }
+
+    /// The topics with these ids, in the order asked, `None` for an id that does not exist: one
+    /// transactional read of the id keys and one of the records.
+    pub async fn by_ids(&self, ids: &[TopicId]) -> Result<Vec<Option<Topic>>, StoreError> {
+        let index: Vec<Vec<u8>> = ids.iter().map(|&id| keys::topic_id(id)).collect();
+        let found = self.through(&index).await?;
+        for (id, found) in ids.iter().zip(&found) {
+            if let Some((topic, _)) = found.as_ref().filter(|(topic, _)| topic.id != *id) {
+                return Err(corrupt(
+                    &keys::topic(topic.num),
+                    format!("its id is not {id}"),
+                ));
+            }
         }
+        Ok(found
+            .into_iter()
+            .map(|found| found.map(|(topic, _)| topic))
+            .collect())
     }
 
     /// Every topic, sorted by number, read in pages of the topic records.

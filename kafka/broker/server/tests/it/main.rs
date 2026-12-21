@@ -10,6 +10,7 @@ pub mod brokers;
 pub mod common;
 pub mod configs;
 pub mod declared;
+pub mod fetch;
 pub mod gate;
 pub mod lifecycle;
 pub mod listener;

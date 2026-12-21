@@ -14,8 +14,8 @@ In the v1 column:
 
 - **Serve M–N**: v1 serves the API in this range, which is the full range that Kafka 3.9.1
   advertises unless the notes say otherwise. Nothing is advertised until the broker serves it;
-  so far the broker serves Produce, ApiVersions, Metadata, FindCoordinator, DescribeCluster,
-  CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
+  so far the broker serves Produce, Fetch, ApiVersions, Metadata, FindCoordinator,
+  DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
   IncrementalAlterConfigs and InitProducerId.
 - **No**: v1 does not serve the API and never advertises it.
 
@@ -27,7 +27,7 @@ as with Kafka.
 | API | Key | Kafka 3.9.1 | v1 | Notes |
 | --- | --: | --- | --- | --- |
 | Produce | 0 | 0–11 | Serve 3–11 | Idempotent producers only; no transactional batches. Batches are stored as the producer sent them, whatever the compression. |
-| Fetch | 1 | 0–17 | Serve 4–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept. |
+| Fetch | 1 | 0–17 | Serve 4–17 | Reads from the committed log; fetch sessions (KIP-227) are not kept, so the session id is 0 and forgotten topics, leader epochs, `replica_id` and `rack_id` are not acted on. |
 | ListOffsets | 2 | 0–9 | Serve 0–9 |  |
 | Metadata | 3 | 0–12 | Serve 0–12 | Lists the live brokers. Every partition names one broker in the client's own zone (K53), which the client gives as `mds_az` in its `client.id` (K54); a client that gives none gets one live broker of any zone (K58). |
 | OffsetCommit | 8 | 0–9 | Serve 1–9 | v0 is advertised and answers UNSUPPORTED_VERSION, as a 3.9.1 KRaft broker does, because v0 is ZooKeeper-only (K36). |
@@ -229,8 +229,8 @@ there is.
 - **No message format v0 or v1.** Produce v0 to v2 and Fetch v0 to v3 carry the message sets of
   magic 0 and 1, which are not converted, as in Kafka 4.0. The broker serves Produce from v3 and
   Fetch from v4; a request at a lower version closes the connection. Produce is advertised from v0
-  all the same, as Kafka 4.0 does, because librdkafka turns compression off without it. Until
-  Fetch is served, librdkafka cannot produce: it writes record batches only to a broker that lists
+  all the same, as Kafka 4.0 does, because librdkafka turns compression off without it. Fetch is
+  served from v4, so librdkafka writes record batches, which it does only to a broker that lists
   Fetch from v4, and sends message sets of format v0 otherwise. Such a set, of any length, answers
   INVALID_RECORD (87) for its partition, as 3.9.1 does from Produce v3, and the other partitions
   of the request are stored.

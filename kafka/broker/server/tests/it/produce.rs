@@ -11,10 +11,15 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 /// A batch of `count` records, of a producer that is not idempotent.
-fn records(count: i32) -> deflated::Frame {
+pub fn records(count: i32) -> deflated::Frame {
+    records_of(count, b"value")
+}
+
+/// A batch of `count` records that each hold `value`, of a producer that is not idempotent.
+pub fn records_of(count: i32, value: &'static [u8]) -> deflated::Frame {
     let mut builder = inflated::Batch::builder().last_offset_delta(count - 1);
     for offset in 0..count {
-        let value = Some(Bytes::from_static(b"value"));
+        let value = Some(Bytes::from_static(value));
         builder = builder.record(Record::builder().offset_delta(offset).value(value));
     }
     let batch = deflated::Batch::try_from(builder.build().unwrap()).unwrap();
@@ -24,7 +29,7 @@ fn records(count: i32) -> deflated::Frame {
 }
 
 /// A request with `acks` that sends `count` records to each of `partitions` of `topic`.
-fn request(acks: i16, topic: &str, partitions: &[i32], count: i32) -> ProduceRequest {
+pub fn request(acks: i16, topic: &str, partitions: &[i32], count: i32) -> ProduceRequest {
     let data = partitions.iter().map(|&index| {
         PartitionProduceData::default()
             .index(index)

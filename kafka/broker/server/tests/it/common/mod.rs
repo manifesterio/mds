@@ -142,6 +142,14 @@ impl Serving {
         Self::running(&fake, &bucket, process.unwrap())
     }
 
+    /// Another broker, `node`, on the same pulicat and bucket, running.
+    pub async fn beside(&self, node: i32) -> Self {
+        let kv = self.fake.kv(RETRY_FOR, counting());
+        let ready = Duration::from_secs(30);
+        let process = start_with(kv, &self.bucket, self.fake.wall(), node, None, ready).await;
+        Self::running(&self.fake, &self.bucket, process.unwrap())
+    }
+
     /// Broker 0 on `fake` with the wall clock `wall`, running.
     pub async fn with_wall(fake: &Fake, wall: WallClock) -> Self {
         let (kv, bucket) = (

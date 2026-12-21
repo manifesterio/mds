@@ -11,5 +11,6 @@ pub mod log;
 pub mod owners;
 pub mod producer_ids;
 pub mod rebuild;
+pub mod recent;
 pub mod registry;
 pub mod values;

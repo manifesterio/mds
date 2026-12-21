@@ -4,8 +4,9 @@ use crate::watermarks::Watermarks;
 use bytes::Bytes;
 use mds_kafka_broker_core::ids::TopicPartition;
 use mds_kafka_broker_storage::files::{FileError, Files};
-use mds_kafka_broker_storage::kv::StoreError;
+use mds_kafka_broker_storage::kv::{Consistency, StoreError};
 use mds_kafka_broker_storage::log::{Bounds, Logs};
+use mds_kafka_broker_storage::recent::Lookup;
 
 /// Why a partition could not be read.
 #[derive(Debug)]
@@ -23,7 +24,6 @@ pub struct Stretch {
 }
 
 /// Reads partitions' records, wherever they are stored. Cheap to clone.
-#[expect(dead_code, reason = "not built yet")]
 #[derive(Clone, Debug)]
 pub struct Reader {
     watermarks: Watermarks,
@@ -32,10 +32,18 @@ pub struct Reader {
     files: Files,
 }
 
-#[expect(clippy::needless_pass_by_value, reason = "not built yet")]
 impl Reader {
     pub fn new(watermarks: Watermarks, logs: Logs, segments: Segments, files: Files) -> Self {
-        todo!()
+        Self {
+            watermarks,
+            logs,
+            segments,
+            files,
+        }
+    }
+
+    pub fn watermarks(&self) -> &Watermarks {
+        &self.watermarks
     }
 
     /// The stored stretch that holds `offset` of `at`, which must lie within `bounds`.
@@ -55,6 +63,60 @@ impl Reader {
         offset: u64,
         bounds: Bounds,
     ) -> Result<Stretch, ReadError> {
-        todo!()
+        let mut found = self.watermarks.find(at, offset, bounds);
+        if found == Lookup::Behind {
+            self.watermarks
+                .catch_up(bounds.as_of)
+                .await
+                .map_err(ReadError::Store)?;
+            found = self.watermarks.find(at, offset, bounds);
+        }
+        match found {
+            Lookup::Found {
+                file,
+                range,
+                base,
+                records,
+            } => {
+                let bytes = self.segments.read(file, range).await;
+                let bytes = bytes.map_err(ReadError::File)?;
+                Ok(Stretch {
+                    base,
+                    records,
+                    bytes,
+                })
+            }
+            Lookup::Before => self.entry(at, offset).await,
+            Lookup::Behind => Err(missing(at, offset, "file record followed")),
+        }
     }
+
+    /// The stretch of the entry of `at` that holds `offset`.
+    async fn entry(&self, at: TopicPartition, offset: u64) -> Result<Stretch, ReadError> {
+        let entry = self
+            .logs
+            .entry_after(at, offset, Consistency::Stale)
+            .await
+            .map_err(ReadError::Store)?;
+        let Some(entry) = entry.filter(|entry| entry.base <= offset) else {
+            return Err(missing(at, offset, "entry that holds it"));
+        };
+        let bytes = self.files.range(&entry.object, entry.range).await;
+        let bytes = bytes.map_err(ReadError::File)?;
+        let records = u32::try_from(entry.end - entry.base)
+            .map_err(|_| missing(at, offset, "entry of at most 2^32 records"))?;
+        Ok(Stretch {
+            base: entry.base,
+            records,
+            bytes,
+        })
+    }
+}
+
+/// The error for an offset that no record or entry holds.
+fn missing(at: TopicPartition, offset: u64, what: &str) -> ReadError {
+    ReadError::Store(StoreError::Corrupt {
+        key: format!("d/{}/{}", at.topic.0, at.partition),
+        problem: format!("offset {offset} is in no {what}"),
+    })
 }
