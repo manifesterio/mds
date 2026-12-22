@@ -1,14 +1,14 @@
 //! Fetch through a connection: what a consumer reads of what Produce stored, the limits on its
-//! size, how long it waits, the codes of offsets and partitions that cannot be read, entries, and
-//! a second broker on the same stores.
+//! size, how long it waits, the codes of offsets and partitions that cannot be read, files that
+//! hang, entries, and a second broker on the same stores.
 use crate::common::{Bucket, Conn, Serving, recorder, value};
-use crate::produce::{records_of, request};
+use crate::produce::{records_of, request, sending};
 use crate::topics::create_ok;
 use bytes::Bytes;
 use mds_kafka_broker_storage::values::{EntryValue, encode_counter};
 use mds_kafka_protocol::fetch_request::{FetchPartition, FetchTopic};
 use mds_kafka_protocol::fetch_response::PartitionData;
-use mds_kafka_protocol::record::deflated;
+use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{ErrorCode, FetchRequest, FetchResponse};
 use metrics_exporter_prometheus::PrometheusHandle;
 use object_store::path::Path;
@@ -461,6 +461,87 @@ async fn min_bytes_larger_than_what_is_there_waits_and_then_answers_with_it() {
     assert!(took < Duration::from_millis(900), "answered after {took:?}");
 }
 
+/// Produces one batch of one record of `bytes` bytes to partition 0 of `t`.
+async fn produce_sized(conn: &mut Conn, bytes: usize) {
+    let record = Record::builder().value(Some(Bytes::from(vec![b'a'; bytes])));
+    let batch = inflated::Batch::builder().record(record).build().unwrap();
+    let records = deflated::Frame {
+        batches: vec![deflated::Batch::try_from(batch).unwrap()],
+    };
+    let answer = conn.call("app", 11, sending("t", records)).await;
+    let stored = answer.responses.unwrap();
+    let stored = stored[0].partition_responses.as_ref().unwrap();
+    assert_eq!(stored[0].error_code, 0, "{stored:?}");
+}
+
+const KIB: usize = 1024;
+
+/// Kafka 3.9.1 lowers `min_bytes` to `max_bytes`, so an answer as full as it may be is not held
+/// back.
+#[tokio::test(start_paused = true)]
+async fn min_bytes_above_max_bytes_answers_at_once_with_what_fits() {
+    let (_serving, mut conn, id) = with_topic().await;
+    for _ in 0..4 {
+        produce_sized(&mut conn, 300 * KIB).await;
+    }
+    let limits = Limits {
+        max_wait_ms: 5000,
+        min_bytes: 2 << 20,
+        max_bytes: 700 << 10,
+    };
+    let asked = [(0, 0, i32::MAX)];
+    let (answer, took) = timed(fetch(&mut conn, 17, ("t", id), &asked, limits)).await;
+    assert_eq!(bases(partitions(&answer)[0]), [0, 1], "all that fits");
+    assert!(took < Duration::from_millis(200), "answered after {took:?}");
+}
+
+/// A consumer that reads a backlog in 300 KiB batches with fetch.min.bytes and
+/// max.partition.fetch.bytes both 1 MiB. Whole batches that fit come to 900 KiB, but Kafka 3.9.1
+/// counts the bytes there up to the end of the log, at most the partition's limit, so it answers
+/// at once until the last answer, which waits for more.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_of_min_bytes_is_answered_at_once_though_whole_batches_come_to_less() {
+    let (_serving, mut conn, id) = with_topic().await;
+    for _ in 0..12 {
+        produce_sized(&mut conn, 300 * KIB).await;
+    }
+    let limits = Limits {
+        max_wait_ms: 500,
+        min_bytes: 1 << 20,
+        max_bytes: 50 << 20,
+    };
+    let (mut offset, mut waited, mut answers) = (0, Duration::ZERO, Vec::new());
+    while offset < 12 {
+        let asked = [(0, offset, 1 << 20)];
+        let (answer, took) = timed(fetch(&mut conn, 17, ("t", id), &asked, limits)).await;
+        let found = bases(partitions(&answer)[0]).len();
+        offset += i64::try_from(found).unwrap();
+        waited += took;
+        answers.push(found);
+    }
+    assert_eq!(answers, [3, 3, 3, 3], "batches in each answer");
+    assert!(
+        waited < Duration::from_millis(600),
+        "reading a backlog of 3.5 MiB that is all there took {waited:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_backlog_with_min_bytes_1_is_answered_at_once() {
+    let (_serving, mut conn, id) = with_topic().await;
+    for _ in 0..4 {
+        produce_sized(&mut conn, 300 * KIB).await;
+    }
+    let limits = Limits {
+        max_wait_ms: 500,
+        ..ROOMY
+    };
+    let asked = [(0, 0, 1 << 20)];
+    let (answer, took) = timed(fetch(&mut conn, 17, ("t", id), &asked, limits)).await;
+    assert_eq!(bases(partitions(&answer)[0]), [0, 1, 2]);
+    assert!(took < Duration::from_millis(100), "answered after {took:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_error_in_any_partition_answers_at_once() {
     let (_serving, mut conn, id) = with_topic().await;
@@ -586,6 +667,53 @@ async fn a_partition_whose_file_cannot_be_read_is_answered_on_its_own() {
     assert_eq!(bases(found[1]), [0]);
     assert!(batches(found[0]).is_empty());
     assert!(took < Duration::from_secs(5), "answered after {took:?}");
+}
+
+/// Partitions 0 to `asked - 1` of `t`, whose batches lie in one file that S3 does not give, asked
+/// together after partition 8, which the broker keeps: how long the answer takes.
+async fn hanging(asked: i32) -> Duration {
+    let first = Serving::start().await;
+    let mut conn = first.connect().await;
+    let id = create_ok(&mut conn, &["t"], 9).await[0];
+    produce(&mut conn, "t", 8, 1).await;
+    let all: Vec<i32> = (0..8).collect();
+    let stored = conn.call("app", 11, request(1, "t", &all, 1)).await;
+    let stored = stored.responses.unwrap();
+    let stored = stored[0].partition_responses.as_ref().unwrap();
+    assert!(stored.iter().all(|p| p.error_code == 0), "{stored:?}");
+    let (_second, mut other) = reader_beside(&first).await;
+    let kept = fetch(&mut other, 17, ("t", id), &[(8, 0, ROOM)], ROOMY).await;
+    assert_eq!(bases(partitions(&kept)[0]), [0], "partition 8 is kept");
+    first.bucket.slow_reads(Duration::from_secs(600));
+    let mut partitions_asked = vec![(8, 0, ROOM)];
+    partitions_asked.extend((0..asked).map(|p| (p, 0, ROOM)));
+    let limits = Limits {
+        max_wait_ms: 500,
+        ..ROOMY
+    };
+    let (answer, took) = timed(fetch(&mut other, 17, ("t", id), &partitions_asked, limits)).await;
+    let found = partitions(&answer);
+    assert_eq!(bases(found[0]), [0], "partition 8 is answered");
+    let storage = code(ErrorCode::KafkaStorageError);
+    assert!(
+        found[1..].iter().all(|p| p.error_code == storage),
+        "{:?}",
+        codes(&answer)
+    );
+    took
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_partition_whose_file_hangs_is_answered_after_one_get_timeout() {
+    let took = hanging(1).await;
+    assert!(took < Duration::from_secs(6), "answered after {took:?}");
+}
+
+/// Clients give a request 30 s by default (request.timeout.ms), then close the connection.
+#[tokio::test(start_paused = true)]
+async fn a_file_that_hangs_costs_a_fetch_one_get_timeout_whatever_partitions_it_holds() {
+    let took = hanging(8).await;
+    assert!(took < Duration::from_secs(6), "answered after {took:?}");
 }
 
 /// The name of an object of this cluster, from the name of the first file put.
@@ -1047,35 +1175,6 @@ async fn a_consumer_far_behind_is_told_an_end_at_most_about_a_second_old_for_one
         "told an end {oldest:?} old"
     );
     assert!(reads <= 7, "{reads} reads in 6 s");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_partition_that_may_take_nothing_is_not_read() {
-    let (recorder, metrics) = recorder();
-    let _local = metrics::set_default_local_recorder(&recorder);
-    let serving = Serving::start().await;
-    let mut conn = serving.connect().await;
-    let id = create_ok(&mut conn, &["t"], 2).await[0];
-    produce(&mut conn, "t", 0, 1).await;
-    produce(&mut conn, "t", 1, 1).await;
-    let (_second, mut other) = reader_beside(&serving).await;
-    let limits = Limits {
-        max_bytes: 10,
-        ..ROOMY
-    };
-    let asked = [(0, 0, ROOM), (1, 0, ROOM)];
-    let answer = fetch(&mut other, 17, ("t", id), &asked, limits).await;
-    let with_batches: Vec<i32> = partitions(&answer)
-        .iter()
-        .filter(|p| !batches(p).is_empty())
-        .map(|p| p.partition_index)
-        .collect();
-    assert_eq!(with_batches, [0]);
-    assert_eq!(
-        gets(&metrics),
-        1,
-        "the file of the second partition is not read"
-    );
 }
 
 /// Consumer on `other` fetches at the end of `t` every 10 ms with no wait until it gets a record

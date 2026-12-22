@@ -3,12 +3,13 @@ use super::{Answer, Later, read_failure, store_failure};
 use crate::reader::Reader;
 use crate::state::{BrokerState, RequestContext};
 use crate::topics::ProduceTopic;
+use futures::future::join_all;
 use mds_kafka_broker_core::fetch::pick;
 use mds_kafka_broker_core::ids::{TopicId, TopicName, TopicPartition};
 use mds_kafka_broker_storage::log::Bounds;
 use mds_kafka_protocol::fetch_request::FetchTopic;
 use mds_kafka_protocol::fetch_response::{FetchableTopicResponse, PartitionData};
-use mds_kafka_protocol::record::deflated::{Batch, Frame};
+use mds_kafka_protocol::record::deflated::{BATCH_OVERHEAD, Batch, Frame};
 use mds_kafka_protocol::{Body, ErrorCode, FetchRequest, FetchResponse};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,8 +42,31 @@ struct Read {
     bounds: Bounds,
     batches: Vec<Batch>,
     bytes: usize,
-    /// The offset after the last record read, or the one asked when none was.
-    next: u64,
+    /// Whether the batches reach the end of the partition.
+    at_end: bool,
+    /// The bytes there from the offset asked to the end, at most the partition's limit, as Kafka
+    /// 3.9.1 counts them toward `min_bytes`.
+    there: usize,
+}
+
+impl Read {
+    /// Keeps the batches that fit `limit`, and the first whatever its size when `may_pass`.
+    fn cut(&mut self, limit: usize, may_pass: bool) {
+        let (mut bytes, mut kept) = (0, 0);
+        for batch in &self.batches {
+            let size = BATCH_OVERHEAD + batch.record_data.len();
+            if bytes + size > limit && !(may_pass && kept == 0) {
+                break;
+            }
+            bytes += size;
+            kept += 1;
+        }
+        if kept < self.batches.len() {
+            self.batches.truncate(kept);
+            self.at_end = false;
+        }
+        self.bytes = bytes;
+    }
 }
 
 /// The answer for each partition of a request, in order: its index and what was read.
@@ -62,11 +86,14 @@ struct Due {
 /// the request's `max_bytes`, and each partition stops at its `partition_max_bytes` the same way.
 ///
 /// The answer comes at once when `min_bytes` are there, else when they arrive or `max_wait_ms`
-/// passes. An offset outside `start..=end` answers OFFSET_OUT_OF_RANGE, after a new read of the
-/// bounds when it is past the end held; an unknown topic or partition answers
-/// UNKNOWN_TOPIC_OR_PARTITION, and an unknown topic id UNKNOWN_TOPIC_ID. A partition whose file
-/// cannot be read answers KAFKA_STORAGE_ERROR and the others are answered as usual. No sessions
-/// are kept: the session id is always 0. `read_committed` reads like `read_uncommitted`.
+/// passes. As in Kafka 3.9.1, `min_bytes` is at most `max_bytes`, and the bytes there are those
+/// read, or those up to the end of each partition, at most its `partition_max_bytes`. An offset
+/// outside `start..=end` answers OFFSET_OUT_OF_RANGE, after a new read of the bounds when it is
+/// past the end held; an unknown topic or partition answers UNKNOWN_TOPIC_OR_PARTITION, and an
+/// unknown topic id UNKNOWN_TOPIC_ID. A partition whose file cannot be read answers
+/// KAFKA_STORAGE_ERROR and the others are answered as usual; the partitions are read at once, so
+/// files that hang cost one GET timeout in all. No sessions are kept: the session id is always 0.
+/// `read_committed` reads like `read_uncommitted`.
 ///
 /// Once gathered, an answer with records takes room for their bytes in the fetch gate, waiting in
 /// order while there is not enough, and holds it until it is sent; an answer with none takes none.
@@ -78,9 +105,10 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: FetchReq
     let asked: Vec<Asked> = topics.into_iter().zip(found).map(asked).collect();
     let size = |bytes: i32| usize::try_from(bytes).unwrap_or(0);
     let wait = Duration::from_millis(u64::try_from(request.max_wait_ms).unwrap_or(0));
+    let room = request.max_bytes.map_or(usize::MAX, size);
     let due = Due {
-        room: request.max_bytes.map_or(usize::MAX, size),
-        min_bytes: size(request.min_bytes),
+        room,
+        min_bytes: size(request.min_bytes).min(room),
         by: Instant::now() + wait,
     };
     let committed = request.isolation_level == Some(READ_COMMITTED);
@@ -172,7 +200,7 @@ fn asked((topic, found): (FetchTopic, Result<Arc<ProduceTopic>, ErrorCode>)) -> 
 }
 
 /// Reads the partitions, and again after the ends move until the answer is due: when a partition
-/// has an error, when `min_bytes` are read, or at the time it waits to.
+/// has an error, when `min_bytes` are there, or at the time it waits to.
 async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
     loop {
         let got = gather(reader, topics, due.room).await;
@@ -183,7 +211,7 @@ async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
         };
         let failed = got.iter().flatten().any(|(_, read)| read.is_err());
         let ends: Vec<(TopicPartition, u64)> = reads()
-            .filter(|read| read.next >= read.bounds.end)
+            .filter(|read| read.at_end)
             .map(|read| (read.at, read.bounds.end))
             .collect();
         // A fetch that reached the end of a partition says so, whether it waits or not.
@@ -191,6 +219,7 @@ async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
         reader.watermarks().reached(&at_end);
         if failed
             || reads().map(|r| r.bytes).sum::<usize>() >= due.min_bytes
+            || reads().map(|r| r.there).sum::<usize>() >= due.min_bytes
             || Instant::now() >= due.by
         {
             return got;
@@ -203,7 +232,9 @@ async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
     }
 }
 
-/// One read of every partition, in order, sharing `room`.
+/// One read of every partition, sharing `room` in order. The partitions are read at once, each
+/// as if it came first, so that files that hang make them all wait only once; each is then cut to
+/// the room the partitions before it left.
 async fn gather(reader: &Reader, topics: &[Asked], mut room: usize) -> Got {
     let places: Vec<TopicPartition> = topics
         .iter()
@@ -218,19 +249,25 @@ async fn gather(reader: &Reader, topics: &[Asked], mut room: usize) -> Got {
         }
     }
     .into_iter();
+    let asks = topics.iter().flat_map(|topic| &topic.asks);
+    let reads: Vec<_> = asks
+        .map(|ask| {
+            let found = ask.place.map(|at| {
+                let found = bounds.next().unwrap_or(Err(ErrorCode::UnknownServerError));
+                (at, found)
+            });
+            async move { read_partition(reader, ask, found?, room).await }
+        })
+        .collect();
+    let mut reads = join_all(reads).await.into_iter();
     let mut first = true;
     let mut got = Vec::with_capacity(topics.len());
     for topic in topics {
         let mut partitions = Vec::with_capacity(topic.asks.len());
         for ask in &topic.asks {
-            let read = match ask.place {
-                Ok(at) => {
-                    let found = bounds.next().unwrap_or(Err(ErrorCode::UnknownServerError));
-                    read_partition(reader, ask, (at, found), room, first).await
-                }
-                Err(code) => Err(code),
-            };
-            if let Ok(read) = &read {
+            let mut read = reads.next().unwrap_or(Err(ErrorCode::UnknownServerError));
+            if let Ok(read) = &mut read {
+                read.cut(room.min(ask.max_bytes), first);
                 room = room.saturating_sub(read.bytes);
                 first &= read.bytes == 0;
             }
@@ -241,15 +278,13 @@ async fn gather(reader: &Reader, topics: &[Asked], mut room: usize) -> Got {
     got
 }
 
-/// Reads one partition from its offset, over as many stretches as there is room for. `first`
-/// says that no partition has returned anything yet, so that this one may pass `room`, and its
-/// own limit, with its first batch.
+/// Reads one partition from its offset, over as many stretches as there is room for, and its
+/// first batch whatever its size.
 async fn read_partition(
     reader: &Reader,
     ask: &Ask,
     (at, found): (TopicPartition, Result<Bounds, ErrorCode>),
     room: usize,
-    first: bool,
 ) -> Result<Read, ErrorCode> {
     let mut bounds = found?;
     let offset = u64::try_from(ask.offset).map_err(|_| ErrorCode::OffsetOutOfRange)?;
@@ -265,18 +300,11 @@ async fn read_partition(
     let (mut batches, mut bytes, mut next) = (Vec::new(), 0, offset);
     while next < bounds.end {
         let left = limit.saturating_sub(bytes);
-        // With no room left, only the first partition with data may still take one batch.
-        if left == 0 && !(first && bytes == 0) {
+        if left == 0 && bytes > 0 {
             break;
         }
         let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
-        let picked = pick(
-            &stretch.bytes,
-            stretch.base,
-            next,
-            left,
-            first && bytes == 0,
-        );
+        let picked = pick(&stretch.bytes, stretch.base, next, left, bytes == 0);
         let picked = picked.map_err(|_| ErrorCode::UnknownServerError)?;
         if picked.batches.is_empty() {
             break;
@@ -285,12 +313,20 @@ async fn read_partition(
         next = picked.next_offset;
         batches.extend(picked.batches);
     }
+    let at_end = next >= bounds.end;
+    // Short of the end, what is left did not fit within the limit.
+    let there = if at_end {
+        bytes.min(ask.max_bytes)
+    } else {
+        ask.max_bytes
+    };
     Ok(Read {
         at,
         bounds,
         batches,
         bytes,
-        next,
+        at_end,
+        there,
     })
 }
 

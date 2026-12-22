@@ -103,7 +103,8 @@ pub struct FileBody {
 }
 
 impl FileBody {
-    /// Lays out `batches`. Their bytes are shared, not copied.
+    /// Lays out `batches`. Their bytes are shared, not copied. The records of each partition
+    /// must come to at most `u32::MAX`, as a slice counts them.
     pub fn of(batches: &[(TopicPartition, CheckedBatch)]) -> Self {
         let len = |i: usize| u64::try_from(batches[i].1.bytes.len()).unwrap_or(u64::MAX);
         let mut order: Vec<usize> = (0..batches.len()).collect();

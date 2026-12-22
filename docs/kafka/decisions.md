@@ -383,6 +383,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   K59) and 2,000 batches. Every part of the commit grows with the batches: the slices of the record, the
   refused batches, the claims of new producers and the counters. At 2,000 the commit stays well under
   both bounds. A file of 8 MiB has about 500 batches of 16 KB.
+- Amended on 2026-12-22: a file is also closed before one partition's records in it would pass
+  2^32 - 1. A slice and a footer part count records in 32 bits, and a batch may claim up to
+  2^31 - 1 records, since its records are not read (K38); three such batches of a broken producer
+  wrapped the count, and the offsets answered to other producers then lay past the end. Only such
+  a producer reaches the bound.
 
 **K41. Backpressure stops reading from sockets.**
 - The broker measures its unflushed bytes and unflushed segments, with limits derived from its
@@ -410,6 +415,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-21: when the GET of a partition's file fails or takes 5 s, that partition is
   answered KAFKA_STORAGE_ERROR, as Kafka 3.9.1 answers a failed read of a local log. The broker
   makes one attempt; the other partitions of the request are answered as usual.
+- Amended on 2026-12-22: the partitions of a fetch are read at once, each as if it came first, and
+  then cut in order to the room the ones before it left, so files that hang cost a fetch one GET
+  timeout in all and not one per partition. A partition that can take nothing more of the answer
+  is read too, and answered without records.
 - Amended on 2026-12-21: the cache is the `foyer-memory` crate, in memory only, with no disk tier.
   Its limit is `MDS_SEGMENT_CACHE_BYTES`, by default a quarter of the memory the process may use.
 

@@ -32,6 +32,8 @@ pub struct Watermarks {
 struct Shared {
     logs: Logs,
     held: Mutex<Held>,
+    /// Taken while file records are read, so that reads at once of many partitions read them once.
+    catching_up: tokio::sync::Mutex<()>,
     /// Woken after each poll that had partitions to read.
     polled: Notify,
     polls: Counter,
@@ -95,6 +97,7 @@ impl Watermarks {
         let shared = Arc::new(Shared {
             logs,
             held,
+            catching_up: tokio::sync::Mutex::new(()),
             polled,
             polls,
         });
@@ -109,34 +112,39 @@ impl Watermarks {
     /// Pulicat could not be read.
     pub async fn bounds(&self, at: &[TopicPartition]) -> Result<Vec<Bounds>, StoreError> {
         let now = Instant::now();
-        let unread: Vec<TopicPartition> = {
+        // Each partition's bounds when they are held and new enough; `None` for those to read.
+        let (fresh, unread): (Vec<Option<Bounds>>, Vec<TopicPartition>) = {
             let mut held = self.lock();
-            let mut unread = Vec::new();
+            let (mut fresh, mut unread) = (Vec::new(), Vec::new());
             for &partition in at {
-                match held.ends.get_mut(&partition) {
-                    Some(kept) => {
-                        kept.asked = now;
-                        if now.duration_since(kept.read_at) > STALE_AFTER {
-                            unread.push(partition);
-                        }
-                    }
-                    None => unread.push(partition),
+                let kept = held.ends.get_mut(&partition);
+                let kept = kept.filter(|kept| now.duration_since(kept.read_at) <= STALE_AFTER);
+                if let Some(kept) = kept {
+                    kept.asked = now;
+                    fresh.push(Some(kept.bounds));
+                } else {
+                    fresh.push(None);
+                    unread.push(partition);
                 }
             }
-            unread
+            (fresh, unread)
         };
         let read = if unread.is_empty() {
             Vec::new()
         } else {
             self.shared.logs.bounds(&unread, Consistency::Stale).await?
         };
+        // A partition held before the read may have been dropped since, so the answer takes its
+        // bounds from before the read, and only what was read from what is held now.
         let mut held = self.lock();
-        for (&partition, read) in unread.iter().zip(read) {
-            held.hold(partition, read, now);
-        }
-        Ok(at
+        let mut read = unread
             .iter()
-            .map(|partition| held.ends[partition].bounds)
+            .zip(read)
+            .map(|(&partition, read)| held.hold(partition, read, now));
+        // One bounds read for each partition unread, in order.
+        Ok(fresh
+            .into_iter()
+            .filter_map(|bounds| bounds.or_else(|| read.next()))
             .collect())
     }
 
@@ -161,6 +169,7 @@ impl Watermarks {
     /// # Errors
     /// Pulicat could not be read.
     pub async fn catch_up(&self, upto: IngestSeq) -> Result<(), StoreError> {
+        let _turn = self.shared.catching_up.lock().await;
         for consistency in [Consistency::Stale, Consistency::Linearizable] {
             let through = self.lock().recent.through();
             if through >= upto {

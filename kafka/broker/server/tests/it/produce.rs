@@ -1,12 +1,16 @@
 //! Produce through a connection: pipelined requests in one file and answered in order, acks=0,
 //! the codes of the whole request, how long an answer waits, the versions served, the timestamps
-//! a topic asks for, and the topics of a request read together.
+//! a topic asks for, the topics of a request read together, and batches that claim huge record
+//! counts.
 use crate::common::{Conn, EPOCH_MS, Serving, api_versions_request, decode_answer};
+use crate::fetch::{Asked, Limits, fetch_request};
 use crate::topics::{create, create_ok, creates, delete, deletes_by_name, topic, with_configs};
 use bytes::Bytes;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
-use mds_kafka_protocol::{ErrorCode, Frame, Header, ProduceRequest, ProduceResponse};
+use mds_kafka_protocol::{
+    ErrorCode, FetchResponse, Frame, Header, ProduceRequest, ProduceResponse,
+};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -495,7 +499,7 @@ fn timed(timestamp: i64) -> deflated::Frame {
 }
 
 /// A request that sends `records` to partition 0 of `topic`.
-fn sending(topic: &str, records: deflated::Frame) -> ProduceRequest {
+pub fn sending(topic: &str, records: deflated::Frame) -> ProduceRequest {
     let mut request = request(1, topic, &[0], 1);
     let topics = request.topic_data.as_mut().unwrap();
     topics[0].partition_data.as_mut().unwrap()[0].records = Some(records);
@@ -633,5 +637,85 @@ async fn the_topics_of_a_request_are_read_together_and_queued_in_its_order() {
         sizes,
         [4, 3],
         "the names, then the records, of all the topics at once"
+    );
+}
+
+/// A batch of one record whose header says it holds 2^31 - 1, with a CRC that holds.
+fn boastful() -> deflated::Frame {
+    let mut frame = records(1);
+    let batch = &mut frame.batches[0];
+    batch.record_count = u32::try_from(i32::MAX).unwrap();
+    batch.last_offset_delta = i32::MAX - 1;
+    batch.crc = batch.computed_crc();
+    frame
+}
+
+/// The code and base offset of a produce of `records` to partition 0 of `t`.
+async fn stored_at(conn: &mut Conn, records: deflated::Frame) -> (i16, i64) {
+    let answer = conn.call("app", 11, sending("t", records)).await;
+    let (_, _, code, base) = codes(&answer)[0].clone();
+    (code, base)
+}
+
+/// Reads partition 0 of `t` from offset 0, one batch at a time: each batch's base offset and
+/// record count, and the end of the log. A fetch that fails adds its offset with a count of 0.
+async fn read_back(conn: &mut Conn) -> (Vec<(i64, u32)>, i64) {
+    let one = Limits {
+        max_wait_ms: 0,
+        min_bytes: 1,
+        max_bytes: 1,
+    };
+    let (mut offset, mut read, mut end) = (0, Vec::new(), -1);
+    for _ in 0..8 {
+        let partitions = [(0, offset, 1)];
+        let asked = [Asked {
+            name: "t",
+            id: [0; 16],
+            partitions: &partitions,
+        }];
+        let answer: FetchResponse = conn.call("app", 11, fetch_request(&asked, one, 0)).await;
+        let topics = answer.responses.unwrap();
+        let partition = &topics[0].partitions.as_ref().unwrap()[0];
+        if partition.error_code != 0 {
+            read.push((offset, 0));
+            break;
+        }
+        end = partition.high_watermark;
+        let batches = partition.records.iter().flat_map(|r| &r.batches);
+        for batch in batches {
+            read.push((batch.base_offset, batch.record_count));
+            offset = batch.base_offset + i64::from(batch.record_count);
+        }
+    }
+    (read, end)
+}
+
+/// Three such batches from three clients at once, as one file would hold them. Kafka 3.9.1 reads
+/// the records and refuses each with `INVALID_RECORD`; this broker stores batches as sent, so
+/// every offset it answers must lie below the end of the log, and what another producer stores
+/// after them must be there to read.
+#[tokio::test(start_paused = true)]
+async fn batches_that_claim_huge_record_counts_leave_every_answered_offset_readable() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    create_ok(&mut conn, &["t"], 1).await;
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        clients.push(serving.connect().await);
+    }
+    let sent = clients.iter_mut().map(|c| stored_at(c, boastful()));
+    let answers = futures::future::join_all(sent).await;
+    let good = stored_at(&mut conn, records(1)).await;
+    let last = stored_at(&mut conn, records(1)).await;
+    let (read, end) = read_back(&mut conn).await;
+    let below = answers
+        .iter()
+        .all(|&(code, base)| code == 0 && base + i64::from(i32::MAX) <= end);
+    let found = read.contains(&(good.1, 1)) && read.contains(&(last.1, 1));
+    assert!(
+        below && found && good.0 == 0 && last.0 == 0,
+        "answered {answers:?}; then one record at {good:?} and one at {last:?}; the end was \
+         {end}; a consumer from 0 read (base, count) {read:?} (count 0: the offset of a fetch \
+         that failed)"
     );
 }

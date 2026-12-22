@@ -617,6 +617,12 @@ tests run on the Air.
   broker asked about for over a second was answered from an end that could be seconds old, where
   Kafka 3.9.1 answers every fetch from the current end. Fixed: an end held for over a second is
   read again before the fetch is answered (K43), and the simulation judges fetches that do not wait.
+- Found by model checking and fixed: batches that claim 2^31 - 1 records wrapped a file's record
+  count, so other producers were answered offsets past the end (a file now closes first, K40); a
+  file that hangs cost a fetch 5 s per partition it held (the partitions are now read at once,
+  K42); and a fetch waited its whole `max_wait_ms` when `min_bytes` were there but whole batches
+  under the limits came to less, or `min_bytes` passed `max_bytes` (now counted as Kafka 3.9.1
+  counts them).
 - Settled against Kafka 3.9.1:
   - ListOffsets with a special timestamp that the version does not have (-3 below version 7, -4
     below 8, -5 below 9), for a topic that does not exist, answers UNSUPPORTED_VERSION, at version
@@ -644,7 +650,7 @@ tests run on the Air.
   answers leader epoch 0, as 3.9.1 does (compatibility.md).
 - Known until the split exists: a broker keeps every file record in memory (K49), and a
   ListOffsets lookup by time reads the partition from its start.
-- Lines: `kafka` 7,477 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
+- Lines: `kafka` 7,513 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
 
 ## E17. Consumer groups
 
