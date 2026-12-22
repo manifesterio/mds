@@ -55,6 +55,7 @@ pub struct Process {
     cluster: Cluster,
     env: Env,
     gate: ReadGate,
+    fetch_gate: ReadGate,
 }
 
 /// Why a broker could not start.
@@ -68,7 +69,8 @@ pub enum StartError {
 /// Opens the cluster record, writing it from the configuration if this is the first broker, and
 /// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed. The
 /// broker puts its files in `store`, under the cluster's id. The room for the requests it holds,
-/// `config.request_memory_bytes`, is shared by all its runs.
+/// `config.request_memory_bytes`, and for the fetched records of the answers it has not sent,
+/// `config.fetch_memory_bytes`, is shared by all its runs.
 ///
 /// # Errors
 /// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
@@ -103,9 +105,19 @@ pub async fn start(
         .map_err(StartError::Store)?;
     let files = Files::new(store, &cluster.cluster_id);
     let limit = config.request_memory_bytes;
-    tracing::info!(limit, "the bytes of requests the broker may hold");
+    let fetch_limit = config.fetch_memory_bytes;
+    tracing::info!(limit, fetch_limit, "the bytes the broker may hold");
     Ok(Process {
-        gate: ReadGate::new(limit),
+        gate: ReadGate::new(
+            limit,
+            "kafka_request_bytes_limit",
+            "kafka_request_bytes_held",
+        ),
+        fetch_gate: ReadGate::new(
+            fetch_limit,
+            "kafka_fetch_bytes_limit",
+            "kafka_fetch_bytes_held",
+        ),
         config,
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients.clone())),
@@ -203,7 +215,17 @@ impl Process {
         let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
         let ids = Arc::clone(&self.producer_ids);
         let wall = self.env.wall.clone();
-        BrokerState::new(catalog, ids, topics, writer, reader, cluster, this, wall)
+        BrokerState::new(
+            catalog,
+            ids,
+            topics,
+            writer,
+            reader,
+            self.fetch_gate.clone(),
+            cluster,
+            this,
+            wall,
+        )
     }
 
     /// Registers a new run, trying again every heartbeat interval until pulicat takes it.

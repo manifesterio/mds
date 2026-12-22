@@ -16,6 +16,7 @@ pub mod list_offsets;
 pub mod metadata;
 pub mod produce;
 
+use crate::gate::Held;
 use crate::reader::ReadError;
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_protocol::{Body, ErrorCode};
@@ -24,16 +25,22 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-/// A response that is not ready yet.
-pub struct Later(Pin<Box<dyn Future<Output = Body> + Send>>);
+/// A response that is not ready yet, with the room it holds once it is: given back when the
+/// response has been sent.
+pub struct Later(Pin<Box<dyn Future<Output = (Body, Option<Held>)> + Send>>);
 
 impl Later {
     pub fn new(response: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self(Box::pin(async move { (response.await, None) }))
+    }
+
+    /// A response that holds room in the fetch gate until it is sent.
+    pub fn holding(response: impl Future<Output = (Body, Option<Held>)> + Send + 'static) -> Self {
         Self(Box::pin(response))
     }
 
-    /// Waits for the response.
-    pub async fn ready(self) -> Body {
+    /// Waits for the response and its room.
+    pub async fn ready(self) -> (Body, Option<Held>) {
         self.0.await
     }
 }

@@ -239,6 +239,8 @@ Alarm: any failure.
 | `pulicat_process_resident_bytes` | gauge | none | the process's resident memory (Linux only) |
 | `kafka_request_bytes_held` | gauge | none | bytes of the requests a broker holds: read and not yet answered, or with batches not yet stored or refused |
 | `kafka_request_bytes_limit` | gauge | none | the most bytes of requests the broker holds (`MDS_REQUEST_MEMORY_BYTES`); at it, the broker reads no request and accepts no connection |
+| `kafka_fetch_bytes_held` | gauge | none | bytes of fetched records in answers a broker has built and not yet sent |
+| `kafka_fetch_bytes_limit` | gauge | none | the most bytes of fetched records the broker holds (`MDS_FETCH_MEMORY_BYTES`); at it, a connection that has fetched reads no further request |
 | `kafka_files_putting` | gauge | none | files being put to S3 |
 | `kafka_files_committed_total` | counter | none | files committed |
 | `kafka_batches_stored_total` | counter | none | produced batches stored |

@@ -20,18 +20,19 @@ use tokio::time::{Instant, sleep};
 
 /// What a fetch asks of one topic: its name and id, and each partition's `(index, offset,
 /// partition_max_bytes)`.
-struct Asked<'a> {
-    name: &'a str,
-    id: [u8; 16],
-    partitions: &'a [(i32, i64, i32)],
+#[derive(Debug)]
+pub struct Asked<'a> {
+    pub name: &'a str,
+    pub id: [u8; 16],
+    pub partitions: &'a [(i32, i64, i32)],
 }
 
 /// How long a fetch waits, and how many bytes it wants and may take.
-#[derive(Clone, Copy)]
-struct Limits {
-    max_wait_ms: i32,
-    min_bytes: i32,
-    max_bytes: i32,
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_wait_ms: i32,
+    pub min_bytes: i32,
+    pub max_bytes: i32,
 }
 
 const ROOMY: Limits = Limits {
@@ -42,7 +43,7 @@ const ROOMY: Limits = Limits {
 
 const ROOM: i32 = 1 << 20;
 
-fn fetch_request(topics: &[Asked<'_>], limits: Limits, isolation: i8) -> FetchRequest {
+pub fn fetch_request(topics: &[Asked<'_>], limits: Limits, isolation: i8) -> FetchRequest {
     let topics = topics.iter().map(|asked| {
         let partitions = asked.partitions.iter().map(|&(index, offset, max)| {
             let mut partition = FetchPartition::default();

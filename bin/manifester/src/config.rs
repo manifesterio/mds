@@ -14,6 +14,7 @@
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
 //! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
+//! | `MDS_FETCH_MEMORY_BYTES` | broker role: the most bytes of fetched records the broker holds in answers not yet sent; past them a connection that has fetched reads no request until some are sent | an eighth of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
 //! | `MDS_SEGMENT_CACHE_BYTES` | broker role: the most bytes of files the broker keeps in memory for reads; past them the least recently used file is dropped | a quarter of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
 //! | `MDS_S3_BUCKET`          | broker role: the bucket the broker puts its files in, under the cluster's id | required |
 //! | `MDS_S3_ENDPOINT`        | broker role: endpoint override, for an S3-compatible server such as SeaweedFS | unset (AWS) |
@@ -42,6 +43,11 @@ const UNKNOWN_MEMORY: u64 = 1 << 30;
 /// The share of its memory a broker lets requests hold: an eighth, because a held byte was
 /// measured to cost about 3.2 bytes of memory at the peak, so a quarter could take 80% of it.
 const REQUEST_SHARE: u64 = 8;
+
+/// The share of its memory a broker lets the records of answers not yet sent hold: an eighth. An
+/// answer's records are shared with the files kept for reads and are copied once into the bytes
+/// sent, so a held byte costs up to two bytes of memory while its answer is encoded and one after.
+const FETCH_SHARE: u64 = 8;
 
 /// The share of its memory a broker keeps files in: a quarter.
 const SEGMENT_CACHE_SHARE: u64 = 4;
@@ -178,6 +184,10 @@ fn broker(
         Some(bytes) => bytes,
         None => memory_share(read_file, REQUEST_SHARE),
     };
+    broker.fetch_memory_bytes = match parsed(get, "MDS_FETCH_MEMORY_BYTES")? {
+        Some(bytes) => bytes,
+        None => memory_share(read_file, FETCH_SHARE),
+    };
     broker.segment_cache_bytes = match parsed(get, "MDS_SEGMENT_CACHE_BYTES")? {
         Some(bytes) => bytes,
         None => memory_share(read_file, SEGMENT_CACHE_SHARE),
@@ -276,6 +286,7 @@ mod tests {
         let mut expected = BrokerConfig::new(NodeId(0), "localhost".to_owned(), 9092);
         expected.ready_timeout = role.broker.ready_timeout;
         expected.request_memory_bytes = role.broker.request_memory_bytes;
+        expected.fetch_memory_bytes = role.broker.fetch_memory_bytes;
         expected.segment_cache_bytes = role.broker.segment_cache_bytes;
         assert_eq!(role.broker, expected);
         assert_eq!(role.listen, "0.0.0.0:9092".parse().unwrap());
@@ -443,6 +454,14 @@ mod tests {
         assert_eq!(set.broker.unwrap().broker.request_memory_bytes, 12345);
         let err = with_pulicat(&[("MDS_REQUEST_MEMORY_BYTES", "lots")]).unwrap_err();
         assert_eq!(err.variable, "MDS_REQUEST_MEMORY_BYTES");
+    }
+
+    #[test]
+    fn the_fetch_memory_variable_wins_and_by_default_is_an_eighth_of_the_memory() {
+        let set = with_pulicat(&[("MDS_FETCH_MEMORY_BYTES", "4321")]).unwrap();
+        assert_eq!(set.broker.unwrap().broker.fetch_memory_bytes, 4321);
+        let err = with_pulicat(&[("MDS_FETCH_MEMORY_BYTES", "lots")]).unwrap_err();
+        assert_eq!(err.variable, "MDS_FETCH_MEMORY_BYTES");
     }
 
     #[test]

@@ -16,42 +16,26 @@
     clippy::cast_sign_loss
 )]
 
+mod load;
+
 use bytes::Bytes;
-use futures::stream::BoxStream;
-use mds_kafka_broker_core::ids::NodeId;
-use mds_kafka_broker_server::{config::BrokerConfig, env::Env as BrokerEnv, lifecycle, listener};
-use mds_kafka_broker_storage::kv::Kv;
+use load::{Cluster, SlowBucket, create_topic, metrics, read_answer, resident, setting, value};
 use mds_kafka_conformance::Client;
-use mds_kafka_protocol::create_topics_request::CreatableTopic;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{
-    ApiKey, CreateTopicsRequest, Frame, Header, InitProducerIdRequest, InitProducerIdResponse,
-    ProduceRequest, ProduceResponse,
+    ApiKey, Frame, Header, InitProducerIdRequest, InitProducerIdResponse, ProduceRequest,
+    ProduceResponse,
 };
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-use object_store::memory::InMemory;
-use object_store::path::Path;
-use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
-use pulicat_proto::v1::kv_client::KvClient;
-use pulicat_server::config::{Config, Listen};
-use pulicat_server::env::{DynStore, Env, Injected};
-use pulicat_server::run::{Connections, Running, serve_with};
-use pulicat_server_sim::SimStore;
+use metrics_exporter_prometheus::PrometheusHandle;
 use std::collections::{HashMap, VecDeque};
-use std::fmt;
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{Instant, sleep};
-use tonic::transport::Endpoint;
 
 /// The partitions of the topic produced to.
 const PARTITIONS: i32 = 32;
@@ -65,83 +49,6 @@ const RECORD_BYTES: usize = 1024;
 
 /// The requests a producer has in flight, as Kafka clients allow.
 const IN_FLIGHT: usize = 5;
-
-/// A bucket in memory whose puts take `put` and fail while `failing` is set.
-#[derive(Debug)]
-struct SlowBucket {
-    objects: InMemory,
-    put: Duration,
-    failing: AtomicBool,
-}
-
-impl fmt::Display for SlowBucket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SlowBucket")
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for SlowBucket {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        sleep(self.put).await;
-        if self.failing.load(Ordering::SeqCst) {
-            return Err(object_store::Error::Generic {
-                store: "SlowBucket",
-                source: "the bucket is failing".into(),
-            });
-        }
-        self.objects.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        _: &Path,
-        _: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        refused("written in parts")
-    }
-
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.objects.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        _: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        refused("deleted")
-    }
-
-    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        refused("listed")
-    }
-
-    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
-        refused("listed")
-    }
-
-    async fn copy_opts(
-        &self,
-        _: &Path,
-        _: &Path,
-        _: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        refused("copied")
-    }
-}
-
-fn refused<T>(what: &str) -> T {
-    panic!("the files of a broker are never {what}")
-}
 
 /// The numbers of one scenario.
 #[derive(Debug, Default)]
@@ -196,54 +103,21 @@ fn puts_fail() {
 
 /// Runs `scenario` on a runtime of its own and prints what it measured.
 fn measure(scenario: Scenario) {
-    static METRICS: OnceLock<PrometheusHandle> = OnceLock::new();
-    let metrics = METRICS.get_or_init(|| PrometheusBuilder::new().install_recorder().unwrap());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
-    runtime.block_on(run(scenario, metrics));
-}
-
-/// The value of `name` from the environment, else `default`.
-fn setting(name: &str, default: u64) -> u64 {
-    std::env::var(name).map_or(default, |v| v.parse().unwrap())
-}
-
-/// The value of the metric `name` without labels, 0 when it was never recorded.
-fn value(metrics: &PrometheusHandle, name: &str) -> f64 {
-    let text = metrics.render();
-    let found = text
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
-    found.map_or(0.0, |v| v.parse().unwrap())
-}
-
-/// The resident memory of this process, in bytes, and its CPU use, in percent of one core, as
-/// `ps` reports them.
-fn resident() -> (u64, f64) {
-    let pid = std::process::id().to_string();
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=,%cpu=", "-p", &pid])
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut fields = text.split_whitespace();
-    let rss: u64 = fields.next().unwrap().parse().unwrap();
-    let cpu: f64 = fields.next().unwrap().replace(',', ".").parse().unwrap();
-    (rss * 1024, cpu)
+    runtime.block_on(run(scenario, metrics()));
 }
 
 async fn run(scenario: Scenario, metrics: &PrometheusHandle) {
     let limit = usize::try_from(setting("LOAD_LIMIT_MIB", 16)).unwrap() * 1024 * 1024;
-    let bucket = Arc::new(SlowBucket {
-        objects: InMemory::new(),
-        put: scenario.put,
-        failing: AtomicBool::new(!scenario.failing_for.is_zero()),
-    });
-    let (bootstrap, _pulicat) = start(Arc::clone(&bucket) as Arc<dyn ObjectStore>, limit).await;
+    let failing = !scenario.failing_for.is_zero();
+    let bucket = SlowBucket::new(scenario.put, Duration::ZERO, failing);
+    let cluster = Cluster::start(Arc::clone(&bucket)).await;
+    let bootstrap = cluster.broker(0, |c| c.request_memory_bytes = limit).await;
     let mut admin = Client::connect(&bootstrap).await.unwrap();
-    create_topic(&mut admin).await;
+    create_topic(&mut admin, "load", PARTITIONS).await;
     let (files_before, bytes_before) = (
         value(metrics, "kafka_files_committed_total"),
         value(metrics, "kafka_bytes_stored_total"),
@@ -310,63 +184,6 @@ async fn run(scenario: Scenario, metrics: &PrometheusHandle) {
     );
 }
 
-/// Starts pulicat on in-memory stores and a broker on it with `limit` bytes of requests, both on
-/// localhost; returns the broker's address, and pulicat, which runs until it is dropped.
-async fn start(bucket: Arc<dyn ObjectStore>, limit: usize) -> (String, Running) {
-    let config = Config::from_lookup(|name| match name {
-        "PULICAT_VIRTUAL_TABLE" => Some("cluster".to_owned()),
-        "PULICAT_META_TABLE" => Some("meta".to_owned()),
-        "PULICAT_LOGLET_TABLE" => Some("loglet".to_owned()),
-        _ => None,
-    })
-    .unwrap();
-    let loglets = SimStore::new(1);
-    let injected = Injected {
-        meta: Arc::new(SimStore::new(2)),
-        loglets: Arc::new(move |_| Some(Arc::new(loglets.clone()) as Arc<dyn DynStore>)),
-        snapshots: None,
-    };
-    let env = Env {
-        backend: Some(injected),
-        ..Env::real()
-    };
-    let localhost: SocketAddr = ([127, 0, 0, 1], 0).into();
-    let listen = Listen {
-        client: localhost,
-        admin: localhost,
-    };
-    let (connections, bound) = Connections::bind(&listen).unwrap();
-    let pulicat = serve_with(env, connections, config).await.unwrap();
-    let channel = Endpoint::from_shared(format!("http://{}", bound.client_addr)).unwrap();
-    let env = BrokerEnv::real();
-    let kv = Kv::new(
-        KvClient::new(channel.connect_lazy()),
-        env.random.clone(),
-        env.wall.clone(),
-        Duration::from_secs(10),
-    );
-    let (incoming, addr) = listener::bind(localhost).await.unwrap();
-    let mut config = BrokerConfig::new(NodeId(0), addr.ip().to_string(), addr.port());
-    config.request_memory_bytes = limit;
-    let process = lifecycle::start(config, kv, bucket, env).await.unwrap();
-    tokio::spawn(process.run(incoming, std::future::pending()));
-    (addr.to_string(), pulicat)
-}
-
-async fn create_topic(admin: &mut Client) {
-    let mut topic = CreatableTopic::default();
-    "load".clone_into(&mut topic.name);
-    topic.num_partitions = PARTITIONS;
-    topic.replication_factor = 1;
-    topic.assignments = Some(Vec::new());
-    topic.configs = Some(Vec::new());
-    let mut request = CreateTopicsRequest::default().topics(Some(vec![topic]));
-    request.timeout_ms = 30_000;
-    request.validate_only = Some(false);
-    let answer = admin.call(7, request).await.unwrap();
-    assert_eq!(answer.topics.unwrap()[0].error_code, 0);
-}
-
 /// A producer id and epoch for an idempotent producer, asked on its connection.
 async fn init_producer(read: &mut OwnedReadHalf, write: &mut OwnedWriteHalf) -> (i64, i16) {
     let mut request = InitProducerIdRequest::default();
@@ -382,21 +199,14 @@ async fn init_producer(read: &mut OwnedReadHalf, write: &mut OwnedWriteHalf) -> 
     };
     let frame = Frame::request(header, request.into()).unwrap();
     write.write_all(&frame).await.unwrap();
-    let frame = read_answer(read, InitProducerIdResponse::KEY, 4).await;
+    let frame = read_answer(read, InitProducerIdResponse::KEY, 4)
+        .await
+        .unwrap();
     let Ok(answer) = InitProducerIdResponse::try_from(frame.body) else {
         panic!("not an InitProducerId answer");
     };
     assert_eq!(answer.error_code, 0);
     (answer.producer_id, answer.producer_epoch)
-}
-
-/// The next answer on `read`, to a request of `api_key` at `version`.
-async fn read_answer(read: &mut OwnedReadHalf, api_key: i16, version: i16) -> Frame {
-    let size = read.read_i32().await.unwrap();
-    let mut answer = vec![0; 4 + usize::try_from(size).unwrap()];
-    answer[..4].copy_from_slice(&size.to_be_bytes());
-    read.read_exact(&mut answer[4..]).await.unwrap();
-    Frame::response_from_bytes(Bytes::from(answer), api_key, version).unwrap()
 }
 
 /// A batch of `RECORDS` records from `producer` at `epoch`, from `sequence`; -1 for a plain one.
@@ -483,7 +293,9 @@ async fn produce(
             }
             return;
         };
-        let frame = read_answer(&mut read, ProduceResponse::KEY, 11).await;
+        let frame = read_answer(&mut read, ProduceResponse::KEY, 11)
+            .await
+            .unwrap();
         let Ok(answer) = ProduceResponse::try_from(frame.body) else {
             panic!("not a produce answer");
         };

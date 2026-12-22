@@ -429,6 +429,17 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - The broker counts in-flight fetch bytes (responses being built and sent), with a limit derived
   from its memory. Over it, connections wait before reading their next request, as in K41.
   Responses already being built finish.
+- Amended on 2026-12-21: what is counted is the bytes of the record batches in a fetch answer, from
+  the moment the answer takes room until it is written to its connection or the connection is gone.
+  A fetch gathers its batches first, shared with the file cache, and then takes room for them in a
+  gate of its own, of the same type as the request gate, waiting in order; one answer larger than
+  the limit waits until nothing else is held. An answer with no records takes none. While the gate
+  has no room, a connection that has sent a fetch reads no further request. The limit is
+  `MDS_FETCH_MEMORY_BYTES`, by default an eighth of the memory the process may use.
+- Amended on 2026-12-22: the limit is shared. When clients that do not read their answers fill it,
+  the clients that do read wait too, until the broker closes the stalled connections after 10 s. In
+  a load test with a 16 MiB limit and half the consumers stalled, the others waited up to 9.7 s at
+  the 99th percentile and 39 ms at the median. Kept as it is: one limit, no rule per connection.
 - Reason: fetch holds memory apart from produce, so it gets its own limits, and the same read
   gate keeps one mechanism.
 

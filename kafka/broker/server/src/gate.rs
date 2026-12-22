@@ -1,7 +1,9 @@
-//! The room a broker gives the requests it holds. A connection takes room for a request after it
-//! reads the request's size and before it reads the rest, so the bytes held never pass the limit,
-//! except by one request larger than the limit itself, which waits until nothing else is held.
-//! Waiting is in order, so a large request is not overtaken for ever.
+//! The room a broker gives what it holds: the requests it has read, and the fetched records of the
+//! answers it has not sent. A connection takes room for a request after it reads the request's size
+//! and before it reads the rest, and a fetch takes room for its records before it answers, so the
+//! bytes held never pass the limit, except by one request or answer larger than the limit itself,
+//! which waits until nothing else is held. Waiting is in order, so a large one is not overtaken
+//! for ever.
 use metrics::{Gauge, gauge};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -18,7 +20,7 @@ pub struct ReadGate {
     held: Gauge,
 }
 
-/// The room one request holds, given back when the last clone is dropped.
+/// The room one request or answer holds, given back when the last clone is dropped.
 #[derive(Clone, Debug)]
 pub struct Held {
     _room: Arc<Room>,
@@ -38,19 +40,20 @@ impl Drop for Room {
 }
 
 impl ReadGate {
-    /// A gate that holds at most `limit_bytes`, rounded up to a whole KiB.
-    pub fn new(limit_bytes: usize) -> Self {
+    /// A gate that holds at most `limit_bytes`, rounded up to a whole KiB, whose limit and held
+    /// bytes are the gauges `limit_gauge` and `held_gauge`.
+    pub fn new(limit_bytes: usize, limit_gauge: &'static str, held_gauge: &'static str) -> Self {
         let units = u32::try_from(limit_bytes.div_ceil(UNIT as usize)).unwrap_or(u32::MAX);
         let units = units.max(1);
-        gauge!("kafka_request_bytes_limit").set(f64::from(units) * f64::from(UNIT));
+        gauge!(limit_gauge).set(f64::from(units) * f64::from(UNIT));
         Self {
             units,
             room: Arc::new(Semaphore::new(units as usize)),
-            held: gauge!("kafka_request_bytes_held"),
+            held: gauge!(held_gauge),
         }
     }
 
-    /// Takes room for a request of `bytes`, waiting in order while there is not enough.
+    /// Takes room for a request or answer of `bytes`, waiting in order while there is not enough.
     pub async fn admit(&self, bytes: usize) -> Option<Held> {
         let units = u32::try_from(bytes.div_ceil(UNIT as usize)).unwrap_or(u32::MAX);
         let units = units.min(self.units);

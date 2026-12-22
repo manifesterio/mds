@@ -1,6 +1,6 @@
 //! What a handler is given besides the request body: the state its run shares and the request's
 //! context. Of this crate it knows only the writer, the reader, the topics and the room it holds.
-use crate::gate::Held;
+use crate::gate::{Held, ReadGate};
 use crate::reader::Reader;
 use crate::topics::ProduceTopics;
 use crate::writer::Writer;
@@ -20,6 +20,7 @@ pub struct BrokerState {
     topics: Arc<ProduceTopics>,
     writer: Writer,
     reader: Reader,
+    fetch_gate: ReadGate,
     cluster: Cluster,
     /// This run, as it registered.
     this: Broker,
@@ -39,6 +40,7 @@ impl BrokerState {
         topics: Arc<ProduceTopics>,
         writer: Writer,
         reader: Reader,
+        fetch_gate: ReadGate,
         cluster: Cluster,
         this: Broker,
         wall: WallClock,
@@ -49,6 +51,7 @@ impl BrokerState {
             topics,
             writer,
             reader,
+            fetch_gate,
             cluster,
             this,
             live: Mutex::default(),
@@ -93,6 +96,11 @@ impl BrokerState {
     /// Where fetched records are read from.
     pub fn reader(&self) -> &Reader {
         &self.reader
+    }
+
+    /// The room the fetched records of answers not yet sent may take.
+    pub fn fetch_gate(&self) -> &ReadGate {
+        &self.fetch_gate
     }
 
     pub fn cluster(&self) -> &Cluster {

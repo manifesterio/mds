@@ -68,6 +68,9 @@ struct Due {
 /// cannot be read answers KAFKA_STORAGE_ERROR and the others are answered as usual. No sessions
 /// are kept: the session id is always 0. `read_committed` reads like `read_uncommitted`.
 ///
+/// Once gathered, an answer with records takes room for their bytes in the fetch gate, waiting in
+/// order while there is not enough, and holds it until it is sent; an answer with none takes none.
+///
 /// The answer is `Answer::Later`, so the connection handles its next request meanwhile.
 pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: FetchRequest) -> Answer {
     let topics = request.topics.unwrap_or_default();
@@ -81,10 +84,21 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: FetchReq
         by: Instant::now() + wait,
     };
     let committed = request.isolation_level == Some(READ_COMMITTED);
-    let reader = state.reader().clone();
-    Answer::Later(Later::new(async move {
+    let (reader, gate) = (state.reader().clone(), state.fetch_gate().clone());
+    Answer::Later(Later::holding(async move {
         let got = gather_until_due(&reader, &asked, due).await;
-        Body::from(response(asked, got, committed))
+        let bytes = got
+            .iter()
+            .flatten()
+            .filter_map(|(_, read)| read.as_ref().ok())
+            .map(|read| read.bytes)
+            .sum::<usize>();
+        let room = if bytes == 0 {
+            None
+        } else {
+            gate.admit(bytes).await
+        };
+        (Body::from(response(asked, got, committed)), room)
     }))
 }
 

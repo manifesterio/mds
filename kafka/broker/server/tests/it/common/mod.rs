@@ -159,6 +159,18 @@ impl Serving {
         Self::running(&fake, &bucket, process.unwrap())
     }
 
+    /// Broker 0 on a new fake that holds at most `request_memory_bytes` of requests and
+    /// `fetch_memory_bytes` of fetched records, running.
+    pub async fn with_limits(request_memory_bytes: usize, fetch_memory_bytes: usize) -> Self {
+        let fake = Fake::default();
+        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
+        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
+        config.request_memory_bytes = request_memory_bytes;
+        config.fetch_memory_bytes = fetch_memory_bytes;
+        let process = start_configured(kv, &bucket, fake.wall(), config).await;
+        Self::running(&fake, &bucket, process.unwrap())
+    }
+
     /// Broker 0 on a new fake that keeps at most `segment_cache_bytes` of files for reads, running.
     pub async fn caching(segment_cache_bytes: usize) -> Self {
         let fake = Fake::default();

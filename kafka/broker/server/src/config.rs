@@ -21,13 +21,16 @@ pub struct BrokerConfig {
     pub ready_timeout: Duration,
     /// The most bytes of requests the broker holds at once; past them it stops reading.
     pub request_memory_bytes: usize,
+    /// The most bytes of fetched records the broker holds in answers not yet sent; past them a
+    /// connection that has fetched reads no further request until some are sent.
+    pub fetch_memory_bytes: usize,
     /// The most bytes of level-0 files the broker keeps in memory for reads.
     pub segment_cache_bytes: usize,
 }
 
 impl BrokerConfig {
     /// A broker with one partition per auto-created topic, auto-creation on, 30 seconds to reach
-    /// pulicat, 128 MiB of requests and 128 MiB of files kept for reads.
+    /// pulicat, 128 MiB of requests, 128 MiB of fetched records and 128 MiB of files kept for reads.
     pub fn new(node_id: NodeId, advertised_host: String, advertised_port: u16) -> Self {
         Self {
             node_id,
@@ -38,6 +41,7 @@ impl BrokerConfig {
             auto_create_topics: true,
             ready_timeout: Duration::from_secs(30),
             request_memory_bytes: 128 * 1024 * 1024,
+            fetch_memory_bytes: 128 * 1024 * 1024,
             segment_cache_bytes: 128 * 1024 * 1024,
         }
     }

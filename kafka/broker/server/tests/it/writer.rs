@@ -106,7 +106,15 @@ fn at(topic: TopicNum, partition: u32) -> TopicPartition {
 
 /// Room for a batch, from a gate that never fills.
 fn room() -> Held {
-    let admitted = tokio::task::unconstrained(ReadGate::new(1 << 40).admit(1)).now_or_never();
+    let admitted = tokio::task::unconstrained(
+        ReadGate::new(
+            1 << 40,
+            "kafka_request_bytes_limit",
+            "kafka_request_bytes_held",
+        )
+        .admit(1),
+    )
+    .now_or_never();
     admitted.flatten().unwrap()
 }
 
