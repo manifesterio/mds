@@ -21,7 +21,7 @@ pub use catalog::{
 };
 pub(crate) use fetched::paths as fetch_paths;
 pub use fetched::{
-    COMMIT_TO_FETCH_MS, READ_ALL_BY_MS, STORAGE_ERROR_LOOKBACK_MS, WAIT_SLACK_MS, WAKING_WAIT_MS,
+    COMMIT_TO_FETCH_MS, READ_ALL_BY_MS, STORAGE_ERROR_LOOKBACK_MS, WAIT_SLACK_MS,
     acknowledged_records_are_fetched, fetched_batches_are_the_stored_ones,
     fetches_stay_below_the_high_watermark, held_fetch_bytes_stay_within_the_limit,
     latest_offsets_cover_answered_produces, latest_offsets_never_fall,

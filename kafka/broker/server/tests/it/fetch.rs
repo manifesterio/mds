@@ -1009,13 +1009,12 @@ async fn a_newer_log_start_read_at_the_same_file_record_is_taken() {
 
 #[tokio::test(start_paused = true)]
 async fn a_consumer_far_behind_is_told_an_end_at_most_about_a_second_old_for_one_read_a_second() {
-    let (recorder, metrics) = recorder();
-    let _local = metrics::set_default_local_recorder(&recorder);
     let (serving, mut conn, id) = with_topic().await;
     for _ in 0..3 {
         produce(&mut conn, "t", 0, 2).await;
     }
     let mut other = serving.connect().await;
+    let before = bounds_reads(&serving);
     let commits = std::sync::Mutex::new(Vec::new());
     let producing = async {
         for _ in 0..12 {
@@ -1034,7 +1033,7 @@ async fn a_consumer_far_behind_is_told_an_end_at_most_about_a_second_old_for_one
         }
     };
     tokio::join!(producing, consuming);
-    let reads = polls(&metrics);
+    let reads = bounds_reads(&serving) - before;
     let commits = commits.into_inner().unwrap();
     let mut oldest = Duration::ZERO;
     for (at, end) in told.into_inner().unwrap() {
@@ -1047,7 +1046,7 @@ async fn a_consumer_far_behind_is_told_an_end_at_most_about_a_second_old_for_one
         oldest <= Duration::from_millis(1200),
         "told an end {oldest:?} old"
     );
-    assert!(reads <= 7, "{reads} polls in 6 s");
+    assert!(reads <= 7, "{reads} reads in 6 s");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1126,6 +1125,21 @@ async fn a_waiting_fetch_is_answered_within_one_poll_of_the_commit() {
     };
     let lag = lag_after_a_produce(&mut conn, &mut other, id, waiting).await;
     assert!(lag <= Duration::from_millis(50), "answered after {lag:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_that_does_not_wait_sees_what_was_committed_while_nobody_fetched() {
+    let (first, mut conn, id) = with_topic().await;
+    produce(&mut conn, "t", 0, 2).await;
+    let (_second, mut other) = reader_beside(&first).await;
+    let at_end = fetch(&mut other, 17, ("t", id), &[(0, 2, ROOM)], ROOMY).await;
+    assert_eq!(bases(partitions(&at_end)[0]), Vec::<i64>::new());
+    sleep(Duration::from_secs(2)).await;
+    produce(&mut conn, "t", 0, 3).await;
+    let answer = fetch(&mut other, 17, ("t", id), &[(0, 2, ROOM)], ROOMY).await;
+    assert_eq!(codes(&answer), [(0, 0)]);
+    assert_eq!(bases(partitions(&answer)[0]), [2]);
+    assert_eq!(partitions(&answer)[0].high_watermark, 5);
 }
 
 #[tokio::test(start_paused = true)]

@@ -249,11 +249,6 @@ there is.
   the request's `timeout_ms` later, but never sooner than 5 s, whatever `timeout_ms` says: a batch
   waits up to 250 ms for its file to be written, so a request that allows 0 ms would otherwise
   never succeed. Partitions still waiting then answer REQUEST_TIMED_OUT.
-- **A fetch that does not wait may see an end a few seconds old (K43).** A Fetch with
-  `max_wait_ms` 0 for a partition that no fetch on this broker asked about for over a second is
-  answered from the end the broker holds, which may be seconds old, so it can return nothing
-  where 3.9.1 returns records. The next fetch, or one that waits, sees the data within one poll
-  (50 ms).
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
   one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
   `validate_only` works. Explicit replica assignments are accepted and ignored.

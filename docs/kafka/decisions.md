@@ -424,6 +424,9 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   not held is read at once. Bounds held are replaced only by ones read at a later file record, so an
   end held never goes back. Bounds read more than 1 s ago are read again by the next poll when a
   fetch asks about the partition.
+- Amended on 2026-12-22: bounds read more than 1 s ago are read before the fetch that asks about
+  the partition is answered, in the same read as the partitions not held, as Kafka 3.9.1 answers
+  every fetch from the current end. The poll reads only the partitions fetches reached the end of.
 
 **K44. Fetch has its own backpressure, gated like produce.**
 - The broker counts in-flight fetch bytes (responses being built and sent), with a limit derived

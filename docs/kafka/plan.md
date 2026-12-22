@@ -613,6 +613,10 @@ tests run on the Air.
   because compaction is not built (K13). Documented in compatibility.md, Table 3. kafka-cli's
   `broker_api_versions` expects `Fetch(1): 0 to 17` and gets 4 to 17 (K37), so it cannot pass as
   written.
+- Found by the simulation: a Fetch with `max_wait_ms` 0 for a partition that no fetch on the
+  broker asked about for over a second was answered from an end that could be seconds old, where
+  Kafka 3.9.1 answers every fetch from the current end. Fixed: an end held for over a second is
+  read again before the fetch is answered (K43), and the simulation judges fetches that do not wait.
 - Settled against Kafka 3.9.1:
   - ListOffsets with a special timestamp that the version does not have (-3 below version 7, -4
     below 8, -5 below 9), for a topic that does not exist, answers UNSUPPORTED_VERSION, at version
@@ -640,10 +644,7 @@ tests run on the Air.
   answers leader epoch 0, as 3.9.1 does (compatibility.md).
 - Known until the split exists: a broker keeps every file record in memory (K49), and a
   ListOffsets lookup by time reads the partition from its start.
-- Known difference: a Fetch with `max_wait_ms` 0 for a partition that no fetch on the broker asked
-  about for over a second is answered from the end the broker holds, which may be seconds old; the
-  next fetch, or one that waits, sees the data within one poll (compatibility.md).
-- Lines: `kafka` 7,482 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
+- Lines: `kafka` 7,477 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
 
 ## E17. Consumer groups
 

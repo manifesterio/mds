@@ -134,9 +134,6 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
   broker holds at most `MDS_FETCH_MEMORY_BYTES` of fetch answers, an eighth of its memory by
   default. ListOffsets reads the newest state; a lookup by time reads the partition from its
   start. Until data is split into lane files, a broker keeps every file record in memory.
-- Known difference: a Fetch with `max_wait_ms` 0 for a partition that no fetch asked about for over
-  a second is answered from the end the broker holds, which may be seconds old; the next fetch,
-  or one that waits, sees the data within one poll (`compatibility.md`).
 - Known difference: for up to 2 s after a topic is deleted and created again under the same
   name, a broker may answer a Produce UNKNOWN_TOPIC_OR_PARTITION; nothing is stored under the
   deleted topic, the client sends it again and it is stored, and a Java client with idempotence off

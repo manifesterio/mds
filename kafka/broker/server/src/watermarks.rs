@@ -14,7 +14,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 /// How long the task waits between two reads of the bounds.
 const POLL: Duration = Duration::from_millis(50);
 
-/// How old bounds may be when a fetch asks about their partition before the next poll reads it
+/// How old the bounds held may be when a fetch asks about their partition before they are read
 /// again.
 const STALE_AFTER: Duration = Duration::from_secs(1);
 
@@ -102,42 +102,36 @@ impl Watermarks {
         (view.clone(), view.poll_always())
     }
 
-    /// Each partition's bounds, as last read. A partition not held is read at once and kept. A
-    /// partition whose bounds were read more than a second ago is answered from them and is read
-    /// by the next poll.
+    /// Each partition's bounds, as last read. The partitions not held, and those whose bounds were
+    /// read more than a second ago, are read first, all in one call, and kept.
     ///
     /// # Errors
     /// Pulicat could not be read.
     pub async fn bounds(&self, at: &[TopicPartition]) -> Result<Vec<Bounds>, StoreError> {
         let now = Instant::now();
-        let missing: Vec<TopicPartition> = {
+        let unread: Vec<TopicPartition> = {
             let mut held = self.lock();
-            let mut old = Vec::new();
-            let mut missing = Vec::new();
+            let mut unread = Vec::new();
             for &partition in at {
                 match held.ends.get_mut(&partition) {
                     Some(kept) => {
                         kept.asked = now;
                         if now.duration_since(kept.read_at) > STALE_AFTER {
-                            old.push(partition);
+                            unread.push(partition);
                         }
                     }
-                    None => missing.push(partition),
+                    None => unread.push(partition),
                 }
             }
-            held.reached.extend(old);
-            missing
+            unread
         };
-        let read = if missing.is_empty() {
+        let read = if unread.is_empty() {
             Vec::new()
         } else {
-            self.shared
-                .logs
-                .bounds(&missing, Consistency::Stale)
-                .await?
+            self.shared.logs.bounds(&unread, Consistency::Stale).await?
         };
         let mut held = self.lock();
-        for (&partition, read) in missing.iter().zip(read) {
+        for (&partition, read) in unread.iter().zip(read) {
             held.hold(partition, read, now);
         }
         Ok(at

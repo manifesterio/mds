@@ -5,7 +5,6 @@ use crate::produce_checkers::{
 };
 use manifester_cluster_sim::checks::{
     COMMIT_TO_FETCH_MS, READ_ALL_BY_MS, SETTLE_MS, STORAGE_ERROR_LOOKBACK_MS, WAIT_SLACK_MS,
-    WAKING_WAIT_MS,
 };
 use manifester_cluster_sim::{
     Answer, Event, Fetch, Fetched, FetchedBatch, History, Listed, Moment, Op,
@@ -602,35 +601,22 @@ fn the_wake_checker_accepts_a_fetch_whose_wait_ended_first_and_one_that_wants_mo
     accepts(records_are_fetched_soon_after_their_commit, &early);
 }
 
-fn waking_wait() -> i32 {
-    i32::try_from(WAKING_WAIT_MS).unwrap()
-}
-
 #[test]
 fn the_wake_checker_accepts_a_fetch_long_after_the_commit_that_returns_the_batch() {
     let long_after = SETTLE_MS + 20_000 + COMMIT_TO_FETCH_MS + 10;
-    let mut history = waiting_for_a_file(SETTLE_MS + 20_000, long_after, waking_wait(), 1);
+    let mut history = waiting_for_a_file(SETTLE_MS + 20_000, long_after, 0, 1);
     history.events[0].end_ms = long_after + 30;
     accepts(records_are_fetched_soon_after_their_commit, &history);
-    let mut wants_more = waiting_for_a_file(SETTLE_MS + 20_000, long_after, waking_wait(), 100_000);
+    let mut wants_more = waiting_for_a_file(SETTLE_MS + 20_000, long_after, 0, 100_000);
     wants_more.events[0].end_ms = long_after + 100;
     wants_more.events[0].answer = answer(NONE, 9, Vec::new());
     accepts(records_are_fetched_soon_after_their_commit, &wants_more);
 }
 
 #[test]
-fn the_wake_checker_accepts_a_fetch_that_does_not_wait_and_is_answered_from_an_old_end() {
-    let long_after = SETTLE_MS + 20_000 + COMMIT_TO_FETCH_MS + 10;
-    let mut history = waiting_for_a_file(SETTLE_MS + 20_000, long_after, 0, 1);
-    history.events[0].end_ms = long_after + 20;
-    history.events[0].answer = answer(NONE, 5, Vec::new());
-    accepts(records_are_fetched_soon_after_their_commit, &history);
-}
-
-#[test]
 fn the_wake_checker_refuses_a_fetch_long_after_the_commit_that_does_not_return_the_batch() {
     let long_after = SETTLE_MS + 20_000 + COMMIT_TO_FETCH_MS + 10;
-    let mut history = waiting_for_a_file(SETTLE_MS + 20_000, long_after, waking_wait(), 1);
+    let mut history = waiting_for_a_file(SETTLE_MS + 20_000, long_after, 0, 1);
     history.events[0].end_ms = long_after + 100;
     history.events[0].answer = answer(NONE, 5, Vec::new());
     refuses(

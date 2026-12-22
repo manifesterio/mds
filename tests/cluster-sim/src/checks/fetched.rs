@@ -19,11 +19,6 @@ pub const WAIT_SLACK_MS: u64 = 1_500;
 /// file, and the time the network takes.
 pub const COMMIT_TO_FETCH_MS: u64 = 2_000;
 
-/// The least a fetch waits for a broker that was not asked about a partition for a while to have
-/// read its end again and answered with the records there: a fetch that does not wait is answered
-/// from the end held, however old it is.
-pub const WAKING_WAIT_MS: u64 = 200;
-
 /// How long after its commit a record may take to be read before a consumer that is still
 /// reading is expected to have read it.
 pub const READ_ALL_BY_MS: u64 = 10_000;
@@ -618,9 +613,8 @@ pub fn waiting_fetches_answer_in_time(history: &History) -> Vec<Violation> {
     found
 }
 
-/// Once the faults have ended and settled, a fetch that waits [`WAKING_WAIT_MS`] at least, at the
-/// offset of a batch that was committed at least [`COMMIT_TO_FETCH_MS`] before, returns it,
-/// unless it wants more bytes than the batch holds; and one that was sent before the batch was
+/// Once the faults have ended and settled, a fetch at the offset of a batch that was committed at
+/// least [`COMMIT_TO_FETCH_MS`] before returns it, unless it wants more bytes than the batch holds; and one that was sent before the batch was
 /// committed, and would still be waiting, is answered within [`COMMIT_TO_FETCH_MS`] after the
 /// commit was seen.
 pub fn records_are_fetched_soon_after_their_commit(history: &History) -> Vec<Violation> {
@@ -649,8 +643,7 @@ pub fn records_are_fetched_soon_after_their_commit(history: &History) -> Vec<Vio
         let Some(entry) = stored else { continue };
         let commit = &history.commits[entry.commit];
         let Some(seen) = commit.seen_ms else { continue };
-        let wanted = u64::try_from(ask.min_bytes).is_ok_and(|n| n <= entry.batch.len)
-            && u64::try_from(ask.max_wait_ms).is_ok_and(|n| n >= WAKING_WAIT_MS);
+        let wanted = u64::try_from(ask.min_bytes).is_ok_and(|n| n <= entry.batch.len);
         let due = seen + COMMIT_TO_FETCH_MS;
         let waits_until = event.start_ms + u64::try_from(ask.max_wait_ms).unwrap_or(0);
         let problem = if !wanted {
