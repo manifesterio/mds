@@ -348,6 +348,27 @@ async fn each_special_timestamp_is_answered_from_the_version_that_added_it() {
     assert_eq!(answers[0].leader_epoch, Some(-1));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_special_timestamp_before_its_version_is_refused_on_an_unknown_topic() {
+    let serving = Serving::start().await;
+    let mut conn = serving.connect().await;
+    for (timestamp, version) in [
+        (LARGEST, 0),
+        (LARGEST, 6),
+        (EARLIEST_LOCAL, 7),
+        (LATEST_TIERED, 8),
+    ] {
+        let request = list_request(&[("nope", &[(0, timestamp)])], 1, 0);
+        let answer = conn.call("app", version, request).await;
+        let found = answer.topics.unwrap()[0].partitions.clone().unwrap();
+        assert_eq!(
+            found[0].error_code,
+            code(ErrorCode::UnsupportedVersion),
+            "version {version}, timestamp {timestamp}"
+        );
+    }
+}
+
 /// The offsets that version 0 lists for a request, with the limit and the time given.
 async fn old_offsets(conn: &mut Conn, topic: &str, timestamp: i64, max: i32) -> (i16, Vec<i64>) {
     let answer = conn

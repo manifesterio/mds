@@ -143,7 +143,7 @@ there is.
 
 | Config | 3.9.1 default | v1 class | Notes |
 | --- | --- | --- | --- |
-| `cleanup.policy` | `delete` | Applied | `delete` is applied. `compact` is accepted and applied when compaction is built; until then it has no effect. |
+| `cleanup.policy` | `delete` | Applied | `delete` is applied. `compact` is accepted and applied when compaction is built; until then it has no effect, and a record with no key is stored where 3.9.1 answers INVALID_RECORD. |
 | `compression.gzip.level` | `-1` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
 | `compression.lz4.level` | `9` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
 | `compression.type` | `producer` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
@@ -249,6 +249,11 @@ there is.
   the request's `timeout_ms` later, but never sooner than 5 s, whatever `timeout_ms` says: a batch
   waits up to 250 ms for its file to be written, so a request that allows 0 ms would otherwise
   never succeed. Partitions still waiting then answer REQUEST_TIMED_OUT.
+- **A fetch that does not wait may see an end a few seconds old (K43).** A Fetch with
+  `max_wait_ms` 0 for a partition that no fetch on this broker asked about for over a second is
+  answered from the end the broker holds, which may be seconds old, so it can return nothing
+  where 3.9.1 returns records. The next fetch, or one that waits, sees the data within one poll
+  (50 ms).
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
   one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
   `validate_only` works. Explicit replica assignments are accepted and ignored.
@@ -286,7 +291,8 @@ there is.
   INVALID_REQUEST for resource type 16, as for an unknown type; 3.9.1 stores metric subscriptions
   under it. v1 does not serve the telemetry APIs that use them.
 - **No leader epochs.** Brokers have no leader epochs: Metadata reports −1, and
-  OffsetForLeaderEpoch is not served.
+  OffsetForLeaderEpoch is not served. ListOffsets from version 4 answers leader epoch 0 with an
+  offset and −1 without one, as 3.9.1 answers for a log whose leader never changed.
 - **Replication factor is accepted and ignored (K15).** CreateTopics accepts any factor of 1 or
   more, or -1, and describes it back. 3.9.1 refuses a factor above the live brokers with
   INVALID_REPLICATION_FACTOR; v1 does not.

@@ -61,12 +61,11 @@ fn signed(offset: u64) -> i64 {
 /// after the one asked.
 ///
 /// As Kafka 3.9.1 answers, a timestamp before -1 is UNSUPPORTED_VERSION unless it is -2, or -3,
-/// -4 or -5 at the version that added it (7, 8 and 9); a partition asked twice answers
-/// INVALID_REQUEST each time; the leader epoch is 0 for an answer that names an offset and -1
-/// for one that does not. Version
-/// 0 lists the latest offset and the earliest, up to `max_num_offsets`, for a time not yet
-/// reached, and none for a time passed; Kafka lists the offsets of its segments that were last
-/// written before the time.
+/// -4 or -5 at the version that added it (7, 8 and 9), even on a topic that does not exist; a
+/// partition asked twice answers INVALID_REQUEST each time; the leader epoch is 0 for an answer
+/// that names an offset and -1 for one that does not. Version 0 lists the latest offset and the
+/// earliest, up to `max_num_offsets`, for a time not yet reached, and none for a time passed;
+/// Kafka lists the offsets of its segments that were last written before the time.
 ///
 /// A timestamp is searched from the start of the partition, batch by batch, and a batch whose
 /// header says that none of its records is at that time is not read. One partition's error never
@@ -79,7 +78,7 @@ pub async fn handle(
     let version = ctx.api_version;
     let now_ms = signed(state.wall().now_ms());
     let topics = request.topics.unwrap_or_default();
-    let mut placed = place(state, &topics).await.into_iter();
+    let mut placed = place(state, version, &topics).await.into_iter();
     let mut answers = Vec::with_capacity(topics.len());
     for topic in topics {
         let mut partitions = Vec::new();
@@ -104,11 +103,13 @@ pub async fn handle(
         .topics(Some(answers))
 }
 
-/// Where each partition of the request is, in the order of the request, or the code it is
-/// answered with: the topics are read from the catalog and the bounds from the logs, each in one
-/// call at the newest state.
+/// Where each partition of a request of `version` is, in the order of the request, or the code it
+/// is answered with: a timestamp the version does not have is refused before its topic is looked
+/// up. The topics are read from the catalog and the bounds from the logs, each in one call at the
+/// newest state.
 async fn place(
     state: &BrokerState,
+    version: i16,
     topics: &[ListOffsetsTopic],
 ) -> Vec<Result<(TopicPartition, Bounds), ErrorCode>> {
     let names: Vec<Option<TopicName>> = topics
@@ -139,6 +140,8 @@ async fn place(
             let index = ask.partition_index;
             let place = if twice.contains(&(topic.name.as_str(), index)) {
                 Err(ErrorCode::InvalidRequest)
+            } else if let Err(code) = want(version, ask.timestamp) {
+                Err(code)
             } else {
                 let unknown = ErrorCode::UnknownTopicOrPartition;
                 let topic = this.as_ref().map_err(|&code| code);

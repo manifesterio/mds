@@ -71,3 +71,21 @@ Why the other 9 fail:
   group APIs.
 - `delete_records`: no DeleteRecords.
 - `broker_api_versions`: Fetch and the other APIs of later slices are not listed yet.
+
+## Against manifester with Fetch and ListOffsets (2026-12-22)
+
+The broker now serves Fetch (versions 4 to 17) and ListOffsets (0 to 9) as well; DeleteRecords
+and the group APIs are not served yet. Started as above, every scenario ran once (MODE=reference,
+from a copy of this folder, 192 s): passed 8, failed 9, the same as before. The 8 then passed in
+allow mode (30 s). Nothing new passes, as planned: every console consumer here uses `--group`.
+
+Why the 9 fail:
+
+- `console_roundtrip_keyed`, `console_consumer_partitioned_keys` and
+  `console_consumer_group_resumes`: the console producer stores its records, and the console
+  consumer, which uses a group, reads none.
+- `groups_list_describe`, `groups_reset_offsets`, `groups_delete_offsets` and `groups_delete`: no
+  group APIs.
+- `delete_records`: no DeleteRecords.
+- `broker_api_versions`: the broker lists `Fetch(1): 4 to 17`, where 3.9.1 lists 0 to 17 (it
+  serves record batches only, K37), and lists none of the group APIs yet.

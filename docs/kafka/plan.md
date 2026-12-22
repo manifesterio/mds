@@ -7,7 +7,7 @@ every claim, and a stop at every checkpoint and every deviation. Before every co
 docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
 compatibility.md.
 
-## Where things stand (2026-12-18)
+## Where things stand (2026-12-22)
 
 - Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
@@ -27,14 +27,16 @@ compatibility.md.
 - E15 is on `main` (7ac6d78): C15-0 (the types, keys and file layout), C15a (InitProducerId),
   C15b (one S3 object and one commit for many partitions), C15c (idempotent producers), C15d
   (the timestamp configs and the request-memory limit, measured on the Air) and C15e (the
-  simulation of produce and the external suites); see its outcome below. 40 conformance cases are
-  on `manifester.allow`. The suites' allow-lists: franz-go 131, librdkafka 8, kafka-java 30,
-  kafka-cli 8.
-- Open from C15e: librdkafka cannot produce until Fetch is listed (E15's outcome).
-- Moved to later experiments: everything else in those suites needs Fetch and ListOffsets (E16)
-  or groups, `__consumer_offsets` included (E17). librdkafka's `0081_admin` needs ACLs and never
-  passes. api_versions::ranges_equal_the_apis_table and kafka-cli broker_api_versions wait for
-  the last slice, as planned.
+  simulation of produce and the external suites); see its outcome below.
+- E16 is done on `exp/E16-fetch`, not yet on `main`: Fetch (versions 4 to 17) and ListOffsets (0
+  to 9); see its outcome below. 59 conformance cases are on `manifester.allow`. The suites'
+  allow-lists: franz-go 142, librdkafka 37, kafka-java 43, kafka-cli 8. librdkafka now produces,
+  so the open point of C15e is closed.
+- Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
+  included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
+  (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known
+  difference). api_versions::ranges_equal_the_apis_table waits for the last slice, as planned.
+  kafka-cli's broker_api_versions expects Fetch from version 0 and cannot pass as written (K37).
 
 ## Roadmap
 
@@ -45,7 +47,7 @@ compatibility.md.
 | **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 |
 | **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation |
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists |
-| **E16** | Fetch and ListOffsets | 7 conformance cases on the allow-list; F1–F5 and R3 in the simulation |
+| **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation |
 | **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation |
 | **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation |
@@ -580,6 +582,68 @@ path and cache 350, ListOffsets 200, poller 150, backpressure 50, other 50.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
+
+**Outcome (2026-12-22):**
+- The broker serves Fetch (versions 4 to 17) and ListOffsets (0 to 9). 19 fetch and list_offsets
+  conformance cases pass, fetch (6) and list_offsets (13), 59 of 90 in all.
+- The whole-cluster simulation gains consumers that fetch by topic name and by topic ID and list
+  offsets, and faults: slow, failed, hung and refused GETs, a pulicat replica that answers 0.3 to
+  3 s behind, and a 64 KiB file cache. It checks F1–F5 and R3 with 10 new checkers, each catching
+  a planted bug. 1,000 seeds are clean and 141 tests pass. Over the 1,000 seeds: 259,222 cache
+  hits and 692,298 GETs, 6,816 storage errors after a failed GET, 10,052 OFFSET_OUT_OF_RANGE
+  answers, 27,976 fetches woken by a commit and 187,622 through another broker. Not planted: an
+  entry that begins past the offset asked, because no broker reads entries before the split
+  exists.
+- Measured on the Air with `tests/kafka-conformance/tests/fetch_load.rs`, 3 runs each, with the
+  machine under other load: from the produce answer to the fetch answer, p50 24 ms and p99 56 ms
+  through the same broker, 48 ms and 75 ms through another; from the send, a median of about 305
+  and 329 ms, against the bar of 400 ms (one flush plus one poll plus 100 ms). Another broker
+  makes 1 GET per file. With a 16 MiB limit and readers that stop reading, the broker held 16.0
+  MiB and never more; the readers that kept reading waited 39 ms at the median and 9.7 s at the
+  99th percentile (K44).
+- The external suites against `manifester`, each test three times in a row: franz-go 131 → 142,
+  librdkafka 8 → 37, kafka-java 30 → 43, kafka-cli 8 (none new, as planned: its console consumers
+  use `--group`). The rest wait for groups, except four: franz-go's `TestClient_Produce` (too
+  slow, as in E15), librdkafka's `0081_admin` (ACLs), and kafka-java's `testBatchSizeZero` and
+  `testClose` (E15's known difference). librdkafka now writes record batches, since Fetch is
+  listed from version 4, so the open point of E15 is closed. Each FINDINGS.md says why, test by
+  test.
+- Found by the suites: librdkafka's `0011_produce_batch` produces records with no key to a topic
+  with `cleanup.policy=compact`, which 3.9.1 refuses with INVALID_RECORD; the broker stores them,
+  because compaction is not built (K13). Documented in compatibility.md, Table 3. kafka-cli's
+  `broker_api_versions` expects `Fetch(1): 0 to 17` and gets 4 to 17 (K37), so it cannot pass as
+  written.
+- Settled against Kafka 3.9.1:
+  - ListOffsets with a special timestamp that the version does not have (-3 below version 7, -4
+    below 8, -5 below 9), for a topic that does not exist, answers UNSUPPORTED_VERSION, at version
+    0 too: the timestamp is checked before the topic. The broker answered
+    UNKNOWN_TOPIC_OR_PARTITION, because it looked the topic up first. Fixed: it checks the
+    timestamp first, after a partition asked twice, and the case
+    `list_offsets::an_unsupported_timestamp_on_an_unknown_topic_answers_unsupported_version` is on
+    `manifester.allow`.
+  - ListOffsets -3 on a gzip batch of records at T-5000, T-1000 and T-1000 followed by a batch of
+    one record at T-1000 answers offset 1, the first record that has the largest timestamp, at
+    versions 7 and 9. The broker answers the same; the case
+    `list_offsets::the_largest_timestamp_in_a_compressed_batch_is_at_its_first_record_that_has_it`
+    is on the allow-list.
+  - A partition with nothing to return: Kafka 3.9.1 and the broker both write an empty record set
+    on the wire, length 0 at version 4 and compact length 1 at version 12, read with a raw Fetch
+    on an empty topic. No null record set reaches a client, and the clients take the empty one:
+    librdkafka's `0012_produce_consume` and `0034_offset_reset` count the end-of-partition events
+    such answers raise, and franz-go's and kafka-java's consumer tests on the allow-lists poll
+    their partitions after reading everything.
+- Changed from the plan: a slice's base offset comes from `i` read with the counters (K63); a
+  fetch looks in the file records in memory before the entries (K49); Fetch uses the topic cache
+  Produce uses, kept 2 s (K55); a partition whose file GET fails or takes 5 s answers
+  KAFKA_STORAGE_ERROR (K42); the cache is the `foyer-memory` crate, in memory only, a quarter of
+  the memory by default (K42); the fetch limit is an eighth of the memory (K44); ListOffsets
+  answers leader epoch 0, as 3.9.1 does (compatibility.md).
+- Known until the split exists: a broker keeps every file record in memory (K49), and a
+  ListOffsets lookup by time reads the partition from its start.
+- Known difference: a Fetch with `max_wait_ms` 0 for a partition that no fetch on the broker asked
+  about for over a second is answered from the end the broker holds, which may be seconds old; the
+  next fetch, or one that waits, sees the data within one poll (compatibility.md).
+- Lines: `kafka` 7,482 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
 
 ## E17. Consumer groups
 

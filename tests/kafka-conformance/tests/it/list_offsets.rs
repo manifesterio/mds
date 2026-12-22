@@ -1,8 +1,10 @@
+use bytes::Bytes;
 use mds_kafka_conformance::{Case, Client, Ctx, Failure, case};
 use mds_kafka_protocol::{
-    ErrorCode, ListOffsetsRequest,
+    BatchAttribute, Compression, ErrorCode, ListOffsetsRequest,
     list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic},
     list_offsets_response::ListOffsetsPartitionResponse,
+    record::{Record, deflated, inflated},
 };
 
 use crate::common::{
@@ -93,6 +95,14 @@ const UNSUPPORTED: &[(&str, i16, i64)] = &[
     ("v4 far below", 4, -1_000_000),
 ];
 
+/// A special timestamp that the version does not have, asked of a topic that does not exist.
+const UNSUPPORTED_ON_UNKNOWN_TOPIC: &[(&str, i16, i64)] = &[
+    ("v0 largest timestamp", 0, MAX_TIMESTAMP),
+    ("v6 largest timestamp", 6, MAX_TIMESTAMP),
+    ("v7 earliest local", 7, EARLIEST_LOCAL),
+    ("v8 latest tiered", 8, LATEST_TIERED),
+];
+
 /// When a version 0 lookup asks, as a moment of the topic's life.
 #[derive(Clone, Copy)]
 enum When {
@@ -179,6 +189,14 @@ pub fn cases() -> Vec<Case> {
         case!(
             "list_offsets::the_largest_timestamp_is_at_the_first_offset_that_has_it",
             largest_timestamp
+        ),
+        case!(
+            "list_offsets::the_largest_timestamp_in_a_compressed_batch_is_at_its_first_record_that_has_it",
+            largest_timestamp_compressed
+        ),
+        case!(
+            "list_offsets::an_unsupported_timestamp_on_an_unknown_topic_answers_unsupported_version",
+            unsupported_on_unknown_topic
         ),
         case!(
             "list_offsets::a_partition_named_twice_answers_invalid_request_each_time",
@@ -450,6 +468,78 @@ async fn largest_timestamp(mut ctx: Ctx) -> Result<(), Failure> {
         (Some(0), Some(time - 1000)),
         (answer.offset, answer.timestamp),
     )?;
+    Ok(())
+}
+
+/// One batch compressed with `codec` that holds a record at each of `times`.
+fn timed_batch(
+    step: &'static str,
+    times: &[i64],
+    codec: Compression,
+) -> Result<deflated::Batch, Failure> {
+    let base = times.first().copied().unwrap_or_default();
+    let count = i32::try_from(times.len()).unwrap_or(i32::MAX);
+    let mut builder = inflated::Batch::builder()
+        .attributes(BatchAttribute::default().compression(codec).into())
+        .producer_id(-1)
+        .producer_epoch(-1)
+        .base_sequence(-1)
+        .base_timestamp(base)
+        .max_timestamp(times.iter().copied().max().unwrap_or(base))
+        .last_offset_delta(count - 1);
+    for (offset, &time) in (0..).zip(times) {
+        builder = builder.record(
+            Record::builder()
+                .offset_delta(offset)
+                .timestamp_delta(time - base)
+                .value(Some(Bytes::from_static(b"value"))),
+        );
+    }
+    builder
+        .build()
+        .and_then(deflated::Batch::try_from)
+        .map_err(|e| Failure::new(step, "a record batch", e.to_string()))
+}
+
+/// A gzip batch of records created at `time - 5000`, `time - 1000` and `time - 1000` (offsets 0
+/// to 2), then a plain batch of one record created at `time - 1000` (offset 3).
+async fn largest_timestamp_compressed(mut ctx: Ctx) -> Result<(), Failure> {
+    let mut client = connect(&ctx).await?;
+    let topic = ctx.names.topic("offsets");
+    create_topic(&mut client, "create", &topic, 1).await?;
+    let time = now_ms();
+    let batches = [
+        (
+            &[time - 5000, time - 1000, time - 1000][..],
+            Compression::Gzip,
+        ),
+        (&[time - 1000][..], Compression::None),
+    ];
+    for (times, codec) in batches {
+        let records = timed_batch("produce", times, codec)?;
+        let answer = produce(&mut client, "produce", 11, (&topic, 0), -1, &records).await?;
+        expect_code("produce", ErrorCode::None, answer.error_code)?;
+    }
+    for (step, version) in [("v7", 7), ("v9", 9)] {
+        let answer = list(&mut client, step, version, (&topic, 0), MAX_TIMESTAMP).await?;
+        expect_code(step, ErrorCode::None, answer.error_code)?;
+        expect_eq(
+            step,
+            (Some(1), Some(time - 1000)),
+            (answer.offset, answer.timestamp),
+        )?;
+    }
+    Ok(())
+}
+
+/// The timestamp is refused before the topic is looked up, at version 0 too.
+async fn unsupported_on_unknown_topic(mut ctx: Ctx) -> Result<(), Failure> {
+    let mut client = connect(&ctx).await?;
+    let topic = ctx.names.topic("nosuch");
+    for &(step, version, timestamp) in UNSUPPORTED_ON_UNKNOWN_TOPIC {
+        let answer = list(&mut client, step, version, (&topic, 0), timestamp).await?;
+        expect_code(step, ErrorCode::UnsupportedVersion, answer.error_code)?;
+    }
     Ok(())
 }
 
