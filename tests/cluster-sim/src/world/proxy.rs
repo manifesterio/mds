@@ -9,7 +9,8 @@
 use super::Bugs;
 use super::record::{Ending, Recorder, now_ms};
 use crate::rng::Rng;
-use mds_kafka_broker_core::ids::{NodeId, RunId};
+use mds_kafka_broker_core::ids::{IngestSeq, NodeId, RunId};
+use mds_kafka_broker_storage::keys::file_record;
 use mds_kafka_broker_storage::producer_ids::BLOCK;
 use mds_kafka_broker_storage::values::{BrokerValue, TopicValue, decode_counter, encode_counter};
 use prost::Message as _;
@@ -20,7 +21,7 @@ use pulicat_proto::v1::{self as pb, op, read_consistency, submit_response};
 use pulicat_server_sim::harness::CLIENT_PORT;
 use pulicat_server_sim::harness::EPOCH_MS;
 use pulicat_server_sim::net::{Closing, tracked_channel};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,6 +53,81 @@ pub struct Faults {
     pub crash_after_commit: AtomicBool,
     /// Lose every heartbeat, and send file commits late.
     pub lose_heartbeats: AtomicBool,
+}
+
+/// The pulicat replicas that answer some reads of the logs with what they held a while ago.
+#[derive(Debug, Default)]
+pub struct Lag(Mutex<BTreeSet<usize>>);
+
+impl Lag {
+    pub fn set(&self, replica: usize, behind: bool) {
+        let mut replicas = lock(&self.0);
+        if behind {
+            replicas.insert(replica);
+        } else {
+            replicas.remove(&replica);
+        }
+    }
+
+    pub fn clear(&self) {
+        lock(&self.0).clear();
+    }
+
+    fn any(&self) -> bool {
+        !lock(&self.0).is_empty()
+    }
+
+    fn behind(&self, replica: usize) -> bool {
+        lock(&self.0).contains(&replica)
+    }
+}
+
+/// The answers to one read, each with when it was given, oldest first.
+type Answers = VecDeque<(u64, Vec<u8>)>;
+
+/// What a read of the logs reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogRead {
+    /// The end and the start of partitions, with the count of files committed.
+    Bounds,
+    /// The records of committed files.
+    Files,
+    /// The entries of a partition.
+    Entries,
+}
+
+/// How new the state a read asks for is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    /// The replica's own state, which may be old.
+    Stale,
+    /// The newest state.
+    Newest,
+}
+
+fn level_of(consistency: Option<&pb::ReadConsistency>) -> Level {
+    match consistency.and_then(|c| c.level.as_ref()) {
+        Some(read_consistency::Level::Stale(_)) => Level::Stale,
+        _ => Level::Newest,
+    }
+}
+
+/// What a read of keys reads, if it is a read of the logs' bounds.
+fn bounds_read(keys: &[&[u8]]) -> Option<LogRead> {
+    let (first, counters) = keys.split_first()?;
+    let counters = counters.iter().all(|k| k.starts_with(b"d/"));
+    (*first == b"i" && counters).then_some(LogRead::Bounds)
+}
+
+/// What a scan of `prefix` reads, if it is a read of the logs.
+fn scanned(prefix: &[u8]) -> Option<LogRead> {
+    if prefix == b"i/" {
+        Some(LogRead::Files)
+    } else if prefix.starts_with(b"d/") {
+        Some(LogRead::Entries)
+    } else {
+        None
+    }
 }
 
 /// What the proxy knows of the process it serves.
@@ -124,6 +200,8 @@ pub struct Setup {
     pub zones: Vec<String>,
     /// The node whose broker record this proxy hides, for the bug that does.
     pub hides: Option<NodeId>,
+    /// The replicas that are behind.
+    pub lag: Arc<Lag>,
 }
 
 /// One broker process's proxy.
@@ -141,6 +219,8 @@ pub struct Proxy {
     marks: Mutex<BTreeSet<Vec<u8>>>,
     /// The files whose commit aborted, by their `w/` key, with the path their next commit takes.
     aborted: Mutex<BTreeMap<Vec<u8>, &'static str>>,
+    /// The answers to reads of the logs from the last seconds, for a replica that is behind.
+    kept: Mutex<BTreeMap<Vec<u8>, Answers>>,
 }
 
 impl Proxy {
@@ -169,6 +249,7 @@ impl Proxy {
             remembered: Mutex::default(),
             marks: Mutex::default(),
             aborted: Mutex::default(),
+            kept: Mutex::default(),
         }
     }
 
@@ -611,6 +692,89 @@ impl Proxy {
         }
     }
 
+    /// For reads of the logs: the answer the bugs or a replica that is behind give in place of a
+    /// new one. The bugs answer with the first answer given to the same read; a replica that is
+    /// behind with one it gave a while ago.
+    fn old_log_answer<R: prost::Message + Default>(
+        &self,
+        request: &[u8],
+        read: LogRead,
+        level: Level,
+    ) -> Option<R> {
+        let bugs = self.setup.bugs;
+        let first = match (read, level) {
+            (LogRead::Bounds, Level::Stale) => bugs.stale_bounds,
+            (LogRead::Bounds, Level::Newest) => bugs.old_latest && self.chance(30),
+            _ => false,
+        };
+        if first && let Some(old) = lock(&self.remembered).get(request).cloned() {
+            return R::decode(old.as_slice()).ok();
+        }
+        let behind = {
+            let at = lock(&self.upstream).current;
+            self.setup.lag.behind(at)
+        };
+        if !behind || level != Level::Stale || !self.chance(60) {
+            return None;
+        }
+        let until = now_ms().saturating_sub(lock(&self.rng).range(300, 3_000));
+        let old = {
+            let kept = lock(&self.kept);
+            let answers = kept.get(request)?;
+            answers.iter().rev().find(|(at, _)| *at <= until)?.1.clone()
+        };
+        self.recorder.bump("proxy.lagged_reads");
+        R::decode(old.as_slice()).ok()
+    }
+
+    /// Notes the answer to a read of the logs, for the bugs and for a replica that is behind to
+    /// answer with later.
+    fn note_log_answer(
+        &self,
+        request: Vec<u8>,
+        read: LogRead,
+        level: Level,
+        answer: &impl prost::Message,
+    ) {
+        let bugs = self.setup.bugs;
+        let first = match (read, level) {
+            (LogRead::Bounds, Level::Stale) => bugs.stale_bounds,
+            (LogRead::Bounds, Level::Newest) => bugs.old_latest,
+            _ => false,
+        };
+        if first {
+            lock(&self.remembered)
+                .entry(request.clone())
+                .or_insert_with(|| answer.encode_to_vec());
+        }
+        if self.setup.lag.any() && level == Level::Stale {
+            let now = now_ms();
+            let mut kept = lock(&self.kept);
+            let answers = kept.entry(request).or_default();
+            answers.push_back((now, answer.encode_to_vec()));
+            while answers.front().is_some_and(|(at, _)| now > at + 4_000) {
+                answers.pop_front();
+            }
+        }
+    }
+
+    /// Plants the bug that answers an end one record short of the file records read with it.
+    fn plant_in_bounds(&self, states: &mut [pb::KeyState]) {
+        if !self.setup.bugs.bounds_behind_files || !self.chance(20) {
+            return;
+        }
+        for state in states.iter_mut().skip(1).step_by(2) {
+            let Some(found) = state.found.as_mut() else {
+                continue;
+            };
+            if let Ok(end) = decode_counter(&found.value)
+                && end > 0
+            {
+                found.value = encode_counter(end - 1);
+            }
+        }
+    }
+
     /// Crashes the broker, keeping the answer of the file commit just applied, if it was armed to.
     async fn crash_if_armed(&self) {
         if !self.faults.crash_after_commit.swap(false, Ordering::SeqCst) {
@@ -739,6 +903,13 @@ impl Kv for Proxy {
         if stale && let Some(old) = self.old_answer(&bytes) {
             return Ok(Response::new(old));
         }
+        let log = bounds_read(&keys);
+        let level = level_of(request.consistency.as_ref());
+        if let Some(read) = log
+            && let Some(old) = self.old_log_answer(&bytes, read, level)
+        {
+            return Ok(Response::new(old));
+        }
         let owners: Vec<bool> = keys.iter().map(|k| k.starts_with(b"po/")).collect();
         let numbers: Vec<u64> = keys
             .iter()
@@ -756,7 +927,11 @@ impl Kv for Proxy {
             .await?;
         self.recorder.saw(answer.at);
         if stale {
-            self.remember(bytes, &answer);
+            self.remember(bytes.clone(), &answer);
+        }
+        if let Some(read) = log {
+            self.note_log_answer(bytes, read, level, &answer);
+            self.plant_in_bounds(&mut answer.states);
         }
         if self.setup.bugs.hide_producer_owners {
             for (state, owner) in answer.states.iter_mut().zip(owners) {
@@ -787,12 +962,26 @@ impl Kv for Proxy {
         if stale && let Some(old) = self.old_answer(&bytes) {
             return Ok(Response::new(old));
         }
+        let log = scanned(&request.prefix);
+        let level = level_of(request.consistency.as_ref());
+        if let Some(read) = log
+            && let Some(old) = self.old_log_answer(&bytes, read, level)
+        {
+            return Ok(Response::new(old));
+        }
         let mut answer = self
             .forward(|mut c| async move { c.scan(request).await })
             .await?;
         self.recorder.saw(answer.at);
         if stale {
-            self.remember(bytes, &answer);
+            self.remember(bytes.clone(), &answer);
+        }
+        if let Some(read) = log {
+            self.note_log_answer(bytes, read, level, &answer);
+        }
+        if log == Some(LogRead::Files) && self.setup.bugs.hide_file_record {
+            let hidden = file_record(IngestSeq(3));
+            answer.items.retain(|item| item.key != hidden);
         }
         if brokers {
             self.plant_in_scan(&mut answer.items);

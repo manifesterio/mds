@@ -1,8 +1,8 @@
 //! How often a run took each path the checkers depend on, read from its history. The world adds
 //! what its hosts counted as they went.
 use crate::checks::{
-    Judged, dead_checked_calls, out_of_order_answers, settled_calls, stored_producer_batches,
-    storing_runs,
+    Judged, dead_checked_calls, fetch_paths, out_of_order_answers, settled_calls,
+    stored_producer_batches, storing_runs,
 };
 use crate::history::{Answer, Event, History, Op, Write};
 use crate::table::run_lives;
@@ -51,6 +51,19 @@ pub const REQUIRED: &[&str] = &[
     "crash.between_put_and_commit",
     "gate.closed_then_opened",
     "file.partition_in_several_slices",
+    "fetch.file_gets",
+    "fetch.file_cache_hits",
+    "fetch.storage_error_after_failed_get",
+    "fetch.out_of_range",
+    "fetch.woken_by_commit",
+    "fetch.through_other_broker",
+    "list_offsets.by_time",
+    "consume.closed_by_broker",
+    "gate.fetch_closed_then_opened",
+    "s3.refused_gets",
+    "s3.late_gets",
+    "replica.lags",
+    "proxy.lagged_reads",
 ];
 
 /// The counts a history shows.
@@ -109,6 +122,9 @@ pub fn of(history: &History) -> BTreeMap<&'static str, u64> {
     bump("file.partition_in_several_slices", split.count() as u64);
     duplicates(history, &mut bump);
     out_of_order(history, &mut bump);
+    for (name, count) in fetch_paths(history) {
+        bump(name, count);
+    }
     bump("settled.answers", settled_calls(history));
     bump("dead.checked_answers", dead_checked_calls(history));
     counts

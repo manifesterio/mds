@@ -13,21 +13,27 @@ pub mod table;
 pub mod world;
 
 pub use checks::{
-    acknowledged_batches_are_stored, catalog_consistent, check_all, dead_brokers_are_left_out,
-    deleted_topics_stay_deleted, deleted_topics_take_no_batches, fenced_runs_commit_nothing,
-    files_commit_once, held_bytes_stay_within_the_limit, high_watermarks_never_fall,
+    acknowledged_batches_are_stored, acknowledged_records_are_fetched, catalog_consistent,
+    check_all, dead_brokers_are_left_out, deleted_topics_stay_deleted,
+    deleted_topics_take_no_batches, fenced_runs_commit_nothing,
+    fetched_batches_are_the_stored_ones, fetches_stay_below_the_high_watermark, files_commit_once,
+    held_bytes_stay_within_the_limit, held_fetch_bytes_stay_within_the_limit,
+    high_watermarks_never_fall, latest_offsets_cover_answered_produces, latest_offsets_never_fall,
     metadata_answers_the_clients_zone, no_batch_is_stored_twice, no_unknown_server_errors,
     offsets_are_dense, one_create_wins, one_unfenced_run_per_node, out_of_order_refusals_are_true,
-    partitions_only_grow, producer_ids_are_unique, producers_find_their_batches_in_order,
-    produces_are_answered_after_the_heal, records_point_at_stored_bytes,
-    topic_numbers_never_reused,
+    out_of_range_answers_are_true, partitions_only_grow, producer_ids_are_unique,
+    producers_find_their_batches_in_order, produces_are_answered_after_the_heal,
+    records_are_fetched_soon_after_their_commit, records_point_at_stored_bytes,
+    storage_errors_come_from_failed_reads, topic_numbers_never_reused,
+    waiting_fetches_answer_in_time,
 };
 pub use history::{
-    Answer, Commit, Event, History, MembershipChange, Op, PartitionAnswer, RunRecord, SentBatch,
-    StoredBatch, StoredObject, TopicAnswer, TopicRecord, Violation, Write,
+    Answer, Commit, Event, Fetch, Fetched, FetchedBatch, History, Listed, MembershipChange, Moment,
+    Op, PartitionAnswer, RunRecord, SentBatch, StoredBatch, StoredObject, TopicAnswer, TopicRecord,
+    Violation, Write,
 };
 pub use world::{
-    Action, Bugs, Ending, Layout, Planned, Producer, Run, Scripted, Stall, Timed, World,
+    Action, Bugs, Consumer, Ending, Layout, Planned, Producer, Run, Scripted, Stall, Timed, World,
 };
 
 /// The run of the scenario `seed` draws, with `bugs` planted.
@@ -37,6 +43,7 @@ pub fn run_seed(seed: u64, bugs: Bugs) -> Result<Run, String> {
     world.run(
         &scenario.script,
         &scenario.producers,
+        &scenario.consumers,
         &scenario.plan,
         scenario.run_ms,
     )

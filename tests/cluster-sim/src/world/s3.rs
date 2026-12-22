@@ -5,7 +5,7 @@ use super::Bugs;
 use super::record::{Recorder, now_ms};
 use crate::checks::SETTLE_MS;
 use crate::history::{StoredBatch, StoredObject};
-use crate::rng::Rng;
+use crate::rng::{Rng, derive};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use mds_kafka_broker_core::batch::Sequenced;
@@ -29,6 +29,10 @@ const HOLD_STEP: Duration = Duration::from_millis(100);
 
 /// The bytes before a batch's records: its header.
 const BATCH_HEADER: usize = 61;
+
+/// The byte of the first batch of a file that a damaged copy changes: one of its maximum
+/// timestamp, which the CRC covers.
+const ROTTEN_BYTE: usize = 40;
 
 /// The bucket.
 #[derive(Debug)]
@@ -55,6 +59,14 @@ struct State {
     tried: BTreeSet<String>,
     /// Every object stored: who put it, when, and its bytes.
     stored: BTreeMap<String, (&'static str, u64, Bytes)>,
+    /// The random choices of GETs, apart from those of puts.
+    gets: Rng,
+    /// Every GET is refused.
+    refusing_gets: bool,
+    /// The hosts whose GETs are late, refused or unanswered now and then.
+    flaky_gets: BTreeSet<&'static str>,
+    /// The hosts whose GETs are late.
+    slow_gets: BTreeSet<&'static str>,
 }
 
 /// What becomes of one put.
@@ -71,6 +83,19 @@ enum Fate {
     Hung,
 }
 
+/// What becomes of one GET.
+enum GetFate {
+    Serve,
+    Refuse,
+    /// Answered after a while.
+    Late(Duration),
+    /// Never answered.
+    Hung,
+}
+
+/// The bytes of a GET take this long to come, and this much longer at most.
+const GET_MS: (u64, u64) = (2, 30);
+
 impl S3 {
     pub fn new(seed: u64, bugs: Bugs, recorder: Recorder) -> Self {
         let state = State {
@@ -82,6 +107,10 @@ impl S3 {
             hung: BTreeSet::new(),
             tried: BTreeSet::new(),
             stored: BTreeMap::new(),
+            gets: Rng::new(derive(seed, 0x6765_7473)),
+            refusing_gets: false,
+            flaky_gets: BTreeSet::new(),
+            slow_gets: BTreeSet::new(),
         };
         Self {
             objects: InMemory::new(),
@@ -122,13 +151,128 @@ impl S3 {
         }
     }
 
+    pub fn refuse_gets(&self, refusing: bool) {
+        self.lock().refusing_gets = refusing;
+        if refusing {
+            self.recorder.bump("s3.refusing_gets");
+        }
+    }
+
+    pub fn flaky_gets(&self, host: &'static str, flaky: bool) {
+        let mut state = self.lock();
+        if flaky {
+            state.flaky_gets.insert(host);
+            self.recorder.bump("s3.flaky_gets");
+        } else {
+            state.flaky_gets.remove(host);
+        }
+    }
+
+    pub fn slow_gets(&self, host: &'static str, slow: bool) {
+        let mut state = self.lock();
+        if slow {
+            state.slow_gets.insert(host);
+            self.recorder.bump("s3.slow_gets");
+        } else {
+            state.slow_gets.remove(host);
+        }
+    }
+
     /// Ends every fault.
     pub fn heal(&self, now_ms: u64) {
         let mut state = self.lock();
         state.refusing = false;
         state.flaky.clear();
         state.holding.clear();
+        state.refusing_gets = false;
+        state.flaky_gets.clear();
+        state.slow_gets.clear();
         state.healed_ms = Some(now_ms);
+    }
+
+    fn get_fate(&self, host: &'static str) -> GetFate {
+        let mut state = self.lock();
+        let settled = state.healed_ms.is_some_and(|at| now_ms() >= at + SETTLE_MS);
+        let late = |state: &mut State| {
+            GetFate::Late(Duration::from_millis(state.gets.range(1_000, 7_000)))
+        };
+        if state.refusing_gets {
+            GetFate::Refuse
+        } else if self.bugs.hang_gets_after_heal && settled {
+            GetFate::Hung
+        } else if state.flaky_gets.contains(host) {
+            match state.gets.below(100) {
+                0..25 => GetFate::Refuse,
+                25..40 => GetFate::Hung,
+                40..65 => late(&mut state),
+                _ => GetFate::Serve,
+            }
+        } else if state.slow_gets.contains(host) {
+            late(&mut state)
+        } else {
+            GetFate::Serve
+        }
+    }
+
+    /// The object a GET of `location` is answered from: the object itself, or with the bugs that
+    /// plant a wrong answer, another file, or the file cut or damaged.
+    fn answered_from(&self, location: &Path) -> Path {
+        let mut state = self.lock();
+        let bugs = self.bugs;
+        let wrong = bugs.get_other_file || bugs.get_cut_file || bugs.get_rotten_file;
+        if !wrong || !state.gets.percent(10) {
+            return location.clone();
+        }
+        let name = location.to_string();
+        if bugs.get_other_file {
+            let others: Vec<String> = (state.stored.keys())
+                .filter(|n| **n != name)
+                .cloned()
+                .collect();
+            if !others.is_empty() {
+                let at = state.gets.below(others.len() as u64);
+                self.recorder.bump("s3.other_file_gets");
+                return Path::from(others[usize::try_from(at).unwrap_or(0)].as_str());
+            }
+        }
+        let suffix = if bugs.get_cut_file { "cut" } else { "rot" };
+        self.recorder.bump("s3.damaged_gets");
+        Path::from(format!("{name}.{suffix}"))
+    }
+
+    async fn get(
+        &self,
+        host: &'static str,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        match self.get_fate(host) {
+            GetFate::Serve => {}
+            GetFate::Refuse => {
+                self.recorder.bump("s3.refused_gets");
+                self.read_fault(host);
+                return Err(failed("S3 refused the GET"));
+            }
+            GetFate::Hung => {
+                self.recorder.bump("s3.hung_gets");
+                self.read_fault(host);
+                std::future::pending::<()>().await;
+            }
+            GetFate::Late(wait) => {
+                self.recorder.bump("s3.late_gets");
+                self.read_fault(host);
+                sleep(wait).await;
+            }
+        }
+        let wait = self.lock().gets.range(GET_MS.0, GET_MS.1);
+        sleep(Duration::from_millis(wait)).await;
+        let from = self.answered_from(location);
+        self.objects.get_opts(&from, options).await
+    }
+
+    /// Notes that a GET of `host` met a fault now.
+    fn read_fault(&self, host: &'static str) {
+        self.recorder.lock().read_faults.push((host, now_ms()));
     }
 
     fn fate(&self, host: &'static str) -> Fate {
@@ -196,6 +340,7 @@ impl S3 {
             .objects
             .put_opts(location, PutPayload::from(bytes.clone()), opts)
             .await?;
+        self.store_damaged(&name, &bytes).await;
         self.lock()
             .stored
             .entry(name)
@@ -205,6 +350,33 @@ impl S3 {
             return Err(failed("the connection was reset"));
         }
         Ok(put)
+    }
+
+    /// With the bugs that damage a file, stores the damaged copies a GET may answer with.
+    async fn store_damaged(&self, name: &str, bytes: &Bytes) {
+        if self.bugs.get_cut_file {
+            let cut = bytes.slice(..bytes.len() * 2 / 3);
+            self.store_copy(&format!("{name}.cut"), cut).await;
+        }
+        if self.bugs.get_rotten_file {
+            let mut rotten = bytes.to_vec();
+            if let Some(byte) = rotten.get_mut(ROTTEN_BYTE) {
+                *byte ^= 0xff;
+            }
+            self.store_copy(&format!("{name}.rot"), Bytes::from(rotten))
+                .await;
+        }
+    }
+
+    async fn store_copy(&self, name: &str, bytes: Bytes) {
+        let _ = self
+            .objects
+            .put_opts(
+                &Path::from(name),
+                PutPayload::from(bytes),
+                PutOptions::default(),
+            )
+            .await;
     }
 
     /// Every file S3 holds, as the checkers read it.
@@ -299,6 +471,7 @@ fn stored_object(bytes: &Bytes) -> StoredObject {
             start: start as u64,
             len: len as u64,
             records: header.record_count,
+            crc: header.crc,
             tag,
             producer,
         });
@@ -399,7 +572,7 @@ impl ObjectStore for Bucket {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.s3.objects.get_opts(location, options).await
+        self.s3.get(self.host, location, options).await
     }
 
     fn delete_stream(
