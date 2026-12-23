@@ -3,6 +3,7 @@
 //! or that changes, a group that is loaded or written slowly, requests that arrive together, and
 //! the fields of each version.
 use crate::common::{Conn, EPOCH_MS, Serving, Step, broker};
+use crate::offsets::{commit_at, commit_request, serving_with_topics, subscribed_join};
 use bytes::Bytes;
 use mds_kafka_broker_core::cluster::LiveBrokers;
 use mds_kafka_broker_core::group::GroupRecord;
@@ -724,5 +725,94 @@ async fn requests_for_a_group_that_does_not_exist_sent_together_are_each_answere
         (joined.error_code, joined.generation_id),
         (0, 1),
         "{joined:?}"
+    );
+}
+
+/// The `JoinGroup` of a static member's process that has just started, so with no member id. With
+/// `metadata_bytes`, its subscription is that large.
+fn static_join(group: &str, instance: &str, metadata_bytes: Option<usize>) -> JoinGroupRequest {
+    let mut request = subscribed_join(group, "", &["orders"]);
+    request.group_instance_id = Some(instance.to_owned());
+    if let Some(bytes) = metadata_bytes {
+        let protocol = JoinGroupRequestProtocol::default()
+            .name("range".to_owned())
+            .metadata(Bytes::from(vec![7; bytes]));
+        request.protocols = Some(vec![protocol]);
+    }
+    request
+}
+
+async fn static_heartbeat(conn: &mut Conn, group: &str, member_id: &str, instance: &str) -> i16 {
+    let mut request = heartbeat_request(group, 1, member_id);
+    request.group_instance_id = Some(instance.to_owned());
+    conn.call("app", 4, request).await.error_code
+}
+
+/// A Stable group of one static member, `pay-1`, whose process then restarts twice while a commit
+/// is on its way: the first restart offers a subscription too large to store, the second a
+/// normal one. Returns the answers of the first join and of the last.
+async fn restarted_twice(serving: &Serving, conn: Conn) -> (JoinGroupResponse, JoinGroupResponse) {
+    let mut conn = conn;
+    let joined: JoinGroupResponse = conn.call("app", 9, static_join("g", "pay-1", None)).await;
+    assert_eq!(joined.error_code, 0, "{joined:?}");
+    let synced = sync(&mut conn, "g", &joined, &[(&joined.member_id, b"mine")]).await;
+    assert_eq!(synced.error_code, 0, "{synced:?}");
+    let first_id = MemberId(joined.member_id.clone());
+    assert_eq!(member_keys(serving, 1), [(1, first_id)]);
+
+    serving.groups.slow_commits(Duration::from_secs(2));
+    let commit = commit_request("g", 1, &joined.member_id, "orders", &[(0, 1)]);
+    let committing = tokio::spawn(async move { commit_at(&mut conn, 9, commit).await });
+    sleep(Duration::from_millis(100)).await;
+    let mut second = serving.connect().await;
+    let too_large = static_join("g", "pay-1", Some(70 * 1024));
+    let first_restart =
+        tokio::spawn(async move { second.call("app", 9, too_large).await.error_code });
+    sleep(Duration::from_millis(100)).await;
+    let mut third = serving.connect().await;
+    let rejoined: JoinGroupResponse = third.call("app", 9, static_join("g", "pay-1", None)).await;
+    assert_eq!(rejoined.error_code, 0, "{rejoined:?}");
+    assert_eq!(committing.await.unwrap(), [0]);
+    assert_eq!(
+        first_restart.await.unwrap(),
+        code(ErrorCode::FencedInstanceId),
+        "the first restart was replaced by the second"
+    );
+    serving.groups.slow_commits(Duration::ZERO);
+    (joined, rejoined)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_static_member_that_restarts_twice_after_a_failed_restart_is_stored_under_one_id() {
+    let (serving, conn) = serving_with_topics(Serving::start().await).await;
+    let (_, rejoined) = restarted_twice(&serving, conn).await;
+    assert_eq!(
+        member_keys(&serving, 1),
+        [(1, MemberId(rejoined.member_id))],
+        "the member keys of generation 1"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_owner_of_a_group_whose_static_member_restarted_twice_holds_one_member() {
+    let first = Serving::start().await;
+    let second = first.beside(1).await;
+    sleep(Duration::from_secs(3)).await;
+    let (first, conn) = serving_with_topics(first).await;
+    let (joined, rejoined) = restarted_twice(&first, conn).await;
+    first.stop().await;
+    sleep(Duration::from_secs(3)).await;
+
+    let mut conn = second.connect().await;
+    let last = static_heartbeat(&mut conn, "g", &rejoined.member_id, "pay-1").await;
+    let replaced = static_heartbeat(&mut conn, "g", &joined.member_id, "pay-1").await;
+    assert_eq!(
+        state_of(&mut conn, "g").await,
+        ("Stable".to_owned(), vec![rejoined.member_id.clone()])
+    );
+    assert_eq!(
+        (last, replaced),
+        (0, code(ErrorCode::FencedInstanceId)),
+        "the heartbeats of the member and of the id it replaced twice ago"
     );
 }

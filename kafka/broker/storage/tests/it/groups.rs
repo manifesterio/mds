@@ -302,7 +302,7 @@ fn every_write() -> Vec<Write> {
         },
         Write::Replaced {
             record: record(true, 1),
-            old: MemberId("m0000".to_owned()),
+            old: vec![MemberId("m0000".to_owned())],
             new: member("m0009", 10),
         },
         Write::Offsets(vec![(at(0), offset(5))]),
@@ -480,9 +480,10 @@ async fn a_replaced_member_swaps_its_key_in_the_same_generation() {
     let (table, owner) = owner(&fake, 1);
     let held = created(&table, &owner).await.hold;
     wrote(&table, held, &generation(3, members(3, 10))).await;
+    // The member may be stored under either old id; only m0001 is.
     let replaced = Write::Replaced {
         record: record(true, 3),
-        old: MemberId("m0001".to_owned()),
+        old: vec![MemberId("m0001".to_owned()), MemberId("m0005".to_owned())],
         new: member("m0009", 10),
     };
     assert_eq!(wrote(&table, held, &replaced).await, Wrote::Committed);

@@ -5,10 +5,12 @@
 )]
 use crate::common::machine::*;
 use mds_kafka_broker_core::group::{
-    Answer, Caller, Config, Join, Joined, JoinedMember, MemberRecord, Outcome, Request, State,
-    Timer, Write,
+    Action, Answer, Caller, Config, Join, Joined, JoinedMember, MemberRecord, Outcome, Request,
+    State, Timer, Write,
 };
+use mds_kafka_broker_core::ids::MemberId;
 use mds_kafka_protocol::ErrorCode;
+use std::collections::BTreeSet;
 
 fn statics(count: usize) -> Vec<(&'static str, Option<&'static str>)> {
     [("c1", Some("i1")), ("c2", Some("i2")), ("c3", Some("i3"))][..count].to_vec()
@@ -58,7 +60,7 @@ fn a_static_member_that_restarts_in_a_stable_group_is_written_in_place_and_answe
                 1,
                 Write::Replaced {
                     record: stable_record(7, "c1", 500),
-                    old: id("c2"),
+                    old: vec![id("c2")],
                     new: replaced_record("c2b", "c2", "i2"),
                 }
             ),
@@ -143,7 +145,7 @@ fn the_write_of_a_replaced_leader_names_the_new_id_as_leader() {
             1,
             Write::Replaced {
                 record: stable_record(7, "c1b", 500),
-                old: id("c1"),
+                old: vec![id("c1")],
                 new: replaced_record("c1b", "c1", "i1"),
             }
         )
@@ -215,6 +217,7 @@ fn a_static_member_that_restarts_in_a_completing_group_ends_the_wait_for_syncs()
             stop(session("c3")),
             start_session("c3b"),
             stop(Timer::Sync),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::RebalanceInProgress)),
             start(Timer::Join, REBALANCE),
         ]
@@ -257,6 +260,60 @@ fn a_write_for_a_restarted_member_that_fails_puts_the_old_member_back() {
             answer(21, Answer::Heartbeat(ErrorCode::None))
         ]
     );
+}
+
+/// `c2` restarts as `c2b`, then as `c2c` before the write of the first restart has ended; the two
+/// writes end as `first` and `second`. Returns the member ids of `i2` that the table holds after
+/// the writes that committed, and those the group holds.
+fn restarted_twice(first: Outcome, second: Outcome) -> (BTreeSet<MemberId>, BTreeSet<MemberId>) {
+    let mut m = three_static();
+    let mut writes = Vec::new();
+    for (asker, new_id) in [(20, "c2b"), (21, "c2c")] {
+        for action in m.send(asker, restart(new_id, "i2", 9)) {
+            if let Action::Write(_, Write::Replaced { old, new, .. }) = action {
+                writes.push((old, new.id));
+            }
+        }
+    }
+    assert_eq!(writes.len(), 2, "each restart is written");
+    let mut table = BTreeSet::from([id("c2")]);
+    for (number, ((old, new), outcome)) in (1..).zip(writes.into_iter().zip([first, second])) {
+        m.written(number, outcome);
+        if outcome == Outcome::Committed {
+            for old in &old {
+                table.remove(old);
+            }
+            table.insert(new);
+        }
+    }
+    let i2 = Some(instance("i2"));
+    let members = m.group.describe().members.into_iter();
+    let held = members.filter(|member| member.instance_id == i2);
+    (table, held.map(|member| member.id).collect())
+}
+
+#[test]
+fn a_member_restarted_twice_whose_writes_both_land_is_held_and_stored_under_its_last_id() {
+    let (table, held) = restarted_twice(Outcome::Committed, Outcome::Committed);
+    assert_eq!((table, held), ([id("c2c")].into(), [id("c2c")].into()));
+}
+
+#[test]
+fn a_member_restarted_twice_whose_first_write_fails_and_second_lands_is_stored_under_its_last_id() {
+    let (table, held) = restarted_twice(Outcome::TooLarge, Outcome::Committed);
+    assert_eq!((table, held), ([id("c2c")].into(), [id("c2c")].into()));
+}
+
+#[test]
+fn a_member_restarted_twice_whose_second_write_fails_goes_back_to_the_id_the_first_stored() {
+    let (table, held) = restarted_twice(Outcome::Committed, Outcome::Unavailable);
+    assert_eq!((table, held), ([id("c2b")].into(), [id("c2b")].into()));
+}
+
+#[test]
+fn a_member_restarted_twice_whose_writes_both_fail_goes_back_to_its_stored_id() {
+    let (table, held) = restarted_twice(Outcome::TooLarge, Outcome::Unavailable);
+    assert_eq!((table, held), ([id("c2")].into(), [id("c2")].into()));
 }
 
 #[test]

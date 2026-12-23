@@ -127,13 +127,18 @@ impl Group {
         self.state_ms = self.now;
         self.subscribed = None;
         self.phase = Phase::Empty;
+        self.write_empty();
+    }
+
+    /// Asks for the write of the record of the Empty group.
+    pub(super) fn write_empty(&mut self) {
         let record = GroupRecord {
             stable: false,
             generation: self.generation,
             protocol_type: self.protocol_type.clone(),
             protocol: String::new(),
             leader: String::new(),
-            state_ms: self.now,
+            state_ms: self.state_ms,
         };
         self.ask_write(Write::Empty { record }, Waiting::Empty);
     }

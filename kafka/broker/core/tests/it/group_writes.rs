@@ -26,9 +26,13 @@ fn writing() -> Machine {
 }
 
 fn all_rebalance_in_progress() -> Vec<Action> {
-    (1..=3)
-        .map(|n| answer(n, sync_error(ErrorCode::RebalanceInProgress)))
-        .collect()
+    let answered = |n: u64| {
+        [
+            start_session(&format!("c{n}")),
+            answer(n, sync_error(ErrorCode::RebalanceInProgress)),
+        ]
+    };
+    (1..=3).flat_map(answered).collect()
 }
 
 #[test]
@@ -38,8 +42,11 @@ fn a_generation_too_large_to_store_is_answered_unknown_server_error_and_a_rebala
         m.written(1, Outcome::TooLarge),
         [
             stop_write_timer(1),
+            start_session("c1"),
             answer(1, sync_error(ErrorCode::UnknownServerError)),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::UnknownServerError)),
+            start_session("c3"),
             answer(3, sync_error(ErrorCode::UnknownServerError)),
             start(Timer::Join, REBALANCE),
         ]
@@ -112,6 +119,40 @@ fn an_empty_group_write_that_fails_is_carried_on_and_the_group_stays_empty() {
         assert_eq!(m.written(1, outcome), [stop_write_timer(1)]);
         assert_eq!(m.state(), State::Empty);
     }
+}
+
+#[test]
+fn an_empty_group_whose_write_failed_is_written_again_after_a_retention_pass_and_then_rests() {
+    let mut m = Machine::stable(&["c1"]);
+    let emptied = m.fire(session("c1"));
+    let Some(Action::Write(_, empty)) = emptied.iter().find(|a| matches!(a, Action::Write(..)))
+    else {
+        panic!("the Empty group is written: {emptied:?}");
+    };
+    m.written(1, Outcome::Unavailable);
+    assert!(!m.group.at_rest(), "the table still holds generation 7");
+    m.now += 60_000;
+    assert_eq!(
+        m.event(Event::RetentionPass),
+        [write(2, empty.clone()), write_timer(2)]
+    );
+    m.written(2, Outcome::Committed);
+    assert!(m.group.at_rest());
+    assert_eq!(m.event(Event::RetentionPass), []);
+}
+
+#[test]
+fn a_group_whose_first_write_failed_is_forgotten() {
+    let mut m = Machine::new();
+    m.send(1, simple_commit(vec![(partition(7, 2), offset(5))]));
+    assert_eq!(
+        m.written(1, Outcome::Unavailable),
+        [
+            stop_write_timer(1),
+            answer(1, committed(&[ErrorCode::CoordinatorNotAvailable])),
+            Action::Forget,
+        ]
+    );
 }
 
 #[test]

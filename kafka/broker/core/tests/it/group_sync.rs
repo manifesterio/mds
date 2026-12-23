@@ -6,9 +6,10 @@
 )]
 use crate::common::machine::*;
 use mds_kafka_broker_core::group::{
-    Action, Caller, Config, Outcome, Request, State, Sync, Timer, Write,
+    Action, Caller, Config, Join, Outcome, Request, State, Sync, Timer, Write, WriteId,
 };
 use mds_kafka_protocol::ErrorCode;
+use std::collections::BTreeSet;
 
 const THREE: [&str; 3] = ["c1", "c2", "c3"];
 
@@ -247,6 +248,7 @@ fn the_sync_timer_removes_the_members_that_never_synced_from_a_completing_group(
         [
             stop(session("c1")),
             stop(session("c3")),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::RebalanceInProgress)),
             start(Timer::Join, REBALANCE),
         ]
@@ -263,8 +265,11 @@ fn a_write_that_fails_sends_the_error_to_every_waiting_sync_and_starts_a_rebalan
         m.written(1, Outcome::Unavailable),
         [
             stop_write_timer(1),
+            start_session("c1"),
             answer(1, sync_error(ErrorCode::CoordinatorNotAvailable)),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::CoordinatorNotAvailable)),
+            start_session("c3"),
             answer(3, sync_error(ErrorCode::CoordinatorNotAvailable)),
             start(Timer::Join, REBALANCE),
         ]
@@ -279,4 +284,70 @@ fn a_stable_group_answers_a_sync_with_the_stored_assignment() {
         m.send(1, sync("c1", 7, &[("c1", "other")])),
         [start_session("c1"), answer(1, synced("assign-c1"))]
     );
+}
+
+/// The timers that run after `actions`, given those that ran before.
+fn running(mut timers: BTreeSet<Timer>, actions: &[Action]) -> BTreeSet<Timer> {
+    for action in actions {
+        match action {
+            Action::Start(timer, _) => {
+                timers.insert(timer.clone());
+            }
+            Action::Stop(timer) => {
+                timers.remove(timer);
+            }
+            _ => {}
+        }
+    }
+    timers
+}
+
+#[test]
+fn a_member_whose_waiting_sync_is_answered_with_an_error_has_a_session_that_runs() {
+    let mut m = Machine::completing(&["a", "b"]);
+    let mut timers = BTreeSet::from([session("a"), session("b"), Timer::Sync]);
+    timers = running(timers, &m.send(10, sync("b", 8, &[])));
+    // Its session ends while it waits for the leader, which a waiting member survives.
+    m.now += SESSION;
+    timers.remove(&session("b"));
+    timers = running(timers, &m.fire(session("b")));
+    assert_eq!(m.group.describe().members.len(), 2, "b is still a member");
+    timers = running(timers, &m.send(11, sync("a", 8, &[("a", "x"), ("b", "y")])));
+    m.now += WRITE_TIMEOUT;
+    timers.remove(&Timer::Write(WriteId(1)));
+    let timed_out = m.fire(Timer::Write(WriteId(1)));
+    let rejoin = answer(10, sync_error(ErrorCode::RebalanceInProgress));
+    assert!(timed_out.contains(&rejoin), "{timed_out:?}");
+    timers = running(timers, &timed_out);
+    // The write lands; b, answered to rejoin, never asks again.
+    timers = running(timers, &m.written(1, Outcome::Committed));
+    assert_eq!(m.state(), State::Stable);
+    assert!(
+        timers.contains(&session("b")),
+        "b waits for nothing and its session runs: {timers:?}"
+    );
+}
+
+#[test]
+fn a_lone_static_member_whose_generation_could_not_be_written_goes_when_its_session_ends() {
+    let mut m = Machine::stable_with(Config::default(), vec![("a", Some("pay-1"))]);
+    let rejoin = Join {
+        instance_id: Some(instance("pay-1")),
+        ..join("a")
+    };
+    let mut timers = BTreeSet::from([session("a")]);
+    timers = running(timers, &m.send(1, Request::Join(rejoin)));
+    assert_eq!(m.state(), State::CompletingRebalance);
+    timers = running(timers, &m.send(2, sync("a", 8, &[("a", "x")])));
+    // Its session ends while its SyncGroup waits, then the write fails.
+    m.now += SESSION;
+    timers.remove(&session("a"));
+    timers = running(timers, &m.fire(session("a")));
+    timers = running(timers, &m.written(1, Outcome::Unavailable));
+    assert_eq!(m.state(), State::PreparingRebalance);
+    assert!(timers.contains(&session("a")), "{timers:?}");
+    // The member never comes back: its session ends and the group is left Empty.
+    m.now += SESSION;
+    m.fire(session("a"));
+    assert_eq!(m.state(), State::Empty);
 }

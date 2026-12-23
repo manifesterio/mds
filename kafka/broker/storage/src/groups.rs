@@ -235,17 +235,16 @@ impl GroupTable {
                 ops.extend(self.member_deletes(num, None).await?);
                 ops
             }
-            Write::Replaced { record, old, new } => vec![
-                record_put(name, num, record)?,
-                delete(
-                    keys::group_member(num, record.generation, old),
-                    Cond::Unconditional,
-                ),
-                sized_put(
-                    keys::group_member(num, record.generation, &new.id),
-                    &GroupMemberValue::from_member(new),
-                )?,
-            ],
+            Write::Replaced { record, old, new } => {
+                let mut ops = vec![record_put(name, num, record)?];
+                for id in old {
+                    let key = keys::group_member(num, record.generation, id);
+                    ops.push(delete(key, Cond::Unconditional));
+                }
+                let key = keys::group_member(num, record.generation, &new.id);
+                ops.push(sized_put(key, &GroupMemberValue::from_member(new))?);
+                ops
+            }
             Write::Offsets(offsets) => {
                 let mut latest = BTreeMap::new();
                 for (at, offset) in offsets {

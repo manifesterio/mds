@@ -50,7 +50,8 @@ compatibility.md.
   each shown on hand-made histories and 19 of them by a planted bug as well; 1,000 seeds are
   clean and no broker fault showed. C17e is done: the external suites run with groups, and the
   allow-lists hold franz-go 145, librdkafka 75, kafka-java 113 and kafka-cli 15; see the outcome
-  below. E17 is not on `main` yet.
+  below. Four faults that model checking found are fixed, and issues 14 to 17 are open from it.
+  E17 is not on `main` yet.
 - Still off the suites' allow-lists, 10 tests: those that expect `__consumer_offsets` (K14, 3),
   ACLs (1), compaction (1) and DeleteRecords (1, E18); franz-go's `TestClient_Produce` (too
   slow); kafka-java's `testBatchSizeZero` and `testClose` (E15's known difference); and
@@ -796,6 +797,23 @@ tests run on the Air.
     owner between the two was missed. Loading now writes the fence first (groups.md 2.4).
   - A request that reached a group's task as the task was forgetting the group was answered
     NOT_COORDINATOR. The task now loads the group again when requests still wait.
+- Found by model checking (three TLA+ models of the fence, the group's task and the state
+  machine, then a failing test for each) and fixed:
+  - A static member that restarted twice, the first restart's write failing while the second
+    waited, was stored under two member ids, and the next owner could answer the live consumer
+    FENCED_INSTANCE_ID. A STATIC-WRITE now deletes every id the member may be stored under.
+  - A member whose waiting SyncGroup was answered with an error had no session timer, so a dead
+    member stayed, and a lone static one held its group in PreparingRebalance for good. The
+    session now restarts whenever a SyncGroup is answered, as in 3.9.1.
+  - After a failed EMPTY-WRITE the next retention pass dropped the group from memory, and its
+    last generation came back with its departed members. The group now knows the table is
+    behind: it is not dropped, and each pass asks for the write again.
+  - A group whose first write failed was never forgotten. It is now, when nothing of it is
+    stored.
+  No fault was found in the fence. Open as issues 14 to 17: a replaced owner can answer
+  DeleteGroups NONE for a group that was made again; a load that meets a delete and a
+  re-creation reports the table corrupt; and two points that no test reproduced, a request that
+  waits for a reload past 5 s and a SyncGroup that arrives after the write timer fired.
 - Settled against Kafka 3.9.1: DescribeGroups asked for authorized operations answers 328
   (READ, DELETE and DESCRIBE), with an authorizer and without, for a group that exists and for
   one that does not; not asked, it answers the smallest 32-bit integer. The broker answers the
@@ -815,7 +833,7 @@ tests run on the Air.
   - The simulation's members have their own loop; they are not built on the conformance suite's
     client.
 - Known: the retention pass writes the fence of each idle group it loads, every pass.
-- Lines: `kafka` 11,635 of 11,800, `manifester` 540 of 600 (`tools/loc.sh`). The budget was
+- Lines: `kafka` 11,683 of 11,800, `manifester` 540 of 600 (`tools/loc.sh`). The budget was
   raised from 10,400: see above.
 
 ## E18. Retention, DeleteRecords and the background jobs

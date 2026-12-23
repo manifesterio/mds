@@ -94,14 +94,16 @@ impl Group {
         }
     }
 
-    /// Answers every waiting SyncGroup with the error.
+    /// Answers every waiting SyncGroup with the error and starts the session of its member, which
+    /// waits for nothing now.
     pub(super) fn answer_syncs(&mut self, error: ErrorCode) {
-        let waiting: Vec<Asker> = self
+        let waiting: Vec<(MemberId, Asker)> = self
             .members
-            .values_mut()
-            .filter_map(|m| m.syncing.take())
+            .iter_mut()
+            .filter_map(|(id, m)| Some((id.clone(), m.syncing.take()?)))
             .collect();
-        for asker in waiting {
+        for (id, asker) in waiting {
+            self.start_session(&id);
             self.answer(asker, Answer::Sync(Err(error)));
         }
     }

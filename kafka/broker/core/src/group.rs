@@ -293,6 +293,8 @@ pub enum Event {
     Request(Asker, Request),
     Fired(Timer),
     Written(WriteId, Outcome),
+    /// A retention pass over the group's offsets ended and left the group in memory.
+    RetentionPass,
     /// This broker stopped owning the group.
     Unowned,
 }
@@ -322,10 +324,12 @@ pub enum Write {
     Empty {
         record: GroupRecord,
     },
-    /// A static member came back under a new id, with no rebalance.
+    /// A static member came back under a new id, with no rebalance. `old` holds every id it may
+    /// be stored under: the one it replaced, and those of earlier restarts whose write had not
+    /// ended when this one was asked.
     Replaced {
         record: GroupRecord,
-        old: MemberId,
+        old: Vec<MemberId>,
         new: MemberRecord,
     },
     Offsets(Vec<(TopicPartition, CommittedOffset)>),
@@ -378,8 +382,7 @@ pub struct Group {
     /// The writes asked for that have not ended, and who waits for each.
     writes: BTreeMap<WriteId, Waiting>,
     last_write: u64,
-    /// Whether something of the group is stored or on its way: it is never forgotten then.
-    kept: bool,
+    stored: Stored,
     /// The time of the event being handled.
     now: u64,
     /// What the event being handled has asked for so far.
@@ -413,6 +416,18 @@ enum Phase {
     },
     /// Being deleted.
     Dead,
+}
+
+/// What `groups` holds of the group, as far as the owner knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stored {
+    /// Nothing: the group was not loaded and none of its writes has committed.
+    Nothing,
+    /// The record the group last wrote or was loaded from or, if it has written none, the empty
+    /// one its first write made.
+    InStep,
+    /// An older record: the last write of the group's record failed.
+    Behind,
 }
 
 /// The wait before a group's first generation.
@@ -471,7 +486,7 @@ impl Group {
             timers: BTreeSet::new(),
             writes: BTreeMap::new(),
             last_write: 0,
-            kept: false,
+            stored: Stored::Nothing,
             now: 0,
             actions: Vec::new(),
         }
@@ -485,7 +500,7 @@ impl Group {
         members: Vec<MemberRecord>,
     ) -> (Self, Vec<Action>) {
         let mut group = Self::blank(config, Phase::Empty);
-        group.kept = true;
+        group.stored = Stored::InStep;
         group.now = record.state_ms;
         group.state_ms = record.state_ms;
         group.generation = record.generation;
@@ -551,6 +566,7 @@ impl Group {
                 self.fired(timer);
             }
             Event::Written(id, outcome) => self.written(id, outcome),
+            Event::RetentionPass => self.rewrite_empty(),
             Event::Unowned => self.unown(),
         }
         if self.forgettable() && self.actions.last() != Some(&Action::Forget) {
@@ -559,17 +575,15 @@ impl Group {
         std::mem::take(&mut self.actions)
     }
 
-    /// Whether the group holds nothing worth keeping: it does not exist, or it is empty, was never
-    /// written to or loaded, and has no pending member. The machine asks to be forgotten after any
-    /// event that leaves it so; a group just made with [`Group::new`] is so before any event.
+    /// Whether the group holds nothing worth keeping: it does not exist, or it is Empty with no
+    /// pending member and no write on its way, and `groups` holds nothing of it. The machine asks
+    /// to be forgotten after any event that leaves it so; a group just made with [`Group::new`] is
+    /// so before any event.
     pub fn forgettable(&self) -> bool {
         match self.phase {
             Phase::Absent => true,
             Phase::Empty => {
-                !self.kept
-                    && self.generation == 0
-                    && self.protocol_type.is_empty()
-                    && self.pending.is_empty()
+                self.stored == Stored::Nothing && self.pending.is_empty() && self.writes.is_empty()
             }
             _ => false,
         }

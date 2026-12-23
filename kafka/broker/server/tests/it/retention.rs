@@ -1,7 +1,7 @@
 //! The retention pass: which offsets it deletes in each state of a group, when a group that is
 //! left with nothing is deleted too, a group that is only loaded by the pass, groups dropped from
 //! memory at rest, and the clearing of the keys of deleted groups.
-use crate::common::{Conn, Serving};
+use crate::common::{Conn, Serving, Step};
 use crate::groups::{code, describe, failed_over, heartbeat, leave, sync};
 use crate::offsets::{
     MINUTE, commit_at, commit_request, fetch, has_group, heartbeating, member, member_commit,
@@ -254,4 +254,40 @@ async fn a_group_at_rest_is_dropped_from_memory_and_loaded_again_by_its_next_req
         held,
         "its next request loaded it again"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_whose_empty_write_failed_stays_empty_after_the_passes_that_follow() {
+    let (serving, mut conn, _) = retaining().await;
+    let joined = member(&mut conn, "g", &["orders"]).await;
+    let committed = member_commit(&mut conn, "g", &joined, "orders", &[(0, 7)]).await;
+    assert_eq!(committed, [0]);
+    // Pulicat cannot be reached while the last member leaves, so the group's write fails.
+    serving.groups.cut_off(true);
+    assert_eq!(leave(&mut conn, "g", &joined.member_id).await.error_code, 0);
+    sleep(Duration::from_secs(20)).await;
+    serving.groups.cut_off(false);
+    assert_eq!(describe(&mut conn, "g").await.group_state, "Empty");
+
+    sleep(2 * MINUTE).await;
+    let described = describe(&mut conn, "g").await;
+    let members = described.members.unwrap_or_default().len();
+    assert_eq!((described.group_state.as_str(), members), ("Empty", 0));
+    assert_eq!(
+        member_commit(&mut conn, "g", &joined, "orders", &[(0, 9)]).await,
+        [code(ErrorCode::UnknownMemberId)],
+        "a commit of the member that left"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_whose_first_commit_failed_is_forgotten() {
+    let (serving, mut conn, _) = retaining().await;
+    // The group's name is looked up and not found; then its number cannot be read.
+    serving.groups.script([Step::Pass, Step::Hang]);
+    let refused = simple_commit(&mut conn, "g", "orders", &[(0, 1)]).await;
+    assert_ne!(refused, [0], "the commit failed");
+    assert!(!has_group(&serving, "g"), "nothing is stored");
+    sleep(5 * MINUTE).await;
+    assert_eq!(describe(&mut conn, "g").await.group_state, "Dead");
 }

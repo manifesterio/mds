@@ -255,7 +255,7 @@ impl Driver {
                             vec![Event::Request(Asker(self.asked), Request::Delete)]
                         }
                         Retained::Passed { .. } if self.group.at_rest() => return Ended::Forgotten,
-                        Retained::Passed { .. } => continue,
+                        Retained::Passed { .. } => vec![Event::RetentionPass],
                     }
                 }
                 Input::Msg(Msg::Request(request, reply)) => {

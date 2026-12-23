@@ -475,6 +475,7 @@ fn a_member_that_leaves_a_completing_group_ends_the_wait_for_syncs() {
         [
             stop(session("c3")),
             stop(Timer::Sync),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::RebalanceInProgress)),
             start(Timer::Join, REBALANCE),
             answer(3, Answer::Leave(vec![ErrorCode::None])),
@@ -490,6 +491,7 @@ fn a_member_whose_session_ends_in_a_completing_group_ends_the_wait_for_syncs() {
         m.fire(session("c3")),
         [
             stop(Timer::Sync),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::RebalanceInProgress)),
             start(Timer::Join, REBALANCE),
         ]

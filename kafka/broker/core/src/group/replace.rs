@@ -42,9 +42,21 @@ impl Group {
                     return;
                 };
                 let new_record = Self::member_record(&new, member, Some(&chosen.protocol));
+                // The table holds the member under `old`, or under an id that an earlier restart
+                // replaced if that restart's write has not ended: the write deletes them all.
+                let replaced = |id: &MemberId| {
+                    self.writes.values().find_map(|waiting| match waiting {
+                        Waiting::Replaced { old, new, .. } if new == id => Some(old.clone()),
+                        _ => None,
+                    })
+                };
+                let mut stored = vec![old.clone()];
+                while let Some(earlier) = stored.last().and_then(replaced) {
+                    stored.push(earlier);
+                }
                 let write = Write::Replaced {
                     record,
-                    old: old.clone(),
+                    old: stored,
                     new: new_record,
                 };
                 let waiting = Waiting::Replaced {
@@ -90,7 +102,23 @@ impl Group {
         previous: Member,
         error: ErrorCode,
     ) {
-        if !matches!(self.phase, Phase::Stable { .. }) || !self.members.contains_key(new) {
+        if !matches!(self.phase, Phase::Stable { .. }) {
+            return;
+        }
+        if !self.members.contains_key(new) {
+            // A later restart replaced `new` before this write ended. If its write fails too, the
+            // member goes back to what the table still holds: the member before this write.
+            let later = self.writes.values_mut().find_map(|waiting| match waiting {
+                Waiting::Replaced {
+                    old: replaced,
+                    previous: before,
+                    ..
+                } if replaced == new => Some((replaced, before)),
+                _ => None,
+            });
+            if let Some((replaced, before)) = later {
+                (*replaced, *before) = (old, previous);
+            }
             return;
         }
         let parked = self.members.remove(new).and_then(|m| m.joining);

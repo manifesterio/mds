@@ -1,5 +1,5 @@
 //! Which of a group's offsets a retention pass deletes.
-use super::{CommittedOffset, Group, Phase, State};
+use super::{CommittedOffset, Group, Phase, State, Stored};
 use crate::ids::{TopicNum, TopicPartition};
 use mds_kafka_protocol::consumer::CONSUMER;
 use std::collections::BTreeSet;
@@ -30,9 +30,20 @@ impl Group {
     }
 
     /// Whether the owner can drop the group from memory and lose nothing: it is Empty, no member
-    /// is pending, and no write is asked for that has not ended.
+    /// is pending, no write is asked for that has not ended, and `groups` holds its record.
     pub fn at_rest(&self) -> bool {
-        matches!(self.phase, Phase::Empty) && self.pending.is_empty() && self.writes.is_empty()
+        matches!(self.phase, Phase::Empty)
+            && self.pending.is_empty()
+            && self.writes.is_empty()
+            && self.stored != Stored::Behind
+    }
+
+    /// After a retention pass: an Empty group whose record could not be written asks for the
+    /// write again, so that it can rest.
+    pub(super) fn rewrite_empty(&mut self) {
+        if matches!(self.phase, Phase::Empty) && self.stored == Stored::Behind {
+            self.write_empty();
+        }
     }
 }
 

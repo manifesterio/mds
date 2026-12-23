@@ -1,7 +1,7 @@
 //! The writes a group asks for, who waits for each, and what each outcome does.
 use super::{
-    Action, Answer, Asker, ErrorCode, Group, Member, Outcome, Phase, Timer, TopicPartition, Write,
-    WriteId,
+    Action, Answer, Asker, ErrorCode, Group, Member, Outcome, Phase, Stored, Timer, TopicPartition,
+    Write, WriteId,
 };
 use crate::ids::MemberId;
 
@@ -41,7 +41,6 @@ impl Group {
     pub(super) fn ask_write(&mut self, write: Write, waiting: Waiting) -> WriteId {
         self.last_write += 1;
         let id = WriteId(self.last_write);
-        self.kept = true;
         self.actions.push(Action::Write(id, write));
         self.start(Timer::Write(id), self.config.write_timeout_ms);
         self.writes.insert(id, waiting);
@@ -58,6 +57,15 @@ impl Group {
         };
         self.stop(Timer::Write(id));
         let committed = outcome == Outcome::Committed;
+        let of_record = matches!(
+            waiting,
+            Waiting::Generation | Waiting::Empty | Waiting::Replaced { .. }
+        );
+        self.stored = match (committed, of_record, self.stored) {
+            (true, true, _) | (true, false, Stored::Nothing) => Stored::InStep,
+            (false, true, Stored::InStep) => Stored::Behind,
+            (_, _, stored) => stored,
+        };
         let too_large = outcome == Outcome::TooLarge;
         let sync_error = if too_large {
             ErrorCode::UnknownServerError

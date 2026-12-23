@@ -384,6 +384,7 @@ fn a_member_that_changes_its_metadata_in_a_completing_group_ends_the_wait_for_sy
         m.send(2, request),
         [
             stop(Timer::Sync),
+            start_session("c3"),
             answer(3, sync_error(ErrorCode::RebalanceInProgress)),
             start(Timer::Join, REBALANCE),
         ]
@@ -400,6 +401,7 @@ fn a_new_member_in_a_completing_group_ends_the_wait_for_syncs() {
         [
             start(new_member("c4"), 300_000),
             stop(Timer::Sync),
+            start_session("c2"),
             answer(2, sync_error(ErrorCode::RebalanceInProgress)),
             start(Timer::Join, REBALANCE),
         ]
