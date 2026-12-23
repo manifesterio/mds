@@ -7,7 +7,7 @@ every claim, and a stop at every checkpoint and every deviation. Before every co
 docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
 compatibility.md.
 
-## Where things stand (2026-12-22)
+## Where things stand (2026-12-23)
 
 - Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
@@ -28,10 +28,13 @@ compatibility.md.
   C15b (one S3 object and one commit for many partitions), C15c (idempotent producers), C15d
   (the timestamp configs and the request-memory limit, measured on the Air) and C15e (the
   simulation of produce and the external suites); see its outcome below.
-- E16 is done on `exp/E16-fetch`, not yet on `main`: Fetch (versions 4 to 17) and ListOffsets (0
-  to 9); see its outcome below. 59 conformance cases are on `manifester.allow`. The suites'
-  allow-lists: franz-go 142, librdkafka 37, kafka-java 43, kafka-cli 8. librdkafka now produces,
-  so the open point of C15e is closed.
+- E16 is on `main` (2012968): Fetch (versions 4 to 17) and ListOffsets (0 to 9); see its outcome
+  below. 59 conformance cases are on `manifester.allow`. The suites' allow-lists: franz-go 142,
+  librdkafka 37, kafka-java 43, kafka-cli 8. librdkafka now produces, so the open point of C15e is
+  closed. Three findings of the model checking are open as issues 9, 10 and 11: a broker can hold
+  more than the fetch limit in memory, a reader that stops reading is never closed, and a waiting
+  fetch is not answered when its topic is deleted.
+- E17, consumer groups, is next, on `exp/E17-groups`.
 - Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
   included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
   (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known
@@ -40,17 +43,17 @@ compatibility.md.
 
 ## Roadmap
 
-| Exp | What | Gate it leaves behind |
-|---|---|---|
-| **E12** | Compatibility gates and the vendored protocol code | Every check that broker code must pass, proven against Apache Kafka 3.9.1 |
-| **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka |
-| **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 |
-| **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation |
-| **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists |
-| **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists |
-| **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation |
-| **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation |
-| **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation |
+| Exp | What | Gate it leaves behind | State |
+|---|---|---|---|
+| **E12** | Compatibility gates and the vendored protocol code | Every check that broker code must pass, proven against Apache Kafka 3.9.1 | on `main` |
+| **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka | on `main` |
+| **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 | on `main` |
+| **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation | on `main` (6924d25) |
+| **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
+| **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
+| **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation | in progress on `exp/E17-groups` |
+| **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation | planned |
+| **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
 done before E15. Broker slices start when E12 and E13 are done.
@@ -584,7 +587,7 @@ path and cache 350, ListOffsets 200, poller 150, backpressure 50, other 50.
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
 
-**Outcome (2026-12-22):**
+**Outcome (2026-12-22), merged to `main` as 2012968 on 2026-12-23:**
 - The broker serves Fetch (versions 4 to 17) and ListOffsets (0 to 9). 19 fetch and list_offsets
   conformance cases pass, fetch (6) and list_offsets (13), 59 of 90 in all.
 - The whole-cluster simulation gains consumers that fetch by topic name and by topic ID and list
