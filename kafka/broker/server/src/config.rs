@@ -29,11 +29,13 @@ pub struct BrokerConfig {
     pub segment_cache_bytes: usize,
     /// How this broker runs the groups it owns.
     pub group: group::Config,
+    /// How often the offsets of the groups this broker owns are looked at for those to delete.
+    pub group_retention_interval: Duration,
 }
 
 impl BrokerConfig {
     /// A broker with one partition per auto-created topic, auto-creation on, 30 seconds to reach
-    /// pulicat, 128 MiB of requests, 128 MiB of fetched records, 128 MiB of files kept for reads and Kafka's defaults for groups.
+    /// pulicat, 128 MiB of requests, 128 MiB of fetched records, 128 MiB of files kept for reads, Kafka's defaults for groups and a look at their offsets every 10 minutes.
     pub fn new(node_id: NodeId, advertised_host: String, advertised_port: u16) -> Self {
         Self {
             node_id,
@@ -47,6 +49,7 @@ impl BrokerConfig {
             fetch_memory_bytes: 128 * 1024 * 1024,
             segment_cache_bytes: 128 * 1024 * 1024,
             group: group::Config::default(),
+            group_retention_interval: Duration::from_secs(600),
         }
     }
 }

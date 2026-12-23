@@ -6,6 +6,7 @@
 )]
 use crate::common::machine::*;
 use bytes::Bytes;
+use mds_kafka_broker_core::group::retention::Standing;
 use mds_kafka_broker_core::group::{
     Action, Config, Described, GroupRecord, MemberRecord, Outcome, Request, State, Timer,
 };
@@ -204,4 +205,47 @@ fn a_member_of_a_loaded_group_has_the_ids_the_record_gave() {
         described.members[0].instance_id,
         Some(InstanceId("i1".to_owned()))
     );
+}
+
+#[test]
+fn what_a_retention_pass_reads_is_the_state_the_clock_the_subscriptions_and_the_commits_in_flight()
+{
+    let m = Machine::empty();
+    let standing = Standing {
+        state: State::Empty,
+        protocol_type: "consumer".to_owned(),
+        state_ms: 500,
+        subscribed: None,
+        committing: BTreeSet::new(),
+    };
+    assert_eq!(m.group.standing(), standing);
+    let mut m = Machine::stable(&THREE);
+    m.send(1, commit("c1", 7, vec![(partition(7, 2), offset(5))]));
+    let commit_in_flight = BTreeSet::from([partition(7, 2)]);
+    let standing = m.group.standing();
+    assert_eq!(standing.state, State::Stable);
+    assert_eq!(standing.state_ms, 500);
+    assert_eq!(standing.subscribed, Some(topics(&["orders"])));
+    assert_eq!(standing.committing, commit_in_flight);
+}
+
+#[test]
+fn a_group_is_at_rest_when_it_is_empty_with_nothing_pending_and_no_write_on_its_way() {
+    let mut m = Machine::empty();
+    assert!(m.group.at_rest());
+    m.send(1, simple_commit(vec![(partition(7, 2), offset(5))]));
+    assert!(!m.group.at_rest(), "a commit is on its way");
+    m.written(1, Outcome::Committed);
+    assert!(m.group.at_rest());
+    m.send(2, Request::Join(fresh("c9")));
+    assert!(
+        !m.group.at_rest(),
+        "a member was given an id and has not come back"
+    );
+    m.fire(pending("c9"));
+    assert!(m.group.at_rest());
+    assert!(!Machine::stable(&THREE).group.at_rest());
+    let mut m = Machine::empty();
+    m.send(3, Request::Delete);
+    assert!(!m.group.at_rest(), "the group is being deleted");
 }

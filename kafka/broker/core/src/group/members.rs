@@ -254,15 +254,20 @@ impl Group {
         }
     }
 
-    /// The group as DescribeGroups and ListGroups show it.
-    pub fn describe(&self) -> Described {
-        let state = match self.phase {
+    /// The state of the group by Kafka's names.
+    pub fn state(&self) -> State {
+        match self.phase {
             Phase::Absent | Phase::Dead => State::Dead,
             Phase::Empty => State::Empty,
             Phase::Preparing { .. } => State::PreparingRebalance,
             Phase::Completing { .. } => State::CompletingRebalance,
             Phase::Stable { .. } => State::Stable,
-        };
+        }
+    }
+
+    /// The group as DescribeGroups and ListGroups show it.
+    pub fn describe(&self) -> Described {
+        let state = self.state();
         let protocol = match &self.phase {
             Phase::Stable { chosen, .. } => Some(chosen.protocol.as_str()),
             _ => None,

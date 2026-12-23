@@ -204,7 +204,7 @@ follow [design.md](design.md#groups).
 | STATIC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G (same), …, leader (the new ID if the old member was the leader)}, Delete gm/9/G/{old ID}, Put gm/9/G/{new ID}]` | T26. |
 | COMMIT | `Submit[Check ge/9 @f, Put go/9/17/{p} = {offset, leader_epoch, metadata, commit_ms, expire_ms}]` | An accepted OffsetCommit. `expire_ms` is set only when the request is v2–4 with `retention_time_ms` other than −1: the commit time plus `retention_time_ms`. |
 | OFFSET-DELETE | `Submit[Check ge/9 @f, Delete go/9/17/{p}]` | OffsetDelete (3.11). |
-| RETENTION-DELETE | `Submit[Check ge/9 @f, Delete go/9/… @(each offset's own version)]` | The retention pass (2.7). Read `ge/9` with `Get` when the group is not loaded. |
+| RETENTION-DELETE | `Submit[Check ge/9 @f, Delete go/9/… @(each offset's own version)]` | The retention pass (2.7). A group that is not loaded is loaded first. |
 | DELETE-GROUP | `Submit[Delete ge/9 @f, Delete gn/payments-svc, Delete g/9, Put gd/9 if absent]`; a job clears `gm/9/` and `go/9/` | DeleteGroups on an Empty group; retention (T4). Deleting `ge/9` is its check: it aborts if `f` is stale. |
 | LOAD | `Get gn/payments-svc`; `Get ge/9`; `Submit[Put ge/9 = {node, run, now} @v]`; only then `Get g/9` and `Scan gm/9/` (all Linearizable); then `Submit[Check ge/9 @f, Delete gm/9/…]` for member keys of any generation other than the visible one | T30. The first `Submit` returns `f`. The fence is written before the group is read, so a write of the owner before it either landed before the read or aborts: what the new owner holds is what `groups` holds. If `ge/9` is missing the group was deleted meanwhile. |
 
@@ -273,7 +273,7 @@ What the owner does after a failed write:
 | O2 Load | On the first request for a group on its owner: LOAD ([2.4](#24-the-writes)): it writes `ge/{num}` over the one it read, then reads `g/{num}` and scans the members, and deletes member keys left over from other generations. If `gn/{name}` does not exist, the group does not exist: a JoinGroup with an empty member ID creates it in memory, an OffsetCommit with generation −1 creates it (NEW-GROUP at its first write), anything else answers as for an unknown group. |
 | O2 Result | State Stable if the visible generation has members, else Empty. Generation, protocol type, protocol, leader and `state_ms` come from `g/{num}`. Each member has its session and rebalance timeouts, subscription and assignment from its `gm` key. Each member's SESS starts at the load time with its full `session_ms`. No pending member, parked request or flag survives. |
 | O2 Fence | The `Put ge/{num} @v` of LOAD changes `ge/{num}`'s version. Every `Submit` the previous owner makes later starts with `Check ge/{num}` at the old version and aborts at op 0. This fences it. |
-| O2 While loading | A request for the group waits for the load, up to 5 s, and is then handled as usual: a load is a few reads and one write. Only when the load takes longer do requests answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does while it loads. ListGroups answers the groups it has with COORDINATOR_LOAD_IN_PROGRESS. A load that fails answers COORDINATOR_NOT_AVAILABLE, and the next request loads again. |
+| O2 While loading | A request for the group waits for the load, up to 5 s, and is then handled as usual: a load is a few reads and one write. Only when the load takes longer do requests answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does while it loads. ListGroups waits for a load too. A load that fails answers COORDINATOR_NOT_AVAILABLE, and the next request loads again. |
 | O2 Capacity | If the loaded group has more members than `group.max.size`, a rebalance starts at once. |
 | O2 Protocols | Each loaded member keeps only the selected protocol and its subscription. A later JoinGroup from a follower that offers more than one protocol does not match it and starts a rebalance (Kafka does the same after its own load). |
 | O3 Unload | When the broker stops being the winner, or a write is fenced: stop every timer; answer every parked JoinGroup and SyncGroup NOT_COORDINATOR; drop the group from memory. Nothing is written. |
@@ -299,6 +299,13 @@ The owner runs a retention pass every `offsets.retention.check.interval.ms` (10 
 groups it owns, including groups not loaded (K35). It deletes with
 RETENTION-DELETE, `Submit[Check ge/{num} @f, Delete go/… @(each offset's own version)]`, so a commit
 that arrives meanwhile keeps its offset.
+
+The pass lists `g/` and asks each group it owns, 32 at a time. A group the broker does not hold is
+loaded for it, like on a first request: so a Stable group whose members are all gone has its
+sessions run out and turns Empty, and an Empty group nobody talks to is still looked at. The
+deletes go through the group's own queue of writes. Afterwards a group at rest (Empty, no pending
+member, no write on its way, no request waiting) is dropped from memory again; its next request
+loads it.
 
 | group | rule | clock | deletes |
 |---|---|---|---|
@@ -608,7 +615,7 @@ with `include_authorized_operations`, no ACLs means every group operation is all
 | # | check | answer |
 |---|---|---|
 | Z1 | not ready | COORDINATOR_NOT_AVAILABLE, no groups |
-| Z2 | a group is loading on this broker | the groups it has, with COORDINATOR_LOAD_IN_PROGRESS |
+| Z2 | a group is loading on this broker | ListGroups waits for the load, like any request (D12) |
 | Z3 | `states_filter` (v4+) non-empty | only groups whose state name, compared in lower case, is listed |
 | Z4 | `types_filter` (v5) non-empty | the types are read in lower case; unknown names read as `unknown`; if `classic` is not among them, no group is listed |
 

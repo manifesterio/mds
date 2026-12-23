@@ -1,8 +1,40 @@
 //! Which of a group's offsets a retention pass deletes.
-use super::{CommittedOffset, State};
+use super::{CommittedOffset, Group, Phase, State};
 use crate::ids::{TopicNum, TopicPartition};
 use mds_kafka_protocol::consumer::CONSUMER;
 use std::collections::BTreeSet;
+
+/// What a retention pass reads of a group that its owner holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Standing {
+    pub state: State,
+    pub protocol_type: String,
+    /// When the group's state began.
+    pub state_ms: u64,
+    /// The names of the topics the members subscribe to, when known.
+    pub subscribed: Option<BTreeSet<String>>,
+    /// The partitions with a commit that has not ended.
+    pub committing: BTreeSet<TopicPartition>,
+}
+
+impl Group {
+    /// What a retention pass reads of the group now.
+    pub fn standing(&self) -> Standing {
+        Standing {
+            state: self.state(),
+            protocol_type: self.protocol_type.clone(),
+            state_ms: self.state_ms,
+            subscribed: self.subscribed.clone(),
+            committing: self.committing.keys().copied().collect(),
+        }
+    }
+
+    /// Whether the owner can drop the group from memory and lose nothing: it is Empty, no member
+    /// is pending, and no write is asked for that has not ended.
+    pub fn at_rest(&self) -> bool {
+        matches!(self.phase, Phase::Empty) && self.pending.is_empty() && self.writes.is_empty()
+    }
+}
 
 /// What a retention pass knows of a group.
 #[derive(Clone, Debug, PartialEq, Eq)]

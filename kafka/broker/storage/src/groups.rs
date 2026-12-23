@@ -1,7 +1,7 @@
 //! The `groups` table: each group's record, its fence, its members and its committed offsets, and
 //! the transactions that change them. Only the broker that owns a group writes it.
 use crate::keys;
-use crate::kv::Consistency::Linearizable;
+use crate::kv::Consistency::{Linearizable, Stale};
 use crate::kv::{Cond, Entry, Kv, StoreError, Submitted, check, corrupt, delete, put};
 use crate::values::{
     DeletedGroupValue, GroupFenceValue, GroupMemberValue, GroupValue, OffsetValue, decode_counter,
@@ -300,20 +300,76 @@ impl GroupTable {
         Ok(found)
     }
 
-    /// Deletes these offsets, each only if it is still at the version read.
+    /// Deletes these offsets, each only if it is still at the version read, in transactions that
+    /// each start with the check of the fence. An offset that was committed again or is already
+    /// gone is left out.
     pub async fn expire(&self, hold: Hold, offsets: &[StoredOffset]) -> Result<Wrote, StoreError> {
-        todo!()
+        let fence = keys::group_fence(hold.num);
+        let mut pending: Vec<&StoredOffset> = offsets.iter().collect();
+        while !pending.is_empty() {
+            let page = pending.len().min(MAX_OPS - 1);
+            let mut ops = vec![check(fence.clone(), Cond::Version(hold.fence.0))];
+            for stored in &pending[..page] {
+                let key = keys::group_offset(hold.num, stored.at);
+                ops.push(delete(key, Cond::Version(stored.version)));
+            }
+            match self.kv.submit_until_answered(ops).await?.outcome {
+                Submitted::Committed { .. } => {
+                    pending.drain(..page);
+                }
+                Submitted::Aborted { failed_op: 0, .. } => return Ok(Wrote::Fenced),
+                Submitted::Aborted { failed_op, .. } => {
+                    pending.remove(failed_op - 1);
+                }
+            }
+        }
+        Ok(Wrote::Committed)
     }
 
-    /// Every group's record, as a replica holds them now (it may be behind).
+    /// Every group's number, name and record, as a replica holds them now (it may be behind).
     pub async fn list(&self) -> Result<Vec<Listed>, StoreError> {
-        todo!()
+        let found = self.kv.scan_all(keys::GROUPS_PREFIX, Stale).await?;
+        let mut listed = Vec::with_capacity(found.len());
+        for entry in found {
+            let num = keys::group_num(&entry.key)
+                .ok_or_else(|| corrupt(&entry.key, "not a group number"))?;
+            let value =
+                GroupValue::decode(entry.value.as_slice()).map_err(|e| corrupt(&entry.key, e))?;
+            let name = value.name.clone();
+            let record = value.into_record();
+            listed.push(Listed { num, name, record });
+        }
+        Ok(listed)
     }
 
     /// Clears what is left of deleted groups whose name `owns` accepts: members, offsets, then the
-    /// mark.
+    /// mark. Nothing is checked: the group's fence is gone, so no owner writes to these keys.
     pub async fn clear_deleted(&self, owns: impl Fn(&str) -> bool) -> Result<(), StoreError> {
-        todo!()
+        let marks = self
+            .kv
+            .scan_all(keys::DELETED_GROUPS_PREFIX, Linearizable)
+            .await?;
+        for mark in marks {
+            let num = keys::deleted_group_num(&mark.key)
+                .ok_or_else(|| corrupt(&mark.key, "not a deleted group"))?;
+            let deleted = DeletedGroupValue::decode(mark.value.as_slice())
+                .map_err(|e| corrupt(&mark.key, e))?;
+            if !owns(&deleted.name) {
+                continue;
+            }
+            for prefix in [keys::group_members(num), keys::group_offsets(num)] {
+                let left = self.kv.scan_all(&prefix, Linearizable).await?;
+                for page in left.chunks(READ_BATCH) {
+                    let ops = page
+                        .iter()
+                        .map(|entry| delete(entry.key.clone(), Cond::Unconditional));
+                    self.kv.submit_until_answered(ops.collect()).await?;
+                }
+            }
+            let mark = delete(mark.key, Cond::Unconditional);
+            self.kv.submit_until_answered(vec![mark]).await?;
+        }
+        Ok(())
     }
 }
 

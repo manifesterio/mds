@@ -1,5 +1,6 @@
 //! The task of one group: it feeds the group's state machine one event at a time and does what
-//! the machine asks, which is to answer requests, run timers and make writes, one at a time.
+//! the machine asks, which is to answer requests, run timers and make writes, one at a time. A
+//! retention pass over the group's offsets takes its turn among the writes.
 //!
 //! Messages are put in a task's inbox under the lock of the task map. When the machine forgets
 //! the group, the task takes that lock: with nothing in its inbox it removes its entry and ends;
@@ -7,12 +8,15 @@
 use super::{Groups, Tasks};
 use crate::env::Env;
 use mds_kafka_broker_core::cluster::Broker;
+use mds_kafka_broker_core::group::retention::{Kept, Standing, expired};
 use mds_kafka_broker_core::group::{
     self, Action, Answer, Asker, Described, Event, Group, Outcome, Request, Timer, Write, WriteId,
 };
+use mds_kafka_broker_core::ids::{TopicNum, TopicPartition};
+use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::groups::{GroupTable, Hold, WriteError, Wrote};
 use mds_kafka_protocol::ErrorCode;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::PoisonError;
@@ -32,11 +36,22 @@ pub(super) enum Load {
 /// Where the answer to a message goes: an error when the group could not be loaded for it.
 type Replier<T> = oneshot::Sender<Result<T, ErrorCode>>;
 
+/// What a task knows of a group's offsets: the hold of the group, if it has anything stored, and
+/// the partitions with a commit that has not ended.
+#[derive(Debug)]
+pub(super) struct Reading {
+    pub(super) hold: Option<Hold>,
+    pub(super) committing: BTreeSet<TopicPartition>,
+}
+
 /// What a task is sent.
 #[derive(Debug)]
 pub(super) enum Msg {
     Request(Request, Replier<Answer>),
     Describe(Replier<Described>),
+    Offsets(Replier<Reading>),
+    /// Look at the group's offsets and delete those that are due, then the group if it is empty.
+    Retain(Replier<()>),
     /// This broker stopped owning the group.
     Unowned,
 }
@@ -49,6 +64,12 @@ impl Msg {
                 let _ = reply.send(Err(error));
             }
             Self::Describe(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Offsets(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Retain(reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::Unowned => {}
@@ -70,10 +91,32 @@ enum Ended {
 enum Input {
     Msg(Msg),
     Event(Event),
+    Finished(Finished),
 }
 
-/// A write on its way: the write's id, how it ended and the hold the group has after it.
-type Writing = Pin<Box<dyn Future<Output = (WriteId, Outcome, Option<Hold>)> + Send>>;
+/// What a write or a retention pass came to.
+enum Finished {
+    /// These writes, which were made as one, ended alike; the group has this hold after them.
+    Written(Vec<WriteId>, Outcome, Option<Hold>),
+    Retained(Retained, Replier<()>),
+}
+
+/// How a retention pass over a group's offsets ended.
+enum Retained {
+    /// Another broker has loaded the group since this one did.
+    Fenced,
+    /// `bare`: no offset is left.
+    Passed { bare: bool },
+}
+
+/// What waits for its turn to use the group's table.
+enum Queued {
+    Write(WriteId, Box<Write>),
+    Retain(Replier<()>),
+}
+
+/// A write or a retention pass on its way.
+type Working = Pin<Box<dyn Future<Output = Finished> + Send>>;
 
 pub(super) struct Driver {
     name: String,
@@ -82,6 +125,7 @@ pub(super) struct Driver {
     config: group::Config,
     env: Env,
     tasks: Tasks,
+    catalog: Catalog,
     id: u64,
     group: Group,
     /// What the table gave the group when it was loaded or first written; none before.
@@ -89,9 +133,9 @@ pub(super) struct Driver {
     askers: BTreeMap<Asker, Replier<Answer>>,
     asked: u64,
     timers: BTreeMap<Timer, Instant>,
-    /// The writes asked for that have not started, in order.
-    queue: VecDeque<(WriteId, Write)>,
-    writing: Option<Writing>,
+    /// The writes asked for and the passes that have not started, in order.
+    queue: VecDeque<Queued>,
+    writing: Option<Working>,
 }
 
 impl Driver {
@@ -103,6 +147,7 @@ impl Driver {
             config: groups.config,
             env: groups.env.clone(),
             tasks: groups.tasks.clone(),
+            catalog: groups.catalog.clone(),
             id,
             group: Group::new(groups.config),
             hold: None,
@@ -184,9 +229,9 @@ impl Driver {
                         Some(msg) => Input::Msg(msg),
                         None => return Ended::Closed,
                     },
-                    (id, outcome, hold) = written(&mut self.writing) => {
-                        (self.writing, self.hold) = (None, hold);
-                        Input::Event(Event::Written(id, outcome))
+                    finished = working(&mut self.writing) => {
+                        self.writing = None;
+                        Input::Finished(finished)
                     }
                     timer = fired(&self.timers) => {
                         self.timers.remove(&timer);
@@ -194,15 +239,32 @@ impl Driver {
                     }
                 }
             };
-            let event = match input {
-                Input::Event(event) => event,
+            let events = match input {
+                Input::Event(event) => vec![event],
+                Input::Finished(Finished::Written(ids, outcome, hold)) => {
+                    self.hold = hold;
+                    let written = ids.into_iter().map(|id| Event::Written(id, outcome));
+                    written.collect()
+                }
+                Input::Finished(Finished::Retained(retained, done)) => {
+                    let _ = done.send(Ok(()));
+                    match retained {
+                        Retained::Fenced => vec![Event::Unowned],
+                        Retained::Passed { bare } if bare && self.group.at_rest() => {
+                            self.asked += 1;
+                            vec![Event::Request(Asker(self.asked), Request::Delete)]
+                        }
+                        Retained::Passed { .. } if self.group.at_rest() => return Ended::Forgotten,
+                        Retained::Passed { .. } => continue,
+                    }
+                }
                 Input::Msg(Msg::Request(request, reply)) => {
                     self.asked += 1;
                     let asker = Asker(self.asked);
                     self.askers.insert(asker, reply);
-                    Event::Request(asker, request)
+                    vec![Event::Request(asker, request)]
                 }
-                Input::Msg(Msg::Unowned) => Event::Unowned,
+                Input::Msg(Msg::Unowned) => vec![Event::Unowned],
                 Input::Msg(Msg::Describe(reply)) => {
                     let _ = reply.send(Ok(self.group.describe()));
                     if self.group.forgettable() {
@@ -210,15 +272,39 @@ impl Driver {
                     }
                     continue;
                 }
+                Input::Msg(Msg::Offsets(reply)) => {
+                    let committing = self.group.committing().collect();
+                    let _ = reply.send(Ok(Reading {
+                        hold: self.hold,
+                        committing,
+                    }));
+                    if self.group.forgettable() {
+                        return Ended::Forgotten;
+                    }
+                    continue;
+                }
+                Input::Msg(Msg::Retain(done)) => {
+                    if self.hold.is_some() {
+                        self.queue.push_back(Queued::Retain(done));
+                        continue;
+                    }
+                    let _ = done.send(Ok(()));
+                    if self.group.forgettable() {
+                        return Ended::Forgotten;
+                    }
+                    continue;
+                }
             };
-            let unowned = matches!(event, Event::Unowned);
-            let actions = self.group.handle(self.env.wall.now_ms(), event);
-            if self.apply(actions) {
-                return if unowned {
-                    Ended::Unowned
-                } else {
-                    Ended::Forgotten
-                };
+            for event in events {
+                let unowned = matches!(event, Event::Unowned);
+                let actions = self.group.handle(self.env.wall.now_ms(), event);
+                if self.apply(actions) {
+                    return if unowned {
+                        Ended::Unowned
+                    } else {
+                        Ended::Forgotten
+                    };
+                }
             }
         }
     }
@@ -272,24 +358,64 @@ impl Driver {
                 Action::Stop(timer) => {
                     self.timers.remove(&timer);
                 }
-                Action::Write(id, write) => self.queue.push_back((id, write)),
+                Action::Write(id, write) => {
+                    self.queue.push_back(Queued::Write(id, Box::new(write)));
+                }
                 Action::Forget => forget = true,
             }
         }
         forget
     }
 
-    /// Starts the oldest write that waits.
+    /// Starts the oldest write or pass that waits. A write of offsets takes with it the writes of
+    /// offsets that follow it directly, so that commits that waited go out as one.
     fn start_write(&mut self) {
-        let Some((id, write)) = self.queue.pop_front() else {
+        let Some(next) = self.queue.pop_front() else {
             return;
         };
         let (table, this) = (self.table.clone(), self.this.clone());
         let (name, hold) = (self.name.clone(), self.hold);
-        self.writing = Some(Box::pin(async move {
-            let (outcome, hold) = perform(&table, &this, &name, hold, &write).await;
-            (id, outcome, hold)
-        }));
+        self.writing = Some(match next {
+            Queued::Retain(done) => {
+                let catalog = self.catalog.clone();
+                let (standing, now_ms) = (self.group.standing(), self.env.wall.now_ms());
+                let retention_ms = self.config.offsets_retention_ms;
+                Box::pin(async move {
+                    let pass = Pass {
+                        table: &table,
+                        catalog: &catalog,
+                        hold,
+                        now_ms,
+                        retention_ms,
+                    };
+                    Finished::Retained(pass.run(standing).await, done)
+                })
+            }
+            Queued::Write(id, write) => {
+                let (ids, write) = self.joined(id, *write);
+                Box::pin(async move {
+                    let (outcome, hold) = perform(&table, &this, &name, hold, &write).await;
+                    Finished::Written(ids, outcome, hold)
+                })
+            }
+        });
+    }
+
+    /// `write`, with the writes of offsets that directly follow it in the queue when it is one.
+    fn joined(&mut self, id: WriteId, write: Write) -> (Vec<WriteId>, Write) {
+        let Write::Offsets(mut offsets) = write else {
+            return (vec![id], write);
+        };
+        let mut ids = vec![id];
+        while let Some(Queued::Write(next, more)) = self.queue.pop_front_if(|queued| {
+            matches!(queued, Queued::Write(_, write) if matches!(**write, Write::Offsets(_)))
+        }) {
+            if let Write::Offsets(more) = *more {
+                ids.push(next);
+                offsets.extend(more);
+            }
+        }
+        (ids, Write::Offsets(offsets))
     }
 }
 
@@ -303,8 +429,8 @@ impl Drop for Driver {
     }
 }
 
-/// How the write that is on its way ended; never, when there is none.
-async fn written(writing: &mut Option<Writing>) -> (WriteId, Outcome, Option<Hold>) {
+/// How the write or pass that is on its way ended; never, when there is none.
+async fn working(writing: &mut Option<Working>) -> Finished {
     match writing {
         Some(writing) => writing.await,
         None => std::future::pending().await,
@@ -354,4 +480,73 @@ async fn perform(
         }
     };
     (outcome, Some(hold))
+}
+
+/// What a retention pass over one group's offsets needs besides the group.
+struct Pass<'a> {
+    table: &'a GroupTable,
+    catalog: &'a Catalog,
+    hold: Option<Hold>,
+    now_ms: u64,
+    retention_ms: u64,
+}
+
+impl Pass<'_> {
+    /// Reads the group's offsets and deletes those that are due, never one with a commit that has
+    /// not ended.
+    async fn run(self, group: Standing) -> Retained {
+        let Some(hold) = self.hold else {
+            return Retained::Passed { bare: false };
+        };
+        let stored = match self.table.offsets(hold.num, None).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the offsets of a group");
+                return Retained::Passed { bare: false };
+            }
+        };
+        let topics = match self.catalog.all().await {
+            Ok(topics) => topics,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the topics for a group's offsets");
+                return Retained::Passed { bare: false };
+            }
+        };
+        let existing: BTreeSet<TopicNum> = topics.iter().map(|topic| topic.num).collect();
+        let subscribed = group.subscribed.as_ref().map(|names| {
+            let named = topics.iter().filter(|t| names.contains(t.name.as_str()));
+            named.map(|topic| topic.num).collect::<BTreeSet<_>>()
+        });
+        let kept = Kept {
+            state: group.state,
+            protocol_type: &group.protocol_type,
+            state_ms: group.state_ms,
+            subscribed: subscribed.as_ref(),
+        };
+        let at_rest = stored.iter().filter(|s| !group.committing.contains(&s.at));
+        let offsets: Vec<_> = at_rest.map(|s| (s.at, s.offset.clone())).collect();
+        let due = expired(
+            &kept,
+            &offsets,
+            |topic| existing.contains(&topic),
+            self.now_ms,
+            self.retention_ms,
+        );
+        let due: BTreeSet<_> = due.into_iter().collect();
+        let (going, staying): (Vec<_>, Vec<_>) =
+            stored.into_iter().partition(|s| due.contains(&s.at));
+        if !going.is_empty() {
+            match self.table.expire(hold, &going).await {
+                Ok(Wrote::Committed) => {}
+                Ok(Wrote::Fenced) => return Retained::Fenced,
+                Err(error) => {
+                    tracing::warn!(%error, "could not delete the offsets that are due");
+                    return Retained::Passed { bare: false };
+                }
+            }
+        }
+        Retained::Passed {
+            bare: staying.is_empty(),
+        }
+    }
 }

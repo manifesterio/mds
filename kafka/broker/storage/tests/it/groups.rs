@@ -3,7 +3,7 @@ use bytes::Bytes;
 use mds_kafka_broker_core::cluster::Broker;
 use mds_kafka_broker_core::group::{CommittedOffset, GroupRecord, MemberRecord, Write};
 use mds_kafka_broker_core::ids::{GroupNum, MemberId, NodeId, RunId, TopicNum, TopicPartition};
-use mds_kafka_broker_storage::groups::{GroupTable, Hold, Loaded, WriteError, Wrote};
+use mds_kafka_broker_storage::groups::{GroupTable, Hold, Loaded, StoredOffset, WriteError, Wrote};
 use mds_kafka_broker_storage::kv::{Consistency, Entry, Kv, StoreError};
 use mds_kafka_broker_storage::values::{
     DeletedGroupValue, GroupFenceValue, GroupValue, encode_counter,
@@ -625,4 +625,153 @@ async fn a_create_whose_answer_was_lost_gives_the_same_number() {
     assert_eq!(fake.value(b"groups"), Some(encode_counter(1)));
     let probe = Write::DeleteOffsets(vec![]);
     assert_eq!(wrote(&table, loaded.hold, &probe).await, Wrote::Committed);
+}
+
+fn offsets_at(count: u32) -> Write {
+    Write::Offsets((0..count).map(|p| (at(p), offset(i64::from(p)))).collect())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_offset_committed_again_after_it_was_read_survives_an_expire_and_the_others_go() {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    let held = created(&table, &owner).await.hold;
+    wrote(&table, held, &offsets_at(3)).await;
+    let read = table.offsets(held.num, None).await.unwrap();
+    let again = Write::Offsets(vec![(at(1), offset(99))]);
+    wrote(&table, held, &again).await;
+    assert_eq!(table.expire(held, &read).await.unwrap(), Wrote::Committed);
+    let left = table.offsets(held.num, None).await.unwrap();
+    let left: Vec<_> = left.iter().map(|s| (s.at, s.offset.offset)).collect();
+    assert_eq!(left, [(at(1), 99)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expire_of_an_offset_that_is_already_gone_leaves_it_out_and_deletes_the_rest() {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    let held = created(&table, &owner).await.hold;
+    wrote(&table, held, &offsets_at(4)).await;
+    let read = table.offsets(held.num, None).await.unwrap();
+    wrote(&table, held, &Write::DeleteOffsets(vec![at(0), at(3)])).await;
+    assert_eq!(table.expire(held, &read).await.unwrap(), Wrote::Committed);
+    assert!(table.offsets(held.num, None).await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expire_of_250_offsets_takes_transactions_of_98_deletes_behind_the_fence_check() {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    let held = created(&table, &owner).await.hold;
+    wrote(&table, held, &offsets_at(250)).await;
+    let read = table.offsets(held.num, None).await.unwrap();
+    let sent = fake.submits().len();
+    assert_eq!(table.expire(held, &read).await.unwrap(), Wrote::Committed);
+    let sizes: Vec<_> = ops_of(&fake, sent).iter().map(Vec::len).collect();
+    assert_eq!(sizes, [99, 99, 55]);
+    for page in ops_of(&fake, sent) {
+        assert!(matches!(page[0].op, Some(op::Op::Check(_))));
+    }
+    assert!(table.offsets(held.num, None).await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fenced_hold_expires_nothing() {
+    let fake = Fake::default();
+    let (a, owner_a) = owner(&fake, 1);
+    let (b, owner_b) = owner(&fake, 2);
+    let held = created(&a, &owner_a).await.hold;
+    wrote(&a, held, &offsets_at(3)).await;
+    let read = a.offsets(held.num, None).await.unwrap();
+    b.load(NAME, &owner_b).await.unwrap().unwrap();
+    assert_eq!(a.expire(held, &read).await.unwrap(), Wrote::Fenced);
+    assert_eq!(b.offsets(held.num, None).await.unwrap().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expire_of_nothing_writes_nothing() {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    let held = created(&table, &owner).await.hold;
+    let sent = fake.submits().len();
+    let none: [StoredOffset; 0] = [];
+    assert_eq!(table.expire(held, &none).await.unwrap(), Wrote::Committed);
+    assert_eq!(fake.submits().len(), sent);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_returns_the_groups_as_they_were_created_written_and_deleted() {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    assert!(table.list().await.unwrap().is_empty());
+    let first = table.create("first", &owner).await.unwrap();
+    let second = table.create("second", &owner).await.unwrap();
+    table
+        .write("second", second.hold, &generation(4, members(2, 10)))
+        .await
+        .unwrap();
+    let listed = table.list().await.unwrap();
+    let got: Vec<_> = listed.iter().map(|g| (g.num, g.name.as_str())).collect();
+    assert_eq!(got, [(GroupNum(1), "first"), (GroupNum(2), "second")]);
+    assert_eq!(listed[0].record, first.record);
+    assert_eq!(listed[1].record, record(true, 4));
+    table
+        .write("first", first.hold, &Write::DeleteGroup)
+        .await
+        .unwrap();
+    let listed = table.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "second");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deleted_groups_members_and_offsets_are_gone_after_a_clear_and_a_new_group_of_its_name_is_not_touched()
+ {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    let old = created(&table, &owner).await.hold;
+    wrote(&table, old, &generation(1, members(3, 10))).await;
+    wrote(&table, old, &offsets_at(250)).await;
+    assert_eq!(
+        wrote(&table, old, &Write::DeleteGroup).await,
+        Wrote::Committed
+    );
+    let kv = fake.kv(RETRY_FOR, counting());
+    assert_eq!(keys_under(&kv, "go/1/").await.len(), 250);
+    let new = created(&table, &owner).await.hold;
+    assert_eq!(new.num, GroupNum(2));
+    wrote(&table, new, &generation(1, members(2, 10))).await;
+    wrote(&table, new, &offsets_at(5)).await;
+    let sent = fake.submits().len();
+    table.clear_deleted(|_| true).await.unwrap();
+    for prefix in ["gm/1/", "go/1/", "gd/"] {
+        assert_eq!(
+            keys_under(&kv, prefix).await,
+            Vec::<String>::new(),
+            "{prefix}"
+        );
+    }
+    assert_eq!(keys_under(&kv, "go/2/").await.len(), 5);
+    assert_eq!(keys_under(&kv, "gm/2/").await.len(), 2);
+    for page in ops_of(&fake, sent) {
+        assert!(page.len() <= 100, "{} operations", page.len());
+    }
+    table.clear_deleted(|_| true).await.unwrap();
+    assert_eq!(keys_under(&kv, "go/2/").await.len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_leaves_the_groups_whose_names_it_does_not_own() {
+    let fake = Fake::default();
+    let (table, owner) = owner(&fake, 1);
+    for name in ["mine", "theirs"] {
+        let held = table.create(name, &owner).await.unwrap().hold;
+        table.write(name, held, &offsets_at(3)).await.unwrap();
+        table.write(name, held, &Write::DeleteGroup).await.unwrap();
+    }
+    table.clear_deleted(|name| name == "mine").await.unwrap();
+    let kv = fake.kv(RETRY_FOR, counting());
+    assert_eq!(keys_under(&kv, "go/1/").await, Vec::<String>::new());
+    assert_eq!(keys_under(&kv, "go/2/").await.len(), 3);
+    assert_eq!(keys_under(&kv, "gd/").await, ["gd/2"]);
 }

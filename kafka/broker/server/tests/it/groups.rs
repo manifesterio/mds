@@ -22,13 +22,13 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
 /// The session and rebalance timeouts of a member that does not say otherwise.
-const SESSION_MS: i32 = 30_000;
+pub const SESSION_MS: i32 = 30_000;
 
-fn code(error: ErrorCode) -> i16 {
+pub fn code(error: ErrorCode) -> i16 {
     error.into()
 }
 
-fn join_request(group: &str, member_id: &str, session_ms: i32) -> JoinGroupRequest {
+pub fn join_request(group: &str, member_id: &str, session_ms: i32) -> JoinGroupRequest {
     let mut request = JoinGroupRequest::default();
     group.clone_into(&mut request.group_id);
     request.session_timeout_ms = session_ms;
@@ -83,7 +83,7 @@ fn leave_request(group: &str, member_ids: &[&str]) -> LeaveGroupRequest {
 
 /// A member's first join at version 9, which is answered with its id, and its second with it:
 /// the answer of the second, once the group's join phase has ended.
-async fn enter(conn: &mut Conn, group: &str, session_ms: i32) -> JoinGroupResponse {
+pub async fn enter(conn: &mut Conn, group: &str, session_ms: i32) -> JoinGroupResponse {
     let first = conn
         .call("app", 9, join_request(group, "", session_ms))
         .await;
@@ -96,12 +96,12 @@ async fn enter(conn: &mut Conn, group: &str, session_ms: i32) -> JoinGroupRespon
     conn.call("app", 9, request).await
 }
 
-async fn heartbeat(conn: &mut Conn, group: &str, generation: i32, member_id: &str) -> i16 {
+pub async fn heartbeat(conn: &mut Conn, group: &str, generation: i32, member_id: &str) -> i16 {
     let request = heartbeat_request(group, generation, member_id);
     conn.call("app", 4, request).await.error_code
 }
 
-async fn sync(
+pub async fn sync(
     conn: &mut Conn,
     group: &str,
     joined: &JoinGroupResponse,
@@ -111,7 +111,7 @@ async fn sync(
     conn.call("app", 5, request).await
 }
 
-async fn leave(conn: &mut Conn, group: &str, member_id: &str) -> LeaveGroupResponse {
+pub async fn leave(conn: &mut Conn, group: &str, member_id: &str) -> LeaveGroupResponse {
     conn.call("app", 5, leave_request(group, &[member_id]))
         .await
 }
@@ -125,7 +125,7 @@ async fn describe_all(conn: &mut Conn, version: i16, names: &[&str]) -> Vec<Desc
     answer.groups.unwrap_or_default()
 }
 
-async fn describe(conn: &mut Conn, group: &str) -> DescribedGroup {
+pub async fn describe(conn: &mut Conn, group: &str) -> DescribedGroup {
     let mut described = describe_all(conn, 5, &[group]).await;
     assert_eq!(described.len(), 1, "{described:?}");
     described.remove(0)
@@ -168,7 +168,7 @@ fn fence_node(serving: &Serving, num: u64) -> i32 {
 }
 
 /// A group name that brokers 0 and 1 together make `node` the owner of.
-fn owned_by(node: i32) -> String {
+pub fn owned_by(node: i32) -> String {
     let live = LiveBrokers::at(vec![broker(0, None), broker(1, None)], EPOCH_MS);
     (0..1_000)
         .map(|i| format!("group-{i}"))
@@ -178,7 +178,7 @@ fn owned_by(node: i32) -> String {
 
 /// A group of one member, synced and stable on broker 0, with broker 1 beside it. Returns after
 /// broker 0 has stopped and broker 1 has seen that.
-async fn failed_over() -> (Serving, String, JoinGroupResponse) {
+pub async fn failed_over() -> (Serving, String, JoinGroupResponse) {
     let first = Serving::start().await;
     let second = first.beside(1).await;
     sleep(Duration::from_secs(3)).await;

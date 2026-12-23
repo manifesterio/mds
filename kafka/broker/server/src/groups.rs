@@ -1,15 +1,18 @@
 //! The groups this broker owns: each one's state machine in memory, driven by one task, and the
-//! writes it asks for, made to the `groups` table.
+//! writes it asks for, made to the `groups` table. Every so often their offsets are looked at for
+//! those to delete.
 mod driver;
 
 use crate::env::Env;
-use driver::{Driver, Load, Msg};
+use driver::{Driver, Load, Msg, Reading};
+use futures::future::join_all;
 use mds_kafka_broker_core::cluster::{Broker, LiveBrokers};
-use mds_kafka_broker_core::group::{self, Answer, CommittedOffset, Described, Request};
+use mds_kafka_broker_core::group::{self, Answer, CommittedOffset, Described, Request, State};
 use mds_kafka_broker_core::ids::{MemberId, TopicPartition};
+use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::groups::GroupTable;
 use mds_kafka_protocol::ErrorCode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
@@ -18,10 +21,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 /// How long a request waits for its group to load before it is told the group is loading.
 const LOAD_WAIT: Duration = Duration::from_secs(5);
+
+/// How many groups a retention pass looks at together, so that a broker that owns many does not
+/// load them all at once.
+const RETAIN_AT_ONCE: usize = 32;
 
 /// The longest base of a member id: a client id is cut to this many bytes.
 const ID_BASE_BYTES: usize = 200;
@@ -44,12 +51,15 @@ type Tasks = Arc<Mutex<BTreeMap<String, Task>>>;
 #[derive(Clone, Debug)]
 pub struct Groups {
     table: GroupTable,
+    catalog: Catalog,
     this: Broker,
     config: group::Config,
     env: Env,
     tasks: Tasks,
     next: Arc<AtomicU64>,
     start: mpsc::UnboundedSender<Job>,
+    /// The live brokers as `live_changed` was last given them.
+    live: Arc<Mutex<LiveBrokers>>,
 }
 
 /// The answer to a request that was handed to a group, which comes when the group has it.
@@ -71,18 +81,84 @@ impl<T> Reply<T> {
     }
 }
 
+/// A request for a group's offsets that its group has seen.
+#[derive(Debug)]
+pub struct Fetch {
+    table: GroupTable,
+    reading: Reply<Reading>,
+    asked: Option<Vec<TopicPartition>>,
+    require_stable: bool,
+}
+
+/// What a group says of one partition's offset: it is, it is not, or it cannot be told yet.
+pub type Found = (TopicPartition, Result<Option<CommittedOffset>, ErrorCode>);
+
+impl Fetch {
+    /// The offset of each partition asked, in order, or of each partition that has one, read now
+    /// from pulicat. With `require_stable`, a partition with a commit on its way is an error
+    /// whether or not it has an offset.
+    ///
+    /// # Errors
+    /// As for [`Groups::ask`], and COORDINATOR_NOT_AVAILABLE when pulicat cannot be read.
+    pub async fn wait(self) -> Result<Vec<Found>, ErrorCode> {
+        let reading = self.reading.wait().await?;
+        let stored = match reading.hold {
+            Some(hold) => self.table.offsets(hold.num, self.asked.as_deref()).await,
+            None => Ok(Vec::new()),
+        };
+        let stored = stored.map_err(|error| {
+            tracing::warn!(%error, "could not read the offsets of a group");
+            ErrorCode::CoordinatorNotAvailable
+        })?;
+        let found: BTreeMap<_, _> = stored.into_iter().map(|s| (s.at, s.offset)).collect();
+        let committing =
+            |at: &TopicPartition| self.require_stable && reading.committing.contains(at);
+        let partitions: Vec<TopicPartition> = if let Some(asked) = &self.asked {
+            asked.clone()
+        } else {
+            let mut all: BTreeSet<_> = found.keys().copied().collect();
+            all.extend(reading.committing.iter().filter(|at| committing(at)));
+            all.into_iter().collect()
+        };
+        let answer = |at: TopicPartition| {
+            let offset = if committing(&at) {
+                Err(ErrorCode::UnstableOffsetCommit)
+            } else {
+                Ok(found.get(&at).cloned())
+            };
+            (at, offset)
+        };
+        Ok(partitions.into_iter().map(answer).collect())
+    }
+}
+
 impl Groups {
     /// The groups, and the work behind them: each group's task. Dropping the future drops every
     /// group.
     pub(crate) fn new(
         table: GroupTable,
+        catalog: Catalog,
         this: Broker,
         config: group::Config,
+        retention_interval: Duration,
         env: Env,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (start, mut starting) = mpsc::unbounded_channel::<Job>();
+        let groups = Self {
+            table,
+            catalog,
+            this,
+            config,
+            env,
+            tasks: Tasks::default(),
+            next: Arc::new(AtomicU64::new(1)),
+            start,
+            live: Arc::default(),
+        };
+        let retaining = groups.clone().retaining(retention_interval);
         let work = async move {
             let mut running = JoinSet::new();
+            running.spawn(retaining);
             loop {
                 tokio::select! {
                     Some(job) = starting.recv() => {
@@ -98,16 +174,49 @@ impl Groups {
             }
             std::future::pending::<()>().await;
         };
-        let groups = Self {
-            table,
-            this,
-            config,
-            env,
-            tasks: Tasks::default(),
-            next: Arc::new(AtomicU64::new(1)),
-            start,
-        };
         (groups, work)
+    }
+
+    /// Looks at the groups' offsets every `interval`, for ever.
+    async fn retaining(self, interval: Duration) {
+        let mut ticks = interval_at(Instant::now() + interval, interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            self.retain().await;
+        }
+    }
+
+    /// One retention pass: each group this broker owns that has a record deletes the offsets that
+    /// are due, and the groups that were deleted since are cleared from the table.
+    async fn retain(&self) {
+        let live = self.live();
+        let listed = match self.table.list().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(%error, "could not list the groups for a retention pass");
+                return;
+            }
+        };
+        let owned = |name: &str| !self.not_owner(&live, name);
+        let owners: Vec<_> = listed.iter().filter(|group| owned(&group.name)).collect();
+        for some in owners.chunks(RETAIN_AT_ONCE) {
+            let sent = some
+                .iter()
+                .map(|group| self.hand_on(&live, &group.name, Msg::Retain));
+            let passes = join_all(join_all(sent).await.into_iter().flatten()).await;
+            drop(passes);
+        }
+        if let Err(error) = self.table.clear_deleted(owned).await {
+            tracing::warn!(%error, "could not clear the groups that were deleted");
+        }
+    }
+
+    fn live(&self) -> LiveBrokers {
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The id a new member of a group gets: `base`, cut to 200 bytes at a character boundary, a
@@ -213,34 +322,79 @@ impl Groups {
         Reply(self.hand_on(live, group, Msg::Describe).await)
     }
 
-    /// The groups this broker owns: those in memory as they are now, the others as `groups` has
-    /// them.
+    /// The groups this broker owns, each with its state and protocol type: those in memory as they
+    /// are now, the others as `groups` has them (Stable or Empty).
     ///
     /// # Errors
-    /// The code for a broker that cannot list, such as one that has not started.
-    pub async fn list(&self, live: &LiveBrokers) -> Result<Vec<(String, Described)>, ErrorCode> {
-        todo!()
+    /// The code for a broker that cannot read `groups`.
+    pub async fn list(
+        &self,
+        live: &LiveBrokers,
+    ) -> Result<Vec<(String, State, String)>, ErrorCode> {
+        let stored = self.table.list().await.map_err(|error| {
+            tracing::warn!(%error, "could not list the groups");
+            ErrorCode::CoordinatorNotAvailable
+        })?;
+        let mut found = BTreeMap::new();
+        for group in stored {
+            if !self.not_owner(live, &group.name) {
+                let state = if group.record.stable {
+                    State::Stable
+                } else {
+                    State::Empty
+                };
+                found.insert(group.name, (state, group.record.protocol_type));
+            }
+        }
+        let held: Vec<String> = self.tasks().keys().cloned().collect();
+        let held: Vec<String> = held
+            .into_iter()
+            .filter(|name| !self.not_owner(live, name))
+            .collect();
+        let described = join_all(
+            held.iter()
+                .map(|name| async move { self.describe(live, name).await.wait().await }),
+        )
+        .await;
+        for (name, described) in held.into_iter().zip(described) {
+            match described {
+                Ok(described) if described.state == State::Dead => {
+                    found.remove(&name);
+                }
+                Ok(described) => {
+                    found.insert(name, (described.state, described.protocol_type));
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(found
+            .into_iter()
+            .map(|(name, (state, protocol_type))| (name, state, protocol_type))
+            .collect())
     }
 
-    /// The group's committed offsets, read from pulicat: for each partition asked (or every one,
-    /// for `None`), the offset, `None` when there is none, or an error for a partition with a
-    /// commit in flight when `require_stable`.
-    ///
-    /// # Errors
-    /// As for [`Groups::ask`].
+    /// Asks the group for what it knows of its offsets, loading it first as for [`Groups::ask`];
+    /// the offsets are read from pulicat when the answer is waited for, so that the group goes on
+    /// meanwhile. `asked` is the partitions to read, or `None` for every one.
     pub async fn offsets(
         &self,
         live: &LiveBrokers,
         group: &str,
-        asked: Option<&[TopicPartition]>,
+        asked: Option<Vec<TopicPartition>>,
         require_stable: bool,
-    ) -> Result<Vec<(TopicPartition, Result<Option<CommittedOffset>, ErrorCode>)>, ErrorCode> {
-        todo!()
+    ) -> Fetch {
+        Fetch {
+            table: self.table.clone(),
+            reading: Reply(self.hand_on(live, group, Msg::Offsets).await),
+            asked,
+            require_stable,
+        }
     }
 
     /// Drops the groups this broker no longer owns in `live`; their waiting requests are answered
     /// NOT_COORDINATOR.
     pub(crate) fn live_changed(&self, live: &LiveBrokers) {
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = live.clone();
         for (group, task) in self.tasks().iter() {
             if self.not_owner(live, group) {
                 let _ = task.msgs.send(Msg::Unowned);

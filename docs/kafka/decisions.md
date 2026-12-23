@@ -346,6 +346,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   committed with `retention_time_ms` (OffsetCommit v2–4) expires at its own time. An Empty
   group with no offsets left is then deleted.
 - Reason: `offsets.retention.check.interval.ms` (10 minutes) and Kafka 3.9.1's expiry rules.
+- Decided on 2026-12-23: the pass has one path. It asks each group it owns through the group's
+  task, loading the group when the broker does not hold it, and drops a group at rest from
+  memory afterwards. A group's deletes then queue with its other writes, and a Stable group
+  whose members are gone is found and turns Empty.
 
 **K36. OffsetCommit v0 and OffsetFetch v0 answer as a Kafka 3.9.1 KRaft broker does.**
 - Both answer UNSUPPORTED_VERSION: OffsetCommit for every partition of the request, OffsetFetch

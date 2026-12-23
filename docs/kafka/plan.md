@@ -41,7 +41,10 @@ compatibility.md.
   of a group within 99 operations and 300 KiB a transaction, and a submit that is sent again
   under one transaction id until pulicat answers. C17b is done: the state machine of one group,
   the task that drives it on its owner, and JoinGroup, SyncGroup, Heartbeat, LeaveGroup and
-  DescribeGroups; 16 group cases joined `manifester.allow`, 75 of 90 in all.
+  DescribeGroups; 16 group cases joined `manifester.allow`, 75 of 90 in all. C17c is done:
+  OffsetCommit, OffsetFetch, OffsetDelete, ListGroups and DeleteGroups, offset commits that
+  share a write, the retention pass and the clearing of deleted groups; 11 more cases joined,
+  86 of 90, and every group request is listed and served.
 - Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
   included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
   (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known

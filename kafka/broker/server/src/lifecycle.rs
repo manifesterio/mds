@@ -192,8 +192,14 @@ impl Process {
             let writing = Box::pin(writing);
             let this = registered.broker.clone();
             let group = self.config.group;
-            let (groups, grouping) =
-                Groups::new(self.groups.clone(), this.clone(), group, self.env.clone());
+            let (groups, grouping) = Groups::new(
+                self.groups.clone(),
+                self.catalog.clone(),
+                this.clone(),
+                group,
+                self.config.group_retention_interval,
+                self.env.clone(),
+            );
             let grouping = Box::pin(grouping);
             let state = Arc::new(self.state(this, topics, writer, reader.clone(), groups));
             let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;

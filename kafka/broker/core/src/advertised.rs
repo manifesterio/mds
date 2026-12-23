@@ -37,15 +37,15 @@ pub const APIS: &[ApiSupport] = &[
     api(1, "Fetch", 0, 17, V1::Serve(v(4, 17))),
     api(2, "ListOffsets", 0, 9, V1::Serve(v(0, 9))),
     api(3, "Metadata", 0, 12, V1::Serve(v(0, 12))),
-    api(8, "OffsetCommit", 0, 9, V1::Planned(v(1, 9))),
-    api(9, "OffsetFetch", 0, 9, V1::Planned(v(1, 9))),
+    api(8, "OffsetCommit", 0, 9, V1::Serve(v(1, 9))),
+    api(9, "OffsetFetch", 0, 9, V1::Serve(v(1, 9))),
     api(10, "FindCoordinator", 0, 6, V1::Serve(v(0, 6))),
     api(11, "JoinGroup", 0, 9, V1::Serve(v(0, 9))),
     api(12, "Heartbeat", 0, 4, V1::Serve(v(0, 4))),
     api(13, "LeaveGroup", 0, 5, V1::Serve(v(0, 5))),
     api(14, "SyncGroup", 0, 5, V1::Serve(v(0, 5))),
     api(15, "DescribeGroups", 0, 5, V1::Serve(v(0, 5))),
-    api(16, "ListGroups", 0, 5, V1::Planned(v(0, 5))),
+    api(16, "ListGroups", 0, 5, V1::Serve(v(0, 5))),
     api(17, "SaslHandshake", 0, 1, V1::Never),
     api(18, "ApiVersions", 0, 4, V1::Serve(v(0, 4))),
     api(19, "CreateTopics", 0, 7, V1::Serve(v(0, 7))),
@@ -71,12 +71,12 @@ pub const APIS: &[ApiSupport] = &[
     api(39, "RenewDelegationToken", 0, 2, V1::Never),
     api(40, "ExpireDelegationToken", 0, 2, V1::Never),
     api(41, "DescribeDelegationToken", 0, 3, V1::Never),
-    api(42, "DeleteGroups", 0, 2, V1::Planned(v(0, 2))),
+    api(42, "DeleteGroups", 0, 2, V1::Serve(v(0, 2))),
     api(43, "ElectLeaders", 0, 2, V1::Never),
     api(44, "IncrementalAlterConfigs", 0, 1, V1::Serve(v(0, 1))),
     api(45, "AlterPartitionReassignments", 0, 0, V1::Never),
     api(46, "ListPartitionReassignments", 0, 0, V1::Never),
-    api(47, "OffsetDelete", 0, 0, V1::Planned(v(0, 0))),
+    api(47, "OffsetDelete", 0, 0, V1::Serve(v(0, 0))),
     api(48, "DescribeClientQuotas", 0, 1, V1::Never),
     api(49, "AlterClientQuotas", 0, 1, V1::Never),
     api(50, "DescribeUserScramCredentials", 0, 0, V1::Never),
@@ -112,8 +112,13 @@ const fn api(key: i16, name: &'static str, min: i16, max: i16, v1: V1) -> ApiSup
 /// The key of Produce.
 const PRODUCE: i16 = 0;
 
-/// The keys and version ranges served: the served rows only. A request outside them closes the
-/// connection, except ApiVersions.
+/// The key of OffsetCommit.
+const OFFSET_COMMIT: i16 = 8;
+
+/// The key of OffsetFetch.
+const OFFSET_FETCH: i16 = 9;
+
+/// The keys and version ranges served: the served rows only.
 pub fn served() -> impl Iterator<Item = (i16, Versions)> {
     APIS.iter().filter_map(|api| match api.v1 {
         V1::Serve(versions) => Some((api.key, versions)),
@@ -121,12 +126,24 @@ pub fn served() -> impl Iterator<Item = (i16, Versions)> {
     })
 }
 
+/// The keys and version ranges whose requests are read and handled: the served ones, except that
+/// version 0 of OffsetCommit and OffsetFetch is handled too, and answered UNSUPPORTED_VERSION in
+/// the body as a 3.9.1 broker does. A request outside them closes the connection, except
+/// ApiVersions.
+pub fn handled() -> impl Iterator<Item = (i16, Versions)> {
+    served().map(|(key, versions)| match key {
+        OFFSET_COMMIT | OFFSET_FETCH => (key, v(0, versions.max)),
+        _ => (key, versions),
+    })
+}
+
 /// The keys and version ranges to put in an `ApiVersions` response: the served ones, except that
-/// Produce is listed from version 0, as Kafka 4.0 lists it. librdkafka (2.11 and older at least)
-/// sends gzip, snappy and lz4 batches uncompressed to a broker that does not list Produce v0.
+/// OffsetCommit and OffsetFetch are listed from version 0, and Produce too, as Kafka 4.0 lists it.
+/// librdkafka (2.11 and older at least) sends gzip, snappy and lz4 batches uncompressed to a broker
+/// that does not list Produce v0.
 pub fn advertised() -> impl Iterator<Item = (i16, Versions)> {
     served().map(|(key, versions)| match key {
-        PRODUCE => (key, v(0, versions.max)),
+        PRODUCE | OFFSET_COMMIT | OFFSET_FETCH => (key, v(0, versions.max)),
         _ => (key, versions),
     })
 }
