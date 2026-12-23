@@ -57,7 +57,7 @@ A mechanical split of `harness.rs` or `proxy.rs` would turn same-module field re
 5. `harness` splits `harness.rs` only after `harness-fields`.
 6. `proxy` splits `proxy.rs` only after `proxy-fields`.
 
-`replica-check`, `cluster-checkers`, `fetched`, and `smaller-worlds` are deferred. Deslop does not flag them as long files. Split one of them later only if a reader still cannot find the job after `replica-world` lands.
+`cluster-checkers`, `fetched`, and `smaller-worlds` are still deferred. `replica-check` was split after the first draft because `replica_check.rs` still mixed the ledger, the reference model, and the watch. Deslop does not flag the remaining files as long files.
 
 ## Dependency graph
 
