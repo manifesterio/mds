@@ -273,7 +273,7 @@ What the owner does after a failed write:
 | O2 Load | On the first request for a group on its owner: LOAD ([2.4](#24-the-writes)): it writes `ge/{num}` over the one it read, then reads `g/{num}` and scans the members, and deletes member keys left over from other generations. If `gn/{name}` does not exist, the group does not exist: a JoinGroup with an empty member ID creates it in memory, an OffsetCommit with generation −1 creates it (NEW-GROUP at its first write), anything else answers as for an unknown group. |
 | O2 Result | State Stable if the visible generation has members, else Empty. Generation, protocol type, protocol, leader and `state_ms` come from `g/{num}`. Each member has its session and rebalance timeouts, subscription and assignment from its `gm` key. Each member's SESS starts at the load time with its full `session_ms`. No pending member, parked request or flag survives. |
 | O2 Fence | The `Put ge/{num} @v` of LOAD changes `ge/{num}`'s version. Every `Submit` the previous owner makes later starts with `Check ge/{num}` at the old version and aborts at op 0. This fences it. |
-| O2 While loading | Requests for the group answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does. ListGroups answers the groups it has with COORDINATOR_LOAD_IN_PROGRESS. |
+| O2 While loading | A request for the group waits for the load, up to 5 s, and is then handled as usual: a load is a few reads and one write. Only when the load takes longer do requests answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does while it loads. ListGroups answers the groups it has with COORDINATOR_LOAD_IN_PROGRESS. A load that fails answers COORDINATOR_NOT_AVAILABLE, and the next request loads again. |
 | O2 Capacity | If the loaded group has more members than `group.max.size`, a rebalance starts at once. |
 | O2 Protocols | Each loaded member keeps only the selected protocol and its subscription. A later JoinGroup from a follower that offers more than one protocol does not match it and starts a rebalance (Kafka does the same after its own load). |
 | O3 Unload | When the broker stops being the winner, or a write is fenced: stop every timer; answer every parked JoinGroup and SyncGroup NOT_COORDINATOR; drop the group from memory. Nothing is written. |
@@ -287,7 +287,11 @@ JoinGroups, but its first write is fenced.
 A group that exists only in memory (a join phase not yet synced, or an Empty group never committed
 to) has no number and nothing in `groups` (K33): if its owner fails, it is lost, and its members
 rejoin from scratch. Kafka's default coordinator behaves the same, since it writes no record before
-the first sync.
+the first sync. The owner forgets such a group at once when it has nothing to remember: Empty at
+generation 0 with no protocol type, no pending member and no write asked for. Kafka keeps it
+until its next retention pass; DescribeGroups shows `Dead` here and `Empty` there meanwhile. A
+group whose members all go before its first sync is written like any other that turns Empty: its
+EMPTY-WRITE is then its first write, after NEW-GROUP.
 
 ### 2.7 Offsets: expiry and deleted topics
 
@@ -356,7 +360,7 @@ Every request runs these first, in this order (Kafka: `validateGroupStatus`).
 |---|---|---|
 | P1 | group ID is null; or empty, for every request except OffsetCommit, OffsetFetch, DescribeGroups and DeleteGroups; **or longer than 1,000 bytes (K34)** | INVALID_GROUP_ID |
 | P2 | the owner is not ready (starting up or shutting down) | COORDINATOR_NOT_AVAILABLE |
-| P3 | the group is loading | COORDINATOR_LOAD_IN_PROGRESS (Heartbeat: NONE. SyncGroup: REBALANCE_IN_PROGRESS) |
+| P3 | the group has been loading for more than 5 s (a request that arrives sooner waits for the load) | COORDINATOR_LOAD_IN_PROGRESS (Heartbeat: NONE. SyncGroup: REBALANCE_IN_PROGRESS) |
 | P4 | this broker is not the owner (O1) | NOT_COORDINATOR |
 
 ### 3.1 JoinGroup v0–9
@@ -780,7 +784,7 @@ wins `payments-svc` once broker 3 is dead (design G3).
 | 1 | 0.00 | broker 3 | freezes (a long pause, or a partition) with a commit in flight | the group is not loaded anywhere else | none | none |
 | 2 | 1.10 | c1 | Heartbeat to broker 3 | not loaded | none | no answer; c1 asks FindCoordinator and keeps getting broker 3 |
 | 3 | 8.50 | broker 5 | its read of `b/` finds broker 3 dead (heartbeat 9.5 s old) | broker 5 now wins `payments-svc` | none | none |
-| 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 | loading | LOAD: `Get gn/payments-svc` (9), `Get ge/9`, `Submit[Put ge/9 = {5, run 17, 10.00} @v]`; then `Get g/9`, `Scan gm/9/` | NONE (Heartbeat while loading) |
+| 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 (it waits for the load) | loading | LOAD: `Get gn/payments-svc` (9), `Get ge/9`, `Submit[Put ge/9 = {5, run 17, 10.00} @v]`; then `Get g/9`, `Scan gm/9/` | NONE, once the load is done (row 5) |
 | 5 | 10.05 | broker 5 | LOAD done | Stable, generation 7, leader c1, 3 members; SESS 45 s for each from 10.05 | | |
 | 6 | 10.10 | c1, c3 | Heartbeat generation 7 | Stable | none | NONE |
 | 7 | 10.30 | broker 3 | wakes and sends the COMMIT it had in flight: `Submit[Check ge/9 @f-old, Put go/9/17/3]` | broker 3 unloads (T29) | the `Submit` aborts at op 0, `Check ge/9`: broker 5 wrote `ge/9` | NOT_COORDINATOR |
@@ -807,8 +811,8 @@ fails at 2.50.
 | 1 | 0.00–1.12 | c4, c2 | as (b) rows 1–4 | broker 3: PreparingRebalance, c4 and c2 parked, c1 and c3 not yet rejoined | none | |
 | 2 | 2.50 | broker 3 | crashes | the rebalance exists nowhere else; nothing of it was written; pending member c4's ID is lost; parked joins are lost with the connections | none | none |
 | 3 | 10.00 | broker 5 | finds broker 3 dead and wins the group | | | |
-| 4 | 10.20 | c2 | JoinGroup, its ID, offering `range` and `cooperative-sticky` | LOAD first: Stable, generation 7, 3 members (each holding only `range`); SESS 45 s | LOAD | COORDINATOR_LOAD_IN_PROGRESS; the client retries |
-| 5 | 10.40 | c2 | JoinGroup again | the loaded c2 holds one protocol, c2 offers two: no match: PreparingRebalance; DJ 300 s | none | parked |
+| 4 | 10.20 | c2 | JoinGroup, its ID, offering `range` and `cooperative-sticky` | LOAD first: Stable, generation 7, 3 members (each holding only `range`); SESS 45 s | LOAD | none yet: the request waits for the load |
+| 5 | 10.25 | broker 5 | LOAD done; c2's JoinGroup is handled | the loaded c2 holds one protocol, c2 offers two: no match: PreparingRebalance; DJ 300 s | none | parked |
 | 6 | 10.45 | c4 | JoinGroup with its old ID | PreparingRebalance | none | UNKNOWN_MEMBER_ID (it is no member and not pending); the client resets its ID |
 | 7 | 10.46 | c4 | JoinGroup `""` | | none | MEMBER_ID_REQUIRED |
 | 8 | 10.50 | c4 | JoinGroup with the new ID | PreparingRebalance; c4 and c2 joined, pending none | none | parked |
@@ -889,7 +893,7 @@ A deterministic simulation can check these after every step. "Visible" means in 
 
 | # | difference | reason |
 |---|---|---|
-| D1 | **A group is loaded when its first request reaches the owner,** one group at a time, from `groups`. Kafka loads the whole offsets partition when a broker becomes its leader. | There is no offsets topic or partition to replay (K32). The answers while loading are the same. |
+| D1 | **A group is loaded when its first request reaches the owner,** one group at a time, from `groups`. Kafka loads the whole offsets partition when a broker becomes its leader. | There is no offsets topic or partition to replay (K32). A load takes milliseconds, so requests wait for it; one that lasts over 5 s answers as Kafka does while loading. |
 | D2 | **Fencing is the key `ge/{num}`, checked first by every group `Submit`,** not a coordinator epoch. A fenced write answers NOT_COORDINATOR. | K32. A key separate from `g/{num}` keeps the owner's own writes from aborting each other. |
 | D3 | **A write is a pulicat `Submit`,** retried with the same `txn_id` until pulicat answers. After 5 s (`offsets.commit.timeout.ms`) the waiting requests get Kafka's timeout errors; the outcome is applied when it arrives. Failures map to Kafka's errors ([2.5](#25-write-failures)). | There is no log append. |
 | D4 | **Offsets of a deleted topic are removed by the next retention pass (within 10 minutes), not at deletion.** OffsetFetch hides them at once. | Topics are keyed by number (K20); no coordinator call is made on topic deletion. |
@@ -899,3 +903,5 @@ A deterministic simulation can check these after every step. "Visible" means in 
 | D8 | **No ACLs.** GROUP_AUTHORIZATION_FAILED and TOPIC_AUTHORIZATION_FAILED are never answered; DescribeGroups `authorized_operations` lists every operation. | compatibility.md: no ACLs. |
 | D9 | **A group `Submit` is bounded by 99 ops and about 300 KiB,** so a SYNC-WRITE or COMMIT pages at whichever comes first. A LOAD deletes the member keys of every generation but the visible one. | Pulicat's limits of 100 ops and 350 KiB; a write cut short by a change of owner must not leave members of a generation that was never visible. |
 | D10 | **ListGroups lists groups from `groups` for groups the owner has not loaded,** and live state for loaded ones. | The owner loads lazily (D1). |
+| D11 | **A member's waiting JoinGroup or SyncGroup that is replaced by a second one from the same member is answered REBALANCE_IN_PROGRESS.** Kafka keeps only the newer request and never answers the older one. | Every waiting request ends in an answer (I11). |
+| D12 | **A request that arrives while its group loads waits for the load, up to 5 s.** Kafka answers COORDINATOR_LOAD_IN_PROGRESS at once. | A load is a few reads and one write, and the first request for a new group would otherwise fail once ([2.6](#26-loading-and-unloading)). |

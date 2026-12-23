@@ -1,6 +1,7 @@
 //! Which of a group's offsets a retention pass deletes.
 use super::{CommittedOffset, State};
 use crate::ids::{TopicNum, TopicPartition};
+use mds_kafka_protocol::consumer::CONSUMER;
 use std::collections::BTreeSet;
 
 /// What a retention pass knows of a group.
@@ -35,5 +36,30 @@ pub fn expired(
     now_ms: u64,
     retention_ms: u64,
 ) -> Vec<TopicPartition> {
-    todo!()
+    let due = |offset: &CommittedOffset, clock_ms: u64| {
+        let expiry = offset
+            .expire_ms
+            .unwrap_or_else(|| clock_ms.saturating_add(retention_ms));
+        now_ms >= expiry
+    };
+    let goes = |partition: &TopicPartition, offset: &CommittedOffset| {
+        if !exists(partition.topic) {
+            return true;
+        }
+        match group.state {
+            State::Empty if group.protocol_type.is_empty() => due(offset, offset.commit_ms),
+            State::Empty => due(offset, group.state_ms),
+            State::Stable if group.protocol_type == CONSUMER => {
+                let unsubscribed = group
+                    .subscribed
+                    .is_some_and(|topics| !topics.contains(&partition.topic));
+                unsubscribed && due(offset, offset.commit_ms)
+            }
+            _ => false,
+        }
+    };
+    let deleted = offsets
+        .iter()
+        .filter(|(partition, offset)| goes(partition, offset));
+    deleted.map(|(partition, _)| *partition).collect()
 }

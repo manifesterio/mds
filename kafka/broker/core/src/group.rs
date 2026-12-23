@@ -2,13 +2,27 @@
 //! that fired and the results of writes go in; answers, timers to start or stop, and writes come out.
 //! The machine reads no clock and does no I/O: the time is a number the caller passes in, and the
 //! caller starts the timers and makes the writes.
-#![expect(dead_code, reason = "the state machine is not built yet")]
+//!
+//! Actions come back in the order the effects happen: a member's timers before its answer, and the
+//! timers that end a wait before the answers that follow from it. The code is split by what a
+//! reader looks for: `join` and `rebalance` (the join phase), `sync`, `liveness` (heartbeats and
+//! leaving), `offsets`, `members`, `timers` and `writes`.
+mod join;
+mod liveness;
+mod members;
+mod offsets;
+mod rebalance;
+mod replace;
 pub mod retention;
+mod sync;
+mod timers;
+mod writes;
 
 use crate::ids::{InstanceId, MemberId, TopicPartition};
 use bytes::Bytes;
 use mds_kafka_protocol::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
+use writes::Waiting;
 
 /// The owner's settings, with Kafka 3.9.1's defaults (`Default`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,15 +363,27 @@ pub struct Group {
     /// The generation the members were last told, which can be ahead of the stored one.
     generation: i32,
     protocol_type: String,
-    chosen: Option<Chosen>,
     members: BTreeMap<MemberId, Member>,
     /// Members that were given an id and have not come back with it.
     pending: BTreeSet<MemberId>,
     /// The topics the members subscribe to; `None` when the group does not speak the consumer
     /// protocol or a subscription cannot be read.
     subscribed: Option<BTreeSet<String>>,
-    /// The partitions with a commit that has not ended.
-    committing: BTreeSet<TopicPartition>,
+    /// The partitions with a commit that has not ended, and how many commits each has.
+    committing: BTreeMap<TopicPartition, usize>,
+    /// When the state of the stored record began.
+    state_ms: u64,
+    /// The timers the driver is running for the group.
+    timers: BTreeSet<Timer>,
+    /// The writes asked for that have not ended, and who waits for each.
+    writes: BTreeMap<WriteId, Waiting>,
+    last_write: u64,
+    /// Whether something of the group is stored or on its way: it is never forgotten then.
+    kept: bool,
+    /// The time of the event being handled.
+    now: u64,
+    /// What the event being handled has asked for so far.
+    actions: Vec<Action>,
 }
 
 /// Where the group is in its life. Each state carries the data only it has.
@@ -368,14 +394,21 @@ enum Phase {
     Empty,
     /// Members are rejoining; their JoinGroups wait.
     Preparing {
-        first: Option<InitialDelay>,
+        /// Set while the wait before a group's first generation runs, instead of the join timer.
+        delay: Option<InitialDelay>,
+        /// The leader the next generation keeps if it rejoins.
+        leader: Option<MemberId>,
     },
     /// The join phase ended; the leader's assignments are not written yet.
     Completing {
+        chosen: Chosen,
+        /// The members that have not sent their SyncGroup.
         unsynced: BTreeSet<MemberId>,
+        /// The write of the generation, once the leader has synced.
         write: Option<WriteId>,
     },
     Stable {
+        chosen: Chosen,
         unsynced: BTreeSet<MemberId>,
     },
     /// Being deleted.
@@ -385,24 +418,22 @@ enum Phase {
 /// The wait before a group's first generation.
 #[derive(Debug)]
 struct InitialDelay {
-    /// How much of the wait is left.
+    /// How much of the rebalance timeout is left for further waits.
     remaining_ms: u64,
-    /// How long the wait was last extended by.
-    last_wait_ms: u64,
     /// Whether a member joined since the wait was last extended.
     member_joined: bool,
 }
 
 /// The protocol the members agreed on and who assigns: a leader without a protocol cannot be
 /// written.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Chosen {
     protocol: String,
     leader: MemberId,
 }
 
 /// One member as the owner keeps it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Member {
     instance_id: Option<InstanceId>,
     client_id: String,
@@ -411,21 +442,39 @@ struct Member {
     rebalance_ms: i32,
     protocols: Vec<Protocol>,
     assignment: Bytes,
-    /// Its JoinGroup waits for the join phase to end.
+    /// Its JoinGroup waits for the join phase to end, and its version.
     joining: Option<(Asker, i16)>,
     /// Its SyncGroup waits for the leader's.
     syncing: Option<Asker>,
     /// Never answered a JoinGroup yet.
     new: bool,
-    /// Heard from since its session timer was started.
-    heard: bool,
 }
 
 impl Group {
     /// A group this broker holds nothing of and `groups` has no record of: it does not exist until a
     /// JoinGroup without a member id, or a commit with no generation, creates it.
     pub fn new(config: Config) -> Self {
-        todo!()
+        Self::blank(config, Phase::Absent)
+    }
+
+    fn blank(config: Config, phase: Phase) -> Self {
+        Self {
+            config,
+            phase,
+            generation: 0,
+            protocol_type: String::new(),
+            members: BTreeMap::new(),
+            pending: BTreeSet::new(),
+            subscribed: None,
+            committing: BTreeMap::new(),
+            state_ms: 0,
+            timers: BTreeSet::new(),
+            writes: BTreeMap::new(),
+            last_write: 0,
+            kept: false,
+            now: 0,
+            actions: Vec::new(),
+        }
     }
 
     /// A group as `groups` holds it: Stable with these members, or Empty with none. Every member
@@ -435,27 +484,117 @@ impl Group {
         record: GroupRecord,
         members: Vec<MemberRecord>,
     ) -> (Self, Vec<Action>) {
-        todo!()
+        let mut group = Self::blank(config, Phase::Empty);
+        group.kept = true;
+        group.now = record.state_ms;
+        group.state_ms = record.state_ms;
+        group.generation = record.generation;
+        group.protocol_type = record.protocol_type;
+        if record.stable && !members.is_empty() {
+            for member in members {
+                let protocol = Protocol {
+                    name: record.protocol.clone(),
+                    metadata: member.subscription,
+                };
+                let member_id = member.id;
+                group.members.insert(
+                    member_id,
+                    Member {
+                        instance_id: member.instance_id,
+                        client_id: member.client_id,
+                        host: member.host,
+                        session_ms: member.session_ms,
+                        rebalance_ms: member.rebalance_ms,
+                        protocols: vec![protocol],
+                        assignment: member.assignment,
+                        joining: None,
+                        syncing: None,
+                        new: false,
+                    },
+                );
+            }
+            let leader = MemberId(record.leader);
+            let leader = if group.members.contains_key(&leader) {
+                leader
+            } else {
+                group.members.keys().next().cloned().unwrap_or(leader)
+            };
+            let chosen = Chosen {
+                protocol: record.protocol,
+                leader,
+            };
+            group.subscribed = group.subscriptions(&chosen.protocol);
+            group.phase = Phase::Stable {
+                chosen,
+                unsynced: BTreeSet::new(),
+            };
+            let ids: Vec<MemberId> = group.members.keys().cloned().collect();
+            for id in &ids {
+                group.start_session(id);
+            }
+            if group.members.len() > group.config.max_size {
+                group.begin_rebalance();
+                group.check_join();
+            }
+        }
+        let actions = std::mem::take(&mut group.actions);
+        (group, actions)
     }
 
     /// Takes one event at the owner's time `wall_ms` and says what to do.
     pub fn handle(&mut self, wall_ms: u64, event: Event) -> Vec<Action> {
-        todo!()
+        self.now = wall_ms;
+        match event {
+            Event::Request(asker, request) => self.request(asker, request),
+            Event::Fired(timer) => {
+                self.timers.remove(&timer);
+                self.fired(timer);
+            }
+            Event::Written(id, outcome) => self.written(id, outcome),
+            Event::Unowned => self.unown(),
+        }
+        if self.forgettable() && self.actions.last() != Some(&Action::Forget) {
+            self.actions.push(Action::Forget);
+        }
+        std::mem::take(&mut self.actions)
     }
 
-    /// The group as DescribeGroups and ListGroups show it.
-    pub fn describe(&self) -> Described {
-        todo!()
+    /// Whether the group holds nothing worth keeping: it does not exist, or it is empty, was never
+    /// written to or loaded, and has no pending member. The machine asks to be forgotten after any
+    /// event that leaves it so; a group just made with [`Group::new`] is so before any event.
+    pub fn forgettable(&self) -> bool {
+        match self.phase {
+            Phase::Absent => true,
+            Phase::Empty => {
+                !self.kept
+                    && self.generation == 0
+                    && self.protocol_type.is_empty()
+                    && self.pending.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    fn request(&mut self, asker: Asker, request: Request) {
+        match request {
+            Request::Join(join) => self.join(asker, join),
+            Request::Sync(sync) => self.sync(asker, sync),
+            Request::Heartbeat(caller) => self.heartbeat(asker, caller),
+            Request::Leave(leaving) => self.leave(asker, leaving),
+            Request::Commit(commit) => self.commit(asker, commit),
+            Request::DeleteOffsets(partitions) => self.delete_offsets(asker, partitions),
+            Request::Delete => self.delete(asker),
+        }
     }
 
     /// The topics the members subscribe to: `None` when the group does not speak the consumer
     /// protocol or a subscription cannot be read.
     pub fn subscribed(&self) -> Option<&BTreeSet<String>> {
-        todo!()
+        self.subscribed.as_ref()
     }
 
     /// The partitions with a commit that has not ended.
     pub fn committing(&self) -> impl Iterator<Item = TopicPartition> + '_ {
-        self.committing.iter().copied()
+        self.committing.keys().copied()
     }
 }

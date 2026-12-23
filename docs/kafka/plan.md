@@ -39,7 +39,9 @@ compatibility.md.
   group state machine, the table layer, the handlers and the simulation's consumers). C17a is
   done: a group's number, loading with the fence written before the group is read, every write
   of a group within 99 operations and 300 KiB a transaction, and a submit that is sent again
-  under one transaction id until pulicat answers.
+  under one transaction id until pulicat answers. C17b is done: the state machine of one group,
+  the task that drives it on its owner, and JoinGroup, SyncGroup, Heartbeat, LeaveGroup and
+  DescribeGroups; 16 group cases joined `manifester.allow`, 75 of 90 in all.
 - Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
   included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
   (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known
@@ -731,15 +733,19 @@ unavailable; a consumer crashing; a static member restarting; network delay.
   Red, then green: unit tests from groups.md 2.4–2.6.
 - **C17b: the state machine.** T1–T31 and the timers as table-driven tests from groups.md 2.2–2.3,
   red, then green; then JoinGroup, SyncGroup, Heartbeat, LeaveGroup and static members. Red, then
-  green: join_group, sync_group, heartbeat, leave_group and rebalance.
-- **C17c: offsets and the rest.** OffsetCommit, OffsetFetch, OffsetDelete, DescribeGroups,
-  ListGroups, DeleteGroups, group retention and the `gd/` job. Red, then green: the remaining
-  group cases and the seven kafka-cli tests.
+  green: join_group, sync_group, heartbeat, leave_group and rebalance. DescribeGroups is built
+  here too, moved from C17c on 2026-12-23: every one of those cases calls it.
+- **C17c: offsets and the rest.** OffsetCommit, OffsetFetch, OffsetDelete, ListGroups,
+  DeleteGroups, group retention and the `gd/` job. Red, then green: the remaining group cases and
+  the seven kafka-cli tests.
 - **C17d: the simulation.** I1–I19 with their planted bugs, and the scenarios.
 - **C17e: gates.** The external suites; the allow-lists grown; the docs updated.
 
 **Line budget:** `kafka` goes from 8,100 to 10,400, about 2,300 lines added: state machine and timers
 900, request handlers 600, table layer and fence 350, offsets 250, retention and the `gd/` job 200.
+Raised to 11,800 on 2026-12-23: the state machine took 1,408 lines, not 900 (31 transitions,
+static members, and six kinds of write with their failure paths), and the task that drives a
+group was not in the estimate. The signal of 13,520 lines stays.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.

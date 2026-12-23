@@ -3,7 +3,8 @@ use crate::handlers::list_offsets;
 use crate::handlers::produce;
 use crate::handlers::{Answer, fetch, incremental_alter_configs, init_producer_id, metadata};
 use crate::handlers::{alter_configs, api_versions, create_partitions, create_topics};
-use crate::handlers::{delete_topics, describe_cluster, describe_configs, find_coordinator};
+use crate::handlers::{delete_topics, describe_cluster, describe_configs, describe_groups};
+use crate::handlers::{find_coordinator, heartbeat, join_group, leave_group, sync_group};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, Body, ErrorCode};
 
@@ -27,6 +28,11 @@ pub async fn dispatch(state: &BrokerState, ctx: &RequestContext, body: Body) -> 
         Body::ListOffsetsRequest(r) => list_offsets::handle(state, ctx, r).await.into(),
         Body::ProduceRequest(r) => return produce::handle(state, ctx, r).await,
         Body::FetchRequest(r) => return fetch::handle(state, ctx, r).await,
+        Body::JoinGroupRequest(r) => return join_group::handle(state, ctx, r).await,
+        Body::SyncGroupRequest(r) => return sync_group::handle(state, ctx, r).await,
+        Body::HeartbeatRequest(r) => return heartbeat::handle(state, ctx, r).await,
+        Body::LeaveGroupRequest(r) => return leave_group::handle(state, ctx, r).await,
+        Body::DescribeGroupsRequest(r) => return describe_groups::handle(state, ctx, r).await,
         _ => return Answer::Close,
     })
 }

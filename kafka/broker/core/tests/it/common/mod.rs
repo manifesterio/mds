@@ -1,3 +1,5 @@
+pub(crate) mod machine;
+
 use std::fs;
 use std::path::Path;
 

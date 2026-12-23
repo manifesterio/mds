@@ -27,13 +27,27 @@ pub mod produce;
 pub mod sync_group;
 
 use crate::gate::Held;
+use crate::groups::Reply;
 use crate::reader::ReadError;
+use crate::state::BrokerState;
+use mds_kafka_broker_core::group::Request;
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_protocol::{Body, ErrorCode};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+
+/// The longest group id a request may name, in bytes.
+const MAX_GROUP_ID_BYTES: usize = 1_000;
+
+/// Hands `request` to the group `name`, or refuses it when the id is empty or too long.
+async fn ask_group(state: &BrokerState, name: &str, request: Request) -> Reply {
+    if name.is_empty() || name.len() > MAX_GROUP_ID_BYTES {
+        return Reply::refused(ErrorCode::InvalidGroupId);
+    }
+    state.groups().ask(&state.live(), name, request).await
+}
 
 /// A response that is not ready yet, with the room it holds once it is: given back when the
 /// response has been sent.
@@ -85,6 +99,9 @@ const CLUSTER_OPERATIONS: i32 = 0b1_1111_1010_0000;
 /// What a client may do with a topic, likewise: READ, WRITE, CREATE, DELETE, ALTER, DESCRIBE,
 /// DESCRIBE_CONFIGS and ALTER_CONFIGS.
 const TOPIC_OPERATIONS: i32 = 0b1101_1111_1000;
+
+/// What a client may do with a group, likewise: READ, DELETE and DESCRIBE.
+const GROUP_OPERATIONS: i32 = 0b1_0100_1000;
 
 /// An authorized-operations field: `operations` when the client `asked`, else Kafka's default.
 fn authorized(asked: bool, operations: i32) -> i32 {

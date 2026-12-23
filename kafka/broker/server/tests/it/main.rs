@@ -12,6 +12,7 @@ pub mod configs;
 pub mod declared;
 pub mod fetch;
 pub mod gate;
+pub mod groups;
 pub mod lifecycle;
 pub mod list_offsets;
 pub mod listener;

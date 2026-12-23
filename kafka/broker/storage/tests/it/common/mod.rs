@@ -256,6 +256,13 @@ impl Fake {
         self.lock().data.get(key).map(|(_, v)| v.clone())
     }
 
+    /// Every key that starts with `prefix`, in order.
+    pub fn keys(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let inner = self.lock();
+        let found = inner.data.keys().filter(|key| key.starts_with(prefix));
+        found.cloned().collect()
+    }
+
     pub fn version(&self, key: &[u8]) -> Option<Version> {
         self.lock().data.get(key).map(|(version, _)| *version)
     }

@@ -129,7 +129,16 @@ async fn start_goes_on_when_pulicat_stops_gracefully_under_its_first_call() {
     let fake = Fake::default();
     let kv = kv_over(&fake, fake.going_away());
     let bucket = Bucket::default();
-    let started = start_with(kv, &bucket, fake.wall(), 0, None, Duration::from_secs(30)).await;
+    let started = start_with(
+        kv,
+        &bucket,
+        &Fake::default(),
+        fake.wall(),
+        0,
+        None,
+        Duration::from_secs(30),
+    )
+    .await;
     let process = started.unwrap_or_else(|e| panic!("start ended: {e}"));
     assert_eq!(process.cluster().cluster_id.len(), 22);
     let ids = fake.txn_ids();

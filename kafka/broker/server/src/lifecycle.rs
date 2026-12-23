@@ -4,6 +4,7 @@
 use crate::config::BrokerConfig;
 use crate::env::Env;
 use crate::gate::ReadGate;
+use crate::groups::Groups;
 use crate::listener::{Accepted, serve};
 use crate::reader::Reader;
 use crate::segments::Segments;
@@ -53,7 +54,6 @@ pub struct Process {
     logs: Logs,
     commits: Commits,
     owners: Owners,
-    #[expect(dead_code, reason = "no request reaches the groups yet")]
     groups: GroupTable,
     cluster: Cluster,
     env: Env,
@@ -191,13 +191,18 @@ impl Process {
             });
             let writing = Box::pin(writing);
             let this = registered.broker.clone();
-            let state = Arc::new(self.state(this, topics, writer, reader.clone()));
+            let group = self.config.group;
+            let (groups, grouping) =
+                Groups::new(self.groups.clone(), this.clone(), group, self.env.clone());
+            let grouping = Box::pin(grouping);
+            let state = Arc::new(self.state(this, topics, writer, reader.clone(), groups));
             let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;
             tracing::info!(run = run.0, "registered; serving");
             let ended = tokio::select! {
                 () = serve(&mut incoming, Arc::clone(&state), self.gate.clone()) => false,
                 () = self.keep_alive(&state, &mut registered) => true,
                 () = writing => true,
+                () = grouping => true,
                 () = &mut polling => false,
                 () = &mut stop => false,
             };
@@ -217,6 +222,7 @@ impl Process {
         topics: Arc<ProduceTopics>,
         writer: Writer,
         reader: Reader,
+        groups: Groups,
     ) -> BrokerState {
         let (catalog, cluster) = (self.catalog.clone(), self.cluster.clone());
         let ids = Arc::clone(&self.producer_ids);
@@ -228,6 +234,7 @@ impl Process {
             writer,
             reader,
             self.fetch_gate.clone(),
+            groups,
             cluster,
             this,
             wall,
@@ -338,6 +345,7 @@ impl Process {
         };
         let now_ms = self.env.wall.now_ms();
         state.set_live(listed.iter().map(|r| r.broker.clone()).collect(), now_ms);
+        state.groups().live_changed(&state.live());
         let this = state.node_id();
         let dead = |r: &Registered| r.broker.node_id != this && r.broker.is_dead_at(now_ms);
         listed.into_iter().filter(dead).collect()
