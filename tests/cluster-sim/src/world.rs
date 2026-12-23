@@ -2,6 +2,7 @@
 //! plan of faults.
 mod broker;
 mod client;
+mod consumer;
 mod extract;
 pub mod plan;
 mod producer;
@@ -94,6 +95,20 @@ pub enum Action {
     /// S3 refuses every put until [`Action::TakePuts`].
     RefusePuts,
     TakePuts,
+    /// S3 answers some GETs of a broker late, refuses some, and never answers some, until
+    /// [`Action::SteadyGets`].
+    FlakyGets(NodeId),
+    SteadyGets(NodeId),
+    /// S3 answers every GET of a broker 1 to 7 s late until [`Action::FastGets`].
+    SlowGets(NodeId),
+    FastGets(NodeId),
+    /// S3 refuses every GET until [`Action::TakeGets`].
+    RefuseGets,
+    TakeGets,
+    /// A pulicat replica answers some reads of the logs with what it held a while ago, until
+    /// [`Action::CatchUp`].
+    Lag(usize),
+    CatchUp(usize),
     /// Ends every fault: repairs and releases the network, restarts what is down, and stops
     /// the second processes.
     Heal,
@@ -122,15 +137,19 @@ pub struct Scripted {
 
 /// One planted defect per invariant, for checking that each checker sees its own.
 ///
-/// No broker code has a switch for these. Each defect is planted outside the broker, by the
-/// gRPC proxy between the broker and pulicat that alters a Submit or an answer: it replays an
+/// No broker code has a switch for these. Each defect is planted outside the broker: by the
+/// gRPC proxy between the broker and pulicat that alters a Submit or an answer (it replays an
 /// old read, strips a condition, drops an op, or rewrites a counter, a partition count, a zone
-/// or the list of brokers. The broker is always the real one.
+/// or the list of brokers), by S3 that answers a put or a GET wrongly, or by the limit the
+/// broker is given. The broker is always the real one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Bugs {
     /// The proxy answers some reads of the catalog with the first answer it got to that read.
     pub stale_reads: bool,
+    /// The proxy answers half the reads of the catalog with the oldest answer it gave to that
+    /// read in the 1.5 s before, as a broker that keeps its topics for a while would see them.
+    pub late_topic_reads: bool,
     /// The proxy writes the topic counter of a create one lower, so that a number is given out
     /// twice.
     pub reuse_topic_number: bool,
@@ -182,6 +201,27 @@ pub struct Bugs {
     pub skip_topic_checks: bool,
     /// The broker of node 1 may hold 64 times the bytes of requests the others may.
     pub oversized_gate: bool,
+    /// The broker of node 1 may hold 64 times the bytes of fetched records the others may.
+    pub oversized_fetch_gate: bool,
+    /// S3 answers one GET in ten with the bytes of another file.
+    pub get_other_file: bool,
+    /// S3 answers one GET in ten with the first two thirds of the file.
+    pub get_cut_file: bool,
+    /// S3 answers one GET in ten with a file whose first batch has a byte changed.
+    pub get_rotten_file: bool,
+    /// S3 never answers a GET once the heal has settled.
+    pub hang_gets_after_heal: bool,
+    /// The proxy answers every read of a partition's bounds that may be old with the first
+    /// answer it gave to that read.
+    pub stale_bounds: bool,
+    /// The proxy answers some reads of a partition's bounds with an end one record short of
+    /// the file records read with it.
+    pub bounds_behind_files: bool,
+    /// The proxy leaves the third file record out of every scan of the file records.
+    pub hide_file_record: bool,
+    /// The proxy answers three in ten reads of a partition's bounds at the newest state with
+    /// the first answer it gave to that read.
+    pub old_latest: bool,
     /// S3 never answers the first put of each broker once the heal has settled.
     pub hang_after_heal: bool,
     /// S3 swaps two neighbouring batches of one producer in each file it stores.
@@ -237,6 +277,34 @@ pub enum Stall {
 /// The bytes of requests each broker may hold.
 pub const REQUEST_MEMORY: u64 = 32 * 1024;
 
+/// The bytes of fetched records each broker may hold in answers not yet sent.
+pub const FETCH_MEMORY: u64 = 32 * 1024;
+
+/// The bytes of files each broker keeps for reads: a few files, so that they are dropped and read
+/// again.
+pub const SEGMENT_CACHE: u64 = 64 * 1024;
+
+/// A consumer client: the partitions it reads, and when it misbehaves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Consumer {
+    /// Its number among the consumers of a run.
+    pub index: usize,
+    /// The zone it names in its client id; `None` for a consumer that names none.
+    pub zone: Option<Zone>,
+    /// The brokers it may connect to before Metadata names one.
+    pub bootstrap: Vec<NodeId>,
+    /// The topics it reads, every partition of each.
+    pub topics: Vec<String>,
+    /// When it stops reading its answers for a while.
+    pub stalls: Vec<u64>,
+    /// When it starts, and when it stops fetching.
+    pub from_ms: u64,
+    pub until_ms: u64,
+    /// How often, in percent, it fetches from a broker other than the one Metadata names for a
+    /// while.
+    pub elsewhere: u64,
+}
+
 /// The bytes of requests the broker of `node` may hold: 64 times more for node 1 with the bug
 /// that gives it that.
 fn request_memory(bugs: Bugs, node: NodeId) -> u64 {
@@ -244,6 +312,16 @@ fn request_memory(bugs: Bugs, node: NodeId) -> u64 {
         64 * REQUEST_MEMORY
     } else {
         REQUEST_MEMORY
+    }
+}
+
+/// The bytes of fetched records the broker of `node` may hold: 64 times more for node 1 with the
+/// bug that gives it that.
+fn fetch_memory(bugs: Bugs, node: NodeId) -> u64 {
+    if bugs.oversized_fetch_gate && node == NodeId(1) {
+        64 * FETCH_MEMORY
+    } else {
+        FETCH_MEMORY
     }
 }
 
@@ -271,6 +349,7 @@ const BROKERS: [&str; 9] = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"
 const DUPLICATES: [&str; 9] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
 const CLIENTS: [&str; 8] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
 const PRODUCERS: [&str; 4] = ["p0", "p1", "p2", "p3"];
+const CONSUMERS: [&str; 4] = ["k0", "k1", "k2", "k3"];
 
 /// The host a node's broker runs on.
 pub fn broker_host(node: NodeId) -> &'static str {
@@ -294,6 +373,7 @@ impl World {
         &self,
         script: &[Scripted],
         producers: &[Producer],
+        consumers: &[Consumer],
         plan: &[Timed],
         run_ms: u64,
     ) -> Result<Run, String> {
@@ -320,6 +400,7 @@ impl World {
             bugs: self.bugs,
             recorder: recorder.clone(),
             replicas: replicas.clone(),
+            lag: Arc::default(),
             zones: self.layout.zones.iter().map(|(z, _)| z.0.clone()).collect(),
             hiding: (self.bugs.hide_broker && brokers.len() > 1)
                 .then(|| (brokers[0].0, brokers[brokers.len() - 1].0)),
@@ -359,6 +440,12 @@ impl World {
             let name = PRODUCERS.get(producer.index).ok_or("too many producers")?;
             let seed = derive(self.seed, 0x7072_6f64 + producer.index as u64);
             let run = producer::run(producer.clone(), seed, recorder.clone());
+            cluster.harness.sim.client(*name, run);
+        }
+        for consumer in consumers {
+            let name = CONSUMERS.get(consumer.index).ok_or("too many consumers")?;
+            let seed = derive(self.seed, 0x636f_6e73 + consumer.index as u64);
+            let run = consumer::run(consumer.clone(), seed, recorder.clone());
             cluster.harness.sim.client(*name, run);
         }
         cluster.drive(plan, run_ms)?;
@@ -402,6 +489,7 @@ impl Cluster<'_> {
         let held = Held {
             node,
             limit: request_memory(self.shared.bugs, node),
+            fetch_limit: fetch_memory(self.shared.bugs, node),
             recorder: self.shared.recorder.clone(),
         };
         self.harness.sim.host(host, move || {
@@ -589,6 +677,36 @@ impl Cluster<'_> {
             Action::RefusePuts => self.shared.s3.refuse(true),
             Action::TakePuts => self.shared.s3.refuse(false),
             Action::Heal => self.heal(),
+            Action::FlakyGets(_)
+            | Action::SteadyGets(_)
+            | Action::SlowGets(_)
+            | Action::FastGets(_)
+            | Action::RefuseGets
+            | Action::TakeGets
+            | Action::Lag(_)
+            | Action::CatchUp(_) => self.apply_read_fault(action),
+            _ => {}
+        }
+    }
+
+    /// Does an action of the faults of reads: of S3's GETs and of a replica that is behind.
+    fn apply_read_fault(&mut self, action: Action) {
+        match action {
+            Action::FlakyGets(node) | Action::SteadyGets(node) => {
+                let flaky = matches!(action, Action::FlakyGets(_));
+                self.shared.s3.flaky_gets(broker_host(node), flaky);
+            }
+            Action::SlowGets(node) | Action::FastGets(node) => {
+                let slow = matches!(action, Action::SlowGets(_));
+                self.shared.s3.slow_gets(broker_host(node), slow);
+            }
+            Action::RefuseGets => self.shared.s3.refuse_gets(true),
+            Action::TakeGets => self.shared.s3.refuse_gets(false),
+            Action::Lag(replica) => {
+                self.bump("replica.lags");
+                self.shared.lag.set(replica, true);
+            }
+            Action::CatchUp(replica) => self.shared.lag.set(replica, false),
             _ => {}
         }
     }
@@ -634,6 +752,7 @@ impl Cluster<'_> {
             }
         }
         self.harness.apply(ReplicaAction::Heal);
+        self.shared.lag.clear();
         self.shared.s3.heal(self.now_ms());
         self.healed_ms = Some(self.now_ms());
     }

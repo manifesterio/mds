@@ -3,7 +3,7 @@
 //! Faults happen in the first part of a run and end in a heal. Clients work all through it, and
 //! after the heal and the settling of the live set they ask every broker for Metadata and group
 //! owners, so that the settled answers can be compared.
-use super::{Action, Ending, Layout, Planned, Producer, Scripted, Stall, Timed};
+use super::{Action, Consumer, Ending, Layout, Planned, Producer, Scripted, Stall, Timed};
 use crate::history::Op;
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
@@ -27,6 +27,7 @@ pub struct Scenario {
     pub layout: Layout,
     pub script: Vec<Scripted>,
     pub producers: Vec<Producer>,
+    pub consumers: Vec<Consumer>,
     pub plan: Vec<Timed>,
     pub run_ms: u64,
 }
@@ -52,6 +53,7 @@ pub fn scenario(seed: u64) -> Scenario {
         .map(|(node, _)| node)
         .collect();
     plan.extend(write_faults(seed, &nodes, &busy));
+    plan.extend(read_faults(seed, &nodes, usize::from(layout.replicas)));
     plan.push(Timed {
         at_ms: HEAL_MS,
         action: Action::Heal,
@@ -60,10 +62,12 @@ pub fn scenario(seed: u64) -> Scenario {
     let calls = producer_id_calls(seed, &script, &nodes);
     script.extend(calls);
     script.sort_by_key(|s| (s.client, s.at_ms));
+    let consumers = consumers(seed, &layout, &nodes);
     Scenario {
         layout,
         script,
         producers,
+        consumers,
         plan,
         run_ms: RUN_MS,
     }
@@ -190,6 +194,81 @@ fn write_faults(seed: u64, nodes: &[NodeId], busy: &[NodeId]) -> Vec<Timed> {
         at(end, Action::KeepHeartbeats(node));
     }
     plan
+}
+
+/// Faults of the reads of the logs, each in some seeds, before the heal: GETs of S3 that all fail,
+/// that fail or hang now and then, or that are late, and a pulicat replica that answers with what
+/// it held a while ago. Drawn from a stream of its own, so that the other faults of a seed stay as
+/// they are.
+fn read_faults(seed: u64, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
+    let mut rng = Rng::new(derive(seed, 0x6765_7466));
+    let mut plan = Vec::new();
+    let mut at = |at_ms: u64, action: Action| plan.push(Timed { at_ms, action });
+    let window = |rng: &mut Rng, lo: u64, hi: u64| {
+        let start = rng.range(FAULTS_FROM_MS, HEAL_MS - 16_000);
+        (start, (start + rng.range(lo, hi)).min(HEAL_MS - 1))
+    };
+    if rng.percent(45) {
+        let (start, end) = window(&mut rng, 3_000, 12_000);
+        at(start, Action::RefuseGets);
+        at(end, Action::TakeGets);
+    }
+    if rng.percent(45) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 5_000, 20_000);
+        at(start, Action::FlakyGets(node));
+        at(end, Action::SteadyGets(node));
+    }
+    if rng.percent(30) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 5_000, 15_000);
+        at(start, Action::SlowGets(node));
+        at(end, Action::FastGets(node));
+    }
+    if rng.percent(40) {
+        let replica = usize::try_from(rng.below(replicas as u64)).unwrap_or(0);
+        let (start, end) = window(&mut rng, 5_000, 20_000);
+        at(start, Action::Lag(replica));
+        at(end, Action::CatchUp(replica));
+    }
+    plan
+}
+
+/// 2 or 3 consumers, each reading every partition of 1 or 2 of the topics from 2 to 4 s until 2 s
+/// before the end of the run. One in four stops reading its answers once before the heal. Drawn
+/// from a stream of its own, so that the rest of a seed stays as it is.
+fn consumers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
+    let mut rng = Rng::new(derive(seed, 0x636f_6e70));
+    let zones: Vec<Zone> = layout.zones.iter().map(|(z, _)| z.clone()).collect();
+    let count = usize::try_from(rng.range(2, 3)).unwrap_or(2);
+    (0..count)
+        .map(|index| {
+            let zone = rng.percent(90).then(|| rng.pick(&zones).clone());
+            let mut topics: Vec<String> = (0..rng.range(1, 2))
+                .map(|_| (*rng.pick(&NAMES)).to_owned())
+                .collect();
+            topics.sort();
+            topics.dedup();
+            let stalls = if rng.percent(25) {
+                vec![rng.range(FAULTS_FROM_MS, HEAL_MS - 25_000)]
+            } else {
+                Vec::new()
+            };
+            let mut bootstrap = nodes.to_vec();
+            let first = usize::try_from(rng.below(nodes.len() as u64)).unwrap_or(0);
+            bootstrap.rotate_left(first);
+            Consumer {
+                index,
+                zone,
+                bootstrap,
+                topics,
+                stalls,
+                from_ms: rng.range(2_000, 4_000),
+                until_ms: RUN_MS - 2_000,
+                elsewhere: 10,
+            }
+        })
+        .collect()
 }
 
 /// 2 to 4 producers, most of them idempotent, each sending a batch every 100 to 400 ms from 2 to

@@ -6,6 +6,8 @@ use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutPayload};
 use prost::Message as _;
+use std::fmt;
+use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,7 +103,8 @@ pub struct FileBody {
 }
 
 impl FileBody {
-    /// Lays out `batches`. Their bytes are shared, not copied.
+    /// Lays out `batches`. Their bytes are shared, not copied. The records of each partition
+    /// must come to at most `u32::MAX`, as a slice counts them.
     pub fn of(batches: &[(TopicPartition, CheckedBatch)]) -> Self {
         let len = |i: usize| u64::try_from(batches[i].1.bytes.len()).unwrap_or(u64::MAX);
         let mut order: Vec<usize> = (0..batches.len()).collect();
@@ -204,6 +207,17 @@ pub enum FileError {
     Refused(String),
 }
 
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(why) => write!(f, "the object store did not answer: {why}"),
+            Self::Refused(why) => write!(f, "the object store refused: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for FileError {}
+
 /// The bucket, for the files of one cluster. Cheap to clone. Objects are put and read by exact
 /// name; nothing is listed.
 #[derive(Clone, Debug)]
@@ -260,14 +274,24 @@ impl Files {
         FileBody::footer(&tail)
     }
 
+    /// The whole of `wal/{run}/{seq}`, in one GET.
+    pub async fn whole(&self, file: FileName) -> Result<Bytes, FileError> {
+        let name = self.path(file);
+        let got = async {
+            let result = self.store.get(&name).await?;
+            result.bytes().await
+        };
+        within_read_timeout(got).await
+    }
+
+    /// The bytes `range` of `{cluster id}/{object}`, in one GET: the object of an entry.
+    pub async fn range(&self, object: &str, range: Range<u64>) -> Result<Bytes, FileError> {
+        let name = Path::from(format!("{}/{object}", self.cluster_id));
+        self.read(&name, range).await
+    }
+
     async fn read(&self, name: &Path, range: Range<u64>) -> Result<Bytes, FileError> {
-        match timeout(READ_TIMEOUT, self.store.get_range(name, range)).await {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(error)) => Err(FileError::Unavailable(error.to_string())),
-            Err(_) => Err(FileError::Unavailable(format!(
-                "no answer in {READ_TIMEOUT:?}"
-            ))),
-        }
+        within_read_timeout(self.store.get_range(name, range)).await
     }
 
     fn path(&self, file: FileName) -> Path {
@@ -275,6 +299,19 @@ impl Files {
             "{}/wal/{}/{}",
             self.cluster_id, file.run.0, file.seq
         ))
+    }
+}
+
+/// What `read` returns, or `Unavailable` when it fails or takes 5 s.
+async fn within_read_timeout<T>(
+    read: impl Future<Output = object_store::Result<T>>,
+) -> Result<T, FileError> {
+    match timeout(READ_TIMEOUT, read).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(FileError::Unavailable(error.to_string())),
+        Err(_) => Err(FileError::Unavailable(format!(
+            "no answer in {READ_TIMEOUT:?}"
+        ))),
     }
 }
 

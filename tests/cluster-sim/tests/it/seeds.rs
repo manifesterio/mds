@@ -76,8 +76,23 @@ fn every_run_does_real_work() {
         let listed =
             count(&|_, a| matches!(a, Answer::Metadata { topics, .. } if !topics.is_empty()));
         let owners = count(&|_, a| matches!(a, Answer::Coordinator { error_code: 0, .. }));
-        (created < 3 || listed < 10 || owners < 5).then(|| {
-            format!("{created} creates, {listed} Metadata answers with topics, {owners} owners")
+        let read = count(&|op, a| {
+            matches!(
+                (op, a),
+                (Op::Fetch(_), Answer::Fetched(f)) if f.error_code == 0 && !f.batches.is_empty()
+            )
+        });
+        let lists = count(&|op, a| {
+            matches!(
+                (op, a),
+                (Op::ListOffsets { .. }, Answer::Listed(l)) if l.error_code == 0
+            )
+        });
+        (created < 3 || listed < 10 || owners < 5 || read < 1 || lists < 1).then(|| {
+            format!(
+                "{created} creates, {listed} Metadata answers with topics, {owners} owners, \
+                 {read} fetches that returned records, {lists} offsets listed"
+            )
         })
     }) {
         assert!(

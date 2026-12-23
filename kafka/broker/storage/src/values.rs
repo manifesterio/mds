@@ -154,6 +154,24 @@ pub struct SliceValue {
     pub records: u32,
 }
 
+/// A `d/{topic}/{partition}/l/{end}` record: a run of a partition's records in an object that is
+/// not a file of a broker. Its offsets are `end - records..end`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct EntryValue {
+    /// The name of the object below the cluster id.
+    #[prost(string, tag = "1")]
+    pub object: String,
+    /// Where the records start in the object, in bytes.
+    #[prost(uint64, tag = "2")]
+    pub start: u64,
+    #[prost(uint64, tag = "3")]
+    pub len: u64,
+    #[prost(uint32, tag = "4")]
+    pub records: u32,
+    #[prost(int64, tag = "5")]
+    pub max_timestamp_ms: i64,
+}
+
 /// A `w/{run}/{seq}` record.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct FileValue {

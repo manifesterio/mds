@@ -1,10 +1,10 @@
 //! A broker process on a simulated host, put together as the `manifester` binary puts one
 //! together: `lifecycle::start`, then `Process::run` on the Kafka listener until stopped. Its
 //! connection to pulicat goes through the proxy, which runs on the same host.
-use super::proxy::{Faults, Process, Proxy, Setup};
+use super::proxy::{Faults, Lag, Process, Proxy, Setup};
 use super::record::{Recorder, now_ms};
 use super::s3::{Bucket, S3};
-use super::{Bugs, request_memory};
+use super::{Bugs, SEGMENT_CACHE, fetch_memory, request_memory};
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 use mds_kafka_broker_server::config::BrokerConfig;
@@ -12,7 +12,9 @@ use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle;
 use mds_kafka_broker_server::listener::Accepted;
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
-use metrics::{Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, SharedString, Unit};
+use metrics::{
+    Counter, CounterFn, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, SharedString, Unit,
+};
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::KvServer;
 use pulicat_server_sim::Signal;
@@ -64,6 +66,8 @@ pub struct Shared {
     pub bugs: Bugs,
     pub recorder: Recorder,
     pub replicas: Vec<&'static str>,
+    /// The replicas that are behind.
+    pub lag: Arc<Lag>,
     pub zones: Vec<String>,
     /// The node whose proxy hides another broker's record, and the node it hides.
     pub hiding: Option<(NodeId, NodeId)>,
@@ -127,6 +131,7 @@ impl BrokerHost {
             bugs: shared.bugs,
             zones: shared.zones.clone(),
             hides,
+            lag: Arc::clone(&shared.lag),
         };
         let proxy = Proxy::new(
             setup,
@@ -150,6 +155,9 @@ impl BrokerHost {
         config.zone = self.zone.clone();
         let limit = request_memory(shared.bugs, self.node);
         config.request_memory_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+        let fetch_limit = fetch_memory(shared.bugs, self.node);
+        config.fetch_memory_bytes = usize::try_from(fetch_limit).unwrap_or(usize::MAX);
+        config.segment_cache_bytes = usize::try_from(SEGMENT_CACHE).unwrap_or(usize::MAX);
         let started = loop {
             let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host));
             if let Ok(started) =
@@ -308,19 +316,32 @@ impl<F: Future> Future for Measured<F> {
 #[derive(Clone, Debug)]
 pub struct Held {
     pub node: NodeId,
-    /// The bytes the broker may hold.
+    /// The bytes of requests the broker may hold.
     pub limit: u64,
+    /// The bytes of fetched records the broker may hold.
+    pub fetch_limit: u64,
     pub recorder: Recorder,
 }
 
 /// How close to its limit a gate's bytes come for the largest request of a producer to wait.
 const LARGEST_REQUEST: u64 = 8 * 1024;
 
+/// How close to its limit the bytes of fetched records come for the gate to count as full.
+const FULL: u64 = 1024;
+
+/// Which gate a gauge counts the bytes of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Requests,
+    Fetches,
+}
+
 /// One process's bytes held: the value, the most so far, and whether the gate filled since it
 /// last held nothing.
 #[derive(Debug)]
 struct HeldGauge {
     held: Held,
+    gate: Gate,
     state: Mutex<(f64, u64, bool)>,
 }
 
@@ -336,17 +357,22 @@ impl HeldGauge {
         if bytes > *most {
             *most = bytes;
             let now = now_ms();
-            self.held
-                .recorder
-                .lock()
-                .held
-                .push((self.held.node, now, bytes));
+            let mut records = self.held.recorder.lock();
+            let seen = match self.gate {
+                Gate::Requests => &mut records.held,
+                Gate::Fetches => &mut records.fetch_held,
+            };
+            seen.push((self.held.node, now, bytes));
         }
-        if bytes + LARGEST_REQUEST > self.held.limit {
+        let (limit, near, name) = match self.gate {
+            Gate::Requests => (self.held.limit, LARGEST_REQUEST, "gate.closed_then_opened"),
+            Gate::Fetches => (self.held.fetch_limit, FULL, "gate.fetch_closed_then_opened"),
+        };
+        if bytes + near > limit {
             *filled = true;
         } else if bytes == 0 && *filled {
             *filled = false;
-            self.held.recorder.bump("gate.closed_then_opened");
+            self.held.recorder.bump(name);
         }
     }
 }
@@ -372,16 +398,27 @@ impl metrics::Recorder for Held {
 
     fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
 
-    fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
-        Counter::noop()
+    fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+        let name = match key.name() {
+            "kafka_file_gets_total" => "fetch.file_gets",
+            "kafka_file_cache_hits_total" => "fetch.file_cache_hits",
+            _ => return Counter::noop(),
+        };
+        Counter::from_arc(Arc::new(Tally {
+            recorder: self.recorder.clone(),
+            name,
+        }))
     }
 
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        if key.name() != "kafka_request_bytes_held" {
-            return Gauge::noop();
-        }
+        let gate = match key.name() {
+            "kafka_request_bytes_held" => Gate::Requests,
+            "kafka_fetch_bytes_held" => Gate::Fetches,
+            _ => return Gauge::noop(),
+        };
         Gauge::from_arc(Arc::new(HeldGauge {
             held: self.clone(),
+            gate,
             state: Mutex::new((0.0, 0, false)),
         }))
     }
@@ -389,4 +426,19 @@ impl metrics::Recorder for Held {
     fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
         Histogram::noop()
     }
+}
+
+/// A counter of the broker that the simulation counts under a name of its own.
+#[derive(Debug)]
+struct Tally {
+    recorder: Recorder,
+    name: &'static str,
+}
+
+impl CounterFn for Tally {
+    fn increment(&self, value: u64) {
+        *self.recorder.lock().counters.entry(self.name).or_default() += value;
+    }
+
+    fn absolute(&self, _: u64) {}
 }

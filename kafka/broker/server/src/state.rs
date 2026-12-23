@@ -1,6 +1,7 @@
 //! What a handler is given besides the request body: the state its run shares and the request's
-//! context. Of this crate it knows only the writer, the topics and the room it holds.
-use crate::gate::Held;
+//! context. Of this crate it knows only the writer, the reader, the topics and the room it holds.
+use crate::gate::{Held, ReadGate};
+use crate::reader::Reader;
 use crate::topics::ProduceTopics;
 use crate::writer::Writer;
 use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, Cluster, LiveBrokers, Route};
@@ -18,6 +19,8 @@ pub struct BrokerState {
     producer_ids: Arc<ProducerIds>,
     topics: Arc<ProduceTopics>,
     writer: Writer,
+    reader: Reader,
+    fetch_gate: ReadGate,
     cluster: Cluster,
     /// This run, as it registered.
     this: Broker,
@@ -27,11 +30,17 @@ pub struct BrokerState {
 
 impl BrokerState {
     /// The state of the run `this`, with only itself live as of now on `wall`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument for each thing a run shares"
+    )]
     pub(crate) fn new(
         catalog: Catalog,
         producer_ids: Arc<ProducerIds>,
         topics: Arc<ProduceTopics>,
         writer: Writer,
+        reader: Reader,
+        fetch_gate: ReadGate,
         cluster: Cluster,
         this: Broker,
         wall: WallClock,
@@ -41,6 +50,8 @@ impl BrokerState {
             producer_ids,
             topics,
             writer,
+            reader,
+            fetch_gate,
             cluster,
             this,
             live: Mutex::default(),
@@ -80,6 +91,16 @@ impl BrokerState {
     /// Where produced batches go.
     pub fn writer(&self) -> &Writer {
         &self.writer
+    }
+
+    /// Where fetched records are read from.
+    pub fn reader(&self) -> &Reader {
+        &self.reader
+    }
+
+    /// The room the fetched records of answers not yet sent may take.
+    pub fn fetch_gate(&self) -> &ReadGate {
+        &self.fetch_gate
     }
 
     pub fn cluster(&self) -> &Cluster {

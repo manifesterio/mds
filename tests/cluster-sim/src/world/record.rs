@@ -45,6 +45,10 @@ pub struct Records {
     pub link_faults: Vec<(NodeId, u64)>,
     /// Each new high of the bytes of requests a broker process held: node, time, bytes.
     pub held: Vec<(NodeId, u64, u64)>,
+    /// Each new high of the bytes of fetched records a broker process held: node, time, bytes.
+    pub fetch_held: Vec<(NodeId, u64, u64)>,
+    /// When a GET of a broker host met a fault of S3.
+    pub read_faults: Vec<(&'static str, u64)>,
     /// Each crash of a broker host: the host, when its process started, and when it crashed.
     pub crashes: Vec<(&'static str, u64, u64)>,
 }

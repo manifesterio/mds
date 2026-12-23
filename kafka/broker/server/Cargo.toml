@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes = "1"
+foyer-memory = "0.22.6"
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 mds-kafka-broker-core = { path = "../core" }
 mds-kafka-broker-storage = { path = "../storage" }
 mds-kafka-protocol = { path = "../../protocol" }
@@ -19,9 +22,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 async-trait = "0.1"
-futures = { version = "0.3", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt", "macros", "time", "test-util", "io-util"] }
-bytes = "1"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 prost = "0.14"

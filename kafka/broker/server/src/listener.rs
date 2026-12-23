@@ -58,7 +58,9 @@ pub struct Accepted<Io> {
 ///
 /// Each request holds room in `gate` from just after its size is read until it is answered, and
 /// a produce until its batches are stored or refused as well. While there is no room, no request
-/// is read and no connection is accepted; nothing is refused for it.
+/// is read and no connection is accepted; nothing is refused for it. The answer to a fetch holds
+/// room in the state's fetch gate until it is written; while that has no room, a connection that
+/// has sent a fetch reads no further request.
 ///
 /// An `Err` from `incoming` is a failed accept and nothing else: it is logged, and accepting goes
 /// on after a short pause. A connection's own failures only close that connection. When
@@ -103,7 +105,8 @@ where
 {
     let (read, write) = tokio::io::split(io);
     let (queue, requests) = mpsc::channel(READ_AHEAD);
-    let reader = read_requests(read, peer, gate, queue);
+    let fetch_gate = state.fetch_gate().clone();
+    let reader = read_requests(read, peer, (gate, fetch_gate), queue);
     let worker = answer_requests(write, requests, &state);
     tokio::pin!(reader, worker);
     tokio::select! {
@@ -113,16 +116,19 @@ where
 }
 
 /// Reads requests until the client closes, stalls in the middle of a request, sends a bad frame,
-/// or asks for something that is not served. Ends by dropping the queue, so the worker answers
+/// or asks for something that is not served. Once the client has sent a fetch, each request waits
+/// for room in the fetch gate after its size is read. Ends by dropping the queue, so the worker answers
 /// what was read and then stops.
 async fn read_requests<R: AsyncRead + Unpin>(
     mut read: R,
     peer: IpAddr,
-    gate: ReadGate,
+    (gate, fetch_gate): (ReadGate, ReadGate),
     queue: mpsc::Sender<Queued>,
 ) {
+    let mut fetched = false;
     loop {
-        let Some((frame, held)) = read_frame(&mut read, &gate).await else {
+        let waiting_for = fetched.then_some(&fetch_gate);
+        let Some((frame, held)) = read_frame(&mut read, &gate, waiting_for).await else {
             return;
         };
         let queued = classify(&frame, peer, held);
@@ -130,6 +136,7 @@ async fn read_requests<R: AsyncRead + Unpin>(
         let Some(queued) = queued else {
             return;
         };
+        fetched |= matches!(queued.work, Ok(Body::FetchRequest(_)));
         if queue.send(queued).await.is_err() {
             return;
         }
@@ -138,15 +145,19 @@ async fn read_requests<R: AsyncRead + Unpin>(
 
 /// The next frame with its size prefix and the room it holds, or `None` when the connection
 /// ended, the size is not one a request can have, or the client sent nothing for `STALL` once the
-/// room was taken.
+/// room was taken. With `fetch_gate`, takes the room only once that has some too.
 async fn read_frame<R: AsyncRead + Unpin>(
     read: &mut R,
     gate: &ReadGate,
+    fetch_gate: Option<&ReadGate>,
 ) -> Option<(Vec<u8>, Held)> {
     let size = read.read_i32().await.ok()?;
     let size = usize::try_from(size)
         .ok()
         .filter(|size| (MIN_FRAME..=MAX_FRAME).contains(size))?;
+    if let Some(fetch_gate) = fetch_gate {
+        fetch_gate.wait().await;
+    }
     let held = gate.admit(4 + size).await?;
     let mut frame = vec![0; 4 + size];
     frame[..4].copy_from_slice(&i32::try_from(size).ok()?.to_be_bytes());
@@ -246,10 +257,13 @@ async fn send_answers<W: AsyncWrite + Unpin>(
     mut pending: mpsc::Receiver<(RequestContext, Answer)>,
 ) {
     while let Some((ctx, answer)) = pending.recv().await {
-        let (api_version, body) = match answer {
-            Answer::Respond(body) => (ctx.api_version, body),
-            Answer::RespondAt { api_version, body } => (api_version, body),
-            Answer::Later(later) => (ctx.api_version, later.ready().await),
+        let (api_version, body, _room) = match answer {
+            Answer::Respond(body) => (ctx.api_version, body, None),
+            Answer::RespondAt { api_version, body } => (api_version, body, None),
+            Answer::Later(later) => {
+                let (body, room) = later.ready().await;
+                (ctx.api_version, body, room)
+            }
             Answer::Nothing => continue,
             Answer::Close => return,
         };

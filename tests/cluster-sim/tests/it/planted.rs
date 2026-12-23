@@ -38,6 +38,19 @@ fn stale_reads_are_caught_by_the_catalog_checker() {
 }
 
 #[test]
+fn a_fetch_by_name_served_for_a_deleted_topic_is_caught() {
+    let bugs = Bugs {
+        late_topic_reads: true,
+        ..Bugs::default()
+    };
+    caught(
+        "late topic reads",
+        bugs,
+        "fetched_batches_are_the_stored_ones",
+    );
+}
+
+#[test]
 fn a_reused_topic_number_is_caught() {
     let bugs = Bugs {
         reuse_topic_number: true,
@@ -282,4 +295,154 @@ fn a_producer_rebuilt_one_file_short_is_caught() {
         bugs,
         "out_of_order_refusals_are_true",
     );
+}
+
+// No test plants an entry that begins past the offset asked: a broker reads the entries of a
+// partition only for an offset before the file records it holds, and a broker that starts reads
+// every file record from the first, so no entry is ever looked for. The refuse cases of the
+// checkers on written histories cover what such an answer would do.
+#[test]
+fn a_get_that_answers_another_file_is_caught() {
+    let bugs = Bugs {
+        get_other_file: true,
+        ..Bugs::default()
+    };
+    caught("another file", bugs, "fetched_batches_are_the_stored_ones");
+}
+
+#[test]
+fn a_get_that_answers_a_file_cut_short_is_caught() {
+    let bugs = Bugs {
+        get_cut_file: true,
+        ..Bugs::default()
+    };
+    caught(
+        "file cut short",
+        bugs,
+        "storage_errors_come_from_failed_reads",
+    );
+}
+
+#[test]
+fn a_get_that_answers_a_damaged_batch_is_caught() {
+    let bugs = Bugs {
+        get_rotten_file: true,
+        ..Bugs::default()
+    };
+    caught(
+        "damaged batch",
+        bugs,
+        "fetches_stay_below_the_high_watermark",
+    );
+}
+
+#[test]
+fn stale_bounds_are_caught_by_the_wake_checker() {
+    let bugs = Bugs {
+        stale_bounds: true,
+        ..Bugs::default()
+    };
+    caught(
+        "stale bounds",
+        bugs,
+        "records_are_fetched_soon_after_their_commit",
+    );
+}
+
+#[test]
+fn stale_bounds_are_caught_by_the_completeness_checker() {
+    let bugs = Bugs {
+        stale_bounds: true,
+        ..Bugs::default()
+    };
+    caught("stale bounds", bugs, "acknowledged_records_are_fetched");
+}
+
+#[test]
+fn counters_behind_the_file_records_are_caught() {
+    let bugs = Bugs {
+        bounds_behind_files: true,
+        ..Bugs::default()
+    };
+    caught(
+        "counters behind the file records",
+        bugs,
+        "fetched_batches_are_the_stored_ones",
+    );
+}
+
+#[test]
+fn a_file_record_hidden_from_a_scan_is_caught() {
+    let bugs = Bugs {
+        hide_file_record: true,
+        ..Bugs::default()
+    };
+    caught(
+        "file record hidden",
+        bugs,
+        "acknowledged_records_are_fetched",
+    );
+}
+
+#[test]
+fn a_latest_offset_from_an_old_read_is_caught_by_the_fall_checker() {
+    let bugs = Bugs {
+        old_latest: true,
+        ..Bugs::default()
+    };
+    caught("old latest offset", bugs, "latest_offsets_never_fall");
+}
+
+#[test]
+fn a_latest_offset_from_an_old_read_is_caught_by_the_coverage_checker() {
+    let bugs = Bugs {
+        old_latest: true,
+        ..Bugs::default()
+    };
+    caught(
+        "old latest offset",
+        bugs,
+        "latest_offsets_cover_answered_produces",
+    );
+}
+
+#[test]
+fn an_out_of_range_answer_from_an_old_read_is_caught() {
+    let bugs = Bugs {
+        old_latest: true,
+        ..Bugs::default()
+    };
+    caught("old end", bugs, "out_of_range_answers_are_true");
+}
+
+#[test]
+fn a_bucket_whose_reads_never_finish_is_caught() {
+    let bugs = Bugs {
+        hang_gets_after_heal: true,
+        ..Bugs::default()
+    };
+    caught(
+        "GETs hung after the heal",
+        bugs,
+        "waiting_fetches_answer_in_time",
+    );
+}
+
+#[test]
+fn a_broker_that_holds_too_many_fetched_bytes_is_caught() {
+    let bugs = Bugs {
+        oversized_fetch_gate: true,
+        ..Bugs::default()
+    };
+    let run = crate::scenarios::reading_stopped(bugs);
+    let found = check_all(&run.history);
+    let Some(violation) = found
+        .iter()
+        .find(|v| v.invariant == "held_fetch_bytes_stay_within_the_limit")
+    else {
+        panic!(
+            "oversized fetch gate: held_fetch_bytes_stay_within_the_limit caught nothing; other findings: {found:#?}"
+        );
+    };
+    println!("oversized fetch gate: caught: {}", violation.detail);
 }

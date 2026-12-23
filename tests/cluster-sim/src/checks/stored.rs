@@ -24,19 +24,19 @@ const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
 
 /// A batch the log stores: the commit that stored it, its partition and offset, and the batch.
-struct Entry {
-    commit: usize,
-    file: FileName,
-    at: TopicPartition,
-    offset: u64,
-    batch: StoredBatch,
+pub(super) struct Entry {
+    pub(super) commit: usize,
+    pub(super) file: FileName,
+    pub(super) at: TopicPartition,
+    pub(super) offset: u64,
+    pub(super) batch: StoredBatch,
 }
 
 /// The log as the commits and the objects give it: every batch stored, in the order of the log of
 /// each partition, offsets counted from 0; and each slice that does not cover whole batches of its
 /// object, with why.
-struct Log {
-    entries: Vec<Entry>,
+pub(super) struct Log {
+    pub(super) entries: Vec<Entry>,
     broken: Vec<String>,
 }
 
@@ -51,7 +51,7 @@ fn file_records(history: &History) -> impl Iterator<Item = (usize, FileName, &[S
 }
 
 impl Log {
-    fn of(history: &History) -> Self {
+    pub(super) fn of(history: &History) -> Self {
         let mut next: BTreeMap<TopicPartition, u64> = BTreeMap::new();
         let (mut entries, mut broken) = (Vec::new(), Vec::new());
         for (commit, file, slices) in file_records(history) {
@@ -439,7 +439,7 @@ pub fn producers_find_their_batches_in_order(history: &History) -> Vec<Violation
 
 /// How long a broker keeps using a topic it read: a topic created or deleted this long before a
 /// call may still be seen the old way.
-const TOPIC_KEPT_MS: u64 = 2_000;
+pub(super) const TOPIC_KEPT_MS: u64 = 2_000;
 
 /// What the log says of an `OUT_OF_ORDER_SEQUENCE_NUMBER` answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

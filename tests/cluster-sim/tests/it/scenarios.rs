@@ -1,8 +1,9 @@
 //! Named scenarios, each with a fixed seed, for the faults that random seeds reach only now and
 //! then. Each must run clean and take the path it is named for.
-use manifester_cluster_sim::world::REQUEST_MEMORY;
+use manifester_cluster_sim::world::{FETCH_MEMORY, REQUEST_MEMORY};
 use manifester_cluster_sim::{
-    Action, Answer, Bugs, Layout, Op, Planned, Producer, Run, Scripted, Timed, World, check_all,
+    Action, Answer, Bugs, Consumer, Layout, Op, Planned, Producer, Run, Scripted, Timed, World,
+    check_all,
 };
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 
@@ -85,6 +86,21 @@ fn at(at_ms: u64, action: Action) -> Timed {
     Timed { at_ms, action }
 }
 
+/// A consumer of zone `zone` that reads every partition of `topics` from `from_ms` until
+/// `until_ms`, from a broker of its zone.
+fn consumer(index: usize, zone: &str, topics: &[&str], from_ms: u64, until_ms: u64) -> Consumer {
+    Consumer {
+        index,
+        zone: Some(Zone::from(zone)),
+        bootstrap: vec![NodeId(1), NodeId(2)],
+        topics: topics.iter().map(|t| (*t).to_owned()).collect(),
+        stalls: Vec::new(),
+        from_ms,
+        until_ms,
+        elsewhere: 0,
+    }
+}
+
 /// Runs a scenario with no bug planted and checks that it is clean.
 #[track_caller]
 fn clean(
@@ -94,7 +110,18 @@ fn clean(
     plan: &[Timed],
     run_ms: u64,
 ) -> Run {
-    let run = planted(Bugs::default(), layout, script, producers, plan, run_ms);
+    clean_reading(layout, script, (producers, &[]), plan, run_ms)
+}
+
+#[track_caller]
+fn clean_reading(
+    layout: Layout,
+    script: &[Scripted],
+    clients: (&[Producer], &[Consumer]),
+    plan: &[Timed],
+    run_ms: u64,
+) -> Run {
+    let run = planted_reading(Bugs::default(), layout, script, clients, plan, run_ms);
     let violations = check_all(&run.history);
     assert!(violations.is_empty(), "{violations:#?}");
     run
@@ -109,9 +136,21 @@ fn planted(
     plan: &[Timed],
     run_ms: u64,
 ) -> Run {
+    planted_reading(bugs, layout, script, (producers, &[]), plan, run_ms)
+}
+
+#[track_caller]
+fn planted_reading(
+    bugs: Bugs,
+    layout: Layout,
+    script: &[Scripted],
+    (producers, consumers): (&[Producer], &[Consumer]),
+    plan: &[Timed],
+    run_ms: u64,
+) -> Run {
     let world = World::new(SEED, layout, bugs);
     world
-        .run(script, producers, plan, run_ms)
+        .run(script, producers, consumers, plan, run_ms)
         .unwrap_or_else(|e| panic!("the run failed: {e}"))
 }
 
@@ -306,4 +345,216 @@ fn a_run_that_loses_its_heartbeats_commits_nothing_once_fenced() {
         "node 1 sent no commit late: {:#?}",
         run.counters
     );
+}
+
+/// A producer in zone `zone` of records of 1 KiB, three to a batch, every `every_ms` until
+/// `until_ms`, to `t0`, through a broker of its zone.
+fn heavy_producer(index: usize, zone: &str, every_ms: u64, until_ms: u64) -> Producer {
+    let mut p = producer(index, every_ms, until_ms, &["t0"], 0);
+    p.zone = Some(Zone::from(zone));
+    for batch in &mut p.batches {
+        (batch.records, batch.value_bytes) = (3, 1024);
+    }
+    p
+}
+
+/// Three consumers of the only broker, from 6 s: the first two read no answer from 8 s for 12 s,
+/// the third reads on. A heavy producer has stored more than the fetch limit by then.
+#[must_use]
+pub fn reading_stopped(bugs: Bugs) -> Run {
+    let mut producers = [heavy_producer(0, "az1", 40, 30_000)];
+    producers[0].bootstrap = vec![NodeId(1)];
+    let mut consumers: Vec<Consumer> = (0..3)
+        .map(|i| consumer(i, "az1", &["t0"], 6_000, 55_000))
+        .collect();
+    for c in &mut consumers {
+        c.bootstrap = vec![NodeId(1)];
+    }
+    consumers[0].stalls = vec![8_000];
+    consumers[1].stalls = vec![8_000];
+    let plan = [at(25_000, Action::Heal)];
+    planted_reading(
+        bugs,
+        layout(&[1]),
+        &script(&["t0"], &[]),
+        (&producers, &consumers),
+        &plan,
+        60_000,
+    )
+}
+
+/// What a consumer read of one partition without an error, in the order it read it: the base
+/// offset of each batch and the offset after its records.
+type Batches = Vec<(i64, i64)>;
+type Read = ((String, i32), Batches);
+
+fn read_by(run: &Run, client: usize) -> Vec<Read> {
+    let mut found: std::collections::BTreeMap<(String, i32), Batches> =
+        std::collections::BTreeMap::new();
+    for event in run.history.events.iter().filter(|e| e.client == client) {
+        let (Op::Fetch(ask), Answer::Fetched(got)) = (&event.op, &event.answer) else {
+            continue;
+        };
+        if got.error_code != 0 {
+            continue;
+        }
+        let read = found.entry((ask.topic.clone(), ask.partition)).or_default();
+        read.extend(
+            got.batches
+                .iter()
+                .map(|b| (b.base_offset, b.base_offset + i64::from(b.records))),
+        );
+    }
+    found.into_iter().collect()
+}
+
+#[test]
+fn a_consumer_fetches_through_one_broker_what_another_produced_while_it_crashes() {
+    let producers = [producer(0, 100, 40_000, &["t0"], 10)];
+    let mut reader = consumer(0, "az2", &["t0"], 3_000, 60_000);
+    reader.bootstrap = vec![NodeId(2), NodeId(1)];
+    let plan = [
+        at(10_000, Action::CrashBroker(NodeId(1))),
+        at(20_000, Action::RestartBroker(NodeId(1))),
+        at(25_000, Action::Heal),
+    ];
+    let run = clean_reading(
+        layout(&[1, 1]),
+        &script(&["t0"], &[]),
+        (&producers, &[reader]),
+        &plan,
+        70_000,
+    );
+    assert!(
+        count(&run, "fetch.through_other_broker") > 0,
+        "no fetch through node 2 returned a file of node 1: {:#?}",
+        run.counters
+    );
+    assert!(count(&run, "broker.crashes") > 0, "{:#?}", run.counters);
+}
+
+#[test]
+fn consumers_finish_once_every_get_that_failed_for_30_s_comes_back() {
+    let producers = [producer(0, 100, 50_000, &["t0"], 0)];
+    let readers = [
+        consumer(0, "az2", &["t0"], 3_000, 70_000),
+        consumer(1, "az1", &["t0"], 3_000, 70_000),
+    ];
+    let plan = [
+        at(10_000, Action::RefuseGets),
+        at(40_000, Action::TakeGets),
+        at(40_000, Action::Heal),
+    ];
+    let run = clean_reading(
+        layout(&[1, 1]),
+        &script(&["t0"], &[]),
+        (&producers, &readers),
+        &plan,
+        80_000,
+    );
+    assert!(count(&run, "s3.refused_gets") > 0, "{:#?}", run.counters);
+    assert!(
+        count(&run, "fetch.storage_error_after_failed_get") > 0,
+        "no fetch was answered KAFKA_STORAGE_ERROR after a failed GET: {:#?}",
+        run.counters
+    );
+}
+
+#[test]
+fn a_consumer_at_the_end_loses_and_repeats_nothing_across_a_broker_restart() {
+    let producers = [producer(0, 300, 60_000, &["t0"], 0)];
+    let mut reader = consumer(0, "az2", &["t0"], 3_000, 70_000);
+    reader.bootstrap = vec![NodeId(2)];
+    let plan = [
+        at(20_000, Action::BounceBroker(NodeId(2))),
+        at(30_000, Action::Heal),
+    ];
+    let run = clean_reading(
+        layout(&[1, 1]),
+        &script(&["t0"], &[]),
+        (&producers, &[reader]),
+        &plan,
+        80_000,
+    );
+    let read = read_by(&run, 200);
+    assert!(!read.is_empty(), "the consumer read nothing");
+    for (at, batches) in read {
+        let mut next = 0;
+        for (base, end) in batches {
+            assert_eq!(base, next, "{at:?}: a batch at {base} after {next}");
+            next = end;
+        }
+        assert!(next > 50, "{at:?}: read only up to {next}");
+    }
+    assert!(count(&run, "broker.bounces") > 0, "{:#?}", run.counters);
+}
+
+#[test]
+fn consumers_that_stop_reading_fill_the_fetch_limit_are_closed_and_the_others_finish() {
+    let run = reading_stopped(Bugs::default());
+    let violations = check_all(&run.history);
+    assert!(violations.is_empty(), "{violations:#?}");
+    assert!(
+        count(&run, "consume.closed_by_broker") > 0,
+        "the broker closed no consumer: {:#?}",
+        run.counters
+    );
+    assert!(
+        count(&run, "gate.fetch_closed_then_opened") > 0,
+        "the fetch gate never filled and emptied: {:#?}",
+        run.counters
+    );
+    let most = run
+        .history
+        .fetch_held_bytes
+        .iter()
+        .map(|(_, _, bytes)| *bytes)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        most * 2 >= FETCH_MEMORY,
+        "the broker held at most {most} bytes of answers, not near its limit of {FETCH_MEMORY}"
+    );
+    let read = read_by(&run, 202);
+    assert!(
+        read.iter().any(|(_, batches)| batches.len() > 100),
+        "the consumer that read on read too little: {read:?}"
+    );
+}
+
+#[test]
+fn consumers_keep_reading_while_three_brokers_drop_to_one_and_return() {
+    let producers = [
+        heavy_producer(0, "az1", 100, 50_000),
+        heavy_producer(1, "az2", 100, 50_000),
+    ];
+    let mut readers: Vec<Consumer> = (0..3)
+        .map(|i| {
+            let zone = format!("az{}", i + 1);
+            consumer(i, &zone, &["t0"], 3_000, 70_000)
+        })
+        .collect();
+    for reader in &mut readers {
+        reader.bootstrap = vec![NodeId(1), NodeId(2), NodeId(3)];
+        reader.elsewhere = 10;
+    }
+    let plan = [
+        at(10_000, Action::CrashBroker(NodeId(2))),
+        at(10_000, Action::CrashBroker(NodeId(3))),
+        at(30_000, Action::Heal),
+    ];
+    let run = clean_reading(
+        layout(&[1, 1, 1]),
+        &script(&["t0"], &[]),
+        (&producers, &readers),
+        &plan,
+        80_000,
+    );
+    for client in 200..203 {
+        let read = read_by(&run, client);
+        assert!(
+            read.iter().any(|(_, batches)| batches.len() > 100),
+            "consumer {client} read too little: {read:?}"
+        );
+    }
 }

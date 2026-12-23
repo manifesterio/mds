@@ -23,14 +23,19 @@ const SETTLED_MS: u64 = 60_000;
 
 /// One batch to put in a file: its records, its tag and, for an idempotent producer, its
 /// producer id and first sequence. Each record takes 10 bytes and each batch 61 more.
-#[derive(Clone, Copy)]
-struct Put {
-    records: u32,
-    tag: u64,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Put {
+    pub(crate) records: u32,
+    pub(crate) tag: u64,
     sequenced: Option<(i64, i32)>,
 }
 
-fn plain(records: u32, tag: u64) -> Put {
+/// The CRC a batch of `tag` has in the stored objects of these histories.
+pub(crate) fn crc_of(tag: u64) -> u32 {
+    u32::try_from(tag).unwrap() * 1000 + 7
+}
+
+pub(crate) fn plain(records: u32, tag: u64) -> Put {
     Put {
         records,
         tag,
@@ -38,7 +43,7 @@ fn plain(records: u32, tag: u64) -> Put {
     }
 }
 
-fn idempotent(records: u32, tag: u64, producer: i64, first_seq: i32) -> Put {
+pub(crate) fn idempotent(records: u32, tag: u64, producer: i64, first_seq: i32) -> Put {
     Put {
         records,
         tag,
@@ -59,14 +64,14 @@ fn len(put: Put) -> u64 {
     61 + 10 * u64::from(put.records)
 }
 
-fn tp(topic: u64, partition: u32) -> TopicPartition {
+pub(crate) fn tp(topic: u64, partition: u32) -> TopicPartition {
     TopicPartition {
         topic: TopicNum(topic),
         partition,
     }
 }
 
-fn name(run: u64, seq: u64) -> FileName {
+pub(crate) fn name(run: u64, seq: u64) -> FileName {
     FileName {
         run: RunId(run),
         seq,
@@ -74,7 +79,7 @@ fn name(run: u64, seq: u64) -> FileName {
 }
 
 /// The object of a file that holds `parts`, each a partition and its batches in order.
-fn object(parts: &[(TopicPartition, Vec<Put>)]) -> StoredObject {
+pub(crate) fn object(parts: &[(TopicPartition, Vec<Put>)]) -> StoredObject {
     let mut start = 0;
     let mut batches = Vec::new();
     for put in parts.iter().flat_map(|(_, puts)| puts) {
@@ -82,6 +87,7 @@ fn object(parts: &[(TopicPartition, Vec<Put>)]) -> StoredObject {
             start,
             len: len(*put),
             records: put.records,
+            crc: crc_of(put.tag),
             tag: Some(put.tag),
             producer: sequenced(*put),
         });
@@ -91,7 +97,7 @@ fn object(parts: &[(TopicPartition, Vec<Put>)]) -> StoredObject {
 }
 
 /// The slices of a file that stores all of `parts`, one per partition.
-fn slices(parts: &[(TopicPartition, Vec<Put>)]) -> Vec<Slice> {
+pub(crate) fn slices(parts: &[(TopicPartition, Vec<Put>)]) -> Vec<Slice> {
     let mut start = 0;
     let mut slices = Vec::new();
     for (at, puts) in parts {
@@ -110,7 +116,7 @@ fn slices(parts: &[(TopicPartition, Vec<Put>)]) -> Vec<Slice> {
 
 /// The commit of `file` with `slices` at log position `pos`, which sets the high watermarks
 /// `marks`.
-fn file_commit(
+pub(crate) fn file_commit(
     pos: u64,
     file: FileName,
     slices: Vec<Slice>,
@@ -136,7 +142,7 @@ fn file_commit(
     }
 }
 
-fn topic_write(num: u64, name: &str, alive: bool) -> Commit {
+pub(crate) fn topic_write(num: u64, name: &str, alive: bool) -> Commit {
     let record = TopicRecord {
         name: name.to_owned(),
         topic_id: [u8::try_from(num).unwrap(); 16],
@@ -154,7 +160,7 @@ fn topic_write(num: u64, name: &str, alive: bool) -> Commit {
 }
 
 /// A history of `commits`, with positions in order, and the objects of `files`.
-fn stored(commits: Vec<Commit>, files: Vec<(FileName, StoredObject)>) -> History {
+pub(crate) fn stored(commits: Vec<Commit>, files: Vec<(FileName, StoredObject)>) -> History {
     let commits = commits
         .into_iter()
         .enumerate()
@@ -175,7 +181,7 @@ fn stored(commits: Vec<Commit>, files: Vec<(FileName, StoredObject)>) -> History
 /// Topic `t` as number 1, and two files of run 1: the first stores 2 records of tag 1 and 3 of
 /// tag 2 in partition 0, and 1 record of tag 3 in partition 1; the second 4 records of tag 4 in
 /// partition 0. Every batch is of producer 9, in sequence.
-fn two_files() -> History {
+pub(crate) fn two_files() -> History {
     let first = [
         (
             tp(1, 0),
@@ -199,7 +205,13 @@ fn two_files() -> History {
     )
 }
 
-fn produce(start_ms: u64, topic: &str, partition: i32, put: Put, answer: Answer) -> Event {
+pub(crate) fn produce(
+    start_ms: u64,
+    topic: &str,
+    partition: i32,
+    put: Put,
+    answer: Answer,
+) -> Event {
     Event {
         client: 10,
         broker: NodeId(1),
@@ -221,7 +233,7 @@ fn produce(start_ms: u64, topic: &str, partition: i32, put: Put, answer: Answer)
     }
 }
 
-fn produced(error_code: i16, base_offset: i64) -> Answer {
+pub(crate) fn produced(error_code: i16, base_offset: i64) -> Answer {
     Answer::Produced {
         error_code,
         base_offset,
@@ -229,13 +241,13 @@ fn produced(error_code: i16, base_offset: i64) -> Answer {
 }
 
 #[track_caller]
-fn accepts(check: fn(&History) -> Vec<Violation>, history: &History) {
+pub(crate) fn accepts(check: fn(&History) -> Vec<Violation>, history: &History) {
     let found = check(history);
     assert!(found.is_empty(), "expected no violation, got {found:#?}");
 }
 
 #[track_caller]
-fn refuses(check: fn(&History) -> Vec<Violation>, history: &History, invariant: &str) {
+pub(crate) fn refuses(check: fn(&History) -> Vec<Violation>, history: &History, invariant: &str) {
     let found = check(history);
     assert!(
         found.iter().any(|v| v.invariant == invariant),

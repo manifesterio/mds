@@ -174,3 +174,38 @@ InitProducerId.
   on average from a file's first batch to its commit, 250 ms of it the wait for more batches. So the
   broker stored 18 batches a second: 1,662 in 90 s, at a steady rate. It did not finish within 120 s, nor within 5 minutes
   (run.sh's default), and it reported no error. On Kafka 3.9.1 it passes.
+
+## Against manifester with Fetch and ListOffsets (2026-12-22)
+
+The broker now serves Fetch (versions 4 to 17) and ListOffsets (0 to 9) as well; the group APIs
+are still not served. This section replaces the reasons above.
+
+Started as in the section above (pulicat on its `s3` backend in the local SeaweedFS, a fresh
+cluster for every run, `MDS_NUM_PARTITIONS=1`). Runs (`BOOTSTRAP_SERVERS=localhost:39092`), each
+on a fresh cluster:
+
+1. `MODE=ceiling TEST_TIMEOUT=120s`: all 147 names of `reference.pass`; passed 142, failed 5
+   (344 s).
+2. The 142 in allow mode: passed 142 (168 s).
+3. The 142 in allow mode: passed 142 (exit 0).
+
+`tests.allow` holds the 142: the 131 of before and the 11 that waited for the records they
+produced. Each consumes its partitions directly, with no group (`ConsumePartitions`,
+`ConsumeTopics` or `AddConsumeTopics`), and checks what it reads:
+
+- `TestAddRemovePartitions`, `TestDirectPartitionPurge`, `TestIssue325` (a topic added to a client
+  that started with nothing to consume) and `TestIssue337` (only the partition asked is read).
+- `TestConsumeMaxDecompressBatchBytes`: a batch that decompresses past the client's limit stops
+  the partition until the client skips it.
+- `TestIssueFetchLargerThanBrokerMaxReadBytes`: a fetch whose answer is larger than the client's
+  `BrokerMaxReadBytes`.
+- `TestHookPollStart`, `TestIssue865`, `TestPauseIssue489`, `TestPauseIssueOct2023` (pausing and
+  resuming partitions) and `TestPooling`.
+
+`TestIssue434` now passes with Fetch served: once its topic is deleted, no fetch answer has it.
+
+Why the other 5 fail:
+
+- Groups, 4: `TestGroupETL`, `TestGroupSimple` and `TestIssue523` (JoinGroup: "broker is too
+  old"), and `TestConsumeRegex` (expects `__consumer_offsets` in Metadata).
+- Too slow, 1: `TestClient_Produce`, as before. It timed out at 120 s.

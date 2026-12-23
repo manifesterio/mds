@@ -1,7 +1,7 @@
 //! The file record: read back as written, and its size in a cluster that has run for 30 days.
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_storage::files::Slice;
-use mds_kafka_broker_storage::values::FileRecordValue;
+use mds_kafka_broker_storage::values::{EntryValue, FileRecordValue};
 use prost::Message as _;
 
 /// A file of 288 partitions of 29 KiB each, after 30 days: run 5,000, file 5,000,000.
@@ -38,4 +38,17 @@ fn a_file_record_of_288_partitions_stays_small() {
         record_len <= 6_000,
         "a file record of 288 partitions is {record_len} bytes"
     );
+}
+
+#[test]
+fn an_entry_round_trips() {
+    let value = EntryValue {
+        object: "split/17/3/00000000000000001250".to_owned(),
+        start: u64::MAX,
+        len: 4_096,
+        records: u32::MAX,
+        max_timestamp_ms: -1,
+    };
+    let read = EntryValue::decode(value.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(read, value);
 }

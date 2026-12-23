@@ -3,7 +3,9 @@
 //! of idempotent producers in a file are checked against the producers' states, which live in the
 //! memory of the run that owns them. A batch is answered only once its file is committed.
 use crate::gate::Held;
+use crate::segments::Segments;
 use crate::topics::ProduceTopics;
+use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_core::producer::Verdict;
@@ -58,6 +60,8 @@ pub type Stored = Result<i64, ErrorCode>;
 pub struct Tools {
     pub run: RunId,
     pub files: Files,
+    /// Where each file put is kept for the reads that follow.
+    pub segments: Segments,
     pub commits: Commits,
     pub owners: Owners,
     pub registry: Registry,
@@ -116,6 +120,9 @@ struct Filling {
     rooms: Vec<Held>,
     bytes: usize,
     topics: BTreeSet<TopicNum>,
+    /// Each partition's records in the file. A slice counts them in 32 bits, and a batch may
+    /// claim up to 2^31 - 1, so a file is closed before they would pass `u32::MAX`.
+    records: BTreeMap<TopicPartition, u64>,
 }
 
 /// A closed file: where its batches are, their producers, how to answer them, and its put.
@@ -139,24 +146,27 @@ impl Filling {
     fn fits(&self, queued: &Queued) -> bool {
         let at = queued.at;
         let topics = self.topics.len() + usize::from(!self.topics.contains(&at.topic));
+        let records = self.records.get(&at).copied().unwrap_or(0);
         self.batches.is_empty()
             || (self.bytes + queued.batch.bytes.len() <= FLUSH_BYTES
                 && topics <= MAX_TOPICS
-                && self.batches.len() < MAX_BATCHES)
+                && self.batches.len() < MAX_BATCHES
+                && u32::try_from(records + u64::from(queued.batch.records)).is_ok())
     }
 
     fn push(&mut self, queued: Queued) {
         self.bytes += queued.batch.bytes.len();
         self.topics.insert(queued.at.topic);
+        *self.records.entry(queued.at).or_default() += u64::from(queued.batch.records);
         self.batches.push((queued.at, queued.batch));
         self.answers.push(queued.answer);
         self.rooms.push(queued.held);
     }
 
     /// Lays the file out and starts its put.
-    fn close(self, name: FileName, files: &Files, started: Instant) -> Closed {
+    fn close(self, name: FileName, tools: &Tools, started: Instant) -> Closed {
         let body = FileBody::of(&self.batches);
-        let files = files.clone();
+        let (files, segments) = (tools.files.clone(), tools.segments.clone());
         let bytes = u64::try_from(body.payload.content_length()).unwrap_or(u64::MAX);
         let (places, footer_batches) = (body.places.clone(), body.footer_batches.clone());
         Closed {
@@ -171,6 +181,10 @@ impl Filling {
                 putting.increment(1);
                 let put = files.put(name, &body).await;
                 putting.decrement(1);
+                if put.is_ok() {
+                    // The file's batches lie apart: one copy joins them.
+                    segments.keep(name, Bytes::from(body.payload));
+                }
                 put
             }),
             started,
@@ -239,7 +253,7 @@ async fn fill(
         let Ok(room) = closed.reserve().await else {
             return;
         };
-        room.send(file.close(name, &tools.files, started));
+        room.send(file.close(name, tools, started));
     }
 }
 

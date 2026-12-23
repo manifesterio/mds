@@ -1,5 +1,6 @@
 # Tests that the manifester broker is expected to pass. One name per line, sorted.
 # Each name must also be in reference.pass. Most need no broker at all: see FINDINGS.md.
+TestAddRemovePartitions
 TestAdjustCooperativeStaleClaimIsTransfer
 TestAppendOtelAttributesSkipsUnsupported
 TestAppendSumIsMonotonic
@@ -29,6 +30,7 @@ TestConfigHeartbeatExceedsSessionTimeout
 TestConfigRejectsEmptyIDs
 TestConfigRejectsInt32MillisOverflow
 TestConfigRejectsInvalidNames
+TestConsumeMaxDecompressBatchBytes
 TestConsumeTopicRetrieval
 TestConsumeTopicRetrieval_Many
 TestConsumerBalancerInfo
@@ -39,22 +41,28 @@ TestDecompressPools
 TestDecompressZstdHugeClaim
 TestDelTopicsWithCoexistingPartitionPauses
 TestDeleteStaleCoordinatorsByNodeNoRace
+TestDirectPartitionPurge
 TestDrainPurgedAcksLiveCursor
 TestEachTopic
 TestEmptyBatchClaimingRecords
 TestFetchManagerQuitDrainsPendingFetches
 TestFindCoordinatorSharderDoesNotMutateRequest
 TestGzipCompressionLevels
+TestHookPollStart
 TestHookPollStartRecognized
 TestIsDecompressErr
 TestIssue1034
 TestIssue1377
 TestIssue1505
+TestIssue325
+TestIssue337
 TestIssue434
 TestIssue648
 TestIssue769
 TestIssue810
 TestIssue831
+TestIssue865
+TestIssueFetchLargerThanBrokerMaxReadBytes
 TestIssueProduceSyncManualPartitionNegativeDoesNotPanic
 TestKip951MoveAfterPurgeReAddNoPanic
 TestLeastBackupPicksLeast
@@ -83,8 +91,11 @@ TestOptValuesCoversEveryOption
 TestOptValuesTxnIDAndShare
 TestParseBrokerAddr
 TestParseBrokerAddrErrors
+TestPauseIssue489
+TestPauseIssueOct2023
 TestPing
 TestPollWaitStateNoUnderflow
+TestPooling
 TestProcessHooks
 TestProcessHooksErrors
 TestProduceRequestCount

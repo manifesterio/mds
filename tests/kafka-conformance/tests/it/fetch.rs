@@ -174,8 +174,55 @@ const WAITS: &[Wait] = &[
     },
 ];
 
+/// A fetch that has an error, at `version` with `isolation`, and what the answer holds besides the
+/// code: a partition of an unknown topic or an unknown partition lists no aborted transactions,
+/// an empty list, and an offset out of range lists none, null.
+struct Failing {
+    step: &'static str,
+    version: i16,
+    isolation: i8,
+    what: Fault,
+}
+
+#[derive(Clone, Copy)]
+enum Fault {
+    OutOfRange,
+    UnknownPartition,
+    UnknownTopic,
+}
+
+const fn failing(step: &'static str, version: i16, isolation: i8, what: Fault) -> Failing {
+    Failing {
+        step,
+        version,
+        isolation,
+        what,
+    }
+}
+
+const FAILING: &[Failing] = &[
+    failing("v17 out of range", 17, 0, Fault::OutOfRange),
+    failing("v17 out of range, committed", 17, 1, Fault::OutOfRange),
+    failing("v17 unknown partition", 17, 0, Fault::UnknownPartition),
+    failing("v17 unknown topic", 17, 1, Fault::UnknownTopic),
+    failing("v11 out of range", 11, 0, Fault::OutOfRange),
+    failing("v11 unknown partition", 11, 1, Fault::UnknownPartition),
+    failing("v11 unknown topic", 11, 0, Fault::UnknownTopic),
+    failing("v4 out of range", 4, 1, Fault::OutOfRange),
+    failing("v4 unknown partition", 4, 0, Fault::UnknownPartition),
+    failing("v4 unknown topic", 4, 1, Fault::UnknownTopic),
+];
+
 pub fn cases() -> Vec<Case> {
     vec![
+        case!(
+            "fetch::an_error_answers_null_records_and_offsets_of_minus_one",
+            error_answer
+        ),
+        case!(
+            "fetch::aborted_transactions_are_null_unless_the_isolation_level_is_committed",
+            aborted_transactions
+        ),
         case!(
             "fetch::offset_inside_batch_returns_whole_batch",
             offset_inside_batch
@@ -200,8 +247,19 @@ pub async fn fetch(
     client: &mut Client,
     step: &'static str,
     version: i16,
+    target: (&str, [u8; 16]),
+    ask: &Ask<'_>,
+) -> Result<Vec<PartitionData>, Failure> {
+    fetch_iso(client, step, version, target, ask, 0).await
+}
+
+pub async fn fetch_iso(
+    client: &mut Client,
+    step: &'static str,
+    version: i16,
     (topic, id): (&str, [u8; 16]),
     ask: &Ask<'_>,
+    isolation: i8,
 ) -> Result<Vec<PartitionData>, Failure> {
     let partitions = ask
         .partitions
@@ -227,7 +285,7 @@ pub async fn fetch(
     request.max_wait_ms = ask.max_wait_ms;
     request.min_bytes = 1;
     request.max_bytes = Some(ask.max_bytes);
-    request.isolation_level = Some(0);
+    request.isolation_level = Some(isolation);
     request.session_id = Some(0);
     request.session_epoch = Some(-1);
     request.forgotten_topics_data = Some(Vec::new());
@@ -335,6 +393,17 @@ async fn first_partition_exceeds_max_bytes(mut ctx: Ctx) -> Result<(), Failure> 
             .map(|p| p.partition_index)
             .collect();
         expect_eq(step, vec![with_data], with_batches)?;
+        // A partition that is passed over for want of room has no error and no records, and
+        // still says where its log ends: partition 0 is empty and the others hold one record.
+        for partition in answer.iter().filter(|p| batches(p).is_empty()) {
+            let end = i64::from(partition.partition_index != 0);
+            expect_code(step, ErrorCode::None, partition.error_code)?;
+            expect_eq(
+                step,
+                (end, true),
+                (partition.high_watermark, partition.records.is_none()),
+            )?;
+        }
     }
     Ok(())
 }
@@ -381,6 +450,99 @@ async fn out_of_range(mut ctx: Ctx) -> Result<(), Failure> {
         };
         let answer = fetch(&mut client, row.step, row.version, (&topic, id), &ask).await?;
         expect_code(row.step, row.expect, first(row.step, &answer)?.error_code)?;
+    }
+    Ok(())
+}
+
+async fn error_answer(mut ctx: Ctx) -> Result<(), Failure> {
+    let mut client = connect(&ctx).await?;
+    let (topic, id) = topic_with_batches(&mut ctx, &mut client, 1).await?;
+    let unknown = ctx.names.topic("nosuch");
+    for row in FAILING {
+        let (target, partition, offset, code) = match row.what {
+            Fault::OutOfRange => ((topic.as_str(), id), 0, 100, ErrorCode::OffsetOutOfRange),
+            Fault::UnknownPartition => (
+                (topic.as_str(), id),
+                9,
+                0,
+                ErrorCode::UnknownTopicOrPartition,
+            ),
+            Fault::UnknownTopic if row.version >= 13 => {
+                ((unknown.as_str(), [7; 16]), 0, 0, ErrorCode::UnknownTopicId)
+            }
+            Fault::UnknownTopic => (
+                (unknown.as_str(), [7; 16]),
+                0,
+                0,
+                ErrorCode::UnknownTopicOrPartition,
+            ),
+        };
+        let ask = Ask {
+            partitions: &[(partition, offset)],
+            max_wait_ms: 0,
+            max_bytes: 1_048_576,
+        };
+        let answer = fetch_iso(
+            &mut client,
+            row.step,
+            row.version,
+            target,
+            &ask,
+            row.isolation,
+        )
+        .await?;
+        let answer = first(row.step, &answer)?;
+        expect_code(row.step, code, answer.error_code)?;
+        expect_eq(row.step, true, answer.records.is_none())?;
+        expect_eq(
+            row.step,
+            (-1, Some(-1)),
+            (answer.high_watermark, answer.last_stable_offset),
+        )?;
+        if row.version >= 5 {
+            expect_eq(row.step, Some(-1), answer.log_start_offset)?;
+        }
+        let aborted = match row.what {
+            Fault::OutOfRange => None,
+            Fault::UnknownPartition | Fault::UnknownTopic => Some(Vec::new()),
+        };
+        expect_eq(row.step, aborted, answer.aborted_transactions.clone())?;
+    }
+    Ok(())
+}
+
+/// A partition read without transactions lists no aborted transactions when it reads every
+/// record, and an empty list when it reads only committed ones. One at the log end has no records.
+async fn aborted_transactions(mut ctx: Ctx) -> Result<(), Failure> {
+    let mut client = connect(&ctx).await?;
+    let (topic, id) = topic_with_batches(&mut ctx, &mut client, 1).await?;
+    for (step, version, isolation) in [
+        ("v17 uncommitted", 17, 0),
+        ("v17 committed", 17, 1),
+        ("v11 uncommitted", 11, 0),
+        ("v11 committed", 11, 1),
+        ("v4 uncommitted", 4, 0),
+        ("v4 committed", 4, 1),
+    ] {
+        for (offset, batches_read) in [(0, 2), (6, 0)] {
+            let ask = Ask {
+                partitions: &[(0, offset)],
+                max_wait_ms: 0,
+                max_bytes: 1_048_576,
+            };
+            let answer =
+                fetch_iso(&mut client, step, version, (&topic, id), &ask, isolation).await?;
+            let answer = first(step, &answer)?;
+            expect_code(step, ErrorCode::None, answer.error_code)?;
+            expect_eq(step, batches_read, batches(answer).len())?;
+            expect_eq(step, batches_read == 0, answer.records.is_none())?;
+            expect_eq(
+                step,
+                isolation == 1,
+                answer.aborted_transactions == Some(Vec::new()),
+            )?;
+            expect_eq(step, isolation == 0, answer.aborted_transactions.is_none())?;
+        }
     }
     Ok(())
 }

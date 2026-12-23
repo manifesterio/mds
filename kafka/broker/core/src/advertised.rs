@@ -34,8 +34,8 @@ pub struct ApiSupport {
 /// `V1::Never`.
 pub const APIS: &[ApiSupport] = &[
     api(0, "Produce", 0, 11, V1::Serve(v(3, 11))),
-    api(1, "Fetch", 0, 17, V1::Planned(v(4, 17))),
-    api(2, "ListOffsets", 0, 9, V1::Planned(v(0, 9))),
+    api(1, "Fetch", 0, 17, V1::Serve(v(4, 17))),
+    api(2, "ListOffsets", 0, 9, V1::Serve(v(0, 9))),
     api(3, "Metadata", 0, 12, V1::Serve(v(0, 12))),
     api(8, "OffsetCommit", 0, 9, V1::Planned(v(1, 9))),
     api(9, "OffsetFetch", 0, 9, V1::Planned(v(1, 9))),

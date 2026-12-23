@@ -250,6 +250,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   one poll later.
 - Amended on 2026-12-14 by K49: for data not yet split, the broker also follows `i/` and keeps the
   file records of the last few seconds in memory.
+- Amended on 2026-12-21 by K63: the poll reads `i` with each partition's counters.
+- Amended on 2026-12-21: a fetch at an offset past the cached high watermark reads the partition's
+  counters again, Linearizable, before it answers OFFSET_OUT_OF_RANGE. A consumer that is told so
+  resets its position, and the cache may be one poll old. The file records are read Linearizable
+  too when a Stale read does not reach the record the counters were read at.
 
 **K28. Replaced on 2026-12-14 by K50 to K52.**
 - It said: segments are compacted like an LSM tree, 2048-style per run, into multi-partition files,
@@ -378,6 +383,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   K59) and 2,000 batches. Every part of the commit grows with the batches: the slices of the record, the
   refused batches, the claims of new producers and the counters. At 2,000 the commit stays well under
   both bounds. A file of 8 MiB has about 500 batches of 16 KB.
+- Amended on 2026-12-22: a file is also closed before one partition's records in it would pass
+  2^32 - 1. A slice and a footer part count records in 32 bits, and a batch may claim up to
+  2^31 - 1 records, since its records are not read (K38); three such batches of a broken producer
+  wrapped the count, and the offsets answered to other producers then lay past the end. Only such
+  a producer reaches the bound.
 
 **K41. Backpressure stops reading from sockets.**
 - The broker measures its unflushed bytes and unflushed segments, with limits derived from its
@@ -402,6 +412,15 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-14 by K49: a fetch of data not yet split finds its file and byte range in the
   `i/` records, and reads the byte range from the cached file or by range GET. After the split, a
   fetch reads a lane file range of about 14 MB at the benchmark; ranges are range GETs.
+- Amended on 2026-12-21: when the GET of a partition's file fails or takes 5 s, that partition is
+  answered KAFKA_STORAGE_ERROR, as Kafka 3.9.1 answers a failed read of a local log. The broker
+  makes one attempt; the other partitions of the request are answered as usual.
+- Amended on 2026-12-22: the partitions of a fetch are read at once, each as if it came first, and
+  then cut in order to the room the ones before it left, so files that hang cost a fetch one GET
+  timeout in all and not one per partition. A partition that can take nothing more of the answer
+  is read too, and answered without records.
+- Amended on 2026-12-21: the cache is the `foyer-memory` crate, in memory only, with no disk tier.
+  Its limit is `MDS_SEGMENT_CACHE_BYTES`, by default a quarter of the memory the process may use.
 
 **K43. Waiting fetches poll high watermarks every 50 ms.**
 - One poller per broker reads the counters `d/{t}/{p}/l` of the partitions that waiting fetches
@@ -409,11 +428,30 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   partitions moved. The interval is fixed; there is no adaptive polling.
 - Reason: consumer latency is the flush (up to 250 ms) plus up to 50 ms, and the reads are served
   from a replica's memory.
+- Amended on 2026-12-21: the poller reads the partitions that a fetch reached the end of since the
+  last poll, whether the fetch waits or not, and reads nothing when there are none. A partition
+  not held is read at once. Bounds held are replaced only by ones read at a later file record, so an
+  end held never goes back. Bounds read more than 1 s ago are read again by the next poll when a
+  fetch asks about the partition.
+- Amended on 2026-12-22: bounds read more than 1 s ago are read before the fetch that asks about
+  the partition is answered, in the same read as the partitions not held, as Kafka 3.9.1 answers
+  every fetch from the current end. The poll reads only the partitions fetches reached the end of.
 
 **K44. Fetch has its own backpressure, gated like produce.**
 - The broker counts in-flight fetch bytes (responses being built and sent), with a limit derived
   from its memory. Over it, connections wait before reading their next request, as in K41.
   Responses already being built finish.
+- Amended on 2026-12-21: what is counted is the bytes of the record batches in a fetch answer, from
+  the moment the answer takes room until it is written to its connection or the connection is gone.
+  A fetch gathers its batches first, shared with the file cache, and then takes room for them in a
+  gate of its own, of the same type as the request gate, waiting in order; one answer larger than
+  the limit waits until nothing else is held. An answer with no records takes none. While the gate
+  has no room, a connection that has sent a fetch reads no further request. The limit is
+  `MDS_FETCH_MEMORY_BYTES`, by default an eighth of the memory the process may use.
+- Amended on 2026-12-22: the limit is shared. When clients that do not read their answers fill it,
+  the clients that do read wait too, until the broker closes the stalled connections after 10 s. In
+  a load test with a 16 MiB limit and half the consumers stalled, the others waited up to 9.7 s at
+  the 99th percentile and 39 ms at the median. Kept as it is: one limit, no rule per connection.
 - Reason: fetch holds memory apart from produce, so it gets its own limits, and the same read
   gate keeps one mechanism.
 
@@ -479,6 +517,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   an entry found past X is not enough.
 - Reason: with no entry row per partition at commit (K48), the file record is the only locator for
   the last few seconds. The split's entries take over after that.
+- Amended on 2026-12-21: a fetch looks in the file records in memory first. It Scans
+  `d/{t}/{p}/l/` only when they do not hold X; then an entry that contains X is read through, and
+  otherwise the file records are read again from the watermark. A slice's offsets come from K63.
+- Amended on 2026-12-21: the read of `pl/wm` comes with E19, which writes it. Until then a broker
+  follows `i/` from the first record and keeps every record.
 
 **K50. Compaction copies each byte once: split into lane files, in windows.**
 - This replaces K28. It is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13)
@@ -592,6 +635,15 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Reason: a cache that is read again only on a miss would keep answering a topic that another broker
   deleted or grew. Metadata requests are rare. Produce gets a cache in E15, where each commit checks
   that its topics exist (K22). Decided on 2026-12-15.
+- Amended on 2026-12-21: Fetch uses the cache Produce uses, kept 2 s, by name and by topic ID. A
+  deleted topic can be fetched for up to 2 s.
+- Amended on 2026-12-22: Fetch by name (versions 4 to 12) reads its topics from the catalog,
+  Linearizable, in one read per request, as ListOffsets does; a fetch that waits looks them up
+  once, when it arrives. Reason: after a topic is deleted and created again under the same name,
+  the cache could serve the deleted topic's records as the new one's, so a consumer skipped
+  records of the new topic or was answered a false OFFSET_OUT_OF_RANGE. Fetch by topic ID keeps
+  the cache: an ID names one topic only, so a deleted topic can still be fetched by its ID for up
+  to 2 s, and is then answered UNKNOWN_TOPIC_ID.
 
 **K56. A broker that cannot heartbeat for 9 s stops answering.**
 - The time runs from the moment the last heartbeat that succeeded was started. At 9 s the broker
@@ -699,3 +751,16 @@ confirmed on 2026-12-18.**
   commit, the heartbeat and the registry do not.
 - Reason: 20 brokers with 48 slots and 3 calls of their own make 1,020, so neither limit is met, and
   a flood of Metadata requests cannot crowd out a commit or a heartbeat.
+
+**K63. A slice's base offset comes from `i` read together with the partition's counter. Decided on
+2026-12-21.**
+- A file record holds no offsets, and a Scan of `i/` returns only the record. A broker reads `i`,
+  `d/{t}/{p}/l` and `d/{t}/{p}/s` in one TransactGet: just after record `i` the partition ended at
+  `l`. Counting the partition's records back through the file records it holds gives each slice's
+  end, and its base is its end minus its count.
+- Example: `i` = 9001 and `d/17/3/l` = 1250, and record 9001 holds 50 records of `orders`-3: that
+  slice holds offsets 1200 to 1249.
+- The poller (K43) reads `i` in the same TransactGet as the counters, so it costs no extra call.
+- Reason: counting forward from the first record works only while a broker holds every record since
+  the first, which ends when the planner's watermark trims them (K51). Returning the counters from
+  a Scan would change D91.

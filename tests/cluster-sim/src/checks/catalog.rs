@@ -543,6 +543,8 @@ pub fn no_unknown_server_errors(history: &History) -> Vec<Violation> {
             | Answer::ProducerId { error_code, .. }
             | Answer::Produced { error_code, .. } => vec![*error_code],
             Answer::Metadata { topics, .. } => topics.iter().map(|t| t.error_code).collect(),
+            Answer::Fetched(fetched) => vec![fetched.error_code],
+            Answer::Listed(listed) => vec![listed.error_code],
             Answer::Cluster { .. } | Answer::None(_) => Vec::new(),
         };
         if codes.contains(&failed) {

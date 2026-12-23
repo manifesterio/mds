@@ -216,3 +216,51 @@ against the broker shows `ApiKey Produce (0) Versions 0..11`, and `rdkafka_perfo
 `-z snappy` and `-z lz4` each sent its message set compressed ("Produce MessageSet with 20
 message(s) ... gzip"). No compressed batch was stored, because the sets are of format v0 (see
 above), so the codec of a stored batch could not be read. That check waits for Fetch.
+
+## Against manifester with Fetch and ListOffsets (2026-12-22)
+
+The broker now serves Fetch (versions 4 to 17) and ListOffsets (0 to 9) as well; the group APIs
+are still not served. This section replaces the reasons above.
+
+**librdkafka now writes record batches.** The broker lists Fetch from version 4, so librdkafka
+turns on message format v2 and produces record batches, compressed when it is told to: the tests
+that failed on INVALID_RECORD, TRANSACTIONAL_ID_AUTHORIZATION_FAILED or a closed connection in the
+section above now produce without an error, and `0017_compression` writes compressed batches and
+reads them back.
+
+Started as in franz-go's FINDINGS.md (pulicat on its `s3` backend in the local SeaweedFS, a fresh
+cluster for every run), with `MDS_NUM_PARTITIONS=4` and the listener on `[::]:39092`. Runs
+(`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling TEST_TIMEOUT=240`: all 77 names of `reference.pass`; passed 37, failed 33, no
+   result 7 (849 s).
+2. The 37 in allow mode: passed 37 (240 s).
+3. The 37 in allow mode: passed 37 (exit 0).
+
+`tests.allow` holds the 37: the 8 of before and 29 more. None of them uses a group.
+
+- Produce: `0003_msgmaxsize`, `0005_order`, `0007_autotopic`, `0008_reqacks`, `0021_rkt_destroy`,
+  `0039_event_dr`, `0044_partition_cnt`, `0048_partitioner`, `0057_invalid_topic`, `0065_yield`,
+  `0086_purge_remote`, `0088_produce_metadata_timeout` and `0114_sticky_partitioning`.
+- Produce, then read back with the simple consumer or an assigned partition:
+  `0012_produce_consume`, `0013_null_msgs`, `0017_compression`, `0022_consume_batch`,
+  `0036_partial_fetch`, `0038_performance`, `0041_fetch_max_bytes`, `0070_null_empty`,
+  `0073_headers` and `0085_headers`.
+- ListOffsets, seeks and offset resets: `0015_offsets_seek`, `0031_get_offsets` (the watermarks
+  and offsets for times), `0034_offset_reset`, `0054_offset_time`, `0059_bsearch` (a binary
+  search by timestamp) and `0112_assign_unknown_part`.
+
+Why the other 40 fail:
+
+- Groups, 38. A consumer with a `group.id` asks the group coordinator for its committed offsets
+  (OffsetFetch) even when it assigns its partitions itself, and a subscribing one sends JoinGroup;
+  both answer "Required feature not supported by broker", or the test times out waiting for an
+  assignment: 0014, 0018, 0019, 0020, 0026, 0029, 0030, 0033, 0040, 0042, the three 0045 tests,
+  0049, 0050, 0051, 0056, 0060, 0067, 0069, 0076, 0082, 0083, 0084, 0089, 0090, 0091, 0092,
+  0093, 0094, 0099, 0118, 0122, 0125, 0127, 0130, 0132 and 0140. 0076, 0090 and 0094 produce
+  without an error first; only their check of the messages needs a group.
+- A broker difference, 1: `0011_produce_batch` produces to a topic with `cleanup.policy=compact`
+  without keys and expects 10 messages refused with INVALID_RECORD, as 3.9.1 refuses a record with
+  no key on a compacted topic. The broker stores them: compaction is not built (K13), and nothing
+  checks keys until it is. Its other sub-tests pass.
+- ACLs, 1: `0081_admin` fails at CreateAcls, as before.

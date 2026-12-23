@@ -686,6 +686,23 @@ async fn a_scan_after_a_key_reads_the_later_keys_in_pages() {
     assert_eq!(fake.scans(), 2, "pages read");
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_first_key_after_a_key_is_one_scan_of_one_key() {
+    let (fake, kv) = start(RETRY_FOR);
+    for n in 0..5 {
+        fake.put(format!("p/{n:05}").as_bytes(), b"x");
+    }
+    fake.put(b"q/00001", b"x");
+    let first = |after: &[u8]| kv.first_after(b"p/", after.to_vec(), Consistency::Stale);
+    let found = first(b"p/00001").await.unwrap().unwrap();
+    assert_eq!(found.key, b"p/00002");
+    assert_eq!(found.value, b"x");
+    assert_eq!(first(b"p/00000").await.unwrap().unwrap().key, b"p/00001");
+    assert_eq!(first(b"p/00004").await.unwrap(), None);
+    assert_eq!(first(b"p/").await.unwrap().unwrap().key, b"p/00000");
+    assert_eq!(fake.scans(), 4, "pages read");
+}
+
 /// When the gets made one through each of `clients`, all started together, were answered: the
 /// time since they started, earliest first.
 async fn answered_at(clients: Vec<Kv>) -> Vec<Duration> {

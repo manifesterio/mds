@@ -1,0 +1,150 @@
+//! What a broker reads of the partitions' logs: where each ends, the runs of records copied
+//! into other objects, and the files committed.
+use crate::files::Slice;
+use crate::keys;
+use crate::kv::{Consistency, Entry, Kv, StoreError, corrupt};
+use crate::values::{EntryValue, FileRecordValue, decode_counter};
+use futures::future::try_join_all;
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicPartition};
+use prost::Message as _;
+use std::ops::Range;
+
+/// The most partitions read in one `TransactGet`: `i` and two keys of each, at most 100 keys.
+const PARTITIONS_AT_ONCE: usize = 49;
+
+/// A partition's log as one read saw it: it holds the offsets `start..end`, and `end` is where it
+/// ended just after the file record `as_of`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub start: u64,
+    pub end: u64,
+    pub as_of: IngestSeq,
+}
+
+/// One committed file, as its record lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRecord {
+    pub seq: IngestSeq,
+    pub file: FileName,
+    pub slices: Vec<Slice>,
+}
+
+/// A run of one partition's records in an object that is not a level-0 file: the offsets
+/// `base..end` are the bytes `range` of `object`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitEntry {
+    pub base: u64,
+    pub end: u64,
+    pub object: String,
+    pub range: Range<u64>,
+    pub max_timestamp_ms: i64,
+}
+
+/// The logs of one cluster, read from pulicat. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Logs {
+    kv: Kv,
+}
+
+impl Logs {
+    pub fn new(kv: Kv) -> Self {
+        Self { kv }
+    }
+
+    /// Each partition's bounds, in the order asked. `i`, `l` and `s` of up to 49 partitions are read
+    /// in one `TransactGet`, so each answer's `as_of` is the `i` read with it.
+    pub async fn bounds(
+        &self,
+        partitions: &[TopicPartition],
+        consistency: Consistency,
+    ) -> Result<Vec<Bounds>, StoreError> {
+        let reads = partitions
+            .chunks(PARTITIONS_AT_ONCE)
+            .map(|chunk| self.bounds_of(chunk, consistency));
+        Ok(try_join_all(reads).await?.concat())
+    }
+
+    async fn bounds_of(
+        &self,
+        partitions: &[TopicPartition],
+        consistency: Consistency,
+    ) -> Result<Vec<Bounds>, StoreError> {
+        let counters = partitions
+            .iter()
+            .flat_map(|&at| [keys::high_watermark(at), keys::log_start(at)]);
+        let wanted: Vec<Vec<u8>> = std::iter::once(keys::ingest()).chain(counters).collect();
+        let read = self.kv.transact_get(&wanted, consistency).await?;
+        let counter = |key: &[u8], found: &Option<Entry>| match found {
+            Some(entry) => decode_counter(&entry.value).map_err(|e| corrupt(key, e)),
+            None => Ok(0),
+        };
+        let as_of = IngestSeq(counter(&wanted[0], &read[0])?);
+        (0..partitions.len())
+            .map(|n| {
+                let (end, start) = (1 + 2 * n, 2 + 2 * n);
+                Ok(Bounds {
+                    start: counter(&wanted[start], &read[start])?,
+                    end: counter(&wanted[end], &read[end])?,
+                    as_of,
+                })
+            })
+            .collect()
+    }
+
+    /// The first entry of `at` that ends past `offset`, if any. It may begin past `offset` too.
+    pub async fn entry_after(
+        &self,
+        at: TopicPartition,
+        offset: u64,
+        consistency: Consistency,
+    ) -> Result<Option<SplitEntry>, StoreError> {
+        let after = keys::entry(at, offset);
+        let found = self
+            .kv
+            .first_after(&keys::entries(at), after, consistency)
+            .await?;
+        found.map(|entry| split_entry(&entry)).transpose()
+    }
+
+    /// The file records after `seq`, in order.
+    pub async fn records_after(
+        &self,
+        seq: IngestSeq,
+        consistency: Consistency,
+    ) -> Result<Vec<FileRecord>, StoreError> {
+        let after = keys::file_record(seq);
+        let found = self
+            .kv
+            .scan_after(keys::INGEST_PREFIX, after, consistency)
+            .await?;
+        found.iter().map(file_record).collect()
+    }
+}
+
+fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
+    let key = &entry.key;
+    let value = EntryValue::decode(entry.value.as_slice()).map_err(|e| corrupt(key, e))?;
+    let end = keys::entry_end(key).ok_or_else(|| corrupt(key, "not the key of an entry"))?;
+    let base = end
+        .checked_sub(u64::from(value.records))
+        .ok_or_else(|| corrupt(key, "more records than offsets"))?;
+    let range_end = value
+        .start
+        .checked_add(value.len)
+        .ok_or_else(|| corrupt(key, "bytes past 64 bits"))?;
+    Ok(SplitEntry {
+        base,
+        end,
+        object: value.object,
+        range: value.start..range_end,
+        max_timestamp_ms: value.max_timestamp_ms,
+    })
+}
+
+fn file_record(entry: &Entry) -> Result<FileRecord, StoreError> {
+    let key = &entry.key;
+    let seq = keys::ingest_seq(key).ok_or_else(|| corrupt(key, "not the key of a file record"))?;
+    let value = FileRecordValue::decode(entry.value.as_slice()).map_err(|e| corrupt(key, e))?;
+    let (file, slices) = value.into_slices();
+    Ok(FileRecord { seq, file, slices })
+}

@@ -6,6 +6,8 @@ use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_storage::files::{FILE_FORMAT, FileBody, FileError, Files, Slice};
 use mds_kafka_broker_storage::values::{FooterBatch, FooterPart, FooterValue, SliceValue};
+use object_store::path::Path;
+use object_store::{ObjectStore as _, PutMode, PutPayload};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -339,6 +341,56 @@ async fn a_footer_that_cannot_be_read_is_an_error() {
         panic!("expected Unavailable, got {read:?}");
     };
     let missing = files.footer(FileName { seq: 99, ..NAME }, bytes).await;
+    let Err(FileError::Unavailable(_)) = missing else {
+        panic!("expected Unavailable for a file never put, got {missing:?}");
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_file_is_read_with_one_get() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), "c1");
+    let body = FileBody::of(&batches());
+    files.put(NAME, &body).await.unwrap();
+    let read = files.whole(NAME).await.unwrap();
+    assert_eq!(read, joined(&body));
+    assert_eq!(bucket.reads().len(), 1, "gets");
+    assert_eq!(bucket.reads()[0].0, "c1/wal/9/3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_range_of_an_object_is_read_under_the_cluster_id() {
+    let bucket = Bucket::default();
+    let store = bucket.store();
+    let object = Path::from("c1/split/17/3/00000000000000001250");
+    store
+        .put_opts(
+            &object,
+            PutPayload::from(&b"0123456789"[..]),
+            PutMode::Create.into(),
+        )
+        .await
+        .unwrap();
+    let files = Files::new(store, "c1");
+    let read = files.range("split/17/3/00000000000000001250", 2..6).await;
+    assert_eq!(read, Ok(Bytes::from_static(b"2345")));
+    assert_eq!(bucket.reads(), [(object.to_string(), 2..6)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_or_range_that_cannot_be_read_is_unavailable() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), "c1");
+    files.put(NAME, &FileBody::of(&batches())).await.unwrap();
+    bucket.unreadable(true);
+    let whole = files.whole(NAME).await;
+    let range = files.range("wal/9/3", 0..4).await;
+    for read in [whole, range] {
+        let Err(FileError::Unavailable(_)) = read else {
+            panic!("expected Unavailable, got {read:?}");
+        };
+    }
+    let missing = files.whole(FileName { seq: 99, ..NAME }).await;
     let Err(FileError::Unavailable(_)) = missing else {
         panic!("expected Unavailable for a file never put, got {missing:?}");
     };

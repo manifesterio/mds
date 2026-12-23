@@ -8,12 +8,16 @@ pub mod create_topics;
 pub mod delete_topics;
 pub mod describe_cluster;
 pub mod describe_configs;
+pub mod fetch;
 pub mod find_coordinator;
 pub mod incremental_alter_configs;
 pub mod init_producer_id;
+pub mod list_offsets;
 pub mod metadata;
 pub mod produce;
 
+use crate::gate::Held;
+use crate::reader::ReadError;
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_protocol::{Body, ErrorCode};
 use std::collections::BTreeSet;
@@ -21,16 +25,22 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
-/// A response that is not ready yet.
-pub struct Later(Pin<Box<dyn Future<Output = Body> + Send>>);
+/// A response that is not ready yet, with the room it holds once it is: given back when the
+/// response has been sent.
+pub struct Later(Pin<Box<dyn Future<Output = (Body, Option<Held>)> + Send>>);
 
 impl Later {
     pub fn new(response: impl Future<Output = Body> + Send + 'static) -> Self {
+        Self(Box::pin(async move { (response.await, None) }))
+    }
+
+    /// A response that holds room in the fetch gate until it is sent.
+    pub fn holding(response: impl Future<Output = (Body, Option<Held>)> + Send + 'static) -> Self {
         Self(Box::pin(response))
     }
 
-    /// Waits for the response.
-    pub async fn ready(self) -> Body {
+    /// Waits for the response and its room.
+    pub async fn ready(self) -> (Body, Option<Held>) {
         self.0.await
     }
 }
@@ -110,6 +120,17 @@ fn store_failure(error: &StoreError, retriable: ErrorCode) -> ErrorCode {
         StoreError::Corrupt { .. } | StoreError::Rejected(_) => {
             tracing::error!(%error, "a call to pulicat failed");
             ErrorCode::UnknownServerError
+        }
+    }
+}
+
+/// The code a partition is answered with when its bytes could not be read.
+fn read_failure(error: ReadError) -> ErrorCode {
+    match error {
+        ReadError::Store(error) => store_failure(&error, ErrorCode::KafkaStorageError),
+        ReadError::File(error) => {
+            tracing::warn!(?error, "a file could not be read");
+            ErrorCode::KafkaStorageError
         }
     }
 }

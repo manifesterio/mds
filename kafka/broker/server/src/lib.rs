@@ -3,8 +3,10 @@
 //!
 //! Each module uses only those below it: `lifecycle` runs the process, `listener` reads the
 //! connections, `dispatch` picks the handler, `handlers` answer, `state` is what they share,
-//! `writer` gathers produced batches into files and commits them, `topics` keeps the topics
-//! produce requests name, and `gate` is the room the requests a broker holds may take.
+//! `writer` gathers produced batches into files, keeps them in `segments` and commits them,
+//! `topics` keeps the topics produce requests name, `reader` finds the stored bytes of an offset
+//! with `segments`, the files kept in memory, and `watermarks`, the ends of the logs, and `gate`
+//! is the room the requests a broker holds may take.
 //!
 //! The library installs no `tracing` subscriber; the host process does.
 #![forbid(unsafe_code)]
@@ -22,6 +24,9 @@ pub mod gate;
 pub mod handlers;
 pub mod lifecycle;
 pub mod listener;
+pub mod reader;
+pub mod segments;
 pub mod state;
 pub mod topics;
+pub mod watermarks;
 pub mod writer;

@@ -304,7 +304,18 @@ impl Kv {
         after: Vec<u8>,
         consistency: Consistency,
     ) -> Result<Vec<Entry>, StoreError> {
-        self.scan(prefix, Some(after), consistency).await
+        self.scan(prefix, Some(after), None, consistency).await
+    }
+
+    /// The first key under `prefix` after `after`, if there is one.
+    pub async fn first_after(
+        &self,
+        prefix: &[u8],
+        after: Vec<u8>,
+        consistency: Consistency,
+    ) -> Result<Option<Entry>, StoreError> {
+        let first = self.scan(prefix, Some(after), Some(1), consistency).await?;
+        Ok(first.into_iter().next())
     }
 
     /// Every key under `prefix`, in key order, read in pages. Each page is read at one position;
@@ -314,13 +325,15 @@ impl Kv {
         prefix: &[u8],
         consistency: Consistency,
     ) -> Result<Vec<Entry>, StoreError> {
-        self.scan(prefix, None, consistency).await
+        self.scan(prefix, None, None, consistency).await
     }
 
+    /// With a `limit`, only the first page of that many keys; without, every page.
     async fn scan(
         &self,
         prefix: &[u8],
         mut after: Option<Vec<u8>>,
+        limit: Option<u32>,
         consistency: Consistency,
     ) -> Result<Vec<Entry>, StoreError> {
         let mut entries = Vec::new();
@@ -328,7 +341,7 @@ impl Kv {
             let request = pb::ScanRequest {
                 prefix: prefix.to_vec(),
                 start: after.take().map(Start::After),
-                limit: SCAN_PAGE,
+                limit: limit.map_or(SCAN_PAGE, |most| most.min(SCAN_PAGE)),
                 consistency: Some(consistency.into()),
             };
             let page = self
@@ -348,8 +361,8 @@ impl Kv {
                 });
             }
             match page.cursor {
-                Some(cursor) => after = Some(cursor),
-                None => return Ok(entries),
+                Some(cursor) if limit.is_none() => after = Some(cursor),
+                _ => return Ok(entries),
             }
         }
     }

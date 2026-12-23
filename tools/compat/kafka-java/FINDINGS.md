@@ -279,3 +279,44 @@ Why the other 87 of `reference.pass` fail:
 
   `testBatchSizeZero` fails with "expected: <0> but was: <7>" when it runs after another test
   produced to `topic`; alone it passes.
+
+## Against manifester with Fetch and ListOffsets (2026-12-22)
+
+The broker now serves Fetch (versions 4 to 17) and ListOffsets (0 to 9) as well; the group APIs
+are still not served. This section replaces the reasons above.
+
+Started as in franz-go's FINDINGS.md (pulicat on its `s3` backend in the local SeaweedFS, a fresh
+cluster for every run), with `MDS_NUM_PARTITIONS=1`, the Podman VM running and the Gradle heap at
+1g. Runs (`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling`: the 15 classes of `reference.pass` (707 s). 43 of its 117 names passed: the 30
+   of before and 13 more.
+2. `run.sh` in allow mode with the 43 names (their classes whole, 346 s): exit 0.
+3. The same: exit 0.
+
+`tests.allow` holds the 43. The 13 new ones read what they produced, or list offsets, with a
+consumer that commits nothing and asks the coordinator for nothing:
+
+- ListOffsets: `ConsumerWithLegacyMessageFormatIntegrationTest.testEarliestOrLatestOffsets` and
+  `testOffsetsForTimes`, `ListOffsetsIntegrationTest.testListMaxTimestampWithEmptyLog` and
+  `PlaintextConsumerTest.testFetchOffsetsForTime`.
+- Fetch: `PlaintextConsumerAssignTest.testAssignAndConsume` and
+  `testAssignAndConsumeSkippingPosition`, `PlaintextConsumerFetchTest.testFetchOutOfRangeOffsetResetConfigLatest`,
+  and `PlaintextConsumerTest`'s `testConsumingWithNullGroupId`, `testHeaders`,
+  `testHeadersSerializerDeserializer`, `testInterceptorsWithWrongKeyValue`,
+  `testQuotaMetricsNotCreatedIfNoQuotasConfigured` and `testSeek`.
+
+Why the other 74 of `reference.pass` fail:
+
+- Groups, 72. The Java consumer with a `group.id` asks the coordinator for its committed offsets
+  (OffsetFetch) before it fetches, even for partitions it assigns itself. First errors: "The node
+  does not support JOIN_GROUP" (31), OFFSET_FETCH (24, among them `testFetchInvalidOffset`,
+  `testNoOffsetForPartitionExceptionOnPollZero`, `testPositionRespectsTimeout` and
+  `testPositionRespectsWakeup`, which get it where they expect another exception) and
+  OFFSET_COMMIT (8); 7 `PlaintextConsumerAssignorsTest` and `PlaintextConsumerPollTest` methods
+  get no assignment; `PlaintextConsumerTest.testListTopics` and
+  `ProducerFailureHandlingTest.testCannotSendToInternalTopic` expect `__consumer_offsets` in
+  Metadata.
+- The known difference in Produce, 2: `PlaintextProducerSendTest.testBatchSizeZero` ("expected:
+  <0> but was: <7>") and `testClose` ("Should have offset 100 ... but was: <9>"), as in the section
+  above.

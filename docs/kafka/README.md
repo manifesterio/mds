@@ -69,9 +69,9 @@ a broker with no database.
 
 ## The E12 gates
 
-The broker serves Produce, ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics,
-DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs, IncrementalAlterConfigs and
-InitProducerId so far; these gates say what it must reach. The contract is
+The broker serves Produce, Fetch, ListOffsets, ApiVersions, Metadata, FindCoordinator,
+DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
+IncrementalAlterConfigs and InitProducerId so far; these gates say what it must reach. The contract is
 [compatibility.md](compatibility.md): the APIs, version ranges and configs of Apache Kafka 3.9.1
 (the reference broker) and what v1 serves. A name is added to an allow-list when a broker slice
 makes that test pass, and is never removed.
@@ -79,15 +79,15 @@ makes that test pass, and is never removed.
 | gate | what it is | how to run it | ceiling |
 |---|---|---|---|
 | protocol tests | the vendored protocol crates, under nextest | `make check` | all pass |
-| advertised versions | `kafka/broker/core/tests/it`: the broker advertises exactly the Serve rows of `APIS`, each a Serve row of Table 1 of compatibility.md with the same versions, and `APIS` equals Table 1 | `make check` | all pass; Produce (listed from 0, served from 3), ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs, IncrementalAlterConfigs and InitProducerId are advertised so far |
-| conformance suite | `tests/kafka-conformance`: wire-level cases; on `manifester` it runs the cases in `manifester.allow` against the broker at `KAFKA_BOOTSTRAP`, or without it on a broker and a pulicat server it starts itself on in-memory stores | `make check`; against the reference: `tools/conformance-reference.sh` | 78 cases pass on Kafka 3.9.1; 40 on `manifester` (allow-list) |
+| advertised versions | `kafka/broker/core/tests/it`: the broker advertises exactly the Serve rows of `APIS`, each a Serve row of Table 1 of compatibility.md with the same versions, and `APIS` equals Table 1 | `make check` | all pass; Produce (listed from 0, served from 3), Fetch (from 4), ListOffsets, ApiVersions, Metadata, FindCoordinator, DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs, IncrementalAlterConfigs and InitProducerId are advertised so far |
+| conformance suite | `tests/kafka-conformance`: wire-level cases; on `manifester` it runs the cases in `manifester.allow` against the broker at `KAFKA_BOOTSTRAP`, or without it on a broker and a pulicat server it starts itself on in-memory stores | `make check`; against the reference: `tools/conformance-reference.sh` | 90 cases pass on Kafka 3.9.1; 59 on `manifester` (allow-list) |
 | simulation | `kafka/sim`: the commit path under faults, and the planted bugs each invariant must catch | `make check` (500 seeds, `KAFKA_SIM_SEEDS` in the Makefile) | all seeds clean, all planted bugs caught |
-| whole-cluster simulation | `tests/cluster-sim`: real brokers and three pulicat replicas, over real gRPC and the Kafka wire, in `turmoil`; scripted clients in three zones and producers, most of them idempotent, that send a batch again through another broker; an S3 in memory that refuses, fails, holds and stores puts; broker crashes, restarts, bounces and clean stops, a crash right after a commit, brokers cut off from pulicat, held, delayed and lost messages, calls refused as a busy pulicat refuses them, replica crashes, a second process with a running node's id, a broker that crashes or stops while its registration's outcome is unknown, lost heartbeats with late commits, and commits slower than the heartbeat interval; 22 checkers (T1–T5, B1–B3, O1–O6, P1–P3, R1–R2 and more), each with a bug planted in the proxy between a broker and pulicat, in S3 or in a broker's limit, that it must catch; five named scenarios with fixed seeds; a replay check in one process and in another, and coverage counters | `make check` (16 seeds, `CLUSTER_SIM_SEEDS` in the Makefile); `make sim-kafka` (1,000 seeds in release, with the coverage table); one seed: `CLUSTER_SIM_SEED=n cargo test --release -p manifester-cluster-sim --test it -- one_seed --nocapture` | all seeds clean, every planted bug caught, every counted path reached |
+| whole-cluster simulation | `tests/cluster-sim`: real brokers and three pulicat replicas, over real gRPC and the Kafka wire, in `turmoil`; scripted clients in three zones and producers, most of them idempotent, that send a batch again through another broker; consumers that fetch by topic name and by topic ID and list offsets; an S3 in memory that refuses, fails, holds and stores puts, and whose GETs are slow, fail, hang or are refused; a pulicat replica that answers 0.3 to 3 s behind; a 64 KiB file cache; broker crashes, restarts, bounces and clean stops, a crash right after a commit, brokers cut off from pulicat, held, delayed and lost messages, calls refused as a busy pulicat refuses them, replica crashes, a second process with a running node's id, a broker that crashes or stops while its registration's outcome is unknown, lost heartbeats with late commits, and commits slower than the heartbeat interval; 32 checkers (T1–T5, B1–B3, O1–O6, P1–P3, R1–R3, F1–F5 and more), each with a bug planted in the proxy between a broker and pulicat, in S3 or in a broker's limit, that it must catch; five named scenarios with fixed seeds; a replay check in one process and in another, and coverage counters | `make check` (16 seeds, `CLUSTER_SIM_SEEDS` in the Makefile); `make sim-kafka` (1,000 seeds in release, with the coverage table); one seed: `CLUSTER_SIM_SEED=n cargo test --release -p manifester-cluster-sim --test it -- one_seed --nocapture` | all seeds clean, every planted bug caught, every counted path reached |
 | allow-lists only grow | `tools/check-allow-lists.sh` fails a change that removes a name from any allow-list, compared with the merge base with `main` (or `BASE_REF`, or an argument); it skips when there is no `.git` | `make check` | none removed |
-| franz-go v1.22.4 | `pkg/kgo` tests | `make compat-franz-go` | 147 of 158 pass on Kafka 3.9.1; 131 on `manifester` (allow-list) |
-| librdkafka v2.16.0 | its integration test runner; the reference runs with `KAFKA_NUM_PARTITIONS=4` | `make compat-librdkafka` | 77 of 98 candidates pass; 8 on `manifester` (allow-list) |
+| franz-go v1.22.4 | `pkg/kgo` tests | `make compat-franz-go` | 147 of 158 pass on Kafka 3.9.1; 142 on `manifester` (allow-list) |
+| librdkafka v2.16.0 | its integration test runner; the reference runs with `KAFKA_NUM_PARTITIONS=4` | `make compat-librdkafka` | 77 of 98 candidates pass; 37 on `manifester` (allow-list) |
 | Kafka command-line tools 3.9.1 | the tools against the broker, from the `apache/kafka` image in Podman | `make compat-kafka-cli` | 17 scenarios pass; 8 on `manifester` (allow-list) |
-| Kafka's Java integration tests 3.9.1 | the classes under `core/src/test/scala/integration`, with the harness patch | `make compat-kafka-java` | 117 tests pass; 30 on `manifester` (allow-list) |
+| Kafka's Java integration tests 3.9.1 | the classes under `core/src/test/scala/integration`, with the harness patch | `make compat-kafka-java` | 117 tests pass; 43 on `manifester` (allow-list) |
 | all against the reference | the ceiling of every suite on a fresh Kafka 3.9.1 broker (Podman): only the tests named in each `reference.pass` run (kafka-java: their classes; librdkafka: their test numbers; franz-go: their names; kafka-cli and the conformance suite whole); fails only if a ceiling name does not pass | `make compat-reference` | every ceiling name passes |
 | all candidates against the reference | every candidate of every suite, failing if a suite's passing names differ from its `reference.pass`; for a version bump or a big release | `FULL=1 make compat-reference` (45 to 60 minutes) | each suite equals its `reference.pass` |
 
@@ -98,19 +98,21 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
 
 ## Not built
 
-- The broker serves and advertises Produce (served from version 3, listed from 0), ApiVersions,
-  Metadata, FindCoordinator, DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions,
-  DescribeConfigs, AlterConfigs, IncrementalAlterConfigs and InitProducerId. Metadata lists the
+- The broker serves and advertises Produce (served from version 3, listed from 0), Fetch (4 to
+  17), ListOffsets (0 to 9), ApiVersions, Metadata, FindCoordinator, DescribeCluster,
+  CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
+  IncrementalAlterConfigs and InitProducerId. Metadata lists the
   live brokers and the topics of the catalog, creates a missing topic when the request and the
   cluster allow it, and names one broker of the client's zone for every partition, or one of any
   zone when the client names none.
-  `manifester.allow` holds the 40 cases it passes: alter_configs (3), api_versions (2),
+  `manifester.allow` holds the 59 cases it passes: alter_configs (3), api_versions (2),
   create_partitions (4), create_topics (6), delete_topics (3), describe_cluster (1),
-  describe_configs (2), find_coordinator (2), incremental_alter_configs (3), init_producer_id (2),
-  metadata (4) and produce (8). The kafka-cli allow-list holds its 8 topics and configs
-  scenarios. franz-go's holds 131 names, of which 122 need no broker at all; librdkafka's holds 8
-  and kafka-java's 30 (each suite's FINDINGS.md says what each one shows). The rest of each suite
-  needs Fetch, ListOffsets or groups.
+  describe_configs (2), fetch (6), find_coordinator (2), incremental_alter_configs (3),
+  init_producer_id (2), list_offsets (13), metadata (4) and produce (8). The kafka-cli allow-list
+  holds its 8 topics and configs scenarios. franz-go's holds 142 names, of which 122 need no
+  broker at all; librdkafka's holds 37 and kafka-java's 43 (each suite's FINDINGS.md says what
+  each one shows). The rest of each suite needs groups, with a few exceptions that each
+  FINDINGS.md names.
 - Produce is built. A broker gathers the batches of all its connections into one file for up to
   250 ms or 8 MiB (at most 2,000 batches), puts it to S3, and commits it with one pulicat Submit
   that gives every partition its offsets; only then are the batches answered (acks 1 and all; acks
@@ -119,13 +121,19 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
   each partition are kept in the memory of the broker that owns the producer; another broker that
   gets one of its batches takes the producer and rebuilds that state from the footers of the
   files of the last 5 minutes. A broker holds at most `MDS_REQUEST_MEMORY_BYTES` of requests, an
-  eighth of its memory by default. Nothing reads the files back yet, and nothing deletes them.
+  eighth of its memory by default, and keeps at most `MDS_SEGMENT_CACHE_BYTES` of files in memory
+  for reads, a quarter of its memory by default. Fetch reads the files back, and nothing deletes
+  them yet.
 - A produce request is copied three times before its batches are stored, so a held byte costs
   about 3.2 bytes of memory at the peak (https://github.com/manifesterio/mds-rs/issues/9). The
   default request-memory limit is an eighth of the memory for that reason.
-- librdkafka cannot produce yet: it writes record batches only to a broker that lists Fetch from
-  version 4. Until then it sends message sets of format v0, which the broker answers
-  INVALID_RECORD, as Kafka 3.9.1 does (`tools/compat/librdkafka/FINDINGS.md`).
+- Fetch and ListOffsets are built. A fetch reads the file records of the partition that the
+  broker follows from `i/` and keeps in memory, and the bytes from a cache of whole files in
+  memory (`MDS_SEGMENT_CACHE_BYTES`) or by GET; a partition whose GET fails or takes 5 s answers
+  KAFKA_STORAGE_ERROR. A waiting fetch is woken by a poll of the partitions' ends every 50 ms. A
+  broker holds at most `MDS_FETCH_MEMORY_BYTES` of fetch answers, an eighth of its memory by
+  default. ListOffsets reads the newest state; a lookup by time reads the partition from its
+  start. Until data is split into lane files, a broker keeps every file record in memory.
 - Known difference: for up to 2 s after a topic is deleted and created again under the same
   name, a broker may answer a Produce UNKNOWN_TOPIC_OR_PARTITION; nothing is stored under the
   deleted topic, the client sends it again and it is stored, and a Java client with idempotence off
@@ -144,7 +152,8 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
   3.9.1's broker defaults (`kafka/broker/core/src/broker_configs.tsv`), and changes to them are
   accepted and ignored. A deleted topic stays in `td/` until the job that clears it is built.
   `tools/not-built.sh` lists each `unimplemented!` and `not_built(` in the source.
-- The whole-cluster simulation checks the registry, the catalog, Metadata routing and produce. It
+- The whole-cluster simulation checks the registry, the catalog, Metadata routing, produce, fetch
+  and ListOffsets. It
   does not simulate brokers without a zone, the config requests, the produce-time topic configs,
   or a pulicat replica cut off from its stores.
 - Transactions, ACLs, SASL and the other rows marked No in compatibility.md are never served.

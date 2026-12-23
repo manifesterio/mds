@@ -86,6 +86,13 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         objects: cluster.shared.s3.objects(),
         held_bytes: records.held.clone(),
         request_memory: super::REQUEST_MEMORY,
+        fetch_held_bytes: records.fetch_held.clone(),
+        fetch_memory: super::FETCH_MEMORY,
+        read_faults: records
+            .read_faults
+            .iter()
+            .filter_map(|(host, at)| Some((cluster.hosts.get(host)?.node, *at)))
+            .collect(),
     };
     let mut counters = records.counters.clone();
     counters.insert("s3.file_refused", cluster.shared.s3.refused_files());

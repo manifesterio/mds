@@ -25,6 +25,9 @@ use turmoil::net::TcpStream;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Why a script does not send the calls of producers and consumers.
+const OWN: &str = "producers and consumers send their own requests";
+
 /// The timeout every request carries.
 const REQUEST_TIMEOUT_MS: i32 = 30_000;
 
@@ -241,7 +244,7 @@ impl Client {
                     })
             }
             Op::InitProducerId => self.init_producer_id(broker, client_id).await,
-            Op::Produce { .. } => Err("producers send their own batches".to_owned()),
+            Op::Produce { .. } | Op::Fetch(_) | Op::ListOffsets { .. } => Err(OWN.to_owned()),
         };
         answer.unwrap_or_else(Answer::None)
     }

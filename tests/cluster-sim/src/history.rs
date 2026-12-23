@@ -47,6 +47,40 @@ pub enum Op {
         acks: i16,
         batch: SentBatch,
     },
+    /// One partition in a Fetch request of its own.
+    Fetch(Fetch),
+    /// One partition in a `ListOffsets` request of its own.
+    ListOffsets {
+        version: i16,
+        topic: String,
+        partition: i32,
+        moment: Moment,
+    },
+}
+
+/// What a consumer asked of a partition in a Fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    pub version: i16,
+    pub topic: String,
+    /// The topic id the request names the topic by, from version 13; `None` when it names it
+    /// by its name.
+    pub topic_id: Option<[u8; 16]>,
+    pub partition: i32,
+    pub offset: i64,
+    pub max_wait_ms: i32,
+    pub min_bytes: i32,
+    pub max_bytes: i32,
+    pub partition_max_bytes: i32,
+}
+
+/// The time a `ListOffsets` call asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    Earliest,
+    Latest,
+    /// The first record at or after this timestamp.
+    At(i64),
 }
 
 /// What a client sent in a batch: its tag, which every record carries, and its producer fields
@@ -106,8 +140,42 @@ pub enum Answer {
         error_code: i16,
         base_offset: i64,
     },
+    /// The partition's answer to a fetch.
+    Fetched(Fetched),
+    /// The partition's answer to a `ListOffsets` call.
+    Listed(Listed),
     /// The call ended without an answer, with the reason.
     None(String),
+}
+
+/// A partition's answer to a fetch: the code, the bounds it reports and the batches it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    /// The code of the answer if it has one, else that of the partition.
+    pub error_code: i16,
+    pub high_watermark: i64,
+    pub log_start: i64,
+    pub batches: Vec<FetchedBatch>,
+}
+
+/// One batch of a fetch answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedBatch {
+    pub base_offset: i64,
+    pub records: u32,
+    pub crc: u32,
+    /// Whether the batch's CRC is that of its bytes.
+    pub crc_holds: bool,
+    /// The tag of each of its records.
+    pub tags: Vec<u64>,
+}
+
+/// A partition's answer to a `ListOffsets` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub error_code: i16,
+    pub offset: i64,
+    pub timestamp: i64,
 }
 
 /// One client call.
@@ -247,6 +315,13 @@ pub struct History {
     pub held_bytes: Vec<(NodeId, u64, u64)>,
     /// The bytes of requests each broker is told it may hold.
     pub request_memory: u64,
+    /// Each new high of the bytes of fetched records a broker process held in answers not yet
+    /// sent: its node, when, and how many bytes.
+    pub fetch_held_bytes: Vec<(NodeId, u64, u64)>,
+    /// The bytes of fetched records each broker is told it may hold.
+    pub fetch_memory: u64,
+    /// Each moment a broker's read of a file failed or was held up by a fault of S3.
+    pub read_faults: Vec<(NodeId, u64)>,
 }
 
 /// A file as S3 held it: its batches in the order of their bytes, up to its footer.
@@ -261,6 +336,8 @@ pub struct StoredBatch {
     pub start: u64,
     pub len: u64,
     pub records: u32,
+    /// The CRC in the batch's header.
+    pub crc: u32,
     /// The tag every record carries; `None` when the records carry none, or different ones.
     pub tag: Option<u64>,
     /// The producer fields of the batch, when its producer is idempotent.

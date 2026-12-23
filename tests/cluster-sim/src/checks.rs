@@ -8,6 +8,7 @@
 //! of the log it may have seen follows from when each entry was sent and first seen (see
 //! [`Timeline::window`]).
 mod catalog;
+mod fetched;
 mod load;
 mod producer_ids;
 mod registry;
@@ -17,6 +18,15 @@ mod stored;
 pub use catalog::{
     catalog_consistent, deleted_topics_stay_deleted, no_unknown_server_errors, one_create_wins,
     partitions_only_grow, topic_numbers_never_reused,
+};
+pub(crate) use fetched::paths as fetch_paths;
+pub use fetched::{
+    COMMIT_TO_FETCH_MS, READ_ALL_BY_MS, STORAGE_ERROR_LOOKBACK_MS, WAIT_SLACK_MS,
+    acknowledged_records_are_fetched, fetched_batches_are_the_stored_ones,
+    fetches_stay_below_the_high_watermark, held_fetch_bytes_stay_within_the_limit,
+    latest_offsets_cover_answered_produces, latest_offsets_never_fall,
+    out_of_range_answers_are_true, records_are_fetched_soon_after_their_commit,
+    storage_errors_come_from_failed_reads, waiting_fetches_answer_in_time,
 };
 pub use load::{SETTLE_MS, held_bytes_stay_within_the_limit, produces_are_answered_after_the_heal};
 pub use producer_ids::producer_ids_are_unique;
@@ -40,7 +50,7 @@ use std::fmt::Write as _;
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;
 
 /// Every checker, by name.
-pub const ALL: [(&str, Checker); 22] = [
+pub const ALL: [(&str, Checker); 32] = [
     ("catalog_consistent", catalog_consistent),
     ("topic_numbers_never_reused", topic_numbers_never_reused),
     ("one_create_wins", one_create_wins),
@@ -86,6 +96,43 @@ pub const ALL: [(&str, Checker); 22] = [
     (
         "produces_are_answered_after_the_heal",
         produces_are_answered_after_the_heal,
+    ),
+    (
+        "acknowledged_records_are_fetched",
+        acknowledged_records_are_fetched,
+    ),
+    (
+        "fetched_batches_are_the_stored_ones",
+        fetched_batches_are_the_stored_ones,
+    ),
+    (
+        "fetches_stay_below_the_high_watermark",
+        fetches_stay_below_the_high_watermark,
+    ),
+    (
+        "storage_errors_come_from_failed_reads",
+        storage_errors_come_from_failed_reads,
+    ),
+    ("latest_offsets_never_fall", latest_offsets_never_fall),
+    (
+        "latest_offsets_cover_answered_produces",
+        latest_offsets_cover_answered_produces,
+    ),
+    (
+        "waiting_fetches_answer_in_time",
+        waiting_fetches_answer_in_time,
+    ),
+    (
+        "records_are_fetched_soon_after_their_commit",
+        records_are_fetched_soon_after_their_commit,
+    ),
+    (
+        "held_fetch_bytes_stay_within_the_limit",
+        held_fetch_bytes_stay_within_the_limit,
+    ),
+    (
+        "out_of_range_answers_are_true",
+        out_of_range_answers_are_true,
     ),
 ];
 

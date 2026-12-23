@@ -1,0 +1,130 @@
+//! From an offset to the bytes stored.
+use crate::segments::Segments;
+use crate::watermarks::Watermarks;
+use bytes::Bytes;
+use mds_kafka_broker_core::ids::TopicPartition;
+use mds_kafka_broker_storage::files::{FileError, Files};
+use mds_kafka_broker_storage::kv::{Consistency, StoreError};
+use mds_kafka_broker_storage::log::{Bounds, Logs};
+use mds_kafka_broker_storage::recent::Lookup;
+
+/// Why a partition could not be read.
+#[derive(Debug)]
+pub enum ReadError {
+    Store(StoreError),
+    File(FileError),
+}
+
+/// Whole batches of one partition as stored; the first begins at offset `base`.
+#[derive(Clone, Debug)]
+pub struct Stretch {
+    pub base: u64,
+    pub records: u32,
+    pub bytes: Bytes,
+}
+
+/// Reads partitions' records, wherever they are stored. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Reader {
+    watermarks: Watermarks,
+    logs: Logs,
+    segments: Segments,
+    files: Files,
+}
+
+impl Reader {
+    pub fn new(watermarks: Watermarks, logs: Logs, segments: Segments, files: Files) -> Self {
+        Self {
+            watermarks,
+            logs,
+            segments,
+            files,
+        }
+    }
+
+    pub fn watermarks(&self) -> &Watermarks {
+        &self.watermarks
+    }
+
+    /// Each partition's bounds at the newest state of pulicat, not those held.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn newest_bounds(&self, at: &[TopicPartition]) -> Result<Vec<Bounds>, StoreError> {
+        self.logs.bounds(at, Consistency::Linearizable).await
+    }
+
+    /// The stored stretch that holds `offset` of `at`, which must lie within `bounds`.
+    ///
+    /// The file records the broker holds in memory come first. When they hold `offset`, the
+    /// stretch is the slice that has it. When they do not, the entries of `at` are searched from
+    /// the key just after `offset` for the first one that ends past it, and it is read, by a
+    /// range GET of its object, only if it begins at or before `offset`. Otherwise `offset` is in
+    /// data not yet copied elsewhere: the file records after the ones held are read from pulicat,
+    /// and the slice that holds `offset` is read from its file.
+    ///
+    /// # Errors
+    /// Pulicat could not be read, or the GET of an object failed or took 5 s.
+    pub async fn read(
+        &self,
+        at: TopicPartition,
+        offset: u64,
+        bounds: Bounds,
+    ) -> Result<Stretch, ReadError> {
+        let mut found = self.watermarks.find(at, offset, bounds);
+        if found == Lookup::Behind {
+            self.watermarks
+                .catch_up(bounds.as_of)
+                .await
+                .map_err(ReadError::Store)?;
+            found = self.watermarks.find(at, offset, bounds);
+        }
+        match found {
+            Lookup::Found {
+                file,
+                range,
+                base,
+                records,
+            } => {
+                let bytes = self.segments.read(file, range).await;
+                let bytes = bytes.map_err(ReadError::File)?;
+                Ok(Stretch {
+                    base,
+                    records,
+                    bytes,
+                })
+            }
+            Lookup::Before => self.entry(at, offset).await,
+            Lookup::Behind => Err(missing(at, offset, "file record followed")),
+        }
+    }
+
+    /// The stretch of the entry of `at` that holds `offset`.
+    async fn entry(&self, at: TopicPartition, offset: u64) -> Result<Stretch, ReadError> {
+        let entry = self
+            .logs
+            .entry_after(at, offset, Consistency::Stale)
+            .await
+            .map_err(ReadError::Store)?;
+        let Some(entry) = entry.filter(|entry| entry.base <= offset) else {
+            return Err(missing(at, offset, "entry that holds it"));
+        };
+        let bytes = self.files.range(&entry.object, entry.range).await;
+        let bytes = bytes.map_err(ReadError::File)?;
+        let records = u32::try_from(entry.end - entry.base)
+            .map_err(|_| missing(at, offset, "entry of at most 2^32 records"))?;
+        Ok(Stretch {
+            base: entry.base,
+            records,
+            bytes,
+        })
+    }
+}
+
+/// The error for an offset that no record or entry holds.
+fn missing(at: TopicPartition, offset: u64, what: &str) -> ReadError {
+    ReadError::Store(StoreError::Corrupt {
+        key: format!("d/{}/{}", at.topic.0, at.partition),
+        problem: format!("offset {offset} is in no {what}"),
+    })
+}

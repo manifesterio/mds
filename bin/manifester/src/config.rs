@@ -14,6 +14,8 @@
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
 //! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
+//! | `MDS_FETCH_MEMORY_BYTES` | broker role: the most bytes of fetched records the broker holds in answers not yet sent; past them a connection that has fetched reads no request until some are sent | an eighth of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
+//! | `MDS_SEGMENT_CACHE_BYTES` | broker role: the most bytes of files the broker keeps in memory for reads; past them the least recently used file is dropped | a quarter of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
 //! | `MDS_S3_BUCKET`          | broker role: the bucket the broker puts its files in, under the cluster's id | required |
 //! | `MDS_S3_ENDPOINT`        | broker role: endpoint override, for an S3-compatible server such as SeaweedFS | unset (AWS) |
 //! | `MDS_AWS_REGION`         | broker role: the bucket's AWS region                             | `us-east-1`        |
@@ -41,6 +43,14 @@ const UNKNOWN_MEMORY: u64 = 1 << 30;
 /// The share of its memory a broker lets requests hold: an eighth, because a held byte was
 /// measured to cost about 3.2 bytes of memory at the peak, so a quarter could take 80% of it.
 const REQUEST_SHARE: u64 = 8;
+
+/// The share of its memory a broker lets the records of answers not yet sent hold: an eighth. An
+/// answer's records are shared with the files kept for reads and are copied once into the bytes
+/// sent, so a held byte costs up to two bytes of memory while its answer is encoded and one after.
+const FETCH_SHARE: u64 = 8;
+
+/// The share of its memory a broker keeps files in: a quarter.
+const SEGMENT_CACHE_SHARE: u64 = 4;
 
 /// The longest one request to the broker's bucket may take.
 const S3_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -172,7 +182,15 @@ fn broker(
         parsed(get, "MDS_AUTO_CREATE_TOPICS")?.unwrap_or(broker.auto_create_topics);
     broker.request_memory_bytes = match parsed(get, "MDS_REQUEST_MEMORY_BYTES")? {
         Some(bytes) => bytes,
-        None => request_memory(|path| std::fs::read_to_string(path).ok()),
+        None => memory_share(read_file, REQUEST_SHARE),
+    };
+    broker.fetch_memory_bytes = match parsed(get, "MDS_FETCH_MEMORY_BYTES")? {
+        Some(bytes) => bytes,
+        None => memory_share(read_file, FETCH_SHARE),
+    };
+    broker.segment_cache_bytes = match parsed(get, "MDS_SEGMENT_CACHE_BYTES")? {
+        Some(bytes) => bytes,
+        None => memory_share(read_file, SEGMENT_CACHE_SHARE),
     };
     let cluster_addr = get("MDS_CLUSTER_ADDR");
     if cluster_addr.is_none() && !with_pulicat {
@@ -207,9 +225,14 @@ fn broker(
     })
 }
 
-/// An eighth of the memory the process may use, from the files `read` returns by path: the
+/// The text of the file at `path`, if it can be read.
+fn read_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// `1 / share` of the memory the process may use, from the files `read` returns by path: the
 /// limit of its cgroup (v2, else v1), no more than the machine's `MemTotal`, else 1 GiB.
-pub fn request_memory(read: impl Fn(&str) -> Option<String>) -> usize {
+pub fn memory_share(read: impl Fn(&str) -> Option<String>, share: u64) -> usize {
     let bytes = |path| read(path)?.trim().parse::<u64>().ok();
     let cgroup = bytes("/sys/fs/cgroup/memory.max")
         .or_else(|| bytes("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
@@ -218,7 +241,7 @@ pub fn request_memory(read: impl Fn(&str) -> Option<String>) -> usize {
         (Some(cgroup), Some(machine)) => cgroup.min(machine),
         (cgroup, machine) => cgroup.or(machine).unwrap_or(UNKNOWN_MEMORY),
     };
-    usize::try_from(memory / REQUEST_SHARE).unwrap_or(usize::MAX)
+    usize::try_from(memory / share).unwrap_or(usize::MAX)
 }
 
 /// The `MemTotal` line of `/proc/meminfo`, in bytes.
@@ -263,6 +286,8 @@ mod tests {
         let mut expected = BrokerConfig::new(NodeId(0), "localhost".to_owned(), 9092);
         expected.ready_timeout = role.broker.ready_timeout;
         expected.request_memory_bytes = role.broker.request_memory_bytes;
+        expected.fetch_memory_bytes = role.broker.fetch_memory_bytes;
+        expected.segment_cache_bytes = role.broker.segment_cache_bytes;
         assert_eq!(role.broker, expected);
         assert_eq!(role.listen, "0.0.0.0:9092".parse().unwrap());
         assert_eq!(role.cluster_addr, None);
@@ -415,7 +440,11 @@ mod tests {
             ("nothing known", vec![(meminfo, "MemFree: 5 kB\n")], 1 << 27),
         ];
         for (what, found, expected) in cases {
-            assert_eq!(request_memory(files(&found)), expected, "{what}");
+            assert_eq!(
+                memory_share(files(&found), REQUEST_SHARE),
+                expected,
+                "{what}"
+            );
         }
     }
 
@@ -425,6 +454,25 @@ mod tests {
         assert_eq!(set.broker.unwrap().broker.request_memory_bytes, 12345);
         let err = with_pulicat(&[("MDS_REQUEST_MEMORY_BYTES", "lots")]).unwrap_err();
         assert_eq!(err.variable, "MDS_REQUEST_MEMORY_BYTES");
+    }
+
+    #[test]
+    fn the_fetch_memory_variable_wins_and_by_default_is_an_eighth_of_the_memory() {
+        let set = with_pulicat(&[("MDS_FETCH_MEMORY_BYTES", "4321")]).unwrap();
+        assert_eq!(set.broker.unwrap().broker.fetch_memory_bytes, 4321);
+        let err = with_pulicat(&[("MDS_FETCH_MEMORY_BYTES", "lots")]).unwrap_err();
+        assert_eq!(err.variable, "MDS_FETCH_MEMORY_BYTES");
+    }
+
+    #[test]
+    fn the_segment_cache_variable_wins_and_by_default_is_a_quarter_of_the_memory() {
+        let set = with_pulicat(&[("MDS_SEGMENT_CACHE_BYTES", "777")]).unwrap();
+        assert_eq!(set.broker.unwrap().broker.segment_cache_bytes, 777);
+        let err = with_pulicat(&[("MDS_SEGMENT_CACHE_BYTES", "lots")]).unwrap_err();
+        assert_eq!(err.variable, "MDS_SEGMENT_CACHE_BYTES");
+        let machine = [("/proc/meminfo", "MemTotal: 2048000 kB\n")];
+        let share = memory_share(files(&machine), SEGMENT_CACHE_SHARE);
+        assert_eq!(share, 524_288_000);
     }
 
     #[test]

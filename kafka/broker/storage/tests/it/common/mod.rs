@@ -543,6 +543,7 @@ struct BucketState {
     down: bool,
     unreadable: bool,
     broken: std::collections::BTreeSet<String>,
+    read_wait: Duration,
     reads: Vec<(String, std::ops::Range<u64>)>,
     waits: VecDeque<Duration>,
     attempts: Vec<String>,
@@ -591,6 +592,11 @@ impl Bucket {
         } else {
             state.broken.remove(name);
         }
+    }
+
+    /// Every read from now on is served `wait` after it started.
+    pub fn slow_reads(&self, wait: Duration) {
+        self.state.lock().unwrap().read_wait = wait;
     }
 
     /// The name and byte range of every read, in order.
@@ -670,7 +676,7 @@ impl ObjectStore for Bucket {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let (unreadable, broken) = {
+        let (unreadable, broken, wait) = {
             let mut state = self.state.lock().unwrap();
             let range = match &options.range {
                 Some(object_store::GetRange::Bounded(range)) => range.clone(),
@@ -678,8 +684,9 @@ impl ObjectStore for Bucket {
             };
             state.reads.push((location.to_string(), range));
             let broken = state.broken.contains(location.as_ref());
-            (state.unreadable, broken)
+            (state.unreadable, broken, state.read_wait)
         };
+        sleep(wait).await;
         if broken {
             sleep(Duration::from_secs(1)).await;
         }
