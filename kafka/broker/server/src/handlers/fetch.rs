@@ -2,16 +2,14 @@
 use super::{Answer, Later, read_failure, store_failure};
 use crate::reader::Reader;
 use crate::state::{BrokerState, RequestContext};
-use crate::topics::ProduceTopic;
 use futures::future::join_all;
 use mds_kafka_broker_core::fetch::pick;
-use mds_kafka_broker_core::ids::{TopicId, TopicName, TopicPartition};
+use mds_kafka_broker_core::ids::{TopicId, TopicName, TopicNum, TopicPartition};
 use mds_kafka_broker_storage::log::Bounds;
 use mds_kafka_protocol::fetch_request::FetchTopic;
 use mds_kafka_protocol::fetch_response::{FetchableTopicResponse, PartitionData};
 use mds_kafka_protocol::record::deflated::{BATCH_OVERHEAD, Batch, Frame};
 use mds_kafka_protocol::{Body, ErrorCode, FetchRequest, FetchResponse};
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -130,34 +128,41 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: FetchReq
     }))
 }
 
-/// The topic of each requested one, or the code it is answered with.
+/// The number and partition count of each requested topic, or the code it is answered with. A
+/// topic named by name is read from the catalog at its newest state, since the name may now be
+/// another topic's; one named by id is taken from the topics kept, since an id names one topic.
 async fn lookup(
     state: &BrokerState,
     topics: &[FetchTopic],
     by_id: bool,
-) -> Vec<Result<Arc<ProduceTopic>, ErrorCode>> {
-    let highest = |topic: &FetchTopic| {
-        let partitions = topic.partitions.iter().flatten();
-        let highest = partitions.map(|p| p.partition).max().unwrap_or(0);
-        u32::try_from(highest).unwrap_or(0)
-    };
-    let found = if by_id {
+) -> Vec<Result<(TopicNum, u32), ErrorCode>> {
+    let found: Result<Vec<_>, _> = if by_id {
+        let highest = |topic: &FetchTopic| {
+            let partitions = topic.partitions.iter().flatten();
+            let highest = partitions.map(|p| p.partition).max().unwrap_or(0);
+            u32::try_from(highest).unwrap_or(0)
+        };
         let wanted: Vec<(TopicId, u32)> = topics
             .iter()
             .map(|t| (TopicId(t.topic_id.unwrap_or_default()), highest(t)))
             .collect();
-        state.topics().by_ids(&wanted).await
+        let found = state.topics().by_ids(&wanted).await;
+        found.map(|found| {
+            let found = found.into_iter();
+            found.map(|t| t.map(|t| (t.num, t.partitions))).collect()
+        })
     } else {
-        let wanted: Vec<Option<(TopicName, u32)>> = topics
+        let wanted: Vec<Option<TopicName>> = topics
             .iter()
-            .map(|t| Some((TopicName::parse(t.topic.as_ref()?).ok()?, highest(t))))
+            .map(|t| TopicName::parse(t.topic.as_ref()?).ok())
             .collect();
-        let asked: Vec<(TopicName, u32)> = wanted.iter().flatten().cloned().collect();
-        state.topics().find(&asked).await.map(|found| {
+        let asked: Vec<TopicName> = wanted.iter().flatten().cloned().collect();
+        state.catalog().by_names(&asked).await.map(|found| {
             let mut found = found.into_iter();
             wanted
                 .iter()
                 .map(|w| w.as_ref().and_then(|_| found.next().flatten()))
+                .map(|t| t.map(|t| (t.num, t.partitions)))
                 .collect()
         })
     };
@@ -176,13 +181,13 @@ async fn lookup(
 }
 
 /// The partitions of a requested topic, each with where it is or the code it is answered with.
-fn asked((topic, found): (FetchTopic, Result<Arc<ProduceTopic>, ErrorCode>)) -> Asked {
+fn asked((topic, found): (FetchTopic, Result<(TopicNum, u32), ErrorCode>)) -> Asked {
     let place = |index: i32| {
-        let topic = found.as_ref().map_err(|&code| code)?;
-        let partition = u32::try_from(index).ok().filter(|&p| p < topic.partitions);
+        let (num, partitions) = found?;
+        let partition = u32::try_from(index).ok().filter(|&p| p < partitions);
         let partition = partition.ok_or(ErrorCode::UnknownTopicOrPartition)?;
         Ok(TopicPartition {
-            topic: topic.num,
+            topic: num,
             partition,
         })
     };

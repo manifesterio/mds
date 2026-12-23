@@ -1,6 +1,7 @@
-//! The topics produce and fetch requests name, kept for a short time. A commit checks that its
-//! topics still exist, so a topic kept too long can delay a change but never store data for a
-//! deleted topic.
+//! The topics produce requests name, and fetch requests by id, kept for a short time. A commit
+//! checks that its topics still exist, so a topic kept too long can delay a change but never store
+//! data for a deleted topic. An id never names another topic, so a fetch by id may take a topic
+//! kept here; a name may, so a fetch by name may not.
 use mds_kafka_broker_core::batch::ProduceConfigs;
 use mds_kafka_broker_core::ids::{TopicId, TopicName, TopicNum};
 use mds_kafka_broker_core::topic::Topic;

@@ -12,7 +12,7 @@ use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{BatchAttribute, Compression, ErrorCode, ListOffsetsRequest};
 
 const EARLIEST: i64 = -2;
-const LATEST: i64 = -1;
+pub const LATEST: i64 = -1;
 const LARGEST: i64 = -3;
 const EARLIEST_LOCAL: i64 = -4;
 const LATEST_TIERED: i64 = -5;
@@ -66,7 +66,7 @@ async fn list(
 }
 
 /// The code, offset and timestamp of the one partition asked.
-async fn one(conn: &mut Conn, version: i16, asked: (i32, i64)) -> (i16, i64, i64) {
+pub async fn one(conn: &mut Conn, version: i16, asked: (i32, i64)) -> (i16, i64, i64) {
     let answers = list(conn, version, &[asked]).await;
     let [answer] = &answers[..] else {
         panic!("one answer, got {answers:?}");

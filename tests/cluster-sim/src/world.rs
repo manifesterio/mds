@@ -147,6 +147,9 @@ pub struct Scripted {
 pub struct Bugs {
     /// The proxy answers some reads of the catalog with the first answer it got to that read.
     pub stale_reads: bool,
+    /// The proxy answers half the reads of the catalog with the oldest answer it gave to that
+    /// read in the 1.5 s before, as a broker that keeps its topics for a while would see them.
+    pub late_topic_reads: bool,
     /// The proxy writes the topic counter of a create one lower, so that a number is given out
     /// twice.
     pub reuse_topic_number: bool,

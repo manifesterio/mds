@@ -1,9 +1,11 @@
 //! What consumers read: the answers to fetches and `ListOffsets` calls, read against the log the
 //! commits and the stored objects give.
 //!
-//! A topic is named by its name in a call, and a broker may serve the topic a name had for
-//! [`TOPIC_KEPT_MS`] after it was deleted or created again, so a call is read against every topic
-//! number its name may have meant while the call lasted.
+//! A call is read against every topic number its name or id may have meant while it lasted. A
+//! fetch by name and a `ListOffsets` call look their topics up at the newest state once they
+//! arrive, so a topic deleted before such a fetch was sent is never served for it. A fetch by id
+//! takes its topic from those a broker keeps, so the topic of an id may be served for
+//! [`TOPIC_KEPT_MS`] after it was deleted.
 use super::load::SETTLE_MS;
 use super::stored::{Entry, Log, TOPIC_KEPT_MS};
 use crate::history::{
@@ -88,19 +90,24 @@ fn lives(history: &History) -> Vec<Life> {
     found.into_values().collect()
 }
 
-/// The topic numbers a call by this name or id may have been served for.
+/// The topic numbers a fetch by this name or id may have been served for.
 fn candidates(lives: &[Life], event: &Event, ask: &Fetch) -> Vec<TopicNum> {
-    let named = |life: &&Life| match ask.topic_id {
-        Some(id) => life.id == id,
-        None => life.name == ask.topic,
-    };
-    may_have_meant(lives, event, named)
+    match ask.topic_id {
+        Some(id) => may_have_meant(lives, event, TOPIC_KEPT_MS, |life| life.id == id),
+        None => may_have_meant(lives, event, 0, |life| life.name == ask.topic),
+    }
 }
 
-fn may_have_meant(lives: &[Life], event: &Event, named: impl Fn(&&Life) -> bool) -> Vec<TopicNum> {
+/// The topics `named` that existed while the call lasted, or were deleted no more than `kept_ms`
+/// before it was sent.
+fn may_have_meant(
+    lives: &[Life],
+    event: &Event,
+    kept_ms: u64,
+    named: impl Fn(&&Life) -> bool,
+) -> Vec<TopicNum> {
     let lasted = |life: &&Life| {
-        life.created_ms <= event.end_ms
-            && event.start_ms <= life.gone_ms.saturating_add(TOPIC_KEPT_MS)
+        life.created_ms <= event.end_ms && event.start_ms <= life.gone_ms.saturating_add(kept_ms)
     };
     let found = lives.iter().filter(named).filter(lasted);
     found.map(|life| life.num).collect()
@@ -108,7 +115,7 @@ fn may_have_meant(lives: &[Life], event: &Event, named: impl Fn(&&Life) -> bool)
 
 /// The topic numbers a `ListOffsets` call by this name may have been answered for.
 fn listed_candidates(lives: &[Life], event: &Event, topic: &str) -> Vec<TopicNum> {
-    may_have_meant(lives, event, |life| life.name == topic)
+    may_have_meant(lives, event, 0, |life| life.name == topic)
 }
 
 /// The entries of the log by partition, each by its offset.

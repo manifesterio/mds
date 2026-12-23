@@ -33,6 +33,10 @@ use tonic::{Code, Request, Response, Status};
 /// How long the proxy waits for a replica before it gives up on it.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How old, at most, an answer is that the bug that answers reads of the catalog late gives: less
+/// than the time a broker may keep a topic it read.
+const LATE_MS: u64 = 1_500;
+
 /// How late a file commit reaches pulicat while a broker loses its heartbeats.
 const LATE_COMMITS: Duration = Duration::from_secs(4);
 
@@ -219,7 +223,8 @@ pub struct Proxy {
     marks: Mutex<BTreeSet<Vec<u8>>>,
     /// The files whose commit aborted, by their `w/` key, with the path their next commit takes.
     aborted: Mutex<BTreeMap<Vec<u8>, &'static str>>,
-    /// The answers to reads of the logs from the last seconds, for a replica that is behind.
+    /// The answers to reads of the logs from the last seconds, for a replica that is behind, and
+    /// to reads of the catalog, for the bug that answers them late.
     kept: Mutex<BTreeMap<Vec<u8>, Answers>>,
 }
 
@@ -675,17 +680,37 @@ impl Proxy {
         }
     }
 
-    /// For the bug that answers old reads: the first answer to this read, three times in ten.
+    /// For the bugs that answer old reads of the catalog: the first answer to this read, three
+    /// times in ten, or the oldest answer to it of the last [`LATE_MS`], half the time.
     fn old_answer<R: prost::Message + Default>(&self, request: &[u8]) -> Option<R> {
-        if !self.setup.bugs.stale_reads || !self.chance(30) {
-            return None;
-        }
-        let old = lock(&self.remembered).get(request).cloned()?;
-        R::decode(old.as_slice()).ok()
+        let bugs = self.setup.bugs;
+        let old = if bugs.stale_reads && self.chance(30) {
+            lock(&self.remembered).get(request).cloned()
+        } else if bugs.late_topic_reads && self.chance(50) {
+            let since = now_ms().saturating_sub(LATE_MS);
+            let kept = lock(&self.kept);
+            let mut answers = kept.get(request)?.iter();
+            answers
+                .find(|(at, _)| *at >= since)
+                .map(|(_, old)| old.clone())
+        } else {
+            None
+        };
+        R::decode(old?.as_slice()).ok()
     }
 
     fn remember(&self, request: Vec<u8>, answer: &impl prost::Message) {
-        if self.setup.bugs.stale_reads {
+        let bugs = self.setup.bugs;
+        if bugs.late_topic_reads {
+            let now = now_ms();
+            let mut kept = lock(&self.kept);
+            let answers = kept.entry(request.clone()).or_default();
+            answers.push_back((now, answer.encode_to_vec()));
+            while answers.front().is_some_and(|(at, _)| now > at + LATE_MS) {
+                answers.pop_front();
+            }
+        }
+        if bugs.stale_reads {
             lock(&self.remembered)
                 .entry(request)
                 .or_insert_with(|| answer.encode_to_vec());

@@ -637,6 +637,13 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   that its topics exist (K22). Decided on 2026-12-15.
 - Amended on 2026-12-21: Fetch uses the cache Produce uses, kept 2 s, by name and by topic ID. A
   deleted topic can be fetched for up to 2 s.
+- Amended on 2026-12-22: Fetch by name (versions 4 to 12) reads its topics from the catalog,
+  Linearizable, in one read per request, as ListOffsets does; a fetch that waits looks them up
+  once, when it arrives. Reason: after a topic is deleted and created again under the same name,
+  the cache could serve the deleted topic's records as the new one's, so a consumer skipped
+  records of the new topic or was answered a false OFFSET_OUT_OF_RANGE. Fetch by topic ID keeps
+  the cache: an ID names one topic only, so a deleted topic can still be fetched by its ID for up
+  to 2 s, and is then answered UNKNOWN_TOPIC_ID.
 
 **K56. A broker that cannot heartbeat for 9 s stops answering.**
 - The time runs from the moment the last heartbeat that succeeded was started. At 9 s the broker

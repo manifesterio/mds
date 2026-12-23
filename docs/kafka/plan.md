@@ -515,12 +515,13 @@ committed.
 - In:
   - Fetch v4–17: the file records in memory are tried first (K49). Otherwise entries are scanned
     from `d/{t}/{p}/l/{X+1}` (changed by E19: when none is found, the `i/` records give the file and
-    byte range, K49). A slice's base offset comes from `i` read with the counters (K63). Topics come
-    from the 2 s cache Produce uses (K55 as amended). A partition whose file GET fails or takes 5 s
-    answers KAFKA_STORAGE_ERROR (K42 as amended). Each batch's base offset written into its header,
-    outside the CRC; a fetch at an offset inside a batch returns the whole batch;
-    KIP-74 (only the first non-empty partition may pass `max_bytes`); `max_wait` and
-    `min_bytes`; OFFSET_OUT_OF_RANGE outside [log start, high watermark]; topic IDs from v13.
+    byte range, K49). A slice's base offset comes from `i` read with the counters (K63). Topics
+    named by ID come from the 2 s cache Produce uses; those named by name are read Linearizable,
+    once per request (K55 as amended). A partition whose file GET fails or takes 5 s answers
+    KAFKA_STORAGE_ERROR (K42 as amended). Each batch's base offset written into its header, outside
+    the CRC; a fetch at an offset inside a batch returns the whole batch; KIP-74 (only the first
+    non-empty partition may pass `max_bytes`); `max_wait` and `min_bytes`; OFFSET_OUT_OF_RANGE
+    outside [log start, high watermark]; topic IDs from v13.
   - Fetch sessions (KIP-227) are not kept: the answer always carries session 0, so clients send
     full fetches. `read_committed` reads like `read_uncommitted`, since there are no transactions.
   - The read path: the segment LRU (K42), range GETs for files above level 0, the high
@@ -619,10 +620,12 @@ tests run on the Air.
   read again before the fetch is answered (K43), and the simulation judges fetches that do not wait.
 - Found by model checking and fixed: batches that claim 2^31 - 1 records wrapped a file's record
   count, so other producers were answered offsets past the end (a file now closes first, K40); a
-  file that hangs cost a fetch 5 s per partition it held (the partitions are now read at once,
-  K42); and a fetch waited its whole `max_wait_ms` when `min_bytes` were there but whole batches
-  under the limits came to less, or `min_bytes` passed `max_bytes` (now counted as Kafka 3.9.1
-  counts them).
+  file that hangs cost a fetch 5 s per partition it held (the partitions are now read at once, K42);
+  a fetch waited its whole `max_wait_ms` when `min_bytes` were there but whole batches under the
+  limits came to less, or `min_bytes` passed `max_bytes` (now counted as Kafka 3.9.1 counts them);
+  and for up to 2 s after a topic was deleted and created again, a fetch by name through another
+  broker could return the deleted topic's records as the new one's (Fetch by name now reads the
+  catalog, K55).
 - Settled against Kafka 3.9.1:
   - ListOffsets with a special timestamp that the version does not have (-3 below version 7, -4
     below 8, -5 below 9), for a topic that does not exist, answers UNSUPPORTED_VERSION, at version
@@ -642,15 +645,16 @@ tests run on the Air.
     librdkafka's `0012_produce_consume` and `0034_offset_reset` count the end-of-partition events
     such answers raise, and franz-go's and kafka-java's consumer tests on the allow-lists poll
     their partitions after reading everything.
-- Changed from the plan: a slice's base offset comes from `i` read with the counters (K63); a
-  fetch looks in the file records in memory before the entries (K49); Fetch uses the topic cache
-  Produce uses, kept 2 s (K55); a partition whose file GET fails or takes 5 s answers
-  KAFKA_STORAGE_ERROR (K42); the cache is the `foyer-memory` crate, in memory only, a quarter of
-  the memory by default (K42); the fetch limit is an eighth of the memory (K44); ListOffsets
-  answers leader epoch 0, as 3.9.1 does (compatibility.md).
+- Changed from the plan: a slice's base offset comes from `i` read with the counters (K63); a fetch
+  looks in the file records in memory before the entries (K49); Fetch by topic ID uses the topic
+  cache Produce uses, kept 2 s, and Fetch by name reads the catalog once per request (K55); a
+  partition whose file GET fails or takes 5 s answers KAFKA_STORAGE_ERROR (K42); the cache is the
+  `foyer-memory` crate, in memory only, a quarter of the memory by default (K42); the fetch limit is
+  an eighth of the memory (K44); ListOffsets answers leader epoch 0, as 3.9.1 does
+  (compatibility.md).
 - Known until the split exists: a broker keeps every file record in memory (K49), and a
   ListOffsets lookup by time reads the partition from its start.
-- Lines: `kafka` 7,513 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
+- Lines: `kafka` 7,516 of 8,100, `manifester` 516 of 600 (`tools/loc.sh`).
 
 ## E17. Consumer groups
 

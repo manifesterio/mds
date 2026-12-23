@@ -2,8 +2,9 @@
 //! size, how long it waits, the codes of offsets and partitions that cannot be read, files that
 //! hang, entries, and a second broker on the same stores.
 use crate::common::{Bucket, Conn, Serving, recorder, value};
+use crate::list_offsets::{LATEST, one};
 use crate::produce::{records_of, request, sending};
-use crate::topics::create_ok;
+use crate::topics::{create_ok, delete, deletes_by_name};
 use bytes::Bytes;
 use mds_kafka_broker_storage::values::{EntryValue, encode_counter};
 use mds_kafka_protocol::fetch_request::{FetchPartition, FetchTopic};
@@ -1291,4 +1292,74 @@ async fn while_pulicat_cannot_be_read_a_waiting_fetch_answers_empty_and_works_ag
     assert_eq!(base, 2);
     assert_eq!(bases(partitions(&answer)[0]), [2]);
     assert!(took < Duration::from_secs(10), "answered after {took:?}");
+}
+
+/// Stores `count` records of `value` in partition 0 of `t`, sending again while the broker refuses
+/// them: its base offset.
+async fn stored(conn: &mut Conn, count: i32, value: &'static [u8]) -> i64 {
+    loop {
+        let answer = conn
+            .call("app", 11, sending("t", records_of(count, value)))
+            .await;
+        let stored = &answer.responses.unwrap()[0];
+        let stored = &stored.partition_responses.as_ref().unwrap()[0];
+        if stored.error_code == 0 {
+            return stored.base_offset;
+        }
+    }
+}
+
+/// The offset and first byte of each record of a partition.
+fn values(partition: &PartitionData) -> Vec<(i64, u8)> {
+    let mut found = Vec::new();
+    for batch in batches(partition) {
+        let read = inflated::Batch::try_from(batch).unwrap();
+        for record in &read.records {
+            let offset = batch.base_offset + i64::from(record.offset_delta);
+            found.push((offset, record.value.as_ref().unwrap()[0]));
+        }
+    }
+    found
+}
+
+/// `t` with 3 records `o`, fetched once by name through a broker, then deleted and created again
+/// through a second broker, which stores 5 records `n` in it: the two brokers, and a connection to
+/// the first.
+async fn created_again() -> (Serving, Serving, Conn) {
+    let (first, mut reading, _) = with_topic().await;
+    let second = first.beside(1).await;
+    let mut other = second.connect().await;
+    assert_eq!(stored(&mut other, 3, b"o").await, 0);
+    let answer = fetch(&mut reading, 11, ("t", [0; 16]), &[(0, 0, ROOM)], ROOMY).await;
+    assert_eq!(
+        values(partitions(&answer)[0]),
+        [(0, b'o'), (1, b'o'), (2, b'o')]
+    );
+    let deleted = delete(&mut other, 5, deletes_by_name(&["t"], 30_000)).await;
+    assert_eq!(deleted[0].2, 0, "{deleted:?}");
+    create_ok(&mut other, &["t"], 1).await;
+    assert_eq!(stored(&mut other, 3, b"n").await, 0);
+    assert_eq!(stored(&mut other, 2, b"n").await, 3);
+    (first, second, reading)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_by_name_after_the_topic_is_created_again_reads_only_the_new_topic() {
+    let (_first, _second, mut reading) = created_again().await;
+    let answer = fetch(&mut reading, 11, ("t", [0; 16]), &[(0, 0, ROOM)], ROOMY).await;
+    assert_eq!(codes(&answer), [(0, 0)]);
+    let found = values(partitions(&answer)[0]);
+    assert_eq!(
+        found,
+        [(0, b'n'), (1, b'n'), (2, b'n'), (3, b'n'), (4, b'n')]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_listed_after_the_topic_is_created_again_is_not_out_of_range_for_a_fetch_by_name() {
+    let (_first, _second, mut reading) = created_again().await;
+    let (listed, end, _) = one(&mut reading, 7, (0, LATEST)).await;
+    assert_eq!((listed, end), (0, 5));
+    let answer = fetch(&mut reading, 11, ("t", [0; 16]), &[(0, end, ROOM)], ROOMY).await;
+    assert_eq!(codes(&answer), [(0, 0)]);
 }

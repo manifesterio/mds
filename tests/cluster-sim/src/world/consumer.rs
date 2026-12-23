@@ -54,10 +54,6 @@ const MOST_IN_A_ROW: u32 = 8;
 /// The least time between two Metadata requests.
 const METADATA_EVERY_MS: u64 = 1_000;
 
-/// How long a consumer leaves a topic alone once Metadata names it new, or with another id: a
-/// broker may still serve the topic the name had before.
-const QUIET_MS: u64 = 2_500;
-
 /// The pause after a retriable error or a lost connection.
 const BACKOFF_MS: u64 = 200;
 
@@ -92,7 +88,6 @@ pub async fn run(plan: Consumer, seed: u64, recorder: Recorder) -> turmoil::Resu
         turn: 0,
         streak: 0,
         probing: false,
-        quiet: BTreeMap::new(),
         plan,
     };
     session.work().await;
@@ -137,8 +132,6 @@ struct Session {
     streak: u32,
     /// Whether the call being made leaves the position as it is.
     probing: bool,
-    /// The topics left alone, until when.
-    quiet: BTreeMap<String, u64>,
 }
 
 impl Session {
@@ -204,11 +197,9 @@ impl Session {
         }
     }
 
-    /// Every partition of the topics of the consumer that exist and are not left alone.
+    /// Every partition of the topics of the consumer that exist.
     fn partitions(&self) -> Vec<(String, i32)> {
-        let now = now_ms();
         let topics = self.plan.topics.iter();
-        let topics = topics.filter(|name| self.quiet.get(*name).is_none_or(|until| now >= *until));
         let found = topics.filter_map(|name| Some((name, self.known.topics.get(name)?.1)));
         found
             .flat_map(|(name, count)| (0..count).map(move |p| (name.clone(), p)))
@@ -312,7 +303,6 @@ impl Session {
             let before = self.known.topics.get(&name).map(|(old, _)| *old);
             if before != Some(id) {
                 self.forget(&name);
-                self.quiet.insert(name.clone(), now_ms() + QUIET_MS);
             }
             self.known.topics.insert(name, (id, count));
             let nodes = topic.partitions.iter().flatten().map(|p| p.leader_id);

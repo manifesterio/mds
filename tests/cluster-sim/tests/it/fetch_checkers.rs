@@ -162,12 +162,13 @@ fn the_stored_batches_checker_accepts_what_the_log_holds_by_name_and_by_id() {
     accepts(fetched_batches_are_the_stored_ones, &with(events));
 }
 
-#[test]
-fn the_stored_batches_checker_accepts_the_old_topic_of_a_name_just_after_it_was_deleted() {
+/// A fetch of `ask` sent at `start_ms` that returned the first batch of topic 1, after `t` was
+/// deleted and created again as topic 2 at 10 s, seen at 10.05 s.
+fn old_topic_after_delete(start_ms: u64, ask: Fetch) -> History {
     let mut history = with(vec![fetch(
-        10_500,
-        10_600,
-        asked(0, 100),
+        start_ms,
+        start_ms + 100,
+        ask,
         answer(NONE, 2, vec![batch(0, first())]),
     )]);
     history.commits.push(topic_write(1, "t", false));
@@ -175,7 +176,28 @@ fn the_stored_batches_checker_accepts_the_old_topic_of_a_name_just_after_it_was_
     for commit in &mut history.commits[3..] {
         (commit.sent_ms, commit.seen_ms) = (10_000, Some(10_050));
     }
+    history
+}
+
+#[test]
+fn the_stored_batches_checker_accepts_the_old_topic_of_an_id_just_after_it_was_deleted() {
+    let mut by_id = asked(0, 100);
+    by_id.version = 13;
+    by_id.topic_id = Some([1; 16]);
+    let history = old_topic_after_delete(10_500, by_id);
     accepts(fetched_batches_are_the_stored_ones, &history);
+}
+
+#[test]
+fn the_stored_batches_checker_takes_the_old_topic_of_a_name_only_before_its_delete_was_seen() {
+    let history = old_topic_after_delete(10_040, asked(0, 100));
+    accepts(fetched_batches_are_the_stored_ones, &history);
+    let history = old_topic_after_delete(10_060, asked(0, 100));
+    refuses(
+        fetched_batches_are_the_stored_ones,
+        &history,
+        "fetched_batches_are_the_stored_ones",
+    );
 }
 
 #[test]

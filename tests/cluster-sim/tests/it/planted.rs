@@ -38,6 +38,19 @@ fn stale_reads_are_caught_by_the_catalog_checker() {
 }
 
 #[test]
+fn a_fetch_by_name_served_for_a_deleted_topic_is_caught() {
+    let bugs = Bugs {
+        late_topic_reads: true,
+        ..Bugs::default()
+    };
+    caught(
+        "late topic reads",
+        bugs,
+        "fetched_batches_are_the_stored_ones",
+    );
+}
+
+#[test]
 fn a_reused_topic_number_is_caught() {
     let bugs = Bugs {
         reuse_topic_number: true,
