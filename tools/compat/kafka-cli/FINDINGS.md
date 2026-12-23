@@ -89,3 +89,29 @@ Why the 9 fail:
 - `delete_records`: no DeleteRecords.
 - `broker_api_versions`: the broker lists `Fetch(1): 4 to 17`, where 3.9.1 lists 0 to 17 (it
   serves record batches only, K37), and lists none of the group APIs yet.
+
+## Against manifester with consumer groups (2026-12-23)
+
+The broker now serves the classic group protocol as well: JoinGroup, SyncGroup, Heartbeat,
+LeaveGroup, DescribeGroups, ListGroups, DeleteGroups, OffsetCommit, OffsetFetch and OffsetDelete.
+DeleteRecords is not served yet. Started as above, with the `groups` table set as in franz-go's
+FINDINGS.md (its section on consumer groups), every scenario ran once (MODE=reference, from a copy
+of this folder, 332 s): passed 15, failed 2. The 15 then passed in allow mode twice (108 s each).
+
+`tests.allow` holds the 15: the 8 of before and the 7 that use a group.
+
+- `console_roundtrip_keyed`, `console_consumer_partitioned_keys` and
+  `console_consumer_group_resumes`: the console consumer with `--group` reads what the console
+  producer wrote, and a second consumer of the same group starts at the committed offset.
+- `groups_list_describe`: `kafka-consumer-groups.sh --list` names the group, and `--describe`
+  shows its offsets, lag and state.
+- `groups_reset_offsets`: `--reset-offsets` as a dry run changes nothing, and with `--execute`
+  moves the offsets to the earliest, a given offset, a shift and the latest.
+- `groups_delete_offsets`: `--delete-offsets` removes the group's offsets for the topic.
+- `groups_delete`: `--delete` removes the group, and a second delete says it does not exist.
+
+Why the other 2 fail:
+
+- Needs DeleteRecords, 1: `delete_records` ("The node does not support DELETE_RECORDS").
+- A broker difference, 1: `broker_api_versions`: the broker lists `Fetch(1): 4 to 17`, where 3.9.1
+  lists 0 to 17, because it serves record batches only (K37).

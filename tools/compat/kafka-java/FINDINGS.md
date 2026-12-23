@@ -320,3 +320,69 @@ Why the other 74 of `reference.pass` fail:
 - The known difference in Produce, 2: `PlaintextProducerSendTest.testBatchSizeZero` ("expected:
   <0> but was: <7>") and `testClose` ("Should have offset 100 ... but was: <9>"), as in the section
   above.
+
+## Against manifester with consumer groups (2026-12-23)
+
+The broker now serves the classic group protocol as well: JoinGroup, SyncGroup, Heartbeat,
+LeaveGroup, DescribeGroups, ListGroups, DeleteGroups, OffsetCommit, OffsetFetch and OffsetDelete.
+This section replaces the reasons above.
+
+Started as in franz-go's FINDINGS.md (its section on consumer groups: pulicat on its `s3` backend
+in the local SeaweedFS with the `cluster` and `groups` tables, a fresh cluster for every run, 65,536
+open files), with `MDS_NUM_PARTITIONS=1`, the Podman VM running and the Gradle heap at 1g. Runs
+(`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling`: the 15 classes of `reference.pass` (1,253 s). 112 of its 117 names passed: the
+   43 of before and 69 more. Two names outside `reference.pass` passed as well
+   (`PlaintextProducerSendTest.testCloseWithZeroTimeoutFromCallerThread` and
+   `testCloseWithZeroTimeoutFromSenderThread`); they cannot join the list.
+2. `run.sh` in allow mode with the 112 names and `ConsumerBounceTest.testCloseDuringRebalance`
+   (their classes whole, 924 s): the 112 passed, `testCloseDuringRebalance` failed.
+3. The same (915 s): the same.
+4. `testCloseDuringRebalance` alone (its class, 254 s): failed.
+5. `run.sh` in allow mode with the 112 names alone (836 s): all passed.
+6. `testCloseDuringRebalance` alone, the broker started with
+   `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS=0`, three times (243, 246 and 245 s): passed each time.
+7. `run.sh` in allow mode with the 113 names, the broker started with that variable at 0
+   (831 s): all passed.
+
+`tests.allow` holds the 113. Start the broker with `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS=0` for
+this suite, as the reference runs with `group.initial.rebalance.delay.ms=0`
+(`tools/kafka-reference.sh`): Kafka's own test brokers are set so, and
+`ConsumerBounceTest.testCloseDuringRebalance` gives the first rebalance of a new group 2 s
+(`ConsumerBounceTest.scala:423`). With the default of 3 s, as in runs 2 to 4, that test fails
+("Rebalance did not complete in time") and the other 112 pass.
+
+The 69 other new ones use a group, or commit and fetch offsets:
+
+- `PlaintextConsumerTest`, 17: `testAutoOffsetReset`, `testClusterResourceListener`,
+  `testConsumeMessagesWithCreateTime`, `testConsumingWithEmptyGroupId`, `testEndOffsets`,
+  `testGroupConsumption`, `testInterceptors`, `testPartitionPauseAndResume`, the five
+  `testPerPartitionLag...` and `testPerPartitionLead...` metrics tests, `testPositionRespectsTimeout`,
+  `testPositionRespectsWakeup`, `testSimpleConsumption` and
+  `testStaticConsumerDetectsNewPartitionCreatedAfterRestart`.
+- `PlaintextConsumerCommitTest`, 9: synchronous, asynchronous and automatic commits, commits on
+  close and on a rebalance, and commit metadata.
+- `PlaintextConsumerPollTest`, 9: polls that wait for an assignment, `max.poll.records`,
+  `max.poll.interval.ms`, and members whose sessions end when they stop polling or close.
+- `PlaintextConsumerCallbackTest`, 8: what a rebalance listener may do when partitions are
+  assigned and revoked.
+- `PlaintextConsumerFetchTest`, 7: fetch sizes with large records, `testFetchInvalidOffset` and
+  `testFetchOutOfRangeOffsetResetConfigEarliest`.
+- `PlaintextConsumerAssignTest`, 6: assigned partitions whose offsets are committed, fetched and
+  consumed from.
+- `PlaintextConsumerAssignorsTest`, 6: the range, round-robin and sticky assignors with several
+  consumers, and a member that rejoins.
+- `PlaintextConsumerSubscriptionTest`, 5: subscriptions by pattern, and subscriptions that grow
+  and shrink.
+- `MirrorMakerIntegrationTest`, 2: `testCommaSeparatedRegex` and
+  `testCommitOffsetsRemoveNonExistentTopics`.
+
+Why the other 4 of `reference.pass` fail:
+
+- A broker difference, 2: `PlaintextConsumerTest.testListTopics` ("expected: <5> but was: <4>")
+  and `ProducerFailureHandlingTest.testCannotSendToInternalTopic` ("Topic __consumer_offsets not
+  present in metadata") expect `__consumer_offsets`; the broker never creates it (K14).
+- The known difference in Produce, 2: `PlaintextProducerSendTest.testBatchSizeZero` ("expected:
+  <0> but was: <7>") and `testClose` ("Should have offset 100 ... but was: <11>"), as in the
+  section on Produce.

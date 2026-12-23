@@ -15,6 +15,7 @@
 //! | `MDS_GROUPS_ADDR`        | broker role: `host:port` of the pulicat server of `groups`; required when the process has no pulicat role, ignored otherwise | - |
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
+//! | `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS` | broker role: how long the broker waits for more members before the first rebalance of a new group completes, in milliseconds; Kafka's `group.initial.rebalance.delay.ms` | `3000` |
 //! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
 //! | `MDS_FETCH_MEMORY_BYTES` | broker role: the most bytes of fetched records the broker holds in answers not yet sent; past them a connection that has fetched reads no request until some are sent | an eighth of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
 //! | `MDS_SEGMENT_CACHE_BYTES` | broker role: the most bytes of files the broker keeps in memory for reads; past them the least recently used file is dropped | a quarter of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
@@ -200,6 +201,8 @@ fn broker(
     }
     broker.auto_create_topics =
         parsed(get, "MDS_AUTO_CREATE_TOPICS")?.unwrap_or(broker.auto_create_topics);
+    broker.group.initial_rebalance_delay_ms = parsed(get, "MDS_GROUP_INITIAL_REBALANCE_DELAY_MS")?
+        .unwrap_or(broker.group.initial_rebalance_delay_ms);
     broker.request_memory_bytes = match parsed(get, "MDS_REQUEST_MEMORY_BYTES")? {
         Some(bytes) => bytes,
         None => memory_share(read_file, REQUEST_SHARE),
@@ -519,6 +522,20 @@ mod tests {
         assert_eq!(set.broker.unwrap().broker.request_memory_bytes, 12345);
         let err = with_pulicat(&[("MDS_REQUEST_MEMORY_BYTES", "lots")]).unwrap_err();
         assert_eq!(err.variable, "MDS_REQUEST_MEMORY_BYTES");
+    }
+
+    #[test]
+    fn the_initial_rebalance_delay_variable_wins_and_zero_is_allowed() {
+        let set = with_pulicat(&[("MDS_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")]).unwrap();
+        assert_eq!(
+            set.broker.unwrap().broker.group.initial_rebalance_delay_ms,
+            0
+        );
+        let set = with_pulicat(&[]).unwrap();
+        let default = set.broker.unwrap().broker.group.initial_rebalance_delay_ms;
+        assert_eq!(default, 3_000);
+        let err = with_pulicat(&[("MDS_GROUP_INITIAL_REBALANCE_DELAY_MS", "soon")]).unwrap_err();
+        assert_eq!(err.variable, "MDS_GROUP_INITIAL_REBALANCE_DELAY_MS");
     }
 
     #[test]

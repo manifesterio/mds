@@ -47,6 +47,8 @@ TestEachTopic
 TestEmptyBatchClaimingRecords
 TestFetchManagerQuitDrainsPendingFetches
 TestFindCoordinatorSharderDoesNotMutateRequest
+TestGroupETL
+TestGroupSimple
 TestGzipCompressionLevels
 TestHookPollStart
 TestHookPollStartRecognized
@@ -57,6 +59,7 @@ TestIssue1505
 TestIssue325
 TestIssue337
 TestIssue434
+TestIssue523
 TestIssue648
 TestIssue769
 TestIssue810

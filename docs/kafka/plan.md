@@ -48,12 +48,14 @@ compatibility.md.
   simulation has a `groups` table with its own faults, group members with range and
   cooperative-sticky assignors, 15 fixed scenarios, and 24 checkers for the group invariants,
   each shown on hand-made histories and 19 of them by a planted bug as well; 1,000 seeds are
-  clean and no broker fault showed.
-- Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
-  included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
-  (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known
-  difference). api_versions::ranges_equal_the_apis_table waits for the last slice, as planned.
-  kafka-cli's broker_api_versions expects Fetch from version 0 and cannot pass as written (K37).
+  clean and no broker fault showed. C17e is done: the external suites run with groups, and the
+  allow-lists hold franz-go 145, librdkafka 75, kafka-java 113 and kafka-cli 15; see the outcome
+  below. E17 is not on `main` yet.
+- Still off the suites' allow-lists, 10 tests: those that expect `__consumer_offsets` (K14, 3),
+  ACLs (1), compaction (1) and DeleteRecords (1, E18); franz-go's `TestClient_Produce` (too
+  slow); kafka-java's `testBatchSizeZero` and `testClose` (E15's known difference); and
+  kafka-cli's broker_api_versions, which expects Fetch from version 0 and cannot pass as written
+  (K37). api_versions::ranges_equal_the_apis_table waits for the last slice, as planned.
 
 ## Roadmap
 
@@ -65,7 +67,7 @@ compatibility.md.
 | **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation | on `main` (6924d25) |
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
 | **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
-| **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation | in progress on `exp/E17-groups` |
+| **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | done on `exp/E17-groups`, not merged |
 | **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation | planned |
 | **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
 
@@ -756,6 +758,65 @@ group was not in the estimate. The signal of 13,520 lines stays.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
+
+**Outcome (2026-12-23), on `exp/E17-groups`, not merged:**
+- The broker serves the ten requests of the classic group protocol. 28 group conformance cases
+  pass, the 27 planned and one added for DescribeGroups' authorized operations: 87 of 91 in all.
+- A group is a state machine free of I/O (K45), driven by one task on its owner. The task writes
+  one transaction at a time; offset commits that wait behind a write share the next one (K32).
+- The whole-cluster simulation gains the `groups` table on its own replicas, with its own link
+  faults, and one or two groups a seed of two to four members, with a range assignor and
+  cooperative-sticky's two rounds; members crash, hang, leave and restart as static members, and
+  owners crash while a group is Stable or in the middle of a rebalance. 24 new checkers cover
+  I1–I19, each shown on hand-made histories. 19 of them also catch a bug planted in the proxy or
+  in a broker's settings. The other five judge only what an owner answers its members (I3, I4,
+  I11, I13, and what answers show of I5 and I6), which nothing outside the broker can make wrong.
+  15 scenarios with fixed seeds run the walk-throughs and the three cases that fail on nisshi.
+  1,000 seeds are clean and 254 tests pass; no fault of the broker showed. Over the 1,000 seeds:
+  105,190 transactions with offsets, 7,567 generations stored (4,858 with two members or more),
+  4,861 groups loaded by a second broker, 1,127 changes of owner with no rebalance, 690
+  transactions refused at the fence, 3,326 members removed when their session ended and 436 at
+  the rebalance timeout, 218 static members replaced, and 8,086 groups and 20,669 offsets
+  deleted by retention. Not run as scenarios: the frozen owner whose late commit is refused at
+  the fence (walk-through (g), row 7) and one row of (j); the random seeds reach the first.
+- The external suites against `manifester`, each new test three times in a row: franz-go 142 →
+  145 of 147, librdkafka 37 → 75 of 77, kafka-java 43 → 113 of 117, kafka-cli 8 → 15 of 17, with
+  all seven of its group tests. Each FINDINGS.md says why the others fail, test by test: three
+  expect `__consumer_offsets` (K14), one ACLs, one compaction (K13), one DeleteRecords, one Fetch
+  listed from version 0 (K37), two are E15's known difference, and one is too slow.
+- Found by the suites:
+  - kafka-java's `testCloseDuringRebalance` gives a new group's first rebalance 2 s. The broker
+    waited Kafka's default of 3 s and had no setting; the reference runs with 0. Added:
+    `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS`, 3000 by default. With 0 the test passes.
+  - A broker started over ssh on macOS may open 256 files. franz-go's `TestGroupETL` needs 335,
+    and the broker then refused connections until clients closed theirs. With a higher limit the
+    test passes; the README says to raise it.
+- Found in review, before any test showed it, and fixed:
+  - Loading read the group and then wrote the fence, as groups.md said, so a write of the old
+    owner between the two was missed. Loading now writes the fence first (groups.md 2.4).
+  - A request that reached a group's task as the task was forgetting the group was answered
+    NOT_COORDINATOR. The task now loads the group again when requests still wait.
+- Settled against Kafka 3.9.1: DescribeGroups asked for authorized operations answers 328
+  (READ, DELETE and DESCRIBE), with an authorizer and without, for a group that exists and for
+  one that does not; not asked, it answers the smallest 32-bit integer. The broker answers the
+  same; the case
+  `describe_groups::authorized_operations_are_read_delete_and_describe_when_asked` is on
+  `manifester.allow`.
+- Changed from the plan:
+  - DescribeGroups was built with the membership requests, since their cases call it.
+  - A member id holds at most the first 200 bytes of the client or instance id (K34).
+  - The retention pass has one path, through each group's task: it loads a group the broker
+    does not hold, 32 at a time, and drops groups at rest again (K35).
+  - A request for a group that is loading waits for the load, up to 5 s (groups.md, D12). A
+    JoinGroup or SyncGroup that another request of the same member replaces is answered
+    REBALANCE_IN_PROGRESS (D11).
+  - The member keys of other generations are deleted in the transaction that writes a
+    generation, when they fit.
+  - The simulation's members have their own loop; they are not built on the conformance suite's
+    client.
+- Known: the retention pass writes the fence of each idle group it loads, every pass.
+- Lines: `kafka` 11,635 of 11,800, `manifester` 540 of 600 (`tools/loc.sh`). The budget was
+  raised from 10,400: see above.
 
 ## E18. Retention, DeleteRecords and the background jobs
 

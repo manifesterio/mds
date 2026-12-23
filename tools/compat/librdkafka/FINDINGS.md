@@ -264,3 +264,43 @@ Why the other 40 fail:
   no key on a compacted topic. The broker stores them: compaction is not built (K13), and nothing
   checks keys until it is. Its other sub-tests pass.
 - ACLs, 1: `0081_admin` fails at CreateAcls, as before.
+
+## Against manifester with consumer groups (2026-12-23)
+
+The broker now serves the classic group protocol as well: JoinGroup, SyncGroup, Heartbeat,
+LeaveGroup, DescribeGroups, ListGroups, DeleteGroups, OffsetCommit, OffsetFetch and OffsetDelete.
+This section replaces the reasons above.
+
+Started as in franz-go's FINDINGS.md (its section on consumer groups: pulicat on its `s3` backend
+in the local SeaweedFS with the `cluster` and `groups` tables, a fresh cluster for every run, 65,536
+open files), with `MDS_NUM_PARTITIONS=4` and the listener on `[::]:39092`. Runs
+(`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling TEST_TIMEOUT=240`: all 77 names of `reference.pass`; passed 75, failed 2
+   (1,281 s).
+2. The 75 in allow mode: passed 75 (1,257 s).
+3. The 75 in allow mode: passed 75 (1,258 s).
+
+`tests.allow` holds the 75: the 37 of before and the 38 that needed a group.
+
+- Group membership and rebalances (JoinGroup, SyncGroup, Heartbeat, LeaveGroup), 23:
+  `0018_cgrp_term`, `0020_destroy_hang`, `0026_consume_pause`, `0033_regex_subscribe`,
+  `0040_io_event`, `0042_many_topics`, `0045_resubscribe_with_regex`,
+  `0045_subscribe_many_updates`, `0045_subscribe_update`, `0049_consume_conn_close`,
+  `0050_subscribe_adds`, `0051_assign_adds`, `0056_balanced_group_mt`, `0060_op_prio`,
+  `0069_consumer_add_parts`, `0083_cb_event`, `0084_destroy_flags`, `0089_max_poll_interval`,
+  `0091_max_poll_interval_timeout`, `0093_holb_consumer`, `0118_commit_rebalance`,
+  `0122_buffer_cleaning_after_rebalance` and `0132_strategy_ordering`.
+- Committed offsets and their metadata (OffsetCommit, OffsetFetch), 6: `0014_reconsume_191`,
+  `0029_assign_offset`, `0030_offset_commit`, `0099_commit_metadata`, `0130_store_offsets` and
+  `0140_commit_metadata`.
+- Listing and describing groups, 1: `0019_list_groups`.
+- Produce, then read back with a consumer that has a `group.id`, 8: `0067_empty_topic`,
+  `0076_produce_retry`, `0082_fetch_max_bytes`, `0090_idempotence`, `0092_mixed_msgver`,
+  `0094_idempotence_msg_timeout`, `0125_immediate_flush` and `0127_fetch_queue_backoff`.
+
+Why the other 2 fail:
+
+- A broker difference, 1: `0011_produce_batch` expects records with no key on a compacted topic
+  to be refused with INVALID_RECORD; compaction is not built (K13), as before.
+- A broker difference, 1: `0081_admin` fails at CreateAcls; ACLs are never served.
