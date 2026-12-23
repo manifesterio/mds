@@ -44,7 +44,11 @@ compatibility.md.
   DescribeGroups; 16 group cases joined `manifester.allow`, 75 of 90 in all. C17c is done:
   OffsetCommit, OffsetFetch, OffsetDelete, ListGroups and DeleteGroups, offset commits that
   share a write, the retention pass and the clearing of deleted groups; 11 more cases joined,
-  86 of 90, and every group request is listed and served.
+  86 of 90, and every group request is listed and served. C17d is done: the whole-cluster
+  simulation has a `groups` table with its own faults, group members with range and
+  cooperative-sticky assignors, 15 fixed scenarios, and 24 checkers for the group invariants,
+  each shown on hand-made histories and 19 of them by a planted bug as well; 1,000 seeds are
+  clean and no broker fault showed.
 - Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
   included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
   (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known

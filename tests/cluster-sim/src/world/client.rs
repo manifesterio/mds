@@ -3,16 +3,26 @@
 use super::broker::KAFKA_PORT;
 use super::record::{Recorder, now_ms};
 use super::{Scripted, broker_host};
-use crate::history::{Answer, Event, Op, PartitionAnswer, TopicAnswer};
+use crate::history::{
+    Answer, CommitOffset, DescribedGroup, Event, FetchedOffset, Op, PartitionAnswer, TopicAnswer,
+};
 use mds_kafka_broker_core::ids::{NodeId, RunId};
 use mds_kafka_protocol::create_partitions_request::CreatePartitionsTopic;
 use mds_kafka_protocol::create_topics_request::CreatableTopic;
 use mds_kafka_protocol::delete_topics_request::DeleteTopicState;
 use mds_kafka_protocol::metadata_request::MetadataRequestTopic;
+use mds_kafka_protocol::offset_commit_request::{
+    OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+};
+use mds_kafka_protocol::offset_delete_request::{
+    OffsetDeleteRequestPartition, OffsetDeleteRequestTopic,
+};
+use mds_kafka_protocol::offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopics};
 use mds_kafka_protocol::{
-    ApiKey, CreatePartitionsRequest, CreateTopicsRequest, DeleteTopicsRequest,
-    DescribeClusterRequest, FindCoordinatorRequest, Frame, Header, InitProducerIdRequest,
-    MetadataRequest, MetadataResponse, Request,
+    ApiKey, CreatePartitionsRequest, CreateTopicsRequest, DeleteGroupsRequest, DeleteTopicsRequest,
+    DescribeClusterRequest, DescribeGroupsRequest, FindCoordinatorRequest, Frame, Header,
+    InitProducerIdRequest, ListGroupsRequest, MetadataRequest, MetadataResponse,
+    OffsetCommitRequest, OffsetDeleteRequest, OffsetFetchRequest, Request,
 };
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -36,6 +46,7 @@ pub async fn run(index: usize, script: Vec<Scripted>, recorder: Recorder) -> tur
     let mut client = Client {
         connections: BTreeMap::new(),
         ids: BTreeMap::new(),
+        coordinators: BTreeMap::new(),
         correlation: 0,
         recorder,
     };
@@ -47,11 +58,12 @@ pub async fn run(index: usize, script: Vec<Scripted>, recorder: Recorder) -> tur
             None => format!("c{index}"),
         };
         let op = client.resolve(&step);
+        let broker = client.coordinator_of(&op).unwrap_or(step.connect_to);
         // Noted before it is sent, so that a call still waiting when the run ends counts as
         // unanswered.
         let mut event = Event {
             client: index,
-            broker: step.connect_to,
+            broker,
             run: None,
             zone: step.zone.clone(),
             start_ms: now_ms(),
@@ -64,7 +76,7 @@ pub async fn run(index: usize, script: Vec<Scripted>, recorder: Recorder) -> tur
             records.events.push(event.clone());
             records.events.len() - 1
         };
-        let (answer, run) = client.call(step.connect_to, &client_id, &op).await;
+        let (answer, run) = client.call(broker, &client_id, &op).await;
         client.learn(&op, &answer);
         (event.answer, event.run, event.end_ms) = (answer, run, now_ms());
         client.recorder.lock().events[at] = event;
@@ -76,6 +88,8 @@ struct Client {
     connections: BTreeMap<NodeId, TcpStream>,
     /// The id this client last saw for each topic name.
     ids: BTreeMap<String, [u8; 16]>,
+    /// The broker each group's coordinator was last said to be.
+    coordinators: BTreeMap<String, NodeId>,
     correlation: i32,
     recorder: Recorder,
 }
@@ -104,8 +118,30 @@ impl Client {
         }
     }
 
+    /// The broker a request about a group goes to, if the client was told the group's
+    /// coordinator: the one its last `FindCoordinator` for the group named.
+    fn coordinator_of(&self, op: &Op) -> Option<NodeId> {
+        let group = match op {
+            Op::OffsetCommit { group, .. }
+            | Op::OffsetFetch { group, .. }
+            | Op::OffsetDelete { group, .. } => group,
+            Op::DescribeGroups { groups } | Op::DeleteGroups { groups } => groups.first()?,
+            _ => return None,
+        };
+        self.coordinators.get(group).copied()
+    }
+
     fn learn(&mut self, op: &Op, answer: &Answer) {
         match (op, answer) {
+            (
+                Op::FindCoordinator { group },
+                Answer::Coordinator {
+                    node,
+                    error_code: 0,
+                },
+            ) => {
+                self.coordinators.insert(group.clone(), *node);
+            }
             (
                 Op::Create { name, .. },
                 Answer::Topic {
@@ -215,20 +251,12 @@ impl Client {
                     .await
                     .map(metadata_answer)
             }
-            Op::FindCoordinator { group } => {
-                let request = FindCoordinatorRequest::default()
-                    .key_type(Some(0))
-                    .coordinator_keys(Some(vec![group.clone()]));
-                self.send(broker, client_id, 4, request).await.map(|r| {
-                    let first = r.coordinators.unwrap_or_default().into_iter().next();
-                    first.map_or(
-                        Answer::None("no coordinator in the answer".to_owned()),
-                        |c| Answer::Coordinator {
-                            node: NodeId(c.node_id),
-                            error_code: c.error_code,
-                        },
-                    )
-                })
+            Op::FindCoordinator { group } => self.find_coordinator(broker, client_id, group).await,
+            Op::OffsetCommit { .. } | Op::OffsetFetch { .. } | Op::DescribeGroups { .. } => {
+                self.group_exchange(broker, client_id, op).await
+            }
+            Op::OffsetDelete { .. } | Op::ListGroups { .. } | Op::DeleteGroups { .. } => {
+                self.group_removal(broker, client_id, op).await
             }
             Op::DescribeCluster => {
                 let request = DescribeClusterRequest::default().endpoint_type(Some(1));
@@ -247,6 +275,151 @@ impl Client {
             _ => Err(OWN.to_owned()),
         };
         answer.unwrap_or_else(Answer::None)
+    }
+
+    async fn find_coordinator(
+        &mut self,
+        broker: NodeId,
+        client_id: &str,
+        group: &str,
+    ) -> Result<Answer, String> {
+        let request = FindCoordinatorRequest::default()
+            .key_type(Some(0))
+            .coordinator_keys(Some(vec![group.to_owned()]));
+        self.send(broker, client_id, 4, request).await.map(|r| {
+            let first = r.coordinators.unwrap_or_default().into_iter().next();
+            first.map_or(
+                Answer::None("no coordinator in the answer".to_owned()),
+                |c| Answer::Coordinator {
+                    node: NodeId(c.node_id),
+                    error_code: c.error_code,
+                },
+            )
+        })
+    }
+
+    /// Sends a request about a group and reads its answer.
+    async fn group_exchange(
+        &mut self,
+        broker: NodeId,
+        client_id: &str,
+        op: &Op,
+    ) -> Result<Answer, String> {
+        match op {
+            Op::OffsetCommit {
+                group,
+                member_id,
+                instance_id,
+                generation,
+                offsets,
+            } => {
+                let mut request = OffsetCommitRequest::default();
+                request.group_id.clone_from(group);
+                request.generation_id_or_member_epoch = Some(*generation);
+                request.member_id = Some(member_id.clone());
+                request.group_instance_id.clone_from(instance_id);
+                request.retention_time_ms = Some(-1);
+                request.topics = Some(commit_topics(offsets));
+                self.send(broker, client_id, 9, request).await.map(|r| {
+                    let topics = r.topics.unwrap_or_default().into_iter();
+                    let parts = topics.flat_map(|t| t.partitions.unwrap_or_default());
+                    Answer::GroupCodes {
+                        error_code: 0,
+                        codes: parts.map(|p| p.error_code).collect(),
+                    }
+                })
+            }
+            Op::OffsetFetch {
+                group,
+                partitions,
+                require_stable,
+            } => {
+                let mut asked = OffsetFetchRequestGroup::default();
+                asked.group_id.clone_from(group);
+                asked.member_epoch = Some(-1);
+                asked.topics = partitions.as_ref().map(|p| fetch_topics(p));
+                let mut request = OffsetFetchRequest::default();
+                request.require_stable = Some(*require_stable);
+                request.groups = Some(vec![asked]);
+                self.send(broker, client_id, 8, request)
+                    .await
+                    .map(offsets_fetched)
+            }
+            Op::DescribeGroups { groups } => {
+                let request = DescribeGroupsRequest::default()
+                    .groups(Some(groups.clone()))
+                    .include_authorized_operations(Some(false));
+                self.send(broker, client_id, 5, request).await.map(|r| {
+                    let groups = r.groups.unwrap_or_default().into_iter();
+                    Answer::Described(
+                        groups
+                            .map(|g| DescribedGroup {
+                                group: g.group_id,
+                                error_code: g.error_code,
+                                state: g.group_state,
+                                protocol_type: g.protocol_type,
+                                protocol: g.protocol_data,
+                                members: g
+                                    .members
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|m| m.member_id)
+                                    .collect(),
+                            })
+                            .collect(),
+                    )
+                })
+            }
+            _ => Err(OWN.to_owned()),
+        }
+    }
+
+    /// Sends a request that lists groups or deletes them or their offsets, and reads its answer.
+    async fn group_removal(
+        &mut self,
+        broker: NodeId,
+        client_id: &str,
+        op: &Op,
+    ) -> Result<Answer, String> {
+        match op {
+            Op::OffsetDelete { group, partitions } => {
+                let mut request = OffsetDeleteRequest::default();
+                request.group_id.clone_from(group);
+                request.topics = Some(delete_topics(partitions));
+                self.send(broker, client_id, 0, request).await.map(|r| {
+                    let topics = r.topics.unwrap_or_default().into_iter();
+                    let parts = topics.flat_map(|t| t.partitions.unwrap_or_default());
+                    Answer::GroupCodes {
+                        error_code: r.error_code,
+                        codes: parts.map(|p| p.error_code).collect(),
+                    }
+                })
+            }
+            Op::ListGroups { states } => {
+                let mut request = ListGroupsRequest::default();
+                request.states_filter = Some(states.clone());
+                self.send(broker, client_id, 4, request).await.map(|r| {
+                    let groups = r.groups.unwrap_or_default().into_iter();
+                    Answer::Listing {
+                        error_code: r.error_code,
+                        groups: groups
+                            .map(|g| (g.group_id, g.group_state.unwrap_or_default()))
+                            .collect(),
+                    }
+                })
+            }
+            Op::DeleteGroups { groups } => {
+                let request = DeleteGroupsRequest::default().groups_names(Some(groups.clone()));
+                self.send(broker, client_id, 2, request).await.map(|r| {
+                    let results = r.results.unwrap_or_default().into_iter();
+                    Answer::GroupCodes {
+                        error_code: 0,
+                        codes: results.map(|g| g.error_code).collect(),
+                    }
+                })
+            }
+            _ => Err(OWN.to_owned()),
+        }
     }
 
     /// An `InitProducerId` without a transactional id.
@@ -300,6 +473,83 @@ impl Client {
         let answer = Frame::response_from_bytes(&bytes[..], <Q::Response as ApiKey>::KEY, version)
             .map_err(|e| format!("decode: {e}"))?;
         Q::Response::try_from(answer.body).map_err(|_| "another kind of answer".to_owned())
+    }
+}
+
+/// The topics of an `OffsetCommit`: each run of offsets of one topic is one topic of the request,
+/// so that the codes of the answer come in the order of the offsets.
+pub(super) fn commit_topics(offsets: &[CommitOffset]) -> Vec<OffsetCommitRequestTopic> {
+    let mut topics: Vec<OffsetCommitRequestTopic> = Vec::new();
+    for offset in offsets {
+        let mut part = OffsetCommitRequestPartition::default();
+        part.partition_index = offset.partition;
+        part.committed_offset = offset.offset;
+        part.committed_metadata = Some(String::new());
+        part.committed_leader_epoch = Some(-1);
+        part.commit_timestamp = Some(-1);
+        match topics.last_mut() {
+            Some(last) if last.name == offset.topic => {
+                last.partitions.get_or_insert_with(Vec::new).push(part);
+            }
+            _ => {
+                let mut topic = OffsetCommitRequestTopic::default();
+                topic.name.clone_from(&offset.topic);
+                topic.partitions = Some(vec![part]);
+                topics.push(topic);
+            }
+        }
+    }
+    topics
+}
+
+/// The partitions of an `OffsetDelete`, a topic each.
+fn delete_topics(partitions: &[(String, i32)]) -> Vec<OffsetDeleteRequestTopic> {
+    partitions
+        .iter()
+        .map(|(name, partition)| {
+            let mut part = OffsetDeleteRequestPartition::default();
+            part.partition_index = *partition;
+            let mut topic = OffsetDeleteRequestTopic::default();
+            topic.name.clone_from(name);
+            topic.partitions = Some(vec![part]);
+            topic
+        })
+        .collect()
+}
+
+/// The partitions of an `OffsetFetch`, a topic each.
+pub(super) fn fetch_topics(partitions: &[(String, i32)]) -> Vec<OffsetFetchRequestTopics> {
+    partitions
+        .iter()
+        .map(|(name, partition)| {
+            let mut topic = OffsetFetchRequestTopics::default();
+            topic.name.clone_from(name);
+            topic.partition_indexes = Some(vec![*partition]);
+            topic
+        })
+        .collect()
+}
+
+/// The answer of an `OffsetFetch` of one group.
+pub(super) fn offsets_fetched(response: mds_kafka_protocol::OffsetFetchResponse) -> Answer {
+    let group = response.groups.unwrap_or_default().into_iter().next();
+    let Some(group) = group else {
+        return Answer::None("no group in the answer".to_owned());
+    };
+    let topics = group.topics.unwrap_or_default().into_iter();
+    let offsets = topics.flat_map(|topic| {
+        let name = topic.name;
+        let partitions = topic.partitions.unwrap_or_default().into_iter();
+        partitions.map(move |p| FetchedOffset {
+            topic: name.clone(),
+            partition: p.partition_index,
+            offset: p.committed_offset,
+            error_code: p.error_code,
+        })
+    });
+    Answer::OffsetsFetched {
+        error_code: group.error_code,
+        offsets: offsets.collect(),
     }
 }
 

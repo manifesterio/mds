@@ -9,6 +9,10 @@
 //! [`Timeline::window`]).
 mod catalog;
 mod fetched;
+mod group_answers;
+mod group_fence;
+mod group_offsets;
+mod groups;
 mod load;
 mod producer_ids;
 mod registry;
@@ -27,6 +31,25 @@ pub use fetched::{
     latest_offsets_cover_answered_produces, latest_offsets_never_fall,
     out_of_range_answers_are_true, records_are_fetched_soon_after_their_commit,
     storage_errors_come_from_failed_reads, waiting_fetches_answer_in_time,
+};
+pub use group_answers::{
+    assignments_are_the_stored_ones, commits_land_only_where_allowed,
+    join_phases_end_as_timers_say, leaders_sync_after_the_heal, one_leader_per_generation,
+    one_member_set_per_generation, parked_requests_are_answered, replaced_static_ids_are_fenced,
+    sessions_are_kept, silent_members_are_not_stored,
+};
+pub use group_fence::{
+    aborts_at_the_fence_are_justified, groups_are_written_only_when_asked,
+    replaced_owners_write_no_offsets, replaced_owners_write_no_records,
+};
+pub use group_offsets::{
+    empty_groups_without_offsets_are_deleted, groups_commit_only_what_they_read,
+    offset_fetches_show_stored_offsets, retention_keeps_what_the_rules_keep,
+};
+pub use groups::{
+    GROUP_SETTLE_MS, deleted_groups_leave_nothing, empty_groups_have_no_members,
+    generations_never_fall, old_generations_leave_no_member_keys,
+    stored_leaders_and_instances_are_sound, stored_members_are_the_leaders_sync,
 };
 pub use load::{SETTLE_MS, held_bytes_stay_within_the_limit, produces_are_answered_after_the_heal};
 pub use producer_ids::producer_ids_are_unique;
@@ -50,7 +73,7 @@ use std::fmt::Write as _;
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;
 
 /// Every checker, by name.
-pub const ALL: [(&str, Checker); 32] = [
+pub const ALL: [(&str, Checker); 56] = [
     ("catalog_consistent", catalog_consistent),
     ("topic_numbers_never_reused", topic_numbers_never_reused),
     ("one_create_wins", one_create_wins),
@@ -133,6 +156,81 @@ pub const ALL: [(&str, Checker); 32] = [
     (
         "out_of_range_answers_are_true",
         out_of_range_answers_are_true,
+    ),
+    ("generations_never_fall", generations_never_fall),
+    (
+        "stored_members_are_the_leaders_sync",
+        stored_members_are_the_leaders_sync,
+    ),
+    ("empty_groups_have_no_members", empty_groups_have_no_members),
+    (
+        "stored_leaders_and_instances_are_sound",
+        stored_leaders_and_instances_are_sound,
+    ),
+    (
+        "old_generations_leave_no_member_keys",
+        old_generations_leave_no_member_keys,
+    ),
+    ("deleted_groups_leave_nothing", deleted_groups_leave_nothing),
+    (
+        "replaced_owners_write_no_records",
+        replaced_owners_write_no_records,
+    ),
+    (
+        "replaced_owners_write_no_offsets",
+        replaced_owners_write_no_offsets,
+    ),
+    (
+        "aborts_at_the_fence_are_justified",
+        aborts_at_the_fence_are_justified,
+    ),
+    (
+        "groups_are_written_only_when_asked",
+        groups_are_written_only_when_asked,
+    ),
+    (
+        "commits_land_only_where_allowed",
+        commits_land_only_where_allowed,
+    ),
+    (
+        "replaced_static_ids_are_fenced",
+        replaced_static_ids_are_fenced,
+    ),
+    ("one_leader_per_generation", one_leader_per_generation),
+    (
+        "assignments_are_the_stored_ones",
+        assignments_are_the_stored_ones,
+    ),
+    (
+        "one_member_set_per_generation",
+        one_member_set_per_generation,
+    ),
+    ("sessions_are_kept", sessions_are_kept),
+    (
+        "silent_members_are_not_stored",
+        silent_members_are_not_stored,
+    ),
+    ("parked_requests_are_answered", parked_requests_are_answered),
+    (
+        "join_phases_end_as_timers_say",
+        join_phases_end_as_timers_say,
+    ),
+    ("leaders_sync_after_the_heal", leaders_sync_after_the_heal),
+    (
+        "retention_keeps_what_the_rules_keep",
+        retention_keeps_what_the_rules_keep,
+    ),
+    (
+        "empty_groups_without_offsets_are_deleted",
+        empty_groups_without_offsets_are_deleted,
+    ),
+    (
+        "offset_fetches_show_stored_offsets",
+        offset_fetches_show_stored_offsets,
+    ),
+    (
+        "groups_commit_only_what_they_read",
+        groups_commit_only_what_they_read,
     ),
 ];
 

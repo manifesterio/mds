@@ -2155,6 +2155,7 @@ dependencies = [
  "object_store",
  "prost",
  "pulicat-proto",
+ "pulicat-server",
  "pulicat-server-sim",
  "tokio",
  "tokio-stream",

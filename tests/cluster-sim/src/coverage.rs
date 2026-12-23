@@ -1,5 +1,7 @@
 //! How often a run took each path the checkers depend on, read from its history. The world adds
 //! what its hosts counted as they went.
+mod groups;
+
 use crate::checks::{
     Judged, dead_checked_calls, fetch_paths, out_of_order_answers, settled_calls,
     stored_producer_batches, storing_runs,
@@ -64,6 +66,33 @@ pub const REQUIRED: &[&str] = &[
     "s3.late_gets",
     "replica.lags",
     "proxy.lagged_reads",
+    "groups.cutoffs",
+    "groups.holds",
+    "groups.replica_crashes",
+    "groups.replica_lags",
+    "groups.commit_written",
+    "groups.loaded_by_second_broker",
+    "groups.submit_aborted_at_fence",
+    "groups.reached_stable",
+    "groups.rebalance_completed",
+    "groups.member_left",
+    "groups.member_removed_by_session",
+    "groups.member_removed_at_rebalance_timeout",
+    "groups.owner_changed_without_rebalance",
+    "groups.commit_rebalance_in_progress",
+    "groups.commit_illegal_generation",
+    "groups.turned_empty",
+    "groups.offsets_deleted_by_retention",
+    "groups.deleted_by_retention",
+    "groups.deleted_by_call",
+    "member.second_rounds",
+    "member.crashes",
+    "member.hangs",
+    "member.saw.member_id_required",
+    "member.saw.rebalance_in_progress",
+    "member.saw.illegal_generation",
+    "member.saw.unknown_member_id",
+    "member.saw.not_coordinator",
 ];
 
 /// The counts a history shows.
@@ -125,6 +154,7 @@ pub fn of(history: &History) -> BTreeMap<&'static str, u64> {
     for (name, count) in fetch_paths(history) {
         bump(name, count);
     }
+    groups::of(history, &mut bump);
     bump("settled.answers", settled_calls(history));
     bump("dead.checked_answers", dead_checked_calls(history));
     counts

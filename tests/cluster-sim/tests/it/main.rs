@@ -1,6 +1,8 @@
 pub mod checkers;
 pub mod common;
 pub mod fetch_checkers;
+pub mod group_checkers;
+pub mod groups;
 pub mod planted;
 pub mod produce_checkers;
 pub mod replay;

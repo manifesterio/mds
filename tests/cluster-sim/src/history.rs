@@ -1,6 +1,6 @@
 //! What the clients and the brokers did, as data the checkers read.
 use mds_kafka_broker_core::batch::Sequenced;
-use mds_kafka_broker_core::group::{CommittedOffset, GroupRecord, MemberRecord};
+use mds_kafka_broker_core::group::{self, CommittedOffset, GroupRecord, MemberRecord};
 use mds_kafka_broker_core::ids::{
     FileName, GroupNum, IngestSeq, MemberId, NodeId, RunId, TopicNum, TopicPartition, Zone,
 };
@@ -210,14 +210,17 @@ pub enum Answer {
     Fetched(Fetched),
     /// The partition's answer to a `ListOffsets` call.
     Listed(Listed),
-    /// A `JoinGroup`'s answer; the member ids are those of the members it lists, which only the
-    /// leader gets.
+    /// A `JoinGroup`'s answer. `protocol` is the one the group chose, and `members` the members it
+    /// lists with their instance ids, which only the leader gets. `skip_assignment` tells a
+    /// restarted static leader to leave the assignments as they are.
     Joined {
         error_code: i16,
         generation: i32,
+        protocol: String,
         leader: String,
         member_id: String,
-        members: Vec<String>,
+        members: Vec<(String, Option<String>)>,
+        skip_assignment: bool,
     },
     /// A `SyncGroup`'s answer: the member's assignment.
     Synced {
@@ -403,7 +406,15 @@ pub enum Write {
     Other(String),
 }
 
-/// One transaction the `cluster` table applied, in the table's commit order.
+/// The broker process that sent a Submit to the `groups` table, and the run it served when it
+/// first sent it; `None` when it had registered none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub node: NodeId,
+    pub run: Option<RunId>,
+}
+
+/// One transaction a table applied, in the table's commit order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     /// The log position of the entry that holds it. Reads see whole entries.
@@ -414,6 +425,26 @@ pub struct Commit {
     /// past it: it committed no later. `None` when nothing was seen past it.
     pub seen_ms: Option<u64>,
     pub writes: Vec<Write>,
+    /// Who sent it, for a commit of the `groups` table.
+    pub sender: Option<Sender>,
+}
+
+/// A Submit to the `groups` table that was answered aborted: the table applied none of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbortedSubmit {
+    /// The host of the broker process that sent it, its node, and the run it served.
+    pub host: &'static str,
+    pub node: NodeId,
+    pub run: Option<RunId>,
+    /// Whether its first operation checks, or deletes, the group's fence `ge/{num}`.
+    pub fence_first: bool,
+    /// When the proxy first received it, and when it was answered.
+    pub sent_ms: u64,
+    pub answered_ms: u64,
+    /// The index of the operation that failed.
+    pub failed_op: usize,
+    /// The key of each operation, in order.
+    pub keys: Vec<Vec<u8>>,
 }
 
 /// One run of a broker: what the table cannot say about it.
@@ -449,6 +480,11 @@ pub struct History {
     pub events: Vec<Event>,
     /// Every transaction the `cluster` table applied, in commit order.
     pub commits: Vec<Commit>,
+    /// Every transaction the `groups` table applied, in commit order. `sent_ms` and `seen_ms` are
+    /// those of its own log.
+    pub group_commits: Vec<Commit>,
+    /// Every Submit the `groups` table answered aborted, in the order of the answers.
+    pub group_aborts: Vec<AbortedSubmit>,
     pub runs: Vec<RunRecord>,
     /// Every change of the live set, in the order of `at_ms`.
     pub membership: Vec<MembershipChange>,
@@ -459,6 +495,11 @@ pub struct History {
     /// Each moment a broker's call to pulicat met a fault of the link or of a replica: it was
     /// delayed, refused, lost, or its replica failed or did not answer in time.
     pub link_faults: Vec<(NodeId, u64)>,
+    /// The same for a broker's calls to the `groups` table.
+    pub group_link_faults: Vec<(NodeId, u64)>,
+    /// The settings every broker runs its groups with, and how often it looks at their offsets.
+    pub group_config: group::Config,
+    pub group_retention_interval_ms: u64,
     /// When the plan's faults ended, if they did.
     pub healed_ms: Option<u64>,
     /// Every object S3 held at the end, by the file it is.

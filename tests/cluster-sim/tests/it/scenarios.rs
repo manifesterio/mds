@@ -2,22 +2,24 @@
 //! then. Each must run clean and take the path it is named for.
 use manifester_cluster_sim::world::{FETCH_MEMORY, REQUEST_MEMORY};
 use manifester_cluster_sim::{
-    Action, Answer, Bugs, Consumer, Layout, Op, Planned, Producer, Run, Scripted, Timed, World,
-    check_all,
+    Action, Answer, Bugs, CommitOffset, Consumer, Event, FetchedOffset, Layout, Op, Planned,
+    Producer, Run, Scripted, Timed, World, Write, check_all,
 };
-use mds_kafka_broker_core::ids::{NodeId, Zone};
+use mds_kafka_broker_core::ids::{GroupNum, NodeId, TopicNum, TopicPartition, Zone};
 
 const SEED: u64 = 7;
 const DUPLICATE: i16 = 46;
 
 /// Zones `az1`, `az2`, ... with `brokers` brokers each.
-fn layout(brokers: &[u8]) -> Layout {
+#[must_use]
+pub fn layout(brokers: &[u8]) -> Layout {
     let zones = (1..)
         .zip(brokers)
         .map(|(i, n)| (Zone::from(format!("az{i}").as_str()), *n));
     Layout {
         zones: zones.collect(),
         replicas: 3,
+        group_replicas: 3,
     }
 }
 
@@ -51,14 +53,15 @@ fn script(names: &[&str], deletes: &[(u64, &str)]) -> Vec<Scripted> {
 /// An idempotent producer of zone `az1` that sends a batch of 2 records of 512 bytes every
 /// `every_ms` from 2 s until `until_ms`, to each of `topics` in turn, and sends a batch again to
 /// another broker `elsewhere` times in a hundred.
-fn producer(
+#[must_use]
+pub fn producer(
     index: usize,
     every_ms: u64,
     until_ms: u64,
     topics: &[&str],
     elsewhere: u64,
 ) -> Producer {
-    let times = (2_000..until_ms).step_by(usize::try_from(every_ms).unwrap());
+    let times = (2_000..until_ms).step_by(usize::try_from(every_ms).unwrap_or(1));
     let batches = times
         .zip(topics.iter().cycle())
         .zip(0..)
@@ -82,7 +85,8 @@ fn producer(
     }
 }
 
-fn at(at_ms: u64, action: Action) -> Timed {
+#[must_use]
+pub fn at(at_ms: u64, action: Action) -> Timed {
     Timed { at_ms, action }
 }
 
@@ -114,8 +118,13 @@ fn clean(
     clean_reading(layout, script, (producers, &[]), plan, run_ms)
 }
 
+/// Runs a scenario with consumers and no bug planted and checks that it is clean.
+///
+/// # Panics
+/// When a checker finds a violation.
 #[track_caller]
-fn clean_reading(
+#[must_use]
+pub fn clean_reading(
     layout: Layout,
     script: &[Scripted],
     clients: (&[Producer], &[Consumer]),
@@ -155,7 +164,7 @@ fn planted_reading(
         .unwrap_or_else(|e| panic!("the run failed: {e}"))
 }
 
-/// Node 1, whose only producer is not idempotent, loses its heartbeats from 5 s to 19 s while
+/// Node 1, whose only producer is not idempotent, loses its heartbeats from 6 s to 19 s while
 /// its commits reach pulicat 4 s late: its run ends, the next run fences it, and the last commit
 /// of the fenced run arrives after the fence.
 #[must_use]
@@ -163,7 +172,7 @@ pub fn heartbeats_lost(bugs: Bugs) -> Run {
     let mut unnumbered = producer(0, 100, 25_000, &["t0"], 0);
     (unnumbered.idempotent, unnumbered.acks) = (false, 1);
     let plan = [
-        at(5_000, Action::LoseHeartbeats(NodeId(1))),
+        at(6_000, Action::LoseHeartbeats(NodeId(1))),
         at(19_000, Action::KeepHeartbeats(NodeId(1))),
         at(25_000, Action::Heal),
     ];
@@ -177,7 +186,8 @@ pub fn heartbeats_lost(bugs: Bugs) -> Run {
     )
 }
 
-fn count(run: &Run, name: &str) -> u64 {
+#[must_use]
+pub fn count(run: &Run, name: &str) -> u64 {
     run.counters.get(name).copied().unwrap_or(0)
 }
 
@@ -558,4 +568,329 @@ fn consumers_keep_reading_while_three_brokers_drop_to_one_and_return() {
             "consumer {client} read too little: {read:?}"
         );
     }
+}
+
+/// A step of scripted client `client` at `at_ms`, which connects to `node`.
+#[must_use]
+pub fn step(client: usize, node: NodeId, at_ms: u64, op: Op) -> Scripted {
+    Scripted {
+        at_ms,
+        client,
+        zone: None,
+        connect_to: node,
+        op,
+        by_id: false,
+    }
+}
+
+#[must_use]
+pub fn find(group: &str) -> Op {
+    Op::FindCoordinator {
+        group: group.to_owned(),
+    }
+}
+
+/// The commit of a simple consumer: generation -1 and no member.
+#[must_use]
+pub fn commit(group: &str, topic: &str, offset: i64) -> Op {
+    Op::OffsetCommit {
+        group: group.to_owned(),
+        member_id: String::new(),
+        instance_id: None,
+        generation: -1,
+        offsets: vec![CommitOffset {
+            topic: topic.to_owned(),
+            partition: 0,
+            offset,
+        }],
+    }
+}
+
+#[must_use]
+pub fn fetch_offsets(group: &str) -> Op {
+    Op::OffsetFetch {
+        group: group.to_owned(),
+        partitions: None,
+        require_stable: false,
+    }
+}
+
+/// Whether the answer says every offset of a commit was stored.
+#[must_use]
+pub fn stored(event: &Event) -> bool {
+    matches!(&event.answer, Answer::GroupCodes { error_code: 0, codes }
+        if !codes.is_empty() && codes.iter().all(|code| *code == 0))
+}
+
+/// The events of `run` whose request `op` matches, in the order they started.
+#[must_use]
+pub fn events_of(run: &Run, op: impl Fn(&Op) -> bool) -> Vec<&Event> {
+    run.history.events.iter().filter(|e| op(&e.op)).collect()
+}
+
+/// The first group of `groups` that the broker of `node` coordinates when nothing disturbs the
+/// cluster of two brokers, found by asking at 6 s.
+fn group_of(node: NodeId, groups: &[&str]) -> String {
+    let steps: Vec<Scripted> = (1..)
+        .zip(groups)
+        .map(|(client, group)| step(client, NodeId(1), 6_000, find(group)))
+        .collect();
+    let run = clean(
+        layout(&[1, 1]),
+        &steps,
+        &[],
+        &[at(9_000, Action::Heal)],
+        12_000,
+    );
+    let asked = events_of(&run, |op| matches!(op, Op::FindCoordinator { .. }));
+    asked
+        .iter()
+        .find_map(|e| match (&e.op, &e.answer) {
+            (
+                Op::FindCoordinator { group },
+                Answer::Coordinator {
+                    node: n,
+                    error_code: 0,
+                },
+            ) if *n == node => Some(group.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no group of {groups:?} is coordinated by node {}", node.0))
+}
+
+/// The writes of the `groups` table's commits, in log order.
+#[must_use]
+pub fn group_writes(run: &Run) -> Vec<&Write> {
+    run.history
+        .group_commits
+        .iter()
+        .flat_map(|c| &c.writes)
+        .collect()
+}
+
+/// The nodes that wrote the fence of a group, in log order. A node that writes it again right
+/// after itself, as it does each time a retention pass loads the group, counts once.
+#[must_use]
+pub fn fence_owners(run: &Run) -> Vec<NodeId> {
+    let fences = group_writes(run).into_iter().filter_map(|w| match w {
+        Write::GroupFence {
+            owner: Some((node, _)),
+            ..
+        } => Some(*node),
+        _ => None,
+    });
+    let mut owners: Vec<NodeId> = fences.collect();
+    owners.dedup();
+    owners
+}
+
+#[test]
+fn a_simple_consumers_commit_is_read_back_through_the_coordinator_and_the_table_holds_it() {
+    let mut steps = script(&["t0"], &[]);
+    steps.extend([
+        step(1, NodeId(1), 6_000, find("g0")),
+        step(1, NodeId(1), 6_500, commit("g0", "t0", 42)),
+        step(1, NodeId(2), 8_000, find("g0")),
+        step(1, NodeId(2), 8_500, fetch_offsets("g0")),
+        step(
+            1,
+            NodeId(2),
+            9_000,
+            Op::DescribeGroups {
+                groups: vec!["g0".to_owned()],
+            },
+        ),
+    ]);
+    let run = clean(
+        layout(&[1, 1]),
+        &steps,
+        &[],
+        &[at(12_000, Action::Heal)],
+        15_000,
+    );
+    let committed = events_of(&run, |op| matches!(op, Op::OffsetCommit { .. }));
+    assert!(
+        stored(committed[0]),
+        "the commit was not stored: {:?}",
+        committed[0]
+    );
+    let owner = committed[0].broker;
+    let read = events_of(&run, |op| matches!(op, Op::OffsetFetch { .. }));
+    let want = FetchedOffset {
+        topic: "t0".to_owned(),
+        partition: 0,
+        offset: 42,
+        error_code: 0,
+    };
+    assert_eq!(read[0].broker, owner);
+    assert!(
+        matches!(&read[0].answer, Answer::OffsetsFetched { error_code: 0, offsets } if offsets == &[want]),
+        "the offset was not read back: {:?}",
+        read[0]
+    );
+    let described = events_of(&run, |op| matches!(op, Op::DescribeGroups { .. }));
+    assert!(
+        matches!(&described[0].answer, Answer::Described(groups)
+            if groups.len() == 1 && groups[0].error_code == 0 && groups[0].state == "Empty"),
+        "the group was not described as empty: {:?}",
+        described[0]
+    );
+    let writes = group_writes(&run);
+    let num = GroupNum(1);
+    let has = |found: &dyn Fn(&&Write) -> bool| writes.iter().any(found);
+    assert!(has(&|w| matches!(w, Write::GroupCounter(1))), "{writes:#?}");
+    assert!(
+        has(&|w| matches!(w, Write::GroupName { name, num: Some(n) } if name == "g0" && *n == num)),
+        "{writes:#?}"
+    );
+    assert!(
+        has(
+            &|w| matches!(w, Write::Group { num: n, group: Some((name, _)) } if *n == num && name == "g0")
+        ),
+        "{writes:#?}"
+    );
+    assert_eq!(fence_owners(&run), [owner], "{writes:#?}");
+    assert!(
+        has(
+            &|w| matches!(w, Write::GroupOffset { num: n, at: TopicPartition { topic: TopicNum(_), partition: 0 }, offset: Some(o) }
+            if *n == num && o.offset == 42)
+        ),
+        "{writes:#?}"
+    );
+    assert!(count(&run, "groups.commit_written") > 0);
+}
+
+#[test]
+fn a_commit_is_read_back_through_the_new_coordinator_after_the_old_one_crashes() {
+    let owner = NodeId(1);
+    let group = group_of(owner, &["g0", "g1", "g2", "g3"]);
+    let survivor = NodeId(2);
+    let mut steps = script(&["t0"], &[]);
+    steps.extend([
+        step(1, survivor, 6_000, find(&group)),
+        step(1, survivor, 6_500, commit(&group, "t0", 42)),
+        step(1, survivor, 30_000, find(&group)),
+        step(1, survivor, 30_500, fetch_offsets(&group)),
+    ]);
+    let plan = [
+        at(9_000, Action::CrashBroker(owner)),
+        at(38_000, Action::Heal),
+    ];
+    let run = clean(layout(&[1, 1]), &steps, &[], &plan, 45_000);
+    let read = events_of(&run, |op| matches!(op, Op::OffsetFetch { .. }));
+    assert_eq!(read[0].broker, survivor, "{:?}", read[0]);
+    assert!(
+        matches!(&read[0].answer, Answer::OffsetsFetched { error_code: 0, offsets }
+            if offsets.len() == 1 && offsets[0].offset == 42),
+        "the offset was not read back through the new coordinator: {:?}",
+        read[0]
+    );
+    assert_eq!(
+        fence_owners(&run),
+        [owner, survivor],
+        "{:#?}",
+        group_writes(&run)
+    );
+    assert!(count(&run, "groups.loaded_by_second_broker") > 0);
+}
+
+#[test]
+fn a_broker_cut_off_from_the_groups_replicas_serves_produce_and_fetch_but_no_group_request() {
+    let group = group_of(NodeId(1), &["g0", "g1", "g2", "g3"]);
+    let node = NodeId(1);
+    let steps = {
+        let mut steps = script(&["t0"], &[]);
+        steps.extend([
+            step(1, node, 10_000, commit(&group, "t0", 1)),
+            step(2, node, 12_000, commit(&group, "t0", 2)),
+            step(3, node, 30_000, commit(&group, "t0", 3)),
+        ]);
+        steps
+    };
+    let producers = [producer(0, 100, 30_000, &["t0"], 0)];
+    let readers = [consumer(0, "az1", &["t0"], 3_000, 30_000)];
+    let plan = [
+        at(8_000, Action::CutOffGroups(node)),
+        at(25_000, Action::ReconnectGroups(node)),
+        at(35_000, Action::Heal),
+    ];
+    let run = clean_reading(
+        layout(&[1, 1]),
+        &steps,
+        (&producers, &readers),
+        &plan,
+        40_000,
+    );
+    let cut = 9_000..24_000;
+    let produced = run.history.events.iter().filter(|e| {
+        e.broker == node
+            && cut.contains(&e.start_ms)
+            && matches!(e.answer, Answer::Produced { error_code: 0, .. })
+    });
+    assert!(
+        produced.count() > 0,
+        "node 1 acknowledged no produce while it was cut off from the groups replicas"
+    );
+    let fetched = run.history.events.iter().filter(|e| {
+        e.broker == node
+            && cut.contains(&e.start_ms)
+            && matches!(&e.answer, Answer::Fetched(f) if f.error_code == 0 && !f.batches.is_empty())
+    });
+    assert!(
+        fetched.count() > 0,
+        "node 1 fetched no records while it was cut off"
+    );
+    let commits = events_of(&run, |op| matches!(op, Op::OffsetCommit { .. }));
+    for event in &commits {
+        let offset = match &event.op {
+            Op::OffsetCommit { offsets, .. } => offsets[0].offset,
+            _ => 0,
+        };
+        if offset < 3 {
+            assert!(
+                !stored(event) || event.end_ms >= 25_000,
+                "a commit was stored through the cut link at {} ms: {event:?}",
+                event.end_ms
+            );
+        } else {
+            assert!(
+                stored(event),
+                "the commit after the link came back failed: {event:?}"
+            );
+        }
+    }
+    assert!(count(&run, "groups.cutoffs") > 0);
+}
+
+#[test]
+fn commits_are_stored_while_one_groups_replica_is_down() {
+    let mut steps = script(&["t0"], &[]);
+    steps.extend([
+        step(1, NodeId(1), 6_000, find("g0")),
+        step(1, NodeId(1), 12_000, commit("g0", "t0", 1)),
+        step(1, NodeId(1), 14_000, commit("g0", "t0", 2)),
+        step(1, NodeId(1), 16_000, fetch_offsets("g0")),
+    ]);
+    let plan = [
+        at(5_000, Action::CrashGroupReplica(0)),
+        at(30_000, Action::RestartGroupReplica(0)),
+        at(32_000, Action::Heal),
+    ];
+    let run = clean(layout(&[1, 1]), &steps, &[], &plan, 40_000);
+    let commits = events_of(&run, |op| matches!(op, Op::OffsetCommit { .. }));
+    assert_eq!(commits.len(), 2);
+    for event in commits {
+        assert!(
+            stored(event),
+            "a commit failed with a replica down: {event:?}"
+        );
+    }
+    let read = events_of(&run, |op| matches!(op, Op::OffsetFetch { .. }));
+    assert!(
+        matches!(&read[0].answer, Answer::OffsetsFetched { error_code: 0, offsets }
+            if offsets.len() == 1 && offsets[0].offset == 2),
+        "{:?}",
+        read[0]
+    );
+    assert_eq!(count(&run, "groups.replica_crashes"), 1);
 }

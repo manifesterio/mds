@@ -532,7 +532,7 @@ pub fn deleted_topics_stay_deleted(history: &History) -> Vec<Violation> {
 /// only when a stored value is corrupt or pulicat refused a call, and neither is expected here.
 ///
 /// Read in the answer of every create, delete and grow, every topic of every Metadata answer,
-/// every coordinator answer and every producer id answer.
+/// every coordinator answer, every producer id answer and every answer to a group request.
 pub fn no_unknown_server_errors(history: &History) -> Vec<Violation> {
     let failed = code(ErrorCode::UnknownServerError);
     let mut found = Vec::new();
@@ -541,20 +541,24 @@ pub fn no_unknown_server_errors(history: &History) -> Vec<Violation> {
             Answer::Topic { error_code, .. }
             | Answer::Coordinator { error_code, .. }
             | Answer::ProducerId { error_code, .. }
-            | Answer::Produced { error_code, .. } => vec![*error_code],
+            | Answer::Produced { error_code, .. }
+            | Answer::Joined { error_code, .. }
+            | Answer::Synced { error_code, .. }
+            | Answer::Beat { error_code }
+            | Answer::Listing { error_code, .. } => vec![*error_code],
             Answer::Metadata { topics, .. } => topics.iter().map(|t| t.error_code).collect(),
             Answer::Fetched(fetched) => vec![fetched.error_code],
             Answer::Listed(listed) => vec![listed.error_code],
-            // No client sends a group request yet, so no group answer exists.
-            Answer::Cluster { .. }
-            | Answer::None(_)
-            | Answer::Joined { .. }
-            | Answer::Synced { .. }
-            | Answer::Beat { .. }
-            | Answer::GroupCodes { .. }
-            | Answer::OffsetsFetched { .. }
-            | Answer::Described(_)
-            | Answer::Listing { .. } => Vec::new(),
+            Answer::GroupCodes { error_code, codes } => [vec![*error_code], codes.clone()].concat(),
+            Answer::OffsetsFetched {
+                error_code,
+                offsets,
+            } => {
+                let each = offsets.iter().map(|o| o.error_code);
+                std::iter::once(*error_code).chain(each).collect()
+            }
+            Answer::Described(groups) => groups.iter().map(|g| g.error_code).collect(),
+            Answer::Cluster { .. } | Answer::None(_) => Vec::new(),
         };
         if codes.contains(&failed) {
             found.push(Violation::new(

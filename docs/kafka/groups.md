@@ -199,8 +199,8 @@ follow [design.md](design.md#groups).
 | name | `Submit` | when |
 |---|---|---|
 | NEW-GROUP | `Submit[Put groups = n+1 @v, Put gn/payments-svc = n+1 if absent, Put g/{n+1} = {EMPTY, generation 0, protocol_type "", …} if absent, Put ge/{n+1} = {node, run, now} if absent]` | The group's first write: its first SYNC-WRITE, or its first COMMIT. K33. It returns `f`. If only `groups @v` fails, another group took the number: read `groups` again and retry. If `gn/{name}` is the op that fails, the group exists: LOAD it. |
-| SYNC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G, protocol_type, protocol, leader, state_ms}, Put gm/9/G/{member} = {instance_id, client_id, host, session_ms, rebalance_ms, subscription, assignment} for each member]`; then `Delete gm/9/P/…` in pages, each page starting with `Check ge/9 @f` | T15. See the size bound below. |
-| EMPTY-WRITE | `Submit[Check ge/9 @f, Put g/9 = {EMPTY, generation G, protocol_type kept, protocol "", leader "", state_ms = now}]`; then `Delete gm/9/P/…` in pages, each starting with `Check ge/9 @f` | T10. |
+| SYNC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G, protocol_type, protocol, leader, state_ms}, Put gm/9/G/{member} = {instance_id, client_id, host, session_ms, rebalance_ms, subscription, assignment} for each member, Delete gm/9/P/…]`: the deletes of the other generations' member keys follow the record in the same `Submit` while it fits the bounds, and in further pages, each starting with `Check ge/9 @f`, when it does not | T15. See the size bound below. |
+| EMPTY-WRITE | `Submit[Check ge/9 @f, Put g/9 = {EMPTY, generation G, protocol_type kept, protocol "", leader "", state_ms = now}, Delete gm/9/P/…]`, the deletes in further pages when they do not fit, each starting with `Check ge/9 @f` | T10. |
 | STATIC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G (same), …, leader (the new ID if the old member was the leader)}, Delete gm/9/G/{old ID}, Put gm/9/G/{new ID}]` | T26. |
 | COMMIT | `Submit[Check ge/9 @f, Put go/9/17/{p} = {offset, leader_epoch, metadata, commit_ms, expire_ms}]` | An accepted OffsetCommit. `expire_ms` is set only when the request is v2–4 with `retention_time_ms` other than −1: the commit time plus `retention_time_ms`. |
 | OFFSET-DELETE | `Submit[Check ge/9 @f, Delete go/9/17/{p}]` | OffsetDelete (3.11). |
@@ -649,7 +649,9 @@ Duplicate IDs are dropped. Each group is answered separately.
 
 Time is seconds on the owner's clock. The owner is broker 3. "Written" is a name from
 [2.4](#24-the-writes). "State" is the owner's state after the row. Heartbeats not listed are
-answered NONE and only restart SESS.
+answered NONE and only restart SESS. The tables show the deletes of the old generation's member
+keys as a `Submit` of their own, in the row after the write; they are in the same `Submit` as the
+record whenever it fits the bounds of [2.4](#24-the-writes).
 
 ### (a) The first join of three consumers
 
