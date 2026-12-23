@@ -265,6 +265,29 @@ Verification:
 - [x] Deslop: workspace count stayed 58. `Process::registering` and `Process::last_beat_ms` are not new errors.
 - [x] Perf: the cluster-sim pin test finished in 1.78s, against 1.82s on trunk.
 
+## replica-check
+
+Depends on: `replica-world`.
+
+Files it may touch:
+
+- `pulicat/sim/src/replica_check.rs`
+- `pulicat/sim/src/replica_check/ledger.rs`
+- `pulicat/sim/src/replica_check/model.rs`
+- `pulicat/sim/src/replica_check/scan.rs`
+- `pulicat/sim/src/replica_check/watch.rs`
+
+The one change: move `ReplicaLedger`, `RefModel`, and `ReplicaWatch` into modules that own their data. Scan helpers move with the scan page. The parent keeps the snapshot, the violation types, and the public checks.
+
+Result you see: `replica_check.rs` is 170 lines. `lib.rs` still re-exports the same public names. Deslop reports no new error from the split.
+
+Verification:
+
+- [x] Unit: `make check` passes. `replica_world` ran 14 tests. `server_sim` ran 21 tests.
+- [x] Live: replica-world seeds stayed `668c8f5c3cad421b` and `26eab2deeff66e49`. Server-sim seeds stayed `888c55001b2aef31` and `a5ed11dfdce36492`. Cluster-sim seed 1 stayed `acaacc73a60fdb93`.
+- [x] Deslop: workspace count stayed 58. No finding names `replica_check`.
+- [ ] `make check-all` has not been rerun after this split.
+
 ## Trunk baseline
 
 Fill this in during `pin`. Leave it empty until those runs exist.
