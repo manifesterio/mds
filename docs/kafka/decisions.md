@@ -316,6 +316,11 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   never a cache.
 - Reason: a coordinator move causes no rebalance, joins wait in memory instead of polling, and
   heartbeats cost no writes. KIP-848 groups, if ever served, would need the same owner.
+- Decided on 2026-12-23: an owner makes the writes of one group one at a time, in the order they
+  were asked for, and offset commits that wait behind a write share the next `Submit` (up to 98
+  partitions; of two commits of one partition the later stays). A write that is sent again for a
+  long time can then never land after a newer one, and a group whose members all commit at once
+  does not pay one round trip for each.
 
 **K33. Groups are keyed by number, like topics.**
 - `gn/{name}` maps a group name to a number from the `groups` counter, given on the group's first
@@ -329,6 +334,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   assignment at most 64 KiB together (the leader's SyncGroup answers UNKNOWN_SERVER_ERROR).
 - Reason: pulicat's 1 KiB key and 64 KiB value limits. Kafka 3.9.1 has no name limit and answers
   UNKNOWN_SERVER_ERROR when a group's record is too large for its log.
+- Added on 2026-12-23: a member id holds at most the first 200 bytes of the client id (or of the
+  instance id), cut at a character, then `-` and the UUID, because the id is part of the member's
+  key. Clients read a member id as it is and never take it apart, and the whole client id is still
+  stored and shown by DescribeGroups.
 
 **K35. Group retention follows Kafka 3.9.1, every 10 minutes by the group's owner.**
 - It deletes offsets of a group Empty for `offsets.retention.minutes` (7 days); offsets of a group

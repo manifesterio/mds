@@ -17,6 +17,7 @@ use mds_kafka_broker_core::ids::{NodeId, RunId};
 use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::commits::Commits;
 use mds_kafka_broker_storage::files::Files;
+use mds_kafka_broker_storage::groups::GroupTable;
 use mds_kafka_broker_storage::kv::{Kv, StoreError};
 use mds_kafka_broker_storage::log::Logs;
 use mds_kafka_broker_storage::owners::Owners;
@@ -52,6 +53,8 @@ pub struct Process {
     logs: Logs,
     commits: Commits,
     owners: Owners,
+    #[expect(dead_code, reason = "no request reaches the groups yet")]
+    groups: GroupTable,
     cluster: Cluster,
     env: Env,
     gate: ReadGate,
@@ -70,20 +73,22 @@ pub enum StartError {
 /// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed. The
 /// broker puts its files in `store`, under the cluster's id. The room for the requests it holds,
 /// `config.request_memory_bytes`, and for the fetched records of the answers it has not sent,
-/// `config.fetch_memory_bytes`, is shared by all its runs.
+/// `config.fetch_memory_bytes`, is shared by all its runs. `cluster` is the client of the table
+/// of the catalog and the registry, `groups` of the table of the consumer groups.
 ///
 /// # Errors
 /// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
 /// corrupt.
 pub async fn start(
     config: BrokerConfig,
-    kv: Kv,
+    cluster: Kv,
+    groups: Kv,
     store: Arc<dyn ObjectStore>,
     env: Env,
 ) -> Result<Process, StartError> {
-    let clients = kv.sharing(CLIENT_CALLS);
-    let commits = Commits::new(kv.clone());
-    let registry = Registry::new(kv.clone());
+    let clients = cluster.sharing(CLIENT_CALLS);
+    let commits = Commits::new(cluster.clone());
+    let registry = Registry::new(cluster.clone());
     let defaults = ClusterDefaults {
         num_partitions: config.num_partitions,
         auto_create: config.auto_create_topics,
@@ -99,11 +104,11 @@ pub async fn start(
             }
         }
     };
-    let cluster = timeout(config.ready_timeout, open)
+    let opened = timeout(config.ready_timeout, open)
         .await
         .map_err(|_| StartError::NotReady(config.ready_timeout))?
         .map_err(StartError::Store)?;
-    let files = Files::new(store, &cluster.cluster_id);
+    let files = Files::new(store, &opened.cluster_id);
     let limit = config.request_memory_bytes;
     let fetch_limit = config.fetch_memory_bytes;
     tracing::info!(limit, fetch_limit, "the bytes the broker may hold");
@@ -122,11 +127,12 @@ pub async fn start(
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients.clone())),
         logs: Logs::new(clients),
-        owners: Owners::new(kv, files.clone()),
+        owners: Owners::new(cluster, files.clone()),
+        groups: GroupTable::new(groups),
         files,
         commits,
         registry,
-        cluster,
+        cluster: opened,
         env,
     })
 }

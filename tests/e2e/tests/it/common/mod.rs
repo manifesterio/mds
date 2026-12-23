@@ -144,8 +144,9 @@ fn must_not_exist(existing: Option<String>, table: &TableName) {
     }
 }
 
-/// The environment of a process on `backend`: the `PULICAT_*` variables of the `cluster` table,
-/// with fresh tables created for it, and every listener on a free localhost port. `None`, after
+/// The environment of a process on `backend`: the `PULICAT_*` variables of the `cluster` table and
+/// the `PULICAT_GROUPS_*` ones of the `groups` table, with fresh tables created for both, and every
+/// listener on a free localhost port. `None`, after
 /// saying so, when the backend is not configured. Panics if a table of the same name exists.
 pub async fn pulicat_variables(
     backend: Backend,
@@ -159,11 +160,20 @@ pub async fn pulicat_variables(
     let tag = format!("{tag}-{}", backend.short());
     let meta = unique_table(&tag, "meta");
     let loglet = unique_table(&tag, "loglet");
+    let groups_meta = unique_table(&tag, "gmeta");
+    let groups_loglet = unique_table(&tag, "gloglet");
     let mut vars = vec![
         ("PULICAT_META_TABLE", meta.as_str().to_owned()),
         ("PULICAT_LOGLET_TABLE", loglet.as_str().to_owned()),
         ("PULICAT_LISTEN", "127.0.0.1:0".to_owned()),
         ("PULICAT_ADMIN_LISTEN", "127.0.0.1:0".to_owned()),
+        ("PULICAT_GROUPS_META_TABLE", groups_meta.as_str().to_owned()),
+        (
+            "PULICAT_GROUPS_LOGLET_TABLE",
+            groups_loglet.as_str().to_owned(),
+        ),
+        ("PULICAT_GROUPS_LISTEN", "127.0.0.1:0".to_owned()),
+        ("PULICAT_GROUPS_ADMIN_LISTEN", "127.0.0.1:0".to_owned()),
         ("MDS_KAFKA_LISTEN", "127.0.0.1:0".to_owned()),
     ];
     vars.extend(bucket_variables());
@@ -176,7 +186,7 @@ pub async fn pulicat_variables(
                 tls: PostgresTls::Off,
             })
             .unwrap();
-            for table in [&meta, &loglet] {
+            for table in [&meta, &loglet, &groups_meta, &groups_loglet] {
                 must_not_exist(existing_postgres_table(&url, table).await, table);
                 create_postgres_tables(&client, table).await.unwrap();
             }
@@ -194,7 +204,7 @@ pub async fn pulicat_variables(
                 }),
             })
             .await;
-            for table in [&meta, &loglet] {
+            for table in [&meta, &loglet, &groups_meta, &groups_loglet] {
                 must_not_exist(existing_dynamo_table(&client, table).await, table);
                 create_table(&client, table).await.unwrap();
             }
@@ -215,11 +225,16 @@ pub async fn pulicat_variables(
                 }),
             };
             let bucket_name = BucketName::try_from(bucket.clone()).unwrap();
-            for prefix in [&meta, &loglet] {
-                must_not_exist(
-                    existing_s3_prefix(&endpoint, &bucket_name, prefix, "cluster").await,
-                    prefix,
-                );
+            let prefixes = [
+                (&meta, "cluster"),
+                (&loglet, "cluster"),
+                (&groups_meta, "groups"),
+                (&groups_loglet, "groups"),
+            ];
+            for (prefix, virtual_table) in prefixes {
+                let existing =
+                    existing_s3_prefix(&endpoint, &bucket_name, prefix, virtual_table).await;
+                must_not_exist(existing, prefix);
             }
             vars.push(("PULICAT_BACKEND", "s3".to_owned()));
             vars.push(("PULICAT_S3_ENDPOINT", url));

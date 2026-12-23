@@ -18,8 +18,8 @@ use metrics::{
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::KvServer;
 use pulicat_server_sim::Signal;
-use pulicat_server_sim::harness::EPOCH_MS;
-use pulicat_server_sim::net::{self, Closing};
+use pulicat_server_sim::harness::{CLIENT_PORT, EPOCH_MS};
+use pulicat_server_sim::net::{self, Closing, tracked_channel};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -38,6 +38,11 @@ pub const KAFKA_PORT: u16 = 9092;
 /// How long a broker sends a write again while its outcome is unknown, as the `manifester`
 /// binary sets it.
 const RETRY_FOR: Duration = Duration::from_secs(10);
+
+/// The host the replicas of the `groups` table will have. The world starts none yet: the replicas
+/// come with the simulation's group consumers, and nothing a simulated client sends reaches the
+/// table before that, so the broker's connection to it is never used.
+const GROUPS_REPLICA: &str = "groups0";
 
 /// One broker host: a node's own, or a second process with a running node's id.
 #[derive(Debug)]
@@ -151,6 +156,14 @@ impl BrokerHost {
             env.wall.clone(),
             RETRY_FOR,
         );
+        let groups_channel =
+            tracked_channel(GROUPS_REPLICA, CLIENT_PORT, Arc::clone(&self.closing));
+        let groups = Kv::new(
+            KvClient::new(groups_channel),
+            env.random.clone(),
+            env.wall.clone(),
+            RETRY_FOR,
+        );
         let mut config = BrokerConfig::new(self.node, self.host.to_owned(), KAFKA_PORT);
         config.zone = self.zone.clone();
         let limit = request_memory(shared.bugs, self.node);
@@ -160,9 +173,14 @@ impl BrokerHost {
         config.segment_cache_bytes = usize::try_from(SEGMENT_CACHE).unwrap_or(usize::MAX);
         let started = loop {
             let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host));
-            if let Ok(started) =
-                lifecycle::start(config.clone(), kv.clone(), bucket, env.clone()).await
-            {
+            let started = lifecycle::start(
+                config.clone(),
+                kv.clone(),
+                groups.clone(),
+                bucket,
+                env.clone(),
+            );
+            if let Ok(started) = started.await {
                 break started;
             }
             shared.recorder.bump("broker.start_failures");

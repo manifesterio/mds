@@ -1,8 +1,12 @@
-//! The values of the `cluster` table and the footer of a file: protobuf messages written with
+//! The values of the `cluster` and `groups` tables and the footer of a file: protobuf messages written with
 //! `prost` derives, and the 20-digit counters.
+use bytes::Bytes;
 use mds_kafka_broker_core::cluster::{Broker, Cluster};
 use mds_kafka_broker_core::configs::ConfigOverrides;
-use mds_kafka_broker_core::ids::{NodeId, RunId, TopicId, TopicName, TopicNum, Zone};
+use mds_kafka_broker_core::group::{CommittedOffset, GroupRecord, MemberRecord};
+use mds_kafka_broker_core::ids::{
+    InstanceId, MemberId, NodeId, RunId, TopicId, TopicName, TopicNum, Zone,
+};
 use mds_kafka_broker_core::topic::Topic;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -249,6 +253,93 @@ pub struct TakenValue {
     pub by_run: u64,
 }
 
+/// A `g/{num}` record. The number is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupValue {
+    /// The group's name, which `gn/{name}` maps to the number.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// False: the group is Empty and the generation has no members.
+    #[prost(bool, tag = "2")]
+    pub stable: bool,
+    #[prost(int32, tag = "3")]
+    pub generation: i32,
+    #[prost(string, tag = "4")]
+    pub protocol_type: String,
+    #[prost(string, tag = "5")]
+    pub protocol: String,
+    /// The member id of the leader; empty when the group is Empty.
+    #[prost(string, tag = "6")]
+    pub leader: String,
+    /// When the state began; for an Empty group, the start of its offsets' retention.
+    #[prost(uint64, tag = "7")]
+    pub state_ms: u64,
+}
+
+/// A `ge/{num}` record: the broker that owns the group. The number is in the key. Its version is
+/// the fence that every write of the group checks.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupFenceValue {
+    #[prost(int32, tag = "1")]
+    pub node_id: i32,
+    /// The run of the node that loaded the group.
+    #[prost(uint64, tag = "2")]
+    pub run: u64,
+    /// When that run loaded the group.
+    #[prost(uint64, tag = "3")]
+    pub load_ms: u64,
+}
+
+/// A `gm/{num}/{generation}/{member}` record. The group, the generation and the member id are in
+/// the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct GroupMemberValue {
+    /// The `group.instance.id` of a static member.
+    #[prost(string, optional, tag = "1")]
+    pub instance_id: Option<String>,
+    #[prost(string, tag = "2")]
+    pub client_id: String,
+    #[prost(string, tag = "3")]
+    pub host: String,
+    #[prost(int32, tag = "4")]
+    pub session_ms: i32,
+    #[prost(int32, tag = "5")]
+    pub rebalance_ms: i32,
+    /// The member's metadata for the group's protocol, as it sent it.
+    #[prost(bytes = "vec", tag = "6")]
+    pub subscription: Vec<u8>,
+    /// What the leader assigned the member, as it sent it.
+    #[prost(bytes = "vec", tag = "7")]
+    pub assignment: Vec<u8>,
+}
+
+/// A `go/{num}/{topic}/{partition}` record: the offset a group committed. The group, the topic's
+/// number and the partition are in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OffsetValue {
+    #[prost(int64, tag = "1")]
+    pub offset: i64,
+    #[prost(int32, optional, tag = "2")]
+    pub leader_epoch: Option<i32>,
+    #[prost(string, tag = "3")]
+    pub metadata: String,
+    #[prost(uint64, tag = "4")]
+    pub commit_ms: u64,
+    /// Set by a commit that names its own retention: the offset expires then.
+    #[prost(uint64, optional, tag = "5")]
+    pub expire_ms: Option<u64>,
+}
+
+/// A `gd/{num}` record: a group that was deleted, until its members and offsets are cleared. The
+/// number is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct DeletedGroupValue {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint64, tag = "2")]
+    pub deleted_ms: u64,
+}
+
 impl ClusterValue {
     pub fn from_cluster(cluster: &Cluster) -> Self {
         Self {
@@ -340,9 +431,86 @@ impl BrokerValue {
     }
 }
 
+impl GroupValue {
+    pub fn from_record(name: &str, record: &GroupRecord) -> Self {
+        Self {
+            name: name.to_owned(),
+            stable: record.stable,
+            generation: record.generation,
+            protocol_type: record.protocol_type.clone(),
+            protocol: record.protocol.clone(),
+            leader: record.leader.clone(),
+            state_ms: record.state_ms,
+        }
+    }
+
+    /// The record, without the name.
+    pub fn into_record(self) -> GroupRecord {
+        GroupRecord {
+            stable: self.stable,
+            generation: self.generation,
+            protocol_type: self.protocol_type,
+            protocol: self.protocol,
+            leader: self.leader,
+            state_ms: self.state_ms,
+        }
+    }
+}
+
+impl GroupMemberValue {
+    pub fn from_member(member: &MemberRecord) -> Self {
+        Self {
+            instance_id: member.instance_id.as_ref().map(|id| id.0.clone()),
+            client_id: member.client_id.clone(),
+            host: member.host.clone(),
+            session_ms: member.session_ms,
+            rebalance_ms: member.rebalance_ms,
+            subscription: member.subscription.to_vec(),
+            assignment: member.assignment.to_vec(),
+        }
+    }
+
+    /// The member `id`, which is in the key.
+    pub fn into_member(self, id: MemberId) -> MemberRecord {
+        MemberRecord {
+            id,
+            instance_id: self.instance_id.map(InstanceId),
+            client_id: self.client_id,
+            host: self.host,
+            session_ms: self.session_ms,
+            rebalance_ms: self.rebalance_ms,
+            subscription: Bytes::from(self.subscription),
+            assignment: Bytes::from(self.assignment),
+        }
+    }
+}
+
+impl OffsetValue {
+    pub fn from_offset(offset: &CommittedOffset) -> Self {
+        Self {
+            offset: offset.offset,
+            leader_epoch: offset.leader_epoch,
+            metadata: offset.metadata.clone(),
+            commit_ms: offset.commit_ms,
+            expire_ms: offset.expire_ms,
+        }
+    }
+
+    pub fn into_offset(self) -> CommittedOffset {
+        CommittedOffset {
+            offset: self.offset,
+            leader_epoch: self.leader_epoch,
+            metadata: self.metadata,
+            commit_ms: self.commit_ms,
+            expire_ms: self.expire_ms,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message as _;
 
     #[test]
     fn counters_are_20_digits() {
@@ -454,5 +622,118 @@ mod tests {
             heartbeat_ms: 0,
         };
         assert!(value.into_broker(NodeId(1)).is_err());
+    }
+
+    #[test]
+    fn the_group_record_round_trips_with_its_name() {
+        let record = GroupRecord {
+            stable: true,
+            generation: 7,
+            protocol_type: "consumer".to_owned(),
+            protocol: "range".to_owned(),
+            leader: "consumer-1-9b2e".to_owned(),
+            state_ms: 1_764_979_265_000,
+        };
+        let value = GroupValue::from_record("payments-svc", &record);
+        assert_eq!(value.name, "payments-svc");
+        let stored = GroupValue::decode(value.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stored.into_record(), record);
+        let empty = GroupRecord {
+            stable: false,
+            generation: 0,
+            protocol_type: String::new(),
+            protocol: String::new(),
+            leader: String::new(),
+            state_ms: 0,
+        };
+        let value = GroupValue::from_record("", &empty);
+        assert_eq!(value.into_record(), empty);
+    }
+
+    #[test]
+    fn a_member_record_round_trips_with_and_without_an_instance_id() {
+        let member = MemberRecord {
+            id: MemberId("consumer-1-9b2e".to_owned()),
+            instance_id: Some(InstanceId("pod-3".to_owned())),
+            client_id: "consumer-1".to_owned(),
+            host: "/10.0.9.4".to_owned(),
+            session_ms: 45_000,
+            rebalance_ms: 300_000,
+            subscription: Bytes::from_static(b"\x00\x01subscription"),
+            assignment: Bytes::new(),
+        };
+        let value = GroupMemberValue::from_member(&member);
+        assert_eq!(value.instance_id.as_deref(), Some("pod-3"));
+        let stored = GroupMemberValue::decode(value.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stored.into_member(member.id.clone()), member);
+        let dynamic = MemberRecord {
+            instance_id: None,
+            ..member
+        };
+        let value = GroupMemberValue::from_member(&dynamic);
+        let stored = GroupMemberValue::decode(value.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stored.instance_id, None);
+        assert_eq!(stored.into_member(dynamic.id.clone()), dynamic);
+    }
+
+    #[test]
+    fn an_empty_instance_id_is_not_a_missing_one() {
+        let member = MemberRecord {
+            id: MemberId("m".to_owned()),
+            instance_id: Some(InstanceId(String::new())),
+            client_id: String::new(),
+            host: String::new(),
+            session_ms: 0,
+            rebalance_ms: 0,
+            subscription: Bytes::new(),
+            assignment: Bytes::new(),
+        };
+        let value = GroupMemberValue::from_member(&member);
+        let stored = GroupMemberValue::decode(value.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(stored.into_member(member.id.clone()), member);
+    }
+
+    #[test]
+    fn an_offset_round_trips_with_and_without_its_optional_fields() {
+        let bare = CommittedOffset {
+            offset: 1250,
+            leader_epoch: None,
+            metadata: String::new(),
+            commit_ms: 1_764_979_265_000,
+            expire_ms: None,
+        };
+        let full = CommittedOffset {
+            offset: -1,
+            leader_epoch: Some(0),
+            metadata: "meta".to_owned(),
+            expire_ms: Some(1_764_979_999_000),
+            ..bare.clone()
+        };
+        for offset in [bare, full] {
+            let value = OffsetValue::from_offset(&offset);
+            let stored = OffsetValue::decode(value.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(stored.into_offset(), offset);
+        }
+    }
+
+    #[test]
+    fn the_fence_and_deleted_group_records_round_trip() {
+        let fence = GroupFenceValue {
+            node_id: 3,
+            run: 42,
+            load_ms: 1_764_979_265_000,
+        };
+        assert_eq!(
+            GroupFenceValue::decode(fence.encode_to_vec().as_slice()),
+            Ok(fence)
+        );
+        let deleted = DeletedGroupValue {
+            name: "payments-svc".to_owned(),
+            deleted_ms: 1_764_990_000_000,
+        };
+        assert_eq!(
+            DeletedGroupValue::decode(deleted.encode_to_vec().as_slice()),
+            Ok(deleted)
+        );
     }
 }

@@ -303,6 +303,30 @@ pub struct Consumer {
     /// How often, in percent, it fetches from a broker other than the one Metadata names for a
     /// while.
     pub elsewhere: u64,
+    /// The group it takes part in; `None` for a consumer that assigns itself.
+    pub group: Option<Membership>,
+}
+
+/// How a consumer takes part in a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Membership {
+    pub group: String,
+    pub assignor: Assignor,
+    /// A static member's instance id.
+    pub instance: Option<String>,
+    pub session_ms: u32,
+    pub rebalance_ms: u32,
+    /// It commits the offsets it has read this often.
+    pub commit_every_ms: u64,
+    /// When it stops without leaving, and how long it stays away each time.
+    pub crashes: Vec<(u64, u64)>,
+}
+
+/// How a group's members divide its partitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assignor {
+    Range,
+    CooperativeSticky,
 }
 
 /// The bytes of requests the broker of `node` may hold: 64 times more for node 1 with the bug

@@ -98,6 +98,7 @@ fn consumer(index: usize, zone: &str, topics: &[&str], from_ms: u64, until_ms: u
         from_ms,
         until_ms,
         elsewhere: 0,
+        group: None,
     }
 }
 

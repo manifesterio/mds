@@ -1,5 +1,5 @@
 pulicat-core 4150
 pulicat 9000
-kafka 8100
+kafka 10400
 manifester 600
 kafka-gates 8000

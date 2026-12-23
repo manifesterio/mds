@@ -26,14 +26,17 @@ its state in pulicat), [plan.md](plan.md) (the order of work, starting with the 
 
 `manifester serve [--roles=broker,pulicat]` runs the broker, the pulicat role, or both
 (`MANIFESTER_ROLES`, default both). The pulicat role runs one pulicat server per virtual table,
-each on its own port; there is one table, `cluster`, so far. `PULICAT_*` variables apply to every
-table and `PULICAT_CLUSTER_*` ones override them for `cluster`. A broker always reaches pulicat
-over gRPC on TCP, also when both run in one process; without the pulicat role it needs
-`MDS_CLUSTER_ADDR`. The broker also needs a bucket, `MDS_S3_BUCKET`, where it puts the files of
-produced batches under the cluster's id, so clusters can share a bucket; `MDS_S3_ENDPOINT` points
-it at an S3-compatible server such as SeaweedFS. The process starts pulicat first and stops the
-broker first. The variables are listed in `bin/manifester/src/config.rs`. The process serves the
-metrics of its roles; what they show and the alarms on them are in
+each on its own port; there are two tables, `cluster` (ports 50051 and 50052) and `groups` (ports
+50053 and 50054). `PULICAT_*` variables apply to every table, and `PULICAT_CLUSTER_*` and
+`PULICAT_GROUPS_*` ones override them for one table; the listen addresses of `groups` come only
+from `PULICAT_GROUPS_LISTEN` and `PULICAT_GROUPS_ADMIN_LISTEN`, else the ports above. A broker
+always reaches pulicat over gRPC on TCP, also when both run in one process; without the pulicat
+role it needs `MDS_CLUSTER_ADDR` and `MDS_GROUPS_ADDR`. The broker also needs a bucket,
+`MDS_S3_BUCKET`, where it puts the files of produced batches under the cluster's id, so clusters
+can share a bucket; `MDS_S3_ENDPOINT` points it at an S3-compatible server such as SeaweedFS. The
+process starts pulicat first and stops the broker first. The variables are listed in
+`bin/manifester/src/config.rs`. The process serves the metrics of its roles; what they show and
+the alarms on them are in
 [operations.md](../pulicat/operations.md).
 
 A broker and a pulicat server in one process, on a local SeaweedFS with the bucket `pulicat`
@@ -43,6 +46,7 @@ A broker and a pulicat server in one process, on a local SeaweedFS with the buck
 PULICAT_BACKEND=s3 PULICAT_S3_ENDPOINT=http://localhost:8333 PULICAT_S3_BUCKET=pulicat \
 PULICAT_STATIC_ACCESS_KEY=dummy PULICAT_STATIC_SECRET_KEY=dummysecret \
 PULICAT_META_TABLE=demo-meta PULICAT_LOGLET_TABLE=demo-log \
+PULICAT_GROUPS_META_TABLE=demo-groups-meta PULICAT_GROUPS_LOGLET_TABLE=demo-groups-log \
 MDS_S3_BUCKET=pulicat MDS_S3_ENDPOINT=http://localhost:8333 \
 MDS_STATIC_ACCESS_KEY=dummy MDS_STATIC_SECRET_KEY=dummysecret \
 manifester serve

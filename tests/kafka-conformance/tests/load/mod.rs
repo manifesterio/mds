@@ -156,45 +156,57 @@ pub fn resident() -> (u64, f64) {
     (rss * 1024, cpu)
 }
 
-/// Pulicat on in-memory stores, and the bucket the brokers started on it put their files in.
+/// Pulicat on in-memory stores, one server for each table, and the bucket the brokers started on
+/// it put their files in.
 pub struct Cluster {
-    _pulicat: Running,
-    channel: Channel,
+    _pulicat: [Running; 2],
+    /// Channels to the servers of the `cluster` and `groups` tables.
+    channels: [Channel; 2],
     bucket: Arc<dyn ObjectStore>,
+}
+
+/// Starts a pulicat server of the table `table` on in-memory stores, on localhost, and returns it
+/// with a channel to its clients.
+async fn pulicat(table: &str) -> (Running, Channel) {
+    let config = Config::from_lookup(|name| match name {
+        "PULICAT_VIRTUAL_TABLE" => Some(table.to_owned()),
+        "PULICAT_META_TABLE" => Some("meta".to_owned()),
+        "PULICAT_LOGLET_TABLE" => Some("loglet".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    let loglets = SimStore::new(1);
+    let injected = Injected {
+        meta: Arc::new(SimStore::new(2)),
+        loglets: Arc::new(move |_| Some(Arc::new(loglets.clone()) as Arc<dyn DynStore>)),
+        snapshots: None,
+    };
+    let env = Env {
+        backend: Some(injected),
+        ..Env::real()
+    };
+    let localhost: SocketAddr = ([127, 0, 0, 1], 0).into();
+    let listen = Listen {
+        client: localhost,
+        admin: localhost,
+    };
+    let (connections, bound) = Connections::bind(&listen).unwrap();
+    let server = serve_with(env, connections, config).await.unwrap();
+    let address = format!("http://{}", bound.client_addr);
+    (
+        server,
+        Endpoint::from_shared(address).unwrap().connect_lazy(),
+    )
 }
 
 impl Cluster {
     /// Starts pulicat on localhost.
     pub async fn start(bucket: Arc<SlowBucket>) -> Self {
-        let config = Config::from_lookup(|name| match name {
-            "PULICAT_VIRTUAL_TABLE" => Some("cluster".to_owned()),
-            "PULICAT_META_TABLE" => Some("meta".to_owned()),
-            "PULICAT_LOGLET_TABLE" => Some("loglet".to_owned()),
-            _ => None,
-        })
-        .unwrap();
-        let loglets = SimStore::new(1);
-        let injected = Injected {
-            meta: Arc::new(SimStore::new(2)),
-            loglets: Arc::new(move |_| Some(Arc::new(loglets.clone()) as Arc<dyn DynStore>)),
-            snapshots: None,
-        };
-        let env = Env {
-            backend: Some(injected),
-            ..Env::real()
-        };
-        let localhost: SocketAddr = ([127, 0, 0, 1], 0).into();
-        let listen = Listen {
-            client: localhost,
-            admin: localhost,
-        };
-        let (connections, bound) = Connections::bind(&listen).unwrap();
-        let pulicat = serve_with(env, connections, config).await.unwrap();
-        let address = format!("http://{}", bound.client_addr);
-        let channel = Endpoint::from_shared(address).unwrap().connect_lazy();
+        let (cluster_server, cluster) = pulicat("cluster").await;
+        let (groups_server, groups) = pulicat("groups").await;
         Self {
-            _pulicat: pulicat,
-            channel,
+            _pulicat: [cluster_server, groups_server],
+            channels: [cluster, groups],
             bucket,
         }
     }
@@ -204,17 +216,19 @@ impl Cluster {
     pub async fn broker(&self, node: i32, configure: impl FnOnce(&mut BrokerConfig)) -> String {
         let localhost: SocketAddr = ([127, 0, 0, 1], 0).into();
         let env = BrokerEnv::real();
-        let kv = Kv::new(
-            KvClient::new(self.channel.clone()),
-            env.random.clone(),
-            env.wall.clone(),
-            Duration::from_secs(10),
-        );
+        let client = |channel: &Channel| {
+            let (random, wall) = (env.random.clone(), env.wall.clone());
+            let retry_for = Duration::from_secs(10);
+            Kv::new(KvClient::new(channel.clone()), random, wall, retry_for)
+        };
+        let [cluster, groups] = self.channels.each_ref().map(client);
         let (incoming, addr) = listener::bind(localhost).await.unwrap();
         let mut config = BrokerConfig::new(NodeId(node), addr.ip().to_string(), addr.port());
         configure(&mut config);
         let bucket = Arc::clone(&self.bucket);
-        let process = lifecycle::start(config, kv, bucket, env).await.unwrap();
+        let process = lifecycle::start(config, cluster, groups, bucket, env)
+            .await
+            .unwrap();
         tokio::spawn(process.run(incoming, std::future::pending()));
         addr.to_string()
     }

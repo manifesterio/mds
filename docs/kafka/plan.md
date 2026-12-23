@@ -34,7 +34,9 @@ compatibility.md.
   closed. Three findings of the model checking are open as issues 9, 10 and 11: a broker can hold
   more than the fetch limit in memory, a reader that stops reading is never closed, and a waiting
   fetch is not answered when its topic is deleted.
-- E17, consumer groups, is next, on `exp/E17-groups`.
+- E17, consumer groups, is in progress on `exp/E17-groups`: C17-0 is done (the `groups` table
+  wired through the process on its own pulicat server, its keys and values, and the types of the
+  group state machine, the table layer, the handlers and the simulation's consumers).
 - Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
   included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
   (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known

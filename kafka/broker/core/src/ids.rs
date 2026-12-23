@@ -131,3 +131,15 @@ pub struct FileName {
 /// The place of a file in the order files were committed, from 1. 0 is before every file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IngestSeq(pub u64);
+
+/// A group's number: given at its first write, never given again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupNum(pub u64);
+
+/// A member's id, made by the group's owner: `{client id}-{uuid}`, or `{instance id}-{uuid}`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemberId(pub String);
+
+/// A static member's `group.instance.id`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InstanceId(pub String);

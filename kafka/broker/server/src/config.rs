@@ -1,4 +1,5 @@
 //! What one broker process is told to be.
+use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 use std::time::Duration;
 
@@ -26,11 +27,13 @@ pub struct BrokerConfig {
     pub fetch_memory_bytes: usize,
     /// The most bytes of level-0 files the broker keeps in memory for reads.
     pub segment_cache_bytes: usize,
+    /// How this broker runs the groups it owns.
+    pub group: group::Config,
 }
 
 impl BrokerConfig {
     /// A broker with one partition per auto-created topic, auto-creation on, 30 seconds to reach
-    /// pulicat, 128 MiB of requests, 128 MiB of fetched records and 128 MiB of files kept for reads.
+    /// pulicat, 128 MiB of requests, 128 MiB of fetched records, 128 MiB of files kept for reads and Kafka's defaults for groups.
     pub fn new(node_id: NodeId, advertised_host: String, advertised_port: u16) -> Self {
         Self {
             node_id,
@@ -43,6 +46,7 @@ impl BrokerConfig {
             request_memory_bytes: 128 * 1024 * 1024,
             fetch_memory_bytes: 128 * 1024 * 1024,
             segment_cache_bytes: 128 * 1024 * 1024,
+            group: group::Config::default(),
         }
     }
 }

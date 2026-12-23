@@ -1,0 +1,463 @@
+//! One consumer group as its owner runs it: Kafka 3.9.1's classic group protocol. Requests, timers
+//! that fired and the results of writes go in; answers, timers to start or stop, and writes come out.
+//! The machine reads no clock and does no I/O: the time is a number the caller passes in, and the
+//! caller starts the timers and makes the writes.
+#![expect(dead_code, reason = "the state machine is not built yet")]
+pub mod retention;
+
+use crate::ids::{InstanceId, MemberId, TopicPartition};
+use bytes::Bytes;
+use mds_kafka_protocol::ErrorCode;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The owner's settings, with Kafka 3.9.1's defaults (`Default`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The shortest session timeout a member may ask for.
+    pub min_session_ms: i32,
+    /// The longest session timeout a member may ask for.
+    pub max_session_ms: i32,
+    /// How long a group with no generation yet waits for more members before its first one.
+    pub initial_rebalance_delay_ms: u64,
+    /// The most members a group may have.
+    pub max_size: usize,
+    /// The most characters of metadata one committed offset may carry.
+    pub offset_metadata_max_chars: usize,
+    /// How long a request waits for a write before it is answered without the outcome.
+    pub write_timeout_ms: u64,
+    /// How long an offset is kept after its group stops using it.
+    pub offsets_retention_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            min_session_ms: 6_000,
+            max_session_ms: 1_800_000,
+            initial_rebalance_delay_ms: 3_000,
+            max_size: i32::MAX as usize,
+            offset_metadata_max_chars: 4_096,
+            write_timeout_ms: 5_000,
+            offsets_retention_ms: 7 * 24 * 60 * 60 * 1_000,
+        }
+    }
+}
+
+/// How long a member that has never been answered a JoinGroup may stay silent: 5 minutes.
+pub const NEW_MEMBER_TIMEOUT_MS: u64 = 300_000;
+
+/// A group's state, by Kafka's names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// No members.
+    Empty,
+    /// Members are rejoining, and their JoinGroups wait for each other.
+    PreparingRebalance,
+    /// A generation is made and waits for the leader's assignments.
+    CompletingRebalance,
+    /// Every member has its assignment.
+    Stable,
+    /// The group was deleted, or this broker stopped owning it.
+    Dead,
+}
+
+impl State {
+    /// Kafka's name for the state: `Empty`, `PreparingRebalance`, `CompletingRebalance`, `Stable`
+    /// or `Dead`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::PreparingRebalance => "PreparingRebalance",
+            Self::CompletingRebalance => "CompletingRebalance",
+            Self::Stable => "Stable",
+            Self::Dead => "Dead",
+        }
+    }
+}
+
+// ---- what is stored (the storage crate turns these into values and back)
+
+/// A group's record: the generation that everyone can see.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRecord {
+    /// False: the group is Empty.
+    pub stable: bool,
+    pub generation: i32,
+    pub protocol_type: String,
+    pub protocol: String,
+    pub leader: String,
+    /// When this state began; for an Empty group, the start of its offsets' retention.
+    pub state_ms: u64,
+}
+
+/// One member of the generation a record names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberRecord {
+    pub id: MemberId,
+    pub instance_id: Option<InstanceId>,
+    pub client_id: String,
+    pub host: String,
+    pub session_ms: i32,
+    pub rebalance_ms: i32,
+    /// Its metadata for the group's protocol.
+    pub subscription: Bytes,
+    pub assignment: Bytes,
+}
+
+/// A committed offset. No `Default`: an offset that was never committed is not one of these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedOffset {
+    pub offset: i64,
+    pub leader_epoch: Option<i32>,
+    pub metadata: String,
+    pub commit_ms: u64,
+    /// Set by a commit that names its own retention: the offset expires then.
+    pub expire_ms: Option<u64>,
+}
+
+// ---- requests
+
+/// A protocol a member offers, with its metadata for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Protocol {
+    pub name: String,
+    pub metadata: Bytes,
+}
+
+/// A JoinGroup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    pub version: i16,
+    /// `None` when the request's member id is empty.
+    pub member_id: Option<MemberId>,
+    pub instance_id: Option<InstanceId>,
+    pub client_id: String,
+    pub host: String,
+    pub session_ms: i32,
+    /// Version 0 has none: the handler puts the session timeout here.
+    pub rebalance_ms: i32,
+    pub protocol_type: String,
+    pub protocols: Vec<Protocol>,
+    /// The id the member gets if this join makes it a new member.
+    pub fresh_id: MemberId,
+}
+
+/// The member a Heartbeat or SyncGroup says it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    pub member_id: MemberId,
+    pub instance_id: Option<InstanceId>,
+    pub generation: i32,
+}
+
+/// A SyncGroup. Only the leader's assignments are used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sync {
+    pub caller: Caller,
+    pub protocol_type: Option<String>,
+    pub protocol: Option<String>,
+    pub assignments: Vec<(MemberId, Bytes)>,
+}
+
+/// One member named by a LeaveGroup. An administrator names a static member by its instance id
+/// alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Leaving {
+    pub member_id: Option<MemberId>,
+    pub instance_id: Option<InstanceId>,
+}
+
+/// An OffsetCommit, as sent: a simple consumer sends generation -1 and no ids.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub generation: i32,
+    pub member_id: Option<MemberId>,
+    pub instance_id: Option<InstanceId>,
+    pub offsets: Vec<(TopicPartition, CommittedOffset)>,
+}
+
+/// What a client asks of one group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Join(Join),
+    Sync(Sync),
+    Heartbeat(Caller),
+    Leave(Vec<Leaving>),
+    Commit(Commit),
+    /// OffsetDelete: each partition with its topic's name, which subscriptions are compared with.
+    DeleteOffsets(Vec<(String, TopicPartition)>),
+    /// DeleteGroups, for this group.
+    Delete,
+}
+
+// ---- answers
+
+/// A JoinGroup that was refused. `member_id` is the one sent, or the new one with
+/// MEMBER_ID_REQUIRED, or empty when the group is full.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub error: ErrorCode,
+    pub member_id: String,
+}
+
+/// A JoinGroup that ended its join phase with a generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Joined {
+    pub generation: i32,
+    pub protocol_type: String,
+    pub protocol: String,
+    pub leader: MemberId,
+    pub member_id: MemberId,
+    /// Every member with its metadata for the chosen protocol, for the leader; empty for the others.
+    pub members: Vec<JoinedMember>,
+    pub skip_assignment: bool,
+}
+
+/// One member in the leader's JoinGroup answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinedMember {
+    pub id: MemberId,
+    pub instance_id: Option<InstanceId>,
+    pub metadata: Bytes,
+}
+
+/// A SyncGroup answer: the member's assignment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Synced {
+    pub assignment: Bytes,
+    pub protocol_type: String,
+    pub protocol: String,
+}
+
+/// The answer to a `Request`, one variant for each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Join(Result<Joined, Refused>),
+    Sync(Result<Synced, ErrorCode>),
+    Heartbeat(ErrorCode),
+    /// One code for each member named, in order.
+    Leave(Vec<ErrorCode>),
+    /// One code for each offset sent, in order.
+    Commit(Vec<ErrorCode>),
+    /// One code for each partition, in order; `Err` when the whole request is refused.
+    DeleteOffsets(Result<Vec<ErrorCode>, ErrorCode>),
+    Delete(ErrorCode),
+}
+
+// ---- events and actions
+
+/// Who waits for an answer: the driver's own token for one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Asker(pub u64);
+
+/// One write the machine asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WriteId(pub u64);
+
+/// A group's timers. Starting one that runs restarts it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Timer {
+    /// A group with no generation yet waits for more members before its first one.
+    InitialJoin,
+    /// The longest a rebalance waits for the members to rejoin.
+    Join,
+    /// The longest a new generation waits for every member's SyncGroup.
+    Sync,
+    /// A member's session: it is removed if it stays silent this long.
+    Session(MemberId),
+    /// A new member whose first JoinGroup has not been answered.
+    NewMember(MemberId),
+    /// A member that was told its id and has not come back with it.
+    Pending(MemberId),
+    /// How long the requests behind a write wait for it.
+    Write(WriteId),
+}
+
+/// What the driver tells the machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Request(Asker, Request),
+    Fired(Timer),
+    Written(WriteId, Outcome),
+    /// This broker stopped owning the group.
+    Unowned,
+}
+
+/// How a write ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Committed,
+    /// Another broker has loaded the group since this one did.
+    Fenced,
+    /// Pulicat refused it and nothing was written.
+    Unavailable,
+    /// A member's subscription and assignment, or an offset's metadata, are too large to store.
+    TooLarge,
+}
+
+/// What the owner writes of a group. Each is one transaction, or several when it is large.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Write {
+    /// A completed generation: its members, then the record that makes it the one everyone sees;
+    /// afterwards the members of the generation `replaces` are deleted.
+    Generation {
+        record: GroupRecord,
+        members: Vec<MemberRecord>,
+        replaces: i32,
+    },
+    /// The group turned Empty.
+    Empty {
+        record: GroupRecord,
+        replaces: i32,
+    },
+    /// A static member came back under a new id, with no rebalance.
+    Replaced {
+        record: GroupRecord,
+        old: MemberId,
+        new: MemberRecord,
+    },
+    Offsets(Vec<(TopicPartition, CommittedOffset)>),
+    DeleteOffsets(Vec<TopicPartition>),
+    DeleteGroup,
+}
+
+/// What the machine asks the driver to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Answer(Asker, Answer),
+    /// Start the timer, to fire after this many milliseconds.
+    Start(Timer, u64),
+    Stop(Timer),
+    Write(WriteId, Write),
+    /// The group is gone from this broker (unloaded, fenced, deleted, or it never came to exist):
+    /// the driver drops the machine.
+    Forget,
+}
+
+/// What DescribeGroups and ListGroups show of a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Described {
+    pub state: State,
+    pub protocol_type: String,
+    pub protocol: String,
+    pub members: Vec<MemberRecord>,
+}
+
+/// One group, as its owner holds it in memory.
+#[derive(Debug)]
+pub struct Group {
+    config: Config,
+    phase: Phase,
+    /// The generation the members were last told, which can be ahead of the stored one.
+    generation: i32,
+    protocol_type: String,
+    chosen: Option<Chosen>,
+    members: BTreeMap<MemberId, Member>,
+    /// Members that were given an id and have not come back with it.
+    pending: BTreeSet<MemberId>,
+    /// The topics the members subscribe to; `None` when the group does not speak the consumer
+    /// protocol or a subscription cannot be read.
+    subscribed: Option<BTreeSet<String>>,
+    /// The partitions with a commit that has not ended.
+    committing: BTreeSet<TopicPartition>,
+}
+
+/// Where the group is in its life. Each state carries the data only it has.
+#[derive(Debug)]
+enum Phase {
+    /// No such group.
+    Absent,
+    Empty,
+    /// Members are rejoining; their JoinGroups wait.
+    Preparing {
+        first: Option<InitialDelay>,
+    },
+    /// The join phase ended; the leader's assignments are not written yet.
+    Completing {
+        unsynced: BTreeSet<MemberId>,
+        write: Option<WriteId>,
+    },
+    Stable {
+        unsynced: BTreeSet<MemberId>,
+    },
+    /// Being deleted.
+    Dead,
+}
+
+/// The wait before a group's first generation.
+#[derive(Debug)]
+struct InitialDelay {
+    /// How much of the wait is left.
+    remaining_ms: u64,
+    /// How long the wait was last extended by.
+    last_wait_ms: u64,
+    /// Whether a member joined since the wait was last extended.
+    member_joined: bool,
+}
+
+/// The protocol the members agreed on and who assigns: a leader without a protocol cannot be
+/// written.
+#[derive(Debug)]
+struct Chosen {
+    protocol: String,
+    leader: MemberId,
+}
+
+/// One member as the owner keeps it.
+#[derive(Debug)]
+struct Member {
+    instance_id: Option<InstanceId>,
+    client_id: String,
+    host: String,
+    session_ms: i32,
+    rebalance_ms: i32,
+    protocols: Vec<Protocol>,
+    assignment: Bytes,
+    /// Its JoinGroup waits for the join phase to end.
+    joining: Option<(Asker, i16)>,
+    /// Its SyncGroup waits for the leader's.
+    syncing: Option<Asker>,
+    /// Never answered a JoinGroup yet.
+    new: bool,
+    /// Heard from since its session timer was started.
+    heard: bool,
+}
+
+impl Group {
+    /// A group this broker holds nothing of and `groups` has no record of: it does not exist until a
+    /// JoinGroup without a member id, or a commit with no generation, creates it.
+    pub fn new(config: Config) -> Self {
+        todo!()
+    }
+
+    /// A group as `groups` holds it: Stable with these members, or Empty with none. Every member
+    /// starts a full session, whatever it had before.
+    pub fn loaded(
+        config: Config,
+        record: GroupRecord,
+        members: Vec<MemberRecord>,
+    ) -> (Self, Vec<Action>) {
+        todo!()
+    }
+
+    /// Takes one event at the owner's time `wall_ms` and says what to do.
+    pub fn handle(&mut self, wall_ms: u64, event: Event) -> Vec<Action> {
+        todo!()
+    }
+
+    /// The group as DescribeGroups and ListGroups show it.
+    pub fn describe(&self) -> Described {
+        todo!()
+    }
+
+    /// The topics the members subscribe to: `None` when the group does not speak the consumer
+    /// protocol or a subscription cannot be read.
+    pub fn subscribed(&self) -> Option<&BTreeSet<String>> {
+        todo!()
+    }
+
+    /// The partitions with a commit that has not ended.
+    pub fn committing(&self) -> impl Iterator<Item = TopicPartition> + '_ {
+        self.committing.iter().copied()
+    }
+}

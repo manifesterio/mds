@@ -1,7 +1,8 @@
 //! What the clients and the brokers did, as data the checkers read.
 use mds_kafka_broker_core::batch::Sequenced;
+use mds_kafka_broker_core::group::{CommittedOffset, GroupRecord, MemberRecord};
 use mds_kafka_broker_core::ids::{
-    FileName, IngestSeq, NodeId, RunId, TopicNum, TopicPartition, Zone,
+    FileName, GroupNum, IngestSeq, MemberId, NodeId, RunId, TopicNum, TopicPartition, Zone,
 };
 use mds_kafka_broker_storage::files::Slice;
 use std::collections::BTreeMap;
@@ -56,6 +57,71 @@ pub enum Op {
         partition: i32,
         moment: Moment,
     },
+    /// A `JoinGroup`. `member_id` is empty when the member has none yet.
+    JoinGroup {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        /// The names of the protocols it offers, in order.
+        protocols: Vec<String>,
+        session_ms: i32,
+        rebalance_ms: i32,
+    },
+    /// A `SyncGroup`, with the assignments a leader sends: each member and its bytes.
+    SyncGroup {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        generation: i32,
+        assignments: Vec<(String, Vec<u8>)>,
+    },
+    Heartbeat {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        generation: i32,
+    },
+    /// A `LeaveGroup` naming these members, each by its member id and instance id.
+    LeaveGroup {
+        group: String,
+        members: Vec<(String, Option<String>)>,
+    },
+    /// An `OffsetCommit`. A simple consumer sends generation -1 and no ids.
+    OffsetCommit {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        generation: i32,
+        offsets: Vec<CommitOffset>,
+    },
+    /// An `OffsetFetch` of one group; `None` asks for every committed partition.
+    OffsetFetch {
+        group: String,
+        partitions: Option<Vec<(String, i32)>>,
+        require_stable: bool,
+    },
+    OffsetDelete {
+        group: String,
+        partitions: Vec<(String, i32)>,
+    },
+    DescribeGroups {
+        groups: Vec<String>,
+    },
+    /// A `ListGroups` keeping only the states named; all when it names none.
+    ListGroups {
+        states: Vec<String>,
+    },
+    DeleteGroups {
+        groups: Vec<String>,
+    },
+}
+
+/// An offset a commit asked to store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitOffset {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
 }
 
 /// What a consumer asked of a partition in a Fetch.
@@ -144,8 +210,66 @@ pub enum Answer {
     Fetched(Fetched),
     /// The partition's answer to a `ListOffsets` call.
     Listed(Listed),
+    /// A `JoinGroup`'s answer; the member ids are those of the members it lists, which only the
+    /// leader gets.
+    Joined {
+        error_code: i16,
+        generation: i32,
+        leader: String,
+        member_id: String,
+        members: Vec<String>,
+    },
+    /// A `SyncGroup`'s answer: the member's assignment.
+    Synced {
+        error_code: i16,
+        assignment: Vec<u8>,
+    },
+    /// A Heartbeat's answer.
+    Beat {
+        error_code: i16,
+    },
+    /// The answer of a `LeaveGroup`, an `OffsetCommit`, an `OffsetDelete` or a `DeleteGroups`: the
+    /// code of the whole request and one code for each member, offset, partition or group, in
+    /// order.
+    GroupCodes {
+        error_code: i16,
+        codes: Vec<i16>,
+    },
+    /// An `OffsetFetch`'s answer.
+    OffsetsFetched {
+        error_code: i16,
+        offsets: Vec<FetchedOffset>,
+    },
+    /// A `DescribeGroups` answer, a group each.
+    Described(Vec<DescribedGroup>),
+    /// A `ListGroups` answer: the code and each group with its state.
+    Listing {
+        error_code: i16,
+        groups: Vec<(String, String)>,
+    },
     /// The call ended without an answer, with the reason.
     None(String),
+}
+
+/// A partition of an `OffsetFetch` answer; the offset is -1 when none is committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedOffset {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+    pub error_code: i16,
+}
+
+/// A group of a `DescribeGroups` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescribedGroup {
+    pub group: String,
+    pub error_code: i16,
+    pub state: String,
+    pub protocol_type: String,
+    pub protocol: String,
+    /// The member ids.
+    pub members: Vec<String>,
 }
 
 /// A partition's answer to a fetch: the code, the bounds it reports and the batches it holds.
@@ -246,6 +370,35 @@ pub enum Write {
         at: TopicPartition,
         value: Option<u64>,
     },
+    /// `groups`, the last group number given out.
+    GroupCounter(u64),
+    /// `gn/{name}`.
+    GroupName { name: String, num: Option<GroupNum> },
+    /// `g/{num}`: the group's name and record.
+    Group {
+        num: GroupNum,
+        group: Option<(String, GroupRecord)>,
+    },
+    /// `ge/{num}`: the node and run that own the group.
+    GroupFence {
+        num: GroupNum,
+        owner: Option<(NodeId, RunId)>,
+    },
+    /// `gm/{num}/{generation}/{member}`.
+    GroupMember {
+        num: GroupNum,
+        generation: i32,
+        id: MemberId,
+        member: Option<MemberRecord>,
+    },
+    /// `go/{num}/{topic}/{partition}`.
+    GroupOffset {
+        num: GroupNum,
+        at: TopicPartition,
+        offset: Option<CommittedOffset>,
+    },
+    /// `gd/{num}`: the name of a group that is being deleted.
+    DeletedGroup { num: GroupNum, name: Option<String> },
     /// Any other key.
     Other(String),
 }

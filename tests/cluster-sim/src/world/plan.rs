@@ -266,6 +266,7 @@ fn consumers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
                 from_ms: rng.range(2_000, 4_000),
                 until_ms: RUN_MS - 2_000,
                 elsewhere: 10,
+                group: None,
             }
         })
         .collect()

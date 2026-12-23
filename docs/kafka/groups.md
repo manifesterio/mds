@@ -66,7 +66,7 @@ Offset commits are the other writes. The three timers that matter most:
 | Member | One consumer in a group, known by its member ID. It has a session timeout, a rebalance timeout, and a subscription. |
 | Static member | A member that sends a `group.instance.id`. A restarted process with the same instance ID takes over the old member's place without a rebalance. It is not dropped when it misses a rebalance. |
 | Generation | A counter of the group. It rises by one each time the join phase ends. Every request from a member carries it. The **visible generation** is the one in `g/{num}`. |
-| Member ID | `{client ID}-{random UUID}`, or `{instance ID}-{random UUID}` for a static member. The owner picks it. |
+| Member ID | `{client ID}-{random UUID}`, or `{instance ID}-{random UUID}` for a static member. The owner picks it. Only the first 200 bytes of the client or instance ID go into it (K34). |
 | Protocol type | The class of protocols the group speaks: `consumer`. Set by the first member to join an Empty group. Never cleared. |
 | Protocol name | The assignor the group uses: `range`, `cooperative-sticky`, … Chosen by vote at the end of each join phase. |
 | Fence | The key `ge/{num}`: the node and run of the owner that last loaded the group. Every group `Submit` starts with a check of it, so a replaced owner's writes abort at their first op. |
@@ -232,7 +232,8 @@ request NOT_COORDINATOR. The owner's own writes never abort each other: it is th
 log positions, applies at most once, and the retry gets the real outcome. So:
 
 - The owner retries the same `Submit`, with the same `txn_id`, through any replica, until pulicat
-  answers. It makes no other write to that group while it waits.
+  answers. It makes no other write to that group while it waits: a group's writes go one at a
+  time, in order, and offset commits that wait share the next `Submit` (K32).
 - After `offsets.commit.timeout.ms` (5 s) with no answer, it answers the waiting requests: COMMIT
   gets REQUEST_TIMED_OUT; SYNC-WRITE and STATIC-WRITE get REBALANCE_IN_PROGRESS (Kafka's answers to
   a timed-out append).
@@ -831,7 +832,7 @@ same number.
 | 5 | 2.25 | c3 | OffsetCommit generation 7 | CompletingRebalance | none | ILLEGAL_GENERATION (the generation has moved on) |
 | 6 | 2.26 | c3 | OffsetCommit generation 8 | CompletingRebalance | none | REBALANCE_IN_PROGRESS |
 | 7 | 2.40 | c1 | SyncGroup with the assignments | CompletingRebalance, write in flight | SYNC-WRITE | parked |
-| 8 | 2.44 | owner | the COMMIT of row 3 and the SYNC-WRITE both land, in either order: both start with `Check ge/9 @f`, which neither changes | Stable, generation 8 | deletes of `gm/9/7/…` | row 3: NONE (it was valid when accepted); the assignments |
+| 8 | 2.44 | owner | the COMMIT of row 3 lands, then the SYNC-WRITE (a group's writes go in order): both start with `Check ge/9 @f`, which neither changes | Stable, generation 8 | deletes of `gm/9/7/…` | row 3: NONE (it was valid when accepted); the assignments |
 | 9 | 2.50 | c3 | OffsetCommit generation 7 | Stable | none | ILLEGAL_GENERATION (G4) |
 | 10 | 2.51 | c9 | OffsetCommit, an unknown member ID | Stable | none | UNKNOWN_MEMBER_ID |
 | 11 | 2.52 | c4 | OffsetCommit generation 8 | Stable; SESS(c4) restarted | COMMIT | NONE |
@@ -891,7 +892,7 @@ A deterministic simulation can check these after every step. "Visible" means in 
 | D2 | **Fencing is the key `ge/{num}`, checked first by every group `Submit`,** not a coordinator epoch. A fenced write answers NOT_COORDINATOR. | K32. A key separate from `g/{num}` keeps the owner's own writes from aborting each other. |
 | D3 | **A write is a pulicat `Submit`,** retried with the same `txn_id` until pulicat answers. After 5 s (`offsets.commit.timeout.ms`) the waiting requests get Kafka's timeout errors; the outcome is applied when it arrives. Failures map to Kafka's errors ([2.5](#25-write-failures)). | There is no log append. |
 | D4 | **Offsets of a deleted topic are removed by the next retention pass (within 10 minutes), not at deletion.** OffsetFetch hides them at once. | Topics are keyed by number (K20); no coordinator call is made on topic deletion. |
-| D5 | **Limits (K34):** a group name of at most 1,000 bytes, and a member's subscription and assignment of at most 64 KiB together. Offset metadata is limited to 4,096 **characters**, as in Kafka. | Pulicat's key and value limits. |
+| D5 | **Limits (K34):** a group name of at most 1,000 bytes, and a member's subscription and assignment of at most 64 KiB together. A member ID holds at most the first 200 bytes of the client or instance ID. Offset metadata is limited to 4,096 **characters**, as in Kafka. | Pulicat's key and value limits. |
 | D6 | **`ge/{num}` is written at load.** Kafka writes nothing at load. | It is the fence (K32). |
 | D7 | **Where Kafka leaves a choice to hash-map order, the owner picks:** the new leader after the leader leaves or expires is the member with the lowest member ID; a tie in the protocol vote goes to the lowest protocol name. | A deterministic simulation needs one answer; Kafka's order is not a promise. |
 | D8 | **No ACLs.** GROUP_AUTHORIZATION_FAILED and TOPIC_AUTHORIZATION_FAILED are never answered; DescribeGroups `authorized_operations` lists every operation. | compatibility.md: no ACLs. |

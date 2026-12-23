@@ -123,6 +123,14 @@ pub enum Submitted {
     Aborted { failed_op: usize, kind: AbortKind },
 }
 
+/// What `submit_until_answered` learned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answered {
+    pub outcome: Submitted,
+    /// An earlier send of this transaction may have been applied before the one that was answered.
+    pub resent: bool,
+}
+
 /// Why a store call did not give an answer.
 #[derive(Debug)]
 pub enum StoreError {
@@ -365,6 +373,13 @@ impl Kv {
                 _ => return Ok(entries),
             }
         }
+    }
+
+    /// Sends one transaction again and again under one transaction id until pulicat answers it, for a
+    /// caller that must not go on without the outcome. An abort is returned as it is, also after a
+    /// resend. Only a corrupt answer or a refused request is an error.
+    pub async fn submit_until_answered(&self, ops: Vec<Op>) -> Result<Answered, StoreError> {
+        todo!()
     }
 
     /// Applies `ops` atomically with a fresh 16-byte transaction id. When the outcome is unknown

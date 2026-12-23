@@ -88,7 +88,8 @@ async fn start_configured(
         wall,
         random: counting(),
     };
-    start(config, kv, bucket.store(), env).await
+    let groups = Fake::default().kv_at(RETRY_FOR, counting(), env.wall.clone());
+    start(config, kv, groups, bucket.store(), env).await
 }
 
 /// A `Kv` of broker 0 on `fake` that connects through `channel`.

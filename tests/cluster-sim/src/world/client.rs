@@ -244,7 +244,7 @@ impl Client {
                     })
             }
             Op::InitProducerId => self.init_producer_id(broker, client_id).await,
-            Op::Produce { .. } | Op::Fetch(_) | Op::ListOffsets { .. } => Err(OWN.to_owned()),
+            _ => Err(OWN.to_owned()),
         };
         answer.unwrap_or_else(Answer::None)
     }
