@@ -263,7 +263,7 @@ fn the_client_defects_fire_in_at_most_one_seed_in_twenty() {
                 bugs.client_defect(*seed)
                     && scenario::run(*seed, bugs)
                         .world
-                        .counters
+                        .counters()
                         .all()
                         .contains_key(counter)
             })
@@ -357,4 +357,17 @@ fn a_wall_clock_that_jumps_ahead_on_one_server_makes_trim_early_and_is_caught() 
         ..Bugs::default()
     };
     caught_by("one fast clock", "trim_grace", bugs);
+}
+
+/// Prints the trace hash of seeds 0 and 1 when `PIN_HASH=1`. The split plan compares these
+/// hashes before and after a structural change.
+#[test]
+fn pin_prints_seed_hashes() {
+    if std::env::var("PIN_HASH").ok().as_deref() != Some("1") {
+        return;
+    }
+    for seed in 0..2 {
+        let run = scenario::run(seed, Bugs::default());
+        eprintln!("pin server_sim seed {seed} {:016x}", run.world.trace_hash());
+    }
 }

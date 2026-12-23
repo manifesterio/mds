@@ -670,9 +670,9 @@ pub fn execute(seed: u64, bugs: Bugs, setup: Setup) -> Run {
     harness.admin_client("admin", SERVERS.to_vec());
     let error = harness.run_plan(plan).err().map(|e| e.to_string());
     let heal_ms = harness.healed_at().unwrap_or(heal_ms);
-    let history = harness.world.history();
+    let history = harness.world().history();
     Run {
-        world: harness.world,
+        world: harness.into_world(),
         history,
         heal_ms,
         error,
@@ -710,14 +710,14 @@ pub fn check_noting(run: &Run) -> (Vec<Violation>, bool) {
             found.push(violation);
         }
     }
-    match durable_log(&run.world.meta, &run.world.loglets) {
+    match durable_log(&run.world.meta(), &run.world.loglets()) {
         Ok(log) => {
             if let Err(violation) = check_reference(&run.history, &log) {
                 found.push(violation);
             }
             match run.world.chain_history() {
                 Ok(chains) => {
-                    let objects = run.world.snapshots.completed();
+                    let objects = run.world.snapshots().completed();
                     if let Err(violation) = check_snapshot_contents(&chains, &objects, &log) {
                         found.push(violation);
                     }
@@ -884,10 +884,10 @@ fn note_scan(counts: &mut BTreeMap<&'static str, u64>, event: &Event, heal_ms: u
 pub fn coverage(run: &Run) -> BTreeMap<&'static str, u64> {
     let mut counts: BTreeMap<&'static str, u64> =
         COMMON.iter().chain(RARE).map(|name| (*name, 0)).collect();
-    for (name, count) in run.world.counters.all() {
+    for (name, count) in run.world.counters().all() {
         *counts.entry(name).or_default() += count;
     }
-    let log = durable_log(&run.world.meta, &run.world.loglets).unwrap_or_default();
+    let log = durable_log(&run.world.meta(), &run.world.loglets()).unwrap_or_default();
     let mut servers = BTreeSet::new();
     for event in &run.history {
         match event.op {

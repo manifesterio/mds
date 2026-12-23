@@ -6,31 +6,27 @@
 //! broker and pulicat are delayed, lost or refused as a busy pulicat refuses them, where the
 //! planted bugs alter a Submit or an answer, and where the simulation watches what the broker
 //! sends and what pulicat holds.
+mod faults;
+mod notes;
+mod plant;
+
 use super::Bugs;
-use super::link::{Answers, FORWARD_TIMEOUT, Lag, Level, Link, level_of, lock};
+use super::link::{Answers, Lag, Link, level_of, lock};
 use super::record::{Ending, Recorder, now_ms};
 use mds_kafka_broker_core::ids::{IngestSeq, NodeId, RunId};
 use mds_kafka_broker_storage::keys::file_record;
-use mds_kafka_broker_storage::producer_ids::BLOCK;
-use mds_kafka_broker_storage::values::{BrokerValue, TopicValue, decode_counter, encode_counter};
 use prost::Message as _;
-use pulicat_proto::v1::condition;
+use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::Kv;
 use pulicat_proto::v1::{self as pb, op, read_consistency, submit_response};
-use pulicat_server_sim::harness::EPOCH_MS;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
+use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
-
-/// How old, at most, an answer is that the bug that answers reads of the catalog late gives: less
-/// than the time a broker may keep a topic it read.
-const LATE_MS: u64 = 1_500;
-
-/// How late a file commit reaches pulicat while a broker loses its heartbeats.
-const LATE_COMMITS: Duration = Duration::from_secs(4);
 
 /// What a read of the logs reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,22 +139,144 @@ impl Proxy {
         self.link.millis(lo, hi)
     }
 
-    /// Sends `request` to the current replica after [`LATE_COMMITS`], from a task of its own: once
-    /// sent, it reaches pulicat even when the broker no longer waits for it.
-    async fn late(&self, request: pb::SubmitRequest) -> Result<pb::SubmitResponse, Status> {
-        self.recorder.bump("proxy.late_commits");
-        let (at, mut client) = self.link.client();
-        let sent = tokio::spawn(async move {
-            sleep(LATE_COMMITS).await;
-            timeout(FORWARD_TIMEOUT, client.submit(request)).await
-        });
-        match sent.await {
-            Ok(Ok(Ok(answer))) => Ok(answer.into_inner()),
-            Ok(Ok(Err(status))) => Err(self.link.failed(at, status)),
-            _ => Err(self
-                .link
-                .failed(at, Status::unavailable("no answer in time"))),
+    fn bump(&self, name: &'static str) {
+        self.recorder.bump(name);
+    }
+
+    fn saw(&self, len: u64) {
+        self.recorder.saw(len);
+    }
+
+    fn bugs(&self) -> Bugs {
+        self.setup.bugs
+    }
+
+    fn duplicate(&self) -> bool {
+        self.setup.duplicate
+    }
+
+    fn hides(&self) -> Option<NodeId> {
+        self.setup.hides
+    }
+
+    fn zones(&self) -> Vec<String> {
+        self.setup.zones.clone()
+    }
+
+    fn note_sent(&self, txn_id: &[u8]) {
+        self.recorder.sent(txn_id, self.setup.host);
+    }
+
+    fn sent_at(&self, txn_id: &[u8]) -> Option<u64> {
+        <[u8; 16]>::try_from(txn_id)
+            .ok()
+            .and_then(|id| self.recorder.lock().sent.get(&id).map(|(at, _)| *at))
+    }
+
+    fn note_run_write(&self, run: RunId, now: u64) {
+        self.recorder
+            .run(run, |facts| facts.last_write_ms = Some(now));
+    }
+
+    fn fire(&self, ending: Ending) {
+        self.recorder.lock().fired.push((self.setup.node, ending));
+    }
+
+    fn with_process<R>(&self, change: impl FnOnce(&mut Process) -> R) -> R {
+        change(&mut lock(&self.process))
+    }
+
+    fn take_abort_path(&self, file: &[u8]) -> Option<&'static str> {
+        lock(&self.aborted).remove(file)
+    }
+
+    fn remember_abort(&self, file: Vec<u8>, path: &'static str) {
+        lock(&self.aborted).insert(file, path);
+    }
+
+    fn reset_mark(&self, added: &BTreeSet<Vec<u8>>) -> Option<Vec<u8>> {
+        let mut marks = lock(&self.marks);
+        let other = marks.iter().find(|k| !added.contains(*k)).cloned();
+        marks.extend(added.iter().cloned());
+        other
+    }
+
+    fn first_answer(&self, request: &[u8]) -> Option<Vec<u8>> {
+        lock(&self.remembered).get(request).cloned()
+    }
+
+    fn remember_first(&self, request: Vec<u8>, bytes: Vec<u8>) {
+        lock(&self.remembered).entry(request).or_insert(bytes);
+    }
+
+    fn kept_from(&self, request: &[u8], since: u64) -> Option<Vec<u8>> {
+        let kept = lock(&self.kept);
+        kept.get(request)?
+            .iter()
+            .find(|(at, _)| *at >= since)
+            .map(|(_, old)| old.clone())
+    }
+
+    fn kept_until(&self, request: &[u8], until: u64) -> Option<Vec<u8>> {
+        let kept = lock(&self.kept);
+        kept.get(request)?
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= until)
+            .map(|(_, old)| old.clone())
+    }
+
+    fn keep_answer(&self, request: Vec<u8>, bytes: Vec<u8>, ttl: u64) {
+        let now = now_ms();
+        let mut kept = lock(&self.kept);
+        let answers = kept.entry(request).or_default();
+        answers.push_back((now, bytes));
+        while answers.front().is_some_and(|(at, _)| now > at + ttl) {
+            answers.pop_front();
         }
+    }
+
+    fn next_u64(&self) -> u64 {
+        self.link.rng().next_u64()
+    }
+
+    fn rng_range(&self, lo: u64, hi: u64) -> u64 {
+        self.link.rng().range(lo, hi)
+    }
+
+    async fn forward<T, F, Fut>(&self, call: F) -> Result<T, Status>
+    where
+        F: FnOnce(KvClient<Channel>) -> Fut,
+        Fut: Future<Output = Result<Response<T>, Status>>,
+    {
+        self.link.forward(call).await
+    }
+
+    fn failed(&self, at: usize, status: Status) -> Status {
+        self.link.failed(at, status)
+    }
+
+    fn upstream_client(&self) -> (usize, KvClient<Channel>) {
+        self.link.client()
+    }
+
+    fn lag_behind_current(&self) -> bool {
+        self.setup.lag.behind(self.link.current())
+    }
+
+    fn any_lag(&self) -> bool {
+        self.setup.lag.any()
+    }
+
+    fn take_crash_after_commit(&self) -> bool {
+        self.link
+            .faults()
+            .crash_after_commit
+            .swap(false, Ordering::SeqCst)
+    }
+
+    fn take_armed(&self) -> Option<Ending> {
+        lock(&self.link.faults().armed).take()
     }
 }
 
@@ -225,422 +343,6 @@ fn catalog_read(keys: &[&[u8]], consistency: Option<&pb::ReadConsistency>) -> bo
     linearizable && !keys.is_empty() && keys.iter().all(catalog)
 }
 
-impl Proxy {
-    /// What a Submit of `kind` changes in what the proxy knows, before it is sent.
-    fn note_submit(&self, txn_id: &[u8], kind: Kind) {
-        self.recorder.sent(txn_id, self.setup.host);
-        let now = now_ms();
-        let mut process = lock(&self.process);
-        match kind {
-            Kind::Registration(_) => {
-                let waited = process.registering.is_some_and(|(_, reads)| reads > 1);
-                if waited {
-                    self.recorder.bump("registration.waited");
-                    if self.setup.duplicate {
-                        self.recorder.bump("duplicate.waited");
-                    }
-                }
-            }
-            Kind::Deregistration => {}
-            _ => {
-                if let Some(run) = process.current {
-                    self.recorder
-                        .run(run, |facts| facts.last_write_ms = Some(now));
-                }
-            }
-        }
-        if matches!(kind, Kind::Registration(_)) {
-            process.registering.get_or_insert((now, 0));
-        }
-    }
-
-    /// Plants the bugs that alter a Submit.
-    fn plant(&self, ops: &mut Vec<pb::Op>, kind: Kind) {
-        let bugs = self.setup.bugs;
-        match kind {
-            Kind::Create if bugs.reuse_topic_number => {
-                if let Some(put) = ops.first_mut().and_then(put_of)
-                    && let Ok(n) = decode_counter(&put.value)
-                    && n >= 2
-                {
-                    put.value = encode_counter(n - 1);
-                }
-            }
-            Kind::Create if bugs.create_ignores_existing_name => {
-                if let Some(put) = ops.get_mut(1).and_then(put_of) {
-                    put.cond = None;
-                }
-            }
-            Kind::Grow if bugs.shrink_partitions => {
-                if let Some(put) = ops.first_mut().and_then(put_of)
-                    && let Ok(mut topic) = TopicValue::decode(put.value.as_slice())
-                {
-                    topic.partitions = 1;
-                    put.value = topic.encode_to_vec();
-                }
-            }
-            Kind::Delete if bugs.delete_keeps_name => {
-                ops.retain(|o| !key(o).starts_with(b"tn/"));
-            }
-            Kind::Registration(_) if bugs.register_skips_fence => {
-                ops.retain(|o| !key(o).starts_with(b"f/"));
-            }
-            Kind::ProducerIds if bugs.reuse_producer_ids => {
-                if let Some(put) = ops.first_mut().and_then(put_of)
-                    && let Ok(n) = decode_counter(&put.value)
-                {
-                    put.value = encode_counter(n.saturating_sub(BLOCK.unsigned_abs()));
-                }
-            }
-            Kind::FileCommit => self.plant_in_commit(ops),
-            _ => {}
-        }
-    }
-
-    /// Plants the bugs that alter a file commit: `put w/, check f/, check pt/, check t/..,
-    /// append i`.
-    fn plant_in_commit(&self, ops: &mut Vec<pb::Op>) {
-        let bugs = self.setup.bugs;
-        let exists = |key: &[u8]| pb::Op {
-            op: Some(op::Op::Check(pb::Check {
-                key: key.to_vec(),
-                cond: Some(pb::Condition {
-                    kind: Some(condition::Kind::Exists(pb::Exists {})),
-                }),
-            })),
-        };
-        if bugs.skip_fence_check && ops.get(1).is_some_and(|o| key(o).starts_with(b"f/")) {
-            ops[1] = exists(b"runs");
-        }
-        if bugs.skip_taken_check && ops.get(2).is_some_and(|o| key(o).starts_with(b"pt/")) {
-            ops[2] = exists(b"cluster");
-        }
-        if bugs.skip_topic_checks {
-            ops.retain(|o| !(matches!(o.op, Some(op::Op::Check(_))) && key(o).starts_with(b"t/")));
-        }
-        let Some(op::Op::Append(append)) = ops.last_mut().and_then(|o| o.op.as_mut()) else {
-            return;
-        };
-        if bugs.count_one_more
-            && let Some(first) = append.also.first_mut()
-        {
-            first.n += 1;
-        }
-        if bugs.hide_producer_owners {
-            append.put_if.clear();
-        }
-        let added: BTreeSet<Vec<u8>> = append.also.iter().map(|a| a.key.clone()).collect();
-        let reset = {
-            let mut marks = lock(&self.marks);
-            let other = marks.iter().find(|k| !added.contains(*k)).cloned();
-            marks.extend(added);
-            other
-        };
-        if bugs.reset_high_watermark
-            && let Some(key) = reset
-            && self.chance(10)
-        {
-            ops.push(pb::Op {
-                op: Some(op::Op::Put(pb::Put {
-                    key,
-                    value: encode_counter(0),
-                    cond: None,
-                })),
-            });
-        }
-    }
-
-    /// For the bug that answers commits it does not send: an answer as pulicat would give it,
-    /// each counter at the count added to it.
-    fn unsent(ops: &[pb::Op]) -> pb::SubmitResponse {
-        let counters = ops.iter().find_map(|o| match &o.op {
-            Some(op::Op::Append(append)) => Some(
-                [append.n]
-                    .into_iter()
-                    .chain(append.also.iter().map(|a| a.n))
-                    .collect(),
-            ),
-            _ => None,
-        });
-        let done = pb::Committed {
-            version: Some(pb::Version { pos: 1, idx: 0 }),
-            counters: counters.unwrap_or_default(),
-        };
-        pb::SubmitResponse {
-            outcome: Some(submit_response::Outcome::Committed(done)),
-        }
-    }
-
-    /// Counts a file commit sent again after its last one aborted.
-    fn note_file_commit(&self, ops: &[pb::Op]) {
-        let file = ops.first().map(key).unwrap_or_default();
-        if let Some(path) = lock(&self.aborted).remove(file) {
-            self.recorder.bump(path);
-        }
-    }
-
-    /// Notes why a file commit aborted: another run took one of its producers, or one of its
-    /// topics is gone.
-    fn note_aborted_commit(&self, ops: &[pb::Op], failed: usize) {
-        let Some(failed) = ops.get(failed).map(key) else {
-            return;
-        };
-        let path = if failed.starts_with(b"pt/") {
-            "commit.repeated_after_producer_moved"
-        } else if failed.starts_with(b"t/") {
-            "commit.repeated_without_deleted_topic"
-        } else {
-            return;
-        };
-        let file = ops.first().map(key).unwrap_or_default().to_vec();
-        lock(&self.aborted).insert(file, path);
-    }
-
-    /// For the bug that commits a file twice: the commit again under another transaction id,
-    /// without its put of `w/` and without claims. Its outcome is not passed on.
-    async fn commit_again(&self, ops: &[pb::Op]) {
-        let claims = ops
-            .iter()
-            .any(|o| matches!(&o.op, Some(op::Op::Append(a)) if !a.put_if.is_empty()));
-        if claims || ops.len() < 2 {
-            return;
-        }
-        let mut txn_id = [0; 16];
-        txn_id[..8].copy_from_slice(&self.link.rng().next_u64().to_le_bytes());
-        txn_id[8..].copy_from_slice(&self.link.rng().next_u64().to_le_bytes());
-        self.recorder.sent(&txn_id, self.setup.host);
-        let request = pb::SubmitRequest {
-            txn_id: txn_id.to_vec(),
-            ops: ops[1..].to_vec(),
-        };
-        let _ = self
-            .link
-            .forward(|mut c| async move { c.submit(request).await })
-            .await;
-    }
-
-    /// What a committed Submit of `kind` changes in what the proxy knows, once its answer is
-    /// passed on to the broker.
-    fn note_committed(&self, txn_id: &[u8], kind: Kind) {
-        let sent = <[u8; 16]>::try_from(txn_id)
-            .ok()
-            .and_then(|id| self.recorder.lock().sent.get(&id).map(|(at, _)| *at))
-            .unwrap_or_else(now_ms);
-        let mut process = lock(&self.process);
-        match kind {
-            Kind::Registration(run) => {
-                let started = process.registering.take().map_or(sent, |(at, _)| at);
-                process.current = Some(run);
-                process.last_beat_ms = started;
-            }
-            Kind::Heartbeat => process.last_beat_ms = process.last_beat_ms.max(sent),
-            _ => {}
-        }
-    }
-
-    /// Notes a read of the registry by a registration: the first one ends the run before it.
-    fn note_registry_read(&self, keys: &[Vec<u8>]) {
-        let registry = keys.len() == 2 && keys[1] == b"runs" && keys[0].starts_with(b"b/");
-        if !registry {
-            return;
-        }
-        let now = now_ms();
-        let mut process = lock(&self.process);
-        if process.registering.is_none() && process.current.is_some() {
-            let limit = process.last_beat_ms + 9_000;
-            self.recorder.bump(if now + 10 >= limit {
-                "run.ended_by_limit"
-            } else {
-                "run.ended_early"
-            });
-        }
-        let reads = process.registering.map_or(0, |(_, n)| n) + 1;
-        process.registering = Some((now, reads));
-    }
-
-    /// Plants the bugs that alter the broker records a scan answers.
-    fn plant_in_scan(&self, items: &mut Vec<pb::ScanItem>) {
-        let bugs = self.setup.bugs;
-        if let Some(hidden) = self.setup.hides {
-            let key = format!("b/{}", hidden.0);
-            items.retain(|item| item.key != key.as_bytes());
-        }
-        if !bugs.answer_other_zone && !bugs.fresh_heartbeats {
-            return;
-        }
-        for item in items {
-            let Ok(mut broker) = BrokerValue::decode(item.value.as_slice()) else {
-                continue;
-            };
-            if bugs.answer_other_zone {
-                let zones = &self.setup.zones;
-                let next = broker
-                    .rack
-                    .as_ref()
-                    .and_then(|r| zones.iter().position(|z| z == r))
-                    .map(|i| zones[(i + 1) % zones.len()].clone());
-                broker.rack = next.or(broker.rack);
-            }
-            if bugs.fresh_heartbeats {
-                broker.heartbeat_ms = EPOCH_MS + now_ms();
-            }
-            item.value = broker.encode_to_vec();
-        }
-    }
-
-    /// For the bugs that answer old reads of the catalog: the first answer to this read, three
-    /// times in ten, or the oldest answer to it of the last [`LATE_MS`], half the time.
-    fn old_answer<R: prost::Message + Default>(&self, request: &[u8]) -> Option<R> {
-        let bugs = self.setup.bugs;
-        let old = if bugs.stale_reads && self.chance(30) {
-            lock(&self.remembered).get(request).cloned()
-        } else if bugs.late_topic_reads && self.chance(50) {
-            let since = now_ms().saturating_sub(LATE_MS);
-            let kept = lock(&self.kept);
-            let mut answers = kept.get(request)?.iter();
-            answers
-                .find(|(at, _)| *at >= since)
-                .map(|(_, old)| old.clone())
-        } else {
-            None
-        };
-        R::decode(old?.as_slice()).ok()
-    }
-
-    fn remember(&self, request: Vec<u8>, answer: &impl prost::Message) {
-        let bugs = self.setup.bugs;
-        if bugs.late_topic_reads {
-            let now = now_ms();
-            let mut kept = lock(&self.kept);
-            let answers = kept.entry(request.clone()).or_default();
-            answers.push_back((now, answer.encode_to_vec()));
-            while answers.front().is_some_and(|(at, _)| now > at + LATE_MS) {
-                answers.pop_front();
-            }
-        }
-        if bugs.stale_reads {
-            lock(&self.remembered)
-                .entry(request)
-                .or_insert_with(|| answer.encode_to_vec());
-        }
-    }
-
-    /// For reads of the logs: the answer the bugs or a replica that is behind give in place of a
-    /// new one. The bugs answer with the first answer given to the same read; a replica that is
-    /// behind with one it gave a while ago.
-    fn old_log_answer<R: prost::Message + Default>(
-        &self,
-        request: &[u8],
-        read: LogRead,
-        level: Level,
-    ) -> Option<R> {
-        let bugs = self.setup.bugs;
-        let first = match (read, level) {
-            (LogRead::Bounds, Level::Stale) => bugs.stale_bounds,
-            (LogRead::Bounds, Level::Newest) => bugs.old_latest && self.chance(30),
-            _ => false,
-        };
-        if first && let Some(old) = lock(&self.remembered).get(request).cloned() {
-            return R::decode(old.as_slice()).ok();
-        }
-        let behind = {
-            let at = self.link.current();
-            self.setup.lag.behind(at)
-        };
-        if !behind || level != Level::Stale || !self.chance(60) {
-            return None;
-        }
-        let until = now_ms().saturating_sub(self.link.rng().range(300, 3_000));
-        let old = {
-            let kept = lock(&self.kept);
-            let answers = kept.get(request)?;
-            answers.iter().rev().find(|(at, _)| *at <= until)?.1.clone()
-        };
-        self.recorder.bump("proxy.lagged_reads");
-        R::decode(old.as_slice()).ok()
-    }
-
-    /// Notes the answer to a read of the logs, for the bugs and for a replica that is behind to
-    /// answer with later.
-    fn note_log_answer(
-        &self,
-        request: Vec<u8>,
-        read: LogRead,
-        level: Level,
-        answer: &impl prost::Message,
-    ) {
-        let bugs = self.setup.bugs;
-        let first = match (read, level) {
-            (LogRead::Bounds, Level::Stale) => bugs.stale_bounds,
-            (LogRead::Bounds, Level::Newest) => bugs.old_latest,
-            _ => false,
-        };
-        if first {
-            lock(&self.remembered)
-                .entry(request.clone())
-                .or_insert_with(|| answer.encode_to_vec());
-        }
-        if self.setup.lag.any() && level == Level::Stale {
-            let now = now_ms();
-            let mut kept = lock(&self.kept);
-            let answers = kept.entry(request).or_default();
-            answers.push_back((now, answer.encode_to_vec()));
-            while answers.front().is_some_and(|(at, _)| now > at + 4_000) {
-                answers.pop_front();
-            }
-        }
-    }
-
-    /// Plants the bug that answers an end one record short of the file records read with it.
-    fn plant_in_bounds(&self, states: &mut [pb::KeyState]) {
-        if !self.setup.bugs.bounds_behind_files || !self.chance(20) {
-            return;
-        }
-        for state in states.iter_mut().skip(1).step_by(2) {
-            let Some(found) = state.found.as_mut() else {
-                continue;
-            };
-            if let Ok(end) = decode_counter(&found.value)
-                && end > 0
-            {
-                found.value = encode_counter(end - 1);
-            }
-        }
-    }
-
-    /// Crashes the broker, keeping the answer of the file commit just applied, if it was armed to.
-    async fn crash_if_armed(&self) {
-        if !self
-            .link
-            .faults()
-            .crash_after_commit
-            .swap(false, Ordering::SeqCst)
-        {
-            return;
-        }
-        self.recorder
-            .lock()
-            .fired
-            .push((self.setup.node, Ending::Crash));
-        self.recorder.bump("commit.then_crashed");
-        std::future::pending::<()>().await;
-    }
-
-    /// Ends the broker if a registration was armed to, keeping its answer. Whether it did.
-    async fn armed_registration(&self) -> bool {
-        let Some(ending) = lock(&self.link.faults().armed).take() else {
-            return false;
-        };
-        self.recorder.lock().fired.push((self.setup.node, ending));
-        self.recorder.bump(match ending {
-            Ending::Crash => "registration.lost_then_crashed",
-            Ending::Stop => "registration.lost_then_stopped",
-        });
-        std::future::pending::<()>().await;
-        true
-    }
-}
-
 #[tonic::async_trait]
 impl Kv for Proxy {
     async fn submit(
@@ -669,22 +371,21 @@ impl Kv for Proxy {
             return Err(Status::unavailable("the heartbeat was lost"));
         }
         if self.link.faults().slow_commits.load(Ordering::SeqCst) {
-            self.recorder.bump("proxy.slowed_commits");
+            self.bump("proxy.slowed_commits");
             sleep(self.millis(2_100, 3_200)).await;
         }
         let txn_id = request.txn_id.clone();
         let answer = if losing && file_commit {
             self.late(request).await?
         } else {
-            self.link
-                .forward(|mut c| async move { c.submit(request).await })
+            self.forward(|mut c| async move { c.submit(request).await })
                 .await?
         };
         let committed = match &answer.outcome {
             Some(submit_response::Outcome::Committed(done)) => done.version,
             Some(submit_response::Outcome::Aborted(aborted)) => {
                 if aborted.failed_op == 0 && matches!(kind, Kind::Create | Kind::Registration(_)) {
-                    self.recorder.bump("counter.races");
+                    self.bump("counter.races");
                 }
                 if let Some(ops) = &ops {
                     let failed = usize::try_from(aborted.failed_op).unwrap_or(usize::MAX);
@@ -695,7 +396,7 @@ impl Kv for Proxy {
             None => None,
         };
         if let Some(version) = committed {
-            self.recorder.saw(version.pos + 1);
+            self.saw(version.pos + 1);
             if matches!(kind, Kind::Registration(_)) && self.armed_registration().await {
                 return Err(Status::unavailable("unreachable"));
             }
@@ -721,10 +422,9 @@ impl Kv for Proxy {
             return Ok(Response::new(old));
         }
         let answer = self
-            .link
             .forward(|mut c| async move { c.get(request).await })
             .await?;
-        self.recorder.saw(answer.at);
+        self.saw(answer.at);
         if stale {
             self.remember(bytes, &answer);
         }
@@ -763,10 +463,9 @@ impl Kv for Proxy {
             .collect();
         let files = keys.iter().all(|k| k.starts_with(b"w/"));
         let mut answer = self
-            .link
             .forward(|mut c| async move { c.transact_get(request).await })
             .await?;
-        self.recorder.saw(answer.at);
+        self.saw(answer.at);
         if stale {
             self.remember(bytes.clone(), &answer);
         }
@@ -811,10 +510,9 @@ impl Kv for Proxy {
             return Ok(Response::new(old));
         }
         let mut answer = self
-            .link
             .forward(|mut c| async move { c.scan(request).await })
             .await?;
-        self.recorder.saw(answer.at);
+        self.saw(answer.at);
         if stale {
             self.remember(bytes.clone(), &answer);
         }

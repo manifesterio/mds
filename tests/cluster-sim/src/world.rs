@@ -529,7 +529,7 @@ impl World {
             .take(usize::from(self.layout.group_replicas))
             .copied()
             .collect();
-        let groups = GroupReplicas::start(&mut harness.sim, self.seed, group_replicas.clone());
+        let groups = GroupReplicas::start(&mut harness, self.seed, group_replicas.clone());
         let brokers = self.layout.brokers();
         let recorder = Recorder::default();
         let shared = Shared {
@@ -573,20 +573,19 @@ impl World {
             let recorder = recorder.clone();
             cluster
                 .harness
-                .sim
-                .client(*name, client::run(index, steps, recorder));
+                .sim_client(name, client::run(index, steps, recorder));
         }
         for producer in producers {
             let name = PRODUCERS.get(producer.index).ok_or("too many producers")?;
             let seed = derive(self.seed, 0x7072_6f64 + producer.index as u64);
             let run = producer::run(producer.clone(), seed, recorder.clone());
-            cluster.harness.sim.client(*name, run);
+            cluster.harness.sim_client(name, run);
         }
         for consumer in consumers {
             let name = CONSUMERS.get(consumer.index).ok_or("too many consumers")?;
             let seed = derive(self.seed, 0x636f_6e73 + consumer.index as u64);
             let run = consumer::run(consumer.clone(), seed, recorder.clone());
-            cluster.harness.sim.client(*name, run);
+            cluster.harness.sim_client(name, run);
         }
         cluster.drive(plan, run_ms)?;
         extract::run(&cluster, &self.layout)
@@ -611,7 +610,7 @@ struct Cluster<'a> {
 
 impl Cluster<'_> {
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.harness.sim.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.harness.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn add_broker(&mut self, node: NodeId, zone: Option<Zone>, duplicate: bool) {
@@ -633,7 +632,7 @@ impl Cluster<'_> {
             fetch_limit: fetch_memory(self.shared.bugs, node),
             recorder: self.shared.recorder.clone(),
         };
-        self.harness.sim.host(host, move || {
+        self.harness.sim_host(host, move || {
             let serve = Arc::clone(&broker).serve(shared.clone());
             Measured::new(serve, held.clone())
         });
@@ -676,7 +675,7 @@ impl Cluster<'_> {
                     self.restart(host);
                 }
             }
-            let done = self.harness.sim.step().map_err(|e| e.to_string())?;
+            let done = self.harness.step().map_err(|e| e.to_string())?;
             if (done && now >= run_ms) || now >= run_ms + 25_000 {
                 return Ok(());
             }
@@ -707,7 +706,7 @@ impl Cluster<'_> {
                 .crashes
                 .push((host, started, now));
             broker.closing.begin();
-            self.harness.sim.crash(host);
+            self.harness.sim_crash(host);
             self.down.insert(host);
             self.restart_on_exit.remove(host);
         }
@@ -716,22 +715,22 @@ impl Cluster<'_> {
     fn restart(&mut self, host: &'static str) {
         if let Some(broker) = self.hosts.get(host) {
             broker.closing.begin();
-            self.harness.sim.bounce(host);
+            self.harness.sim_bounce(host);
         }
     }
 
-    fn links(&self, node: NodeId, change: impl Fn(&turmoil::Sim<'_>, &str, &str)) {
+    fn links(&self, node: NodeId, mut change: impl FnMut(&str, &str)) {
         let host = broker_host(node);
         for replica in &self.replicas {
-            change(&self.harness.sim, host, replica);
+            change(host, replica);
         }
     }
 
     /// Changes the links between a broker and each replica of the `groups` table.
-    fn group_links(&self, node: NodeId, change: impl Fn(&turmoil::Sim<'_>, &str, &str)) {
+    fn group_links(&self, node: NodeId, mut change: impl FnMut(&str, &str)) {
         let host = broker_host(node);
         for replica in &self.groups.hosts {
-            change(&self.harness.sim, host, replica);
+            change(host, replica);
         }
     }
 
@@ -759,14 +758,14 @@ impl Cluster<'_> {
             }
             Action::CutOff(node) => {
                 self.bump("net.cutoffs");
-                self.links(node, |sim, a, b| sim.partition(a, b));
+                self.links(node, |a, b| self.harness.sim_partition(a, b));
             }
-            Action::Reconnect(node) => self.links(node, |sim, a, b| sim.repair(a, b)),
+            Action::Reconnect(node) => self.links(node, |a, b| self.harness.sim_repair(a, b)),
             Action::Hold(node) => {
                 self.bump("net.holds");
-                self.links(node, |sim, a, b| sim.hold(a, b));
+                self.links(node, |a, b| self.harness.sim_hold(a, b));
             }
-            Action::Release(node) => self.links(node, |sim, a, b| sim.release(a, b)),
+            Action::Release(node) => self.links(node, |a, b| self.harness.sim_release(a, b)),
             Action::CrashReplica(i) => {
                 self.bump("replica.crashes");
                 self.harness.apply(ReplicaAction::Crash(i));
@@ -843,14 +842,18 @@ impl Cluster<'_> {
         match action {
             Action::CutOffGroups(node) => {
                 self.bump("groups.cutoffs");
-                self.group_links(node, |sim, a, b| sim.partition(a, b));
+                self.group_links(node, |a, b| self.harness.sim_partition(a, b));
             }
-            Action::ReconnectGroups(node) => self.group_links(node, |sim, a, b| sim.repair(a, b)),
+            Action::ReconnectGroups(node) => {
+                self.group_links(node, |a, b| self.harness.sim_repair(a, b));
+            }
             Action::HoldGroups(node) => {
                 self.bump("groups.holds");
-                self.group_links(node, |sim, a, b| sim.hold(a, b));
+                self.group_links(node, |a, b| self.harness.sim_hold(a, b));
             }
-            Action::ReleaseGroups(node) => self.group_links(node, |sim, a, b| sim.release(a, b)),
+            Action::ReleaseGroups(node) => {
+                self.group_links(node, |a, b| self.harness.sim_release(a, b));
+            }
             Action::LossyGroups(node) | Action::SteadyGroups(node) => {
                 if let Some(broker) = self.host(node) {
                     let lossy = matches!(action, Action::LossyGroups(_));
@@ -867,11 +870,11 @@ impl Cluster<'_> {
                 }
             }
             Action::CrashGroupReplica(i) => {
-                if self.groups.crash(&mut self.harness.sim, i) {
+                if self.groups.crash(&mut self.harness, i) {
                     self.bump("groups.replica_crashes");
                 }
             }
-            Action::RestartGroupReplica(i) => self.groups.restart(&mut self.harness.sim, i),
+            Action::RestartGroupReplica(i) => self.groups.restart(&mut self.harness, i),
             Action::LagGroups(replica) => {
                 self.bump("groups.replica_lags");
                 self.shared.group_lag.set(replica, true);
@@ -919,8 +922,8 @@ impl Cluster<'_> {
         let hosts: Vec<Arc<BrokerHost>> = self.hosts.values().cloned().collect();
         for broker in &hosts {
             for replica in self.replicas.iter().chain(&self.groups.hosts) {
-                self.harness.sim.repair(broker.host, *replica);
-                self.harness.sim.release(broker.host, *replica);
+                self.harness.sim_repair(broker.host, replica);
+                self.harness.sim_release(broker.host, replica);
             }
             broker.group_faults.lossy.store(false, Ordering::SeqCst);
             broker
@@ -949,7 +952,7 @@ impl Cluster<'_> {
             }
         }
         self.harness.apply(ReplicaAction::Heal);
-        self.groups.restart_all(&mut self.harness.sim);
+        self.groups.restart_all(&mut self.harness);
         self.shared.lag.clear();
         self.shared.group_lag.clear();
         self.shared.s3.heal(self.now_ms());

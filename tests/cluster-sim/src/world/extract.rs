@@ -18,10 +18,11 @@ use pulicat_server_sim::reference::{Applied, applied as replay};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String> {
-    let world = &cluster.harness.world;
-    let applied = replay(&world.meta, &world.loglets).map_err(|v| v.detail)?;
+    let world = cluster.harness.world();
+    let applied = replay(&world.meta(), &world.loglets()).map_err(|v| v.detail)?;
     let group_world = &cluster.groups.world;
-    let group_applied = replay(&group_world.meta, &group_world.loglets).map_err(|v| v.detail)?;
+    let group_applied =
+        replay(&group_world.meta(), &group_world.loglets()).map_err(|v| v.detail)?;
     let records = cluster.shared.recorder.lock();
     let commits = commits_of(&applied, &records, &records.seen, &BTreeMap::new(), decode);
     let group_commits = commits_of(
@@ -93,7 +94,7 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         crashed_between_put_and_commit(&history, &records.crashes, &cluster.shared.s3.puts());
     counters.insert("crash.between_put_and_commit", between);
     drop(records);
-    for (name, count) in world.counters.all() {
+    for (name, count) in world.counters().all() {
         *counters.entry(name).or_default() += count;
     }
     for (name, count) in crate::coverage::of(&history) {

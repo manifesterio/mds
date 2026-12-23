@@ -3,7 +3,7 @@
 use crate::rng::derive;
 use pulicat_server::run::{Connections, serve_with};
 use pulicat_server_sim::World;
-use pulicat_server_sim::harness::{ADMIN_PORT, CLIENT_PORT};
+use pulicat_server_sim::harness::{ADMIN_PORT, CLIENT_PORT, Harness};
 use pulicat_server_sim::net::{Closing, incoming};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -25,7 +25,7 @@ pub struct GroupReplicas {
 impl GroupReplicas {
     /// Starts a server on each of `hosts`, which start again with new replica ids when their host
     /// is bounced.
-    pub fn start(sim: &mut turmoil::Sim<'_>, seed: u64, hosts: Vec<&'static str>) -> Self {
+    pub fn start(harness: &mut Harness<'_>, seed: u64, hosts: Vec<&'static str>) -> Self {
         let world = World::new(derive(seed, 0x6772_6f75));
         let mut closings = Vec::new();
         for (index, name) in hosts.iter().enumerate() {
@@ -34,7 +34,7 @@ impl GroupReplicas {
             let starts = Arc::new(AtomicU64::new(0));
             let closing = Arc::new(Closing::default());
             closings.push(Arc::clone(&closing));
-            sim.host(*name, move || {
+            harness.sim_host(name, move || {
                 let world = world.clone();
                 let closing = Arc::clone(&closing);
                 let incarnation = starts.fetch_add(1, Ordering::SeqCst);
@@ -69,30 +69,30 @@ impl GroupReplicas {
     }
 
     /// Stops replica `index` and leaves it down. Whether it was up.
-    pub fn crash(&mut self, sim: &mut turmoil::Sim<'_>, index: usize) -> bool {
+    pub fn crash(&mut self, harness: &mut Harness<'_>, index: usize) -> bool {
         let Some(host) = self.hosts.get(index) else {
             return false;
         };
         let up = self.down.insert(index);
         if up {
             self.closings[index].begin();
-            sim.crash(*host);
+            harness.sim_crash(host);
         }
         up
     }
 
     /// Starts replica `index` again, if it is down.
-    pub fn restart(&mut self, sim: &mut turmoil::Sim<'_>, index: usize) {
+    pub fn restart(&mut self, harness: &mut Harness<'_>, index: usize) {
         if self.down.remove(&index) {
             self.closings[index].begin();
-            sim.bounce(self.hosts[index]);
+            harness.sim_bounce(self.hosts[index]);
         }
     }
 
     /// Starts every replica that is down.
-    pub fn restart_all(&mut self, sim: &mut turmoil::Sim<'_>) {
+    pub fn restart_all(&mut self, harness: &mut Harness<'_>) {
         for index in self.down.clone() {
-            self.restart(sim, index);
+            self.restart(harness, index);
         }
     }
 }
