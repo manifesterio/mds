@@ -36,7 +36,10 @@ compatibility.md.
   fetch is not answered when its topic is deleted.
 - E17, consumer groups, is in progress on `exp/E17-groups`: C17-0 is done (the `groups` table
   wired through the process on its own pulicat server, its keys and values, and the types of the
-  group state machine, the table layer, the handlers and the simulation's consumers).
+  group state machine, the table layer, the handlers and the simulation's consumers). C17a is
+  done: a group's number, loading with the fence written before the group is read, every write
+  of a group within 99 operations and 300 KiB a transaction, and a submit that is sent again
+  under one transaction id until pulicat answers.
 - Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
   included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
   (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known

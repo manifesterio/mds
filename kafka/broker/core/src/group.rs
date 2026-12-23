@@ -299,16 +299,14 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Write {
     /// A completed generation: its members, then the record that makes it the one everyone sees;
-    /// afterwards the members of the generation `replaces` are deleted.
+    /// afterwards the member keys of every other generation are deleted.
     Generation {
         record: GroupRecord,
         members: Vec<MemberRecord>,
-        replaces: i32,
     },
-    /// The group turned Empty.
+    /// The group turned Empty; afterwards the member keys of every generation are deleted.
     Empty {
         record: GroupRecord,
-        replaces: i32,
     },
     /// A static member came back under a new id, with no rebalance.
     Replaced {

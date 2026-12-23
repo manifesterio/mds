@@ -193,7 +193,7 @@ Facts about the timers:
 Every group `Submit` starts with `Check ge/{num} @f`, where `f` is the version of `ge/{num}` that
 the owner's own LOAD or NEW-GROUP returned (`Committed` returns the new version of every key the
 transaction wrote). Writes to `g/{num}` are plain `Put`s: while its fence holds, the owner is the
-only writer. `P` is the generation `g/{num}` holds before the write (not necessarily G−1). Values
+only writer. `P` stands for every generation other than G that still has member keys. Values
 follow [design.md](design.md#groups).
 
 | name | `Submit` | when |
@@ -206,15 +206,16 @@ follow [design.md](design.md#groups).
 | OFFSET-DELETE | `Submit[Check ge/9 @f, Delete go/9/17/{p}]` | OffsetDelete (3.11). |
 | RETENTION-DELETE | `Submit[Check ge/9 @f, Delete go/9/… @(each offset's own version)]` | The retention pass (2.7). Read `ge/9` with `Get` when the group is not loaded. |
 | DELETE-GROUP | `Submit[Delete ge/9 @f, Delete gn/payments-svc, Delete g/9, Put gd/9 if absent]`; a job clears `gm/9/` and `go/9/` | DeleteGroups on an Empty group; retention (T4). Deleting `ge/9` is its check: it aborts if `f` is stale. |
-| LOAD | `Get gn/payments-svc`; `TransactGet[g/9, ge/9]`; `Scan gm/9/{generation}/` (all Linearizable); then `Submit[Put ge/9 = {node, run, now} @v]` | T30. The `Submit` returns `f`. |
+| LOAD | `Get gn/payments-svc`; `Get ge/9`; `Submit[Put ge/9 = {node, run, now} @v]`; only then `Get g/9` and `Scan gm/9/` (all Linearizable); then `Submit[Check ge/9 @f, Delete gm/9/…]` for member keys of any generation other than the visible one | T30. The first `Submit` returns `f`. The fence is written before the group is read, so a write of the owner before it either landed before the read or aborts: what the new owner holds is what `groups` holds. If `ge/9` is missing the group was deleted meanwhile. |
 
 **Size bound.** One `Submit` holds at most 100 ops and its encoded log entry at most 350 KiB. A
 group `Submit` is limited to 99 ops, the `Check` counting as one, **and** about 300 KiB. COMMIT
 and SYNC-WRITE split into several `Submit`s at whichever limit comes first, each starting with
 `Check ge/9 @f`. A SYNC-WRITE writes the `gm/9/G/…` pages first and `g/9` in the last `Submit`, which
 makes the generation visible. So paging applies also to a group of fewer than 97 members whose
-subscriptions and assignments are large. **Before its first page the owner deletes any `gm/9/G/…`
-left by an earlier failed attempt**, so the visible generation never lists a stranger.
+subscriptions and assignments are large. **A LOAD deletes the `gm/9/…` keys of every generation but
+the visible one**: what an owner that was replaced mid-write left behind, so the visible generation
+never lists a stranger. An owner never writes one generation number twice.
 
 No `Submit` is made for JoinGroup, Heartbeat, LeaveGroup, SyncGroup from a follower, a session
 expiry, a MEMBER_ID_REQUIRED answer, or a rebalance that is still going. Heartbeats and session
@@ -269,7 +270,7 @@ What the owner does after a failed write:
 | rule | what |
 |---|---|
 | O1 Ownership | Every request first checks that this broker is the rendezvous winner over its view of the live brokers. If not: NOT_COORDINATOR. FindCoordinator answers the winner. |
-| O2 Load | On the first request for a group on its owner: LOAD ([2.4](#24-the-writes)): it reads `g/{num}` and `ge/{num}` together, scans the members, and writes `ge/{num}`. If `gn/{name}` does not exist, the group does not exist: a JoinGroup with an empty member ID creates it in memory, an OffsetCommit with generation −1 creates it (NEW-GROUP at its first write), anything else answers as for an unknown group. |
+| O2 Load | On the first request for a group on its owner: LOAD ([2.4](#24-the-writes)): it writes `ge/{num}` over the one it read, then reads `g/{num}` and scans the members, and deletes member keys left over from other generations. If `gn/{name}` does not exist, the group does not exist: a JoinGroup with an empty member ID creates it in memory, an OffsetCommit with generation −1 creates it (NEW-GROUP at its first write), anything else answers as for an unknown group. |
 | O2 Result | State Stable if the visible generation has members, else Empty. Generation, protocol type, protocol, leader and `state_ms` come from `g/{num}`. Each member has its session and rebalance timeouts, subscription and assignment from its `gm` key. Each member's SESS starts at the load time with its full `session_ms`. No pending member, parked request or flag survives. |
 | O2 Fence | The `Put ge/{num} @v` of LOAD changes `ge/{num}`'s version. Every `Submit` the previous owner makes later starts with `Check ge/{num}` at the old version and aborts at op 0. This fences it. |
 | O2 While loading | Requests for the group answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does. ListGroups answers the groups it has with COORDINATOR_LOAD_IN_PROGRESS. |
@@ -779,7 +780,7 @@ wins `payments-svc` once broker 3 is dead (design G3).
 | 1 | 0.00 | broker 3 | freezes (a long pause, or a partition) with a commit in flight | the group is not loaded anywhere else | none | none |
 | 2 | 1.10 | c1 | Heartbeat to broker 3 | not loaded | none | no answer; c1 asks FindCoordinator and keeps getting broker 3 |
 | 3 | 8.50 | broker 5 | its read of `b/` finds broker 3 dead (heartbeat 9.5 s old) | broker 5 now wins `payments-svc` | none | none |
-| 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 | loading | LOAD: `Get gn/payments-svc` (9), `TransactGet[g/9, ge/9]`, `Scan gm/9/7/`; then `Submit[Put ge/9 = {5, run 17, 10.00} @v]` | NONE (Heartbeat while loading) |
+| 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 | loading | LOAD: `Get gn/payments-svc` (9), `Get ge/9`, `Submit[Put ge/9 = {5, run 17, 10.00} @v]`; then `Get g/9`, `Scan gm/9/` | NONE (Heartbeat while loading) |
 | 5 | 10.05 | broker 5 | LOAD done | Stable, generation 7, leader c1, 3 members; SESS 45 s for each from 10.05 | | |
 | 6 | 10.10 | c1, c3 | Heartbeat generation 7 | Stable | none | NONE |
 | 7 | 10.30 | broker 3 | wakes and sends the COMMIT it had in flight: `Submit[Check ge/9 @f-old, Put go/9/17/3]` | broker 3 unloads (T29) | the `Submit` aborts at op 0, `Check ge/9`: broker 5 wrote `ge/9` | NOT_COORDINATOR |
@@ -896,5 +897,5 @@ A deterministic simulation can check these after every step. "Visible" means in 
 | D6 | **`ge/{num}` is written at load.** Kafka writes nothing at load. | It is the fence (K32). |
 | D7 | **Where Kafka leaves a choice to hash-map order, the owner picks:** the new leader after the leader leaves or expires is the member with the lowest member ID; a tie in the protocol vote goes to the lowest protocol name. | A deterministic simulation needs one answer; Kafka's order is not a promise. |
 | D8 | **No ACLs.** GROUP_AUTHORIZATION_FAILED and TOPIC_AUTHORIZATION_FAILED are never answered; DescribeGroups `authorized_operations` lists every operation. | compatibility.md: no ACLs. |
-| D9 | **A group `Submit` is bounded by 99 ops and about 300 KiB,** so a SYNC-WRITE or COMMIT pages at whichever comes first. A paged SYNC-WRITE clears `gm/{num}/{G}/` first. | Pulicat's limits of 100 ops and 350 KiB; a failed attempt must not leave members of a generation that was never visible. |
+| D9 | **A group `Submit` is bounded by 99 ops and about 300 KiB,** so a SYNC-WRITE or COMMIT pages at whichever comes first. A LOAD deletes the member keys of every generation but the visible one. | Pulicat's limits of 100 ops and 350 KiB; a write cut short by a change of owner must not leave members of a generation that was never visible. |
 | D10 | **ListGroups lists groups from `groups` for groups the owner has not loaded,** and live state for loaded ones. | The owner loads lazily (D1). |

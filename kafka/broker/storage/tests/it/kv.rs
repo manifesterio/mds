@@ -1,6 +1,6 @@
 use crate::common::{Fake, Step, counting, start};
 use mds_kafka_broker_storage::kv::{
-    AbortKind, Cond, Consistency, Kv, StoreError, Submitted, append, check, delete, put,
+    AbortKind, Answered, Cond, Consistency, Kv, StoreError, Submitted, append, check, delete, put,
 };
 use pulicat_proto::v1::abort_reason::Reason;
 use pulicat_proto::v1::condition::Kind;
@@ -321,6 +321,77 @@ async fn an_abort_after_only_refusals_of_a_busy_store_or_at_once_is_an_abort() {
     ]);
     assert_eq!(kv.submit(put_if_absent()).await.unwrap(), key_exists);
     assert_eq!(fake.txn_ids().len(), 4, "attempts");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answered_submit_is_not_a_resend() {
+    let (fake, kv) = start(RETRY_FOR);
+    let answered = kv.submit_until_answered(one_put()).await.unwrap();
+    let Answered {
+        outcome: Submitted::Committed { .. },
+        resent: false,
+    } = answered
+    else {
+        panic!("expected a first commit, got {answered:?}");
+    };
+    assert_eq!(fake.value(b"k").as_deref(), Some(&b"v"[..]));
+
+    fake.put(b"k", b"other");
+    let answered = kv.submit_until_answered(put_if_absent()).await.unwrap();
+    let aborted = Submitted::Aborted {
+        failed_op: 0,
+        kind: AbortKind::KeyExists,
+    };
+    assert_eq!((answered.outcome, answered.resent), (aborted, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_submit_goes_on_past_the_retry_deadline() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script((0..40).map(|_| Step::Fail(Code::Unavailable)));
+    let started = Instant::now();
+    let answered = kv.submit_until_answered(put_if_absent()).await.unwrap();
+    assert!(started.elapsed() > RETRY_FOR, "{:?}", started.elapsed());
+    assert!(matches!(answered.outcome, Submitted::Committed { .. }));
+    let ids = fake.txn_ids();
+    assert_eq!(ids.len(), 41, "attempts");
+    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert_eq!(fake.value(b"k").as_deref(), Some(&b"v"[..]), "applied once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_is_a_commit_found_on_the_resend() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Lose]);
+    let answered = kv.submit_until_answered(put_if_absent()).await.unwrap();
+    assert!(matches!(answered.outcome, Submitted::Committed { .. }));
+    assert!(answered.resent);
+    assert_eq!(fake.txn_ids().len(), 2, "attempts");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_of_a_resend_is_returned_as_it_is() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Forget]);
+    let answered = kv.submit_until_answered(put_if_absent()).await.unwrap();
+    let aborted = Submitted::Aborted {
+        failed_op: 0,
+        kind: AbortKind::KeyExists,
+    };
+    assert_eq!((answered.outcome, answered.resent), (aborted, true));
+    assert_eq!(fake.value(b"k").as_deref(), Some(&b"v"[..]), "applied once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_the_store_refuses_ends_a_submit_until_answered() {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.script([Step::Fail(Code::InvalidArgument)]);
+    let outcome = kv.submit_until_answered(one_put()).await;
+    let Err(StoreError::Rejected(status)) = outcome else {
+        panic!("expected Rejected, got {outcome:?}");
+    };
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(fake.txn_ids().len(), 1, "attempts");
 }
 
 #[tokio::test(start_paused = true)]

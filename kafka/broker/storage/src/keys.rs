@@ -193,15 +193,15 @@ pub fn group_member(num: GroupNum, generation: i32, member: &MemberId) -> Vec<u8
     format!("gm/{}/{generation}/{}", num.0, member.0).into_bytes()
 }
 
-/// The member in the key of a member record; `None` when the key is not one. A member id may
-/// contain `/`: it is everything after the generation's.
-pub fn group_member_id(key: &[u8]) -> Option<MemberId> {
+/// The generation and the member in the key of a member record; `None` when the key is not one.
+/// A member id may contain `/`: it is everything after the generation's.
+pub fn group_member_at(key: &[u8]) -> Option<(i32, MemberId)> {
     let rest = std::str::from_utf8(key.strip_prefix(b"gm/")?).ok()?;
     let (num, rest) = rest.split_once('/')?;
     let (generation, member) = rest.split_once('/')?;
     num.parse::<u64>().ok()?;
-    generation.parse::<i32>().ok()?;
-    (!member.is_empty()).then(|| MemberId(member.to_owned()))
+    let generation = generation.parse().ok()?;
+    (!member.is_empty()).then(|| (generation, MemberId(member.to_owned())))
 }
 
 /// The prefix of the offsets a group committed.
@@ -402,7 +402,11 @@ mod tests {
             let member = MemberId(id.to_owned());
             for generation in [0, 7, i32::MAX] {
                 let key = group_member(num, generation, &member);
-                assert_eq!(group_member_id(&key), Some(member.clone()), "{id}");
+                assert_eq!(
+                    group_member_at(&key),
+                    Some((generation, member.clone())),
+                    "{id}"
+                );
             }
         }
     }
@@ -420,7 +424,7 @@ mod tests {
             b"g/9/7/m",
         ] {
             assert_eq!(
-                group_member_id(key),
+                group_member_at(key),
                 None,
                 "{:?}",
                 String::from_utf8_lossy(key)
