@@ -138,7 +138,7 @@ index 0000000..c1af117
 +  }
 +}
 diff --git a/core/src/test/scala/unit/kafka/integration/KafkaServerTestHarness.scala b/core/src/test/scala/unit/kafka/integration/KafkaServerTestHarness.scala
-index 4b7d882..abf3af9 100755
+index 4b7d882..35698ff 100755
 --- a/core/src/test/scala/unit/kafka/integration/KafkaServerTestHarness.scala
 +++ b/core/src/test/scala/unit/kafka/integration/KafkaServerTestHarness.scala
 @@ -102,7 +102,7 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
@@ -201,7 +201,7 @@ index 4b7d882..abf3af9 100755
      if (isKRaftTest()) {
        Using.resource(createAdminClient(brokers, listenerName, adminClientConfig)) { admin =>
          TestUtils.createTopicWithAdmin(
-@@ -200,6 +218,57 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
+@@ -200,6 +218,58 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
      }
    }
  
@@ -252,6 +252,7 @@ index 4b7d882..abf3af9 100755
 +        if (leaders.size < math.max(numPartitions, 1)) Thread.sleep(100)
 +      }
 +      if (leaders.size < math.max(numPartitions, 1)) throw new KafkaException(s"Topic $topic has no leader for every partition")
++      TestUtils.awaitLeadersReadyExternal(admin, topic, leaders.keys)
 +      leaders
 +    }
 +  }
@@ -259,7 +260,7 @@ index 4b7d882..abf3af9 100755
    /**
     * Create a topic in ZooKeeper using a customized replica assignment.
     * Wait until the leader is elected and the metadata is propagated to all brokers.
-@@ -210,7 +279,11 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
+@@ -210,7 +280,11 @@ abstract class KafkaServerTestHarness extends QuorumTestHarness {
      partitionReplicaAssignment: collection.Map[Int, Seq[Int]],
      listenerName: ListenerName = listenerName
    ): scala.collection.immutable.Map[Int, Int] =
@@ -273,7 +274,7 @@ index 4b7d882..abf3af9 100755
          TestUtils.createTopicWithAdmin(
            admin = admin,
 diff --git a/core/src/test/scala/unit/kafka/utils/TestUtils.scala b/core/src/test/scala/unit/kafka/utils/TestUtils.scala
-index 3046682..144436b 100755
+index 3046682..3498474 100755
 --- a/core/src/test/scala/unit/kafka/utils/TestUtils.scala
 +++ b/core/src/test/scala/unit/kafka/utils/TestUtils.scala
 @@ -234,11 +234,12 @@ object TestUtils extends Logging {
@@ -311,7 +312,25 @@ index 3046682..144436b 100755
          assignment.put(k.asInstanceOf[Integer], replicas)
        }
        admin.createTopics(Collections.singletonList(new NewTopic(
-@@ -448,8 +452,10 @@ object TestUtils extends Logging {
+@@ -428,6 +432,17 @@ object TestUtils extends Logging {
+     result.topicId(topic).get()
+   }
+ 
++  /**
++   * External broker: wait until the leaders take requests. A broker shows a leader in its metadata before that
++   * leader is ready; a batch sent in between is refused, and a later batch in flight can then be stored first,
++   * after which an idempotent producer gets OUT_OF_ORDER_SEQUENCE_NUMBER for good. Only a ready leader answers
++   * ListOffsets, and the admin client retries until it does.
++   */
++  def awaitLeadersReadyExternal(admin: Admin, topic: String, partitions: Iterable[Int]): Unit = {
++    val latest = partitions.map(p => new TopicPartition(topic, p) -> org.apache.kafka.clients.admin.OffsetSpec.latest()).toMap
++    admin.listOffsets(latest.asJava).all().get(30, TimeUnit.SECONDS)
++  }
++
+   def createTopicWithAdmin[B <: KafkaBroker](
+     admin: Admin,
+     topic: String,
+@@ -448,8 +463,10 @@ object TestUtils extends Logging {
        cause != null &&
          cause.isInstanceOf[TopicExistsException] &&
          // wait until all partitions metadata are propagated before verifying partitions number and replication factor
@@ -324,7 +343,7 @@ index 3046682..144436b 100755
      }
  
      try {
-@@ -468,6 +474,24 @@ object TestUtils extends Logging {
+@@ -468,6 +485,25 @@ object TestUtils extends Logging {
          }
      }
  
@@ -343,6 +362,7 @@ index 3046682..144436b 100755
 +        }
 +        leaders.size == effectiveNumPartitions
 +      }, s"Topic [$topic] has no leader for every partition", waitTimeMs = 30000L)
++      awaitLeadersReadyExternal(admin, topic, leaders.keys)
 +      return leaders.toMap
 +    }
 +
