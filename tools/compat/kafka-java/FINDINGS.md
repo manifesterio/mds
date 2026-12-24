@@ -44,6 +44,10 @@ It makes Kafka's integration-test harness use the running broker instead of embe
   UnknownTopicOrPartition, which failed some tests before they began. Both creation helpers now poll
   describeTopics, treat that error as "not visible yet", and wait up to 30 s until every partition has a
   leader.
+- Topic creation then waits until every leader answers ListOffsets. The broker names a leader in its
+  metadata before that leader takes requests. A producer that sent in between had its first batch refused
+  with NOT_LEADER_OR_FOLLOWER and a later batch stored, then got OUT_OF_ORDER_SEQUENCE_NUMBER until the
+  test timed out.
 - Each test gets its own default consumer group id, and consumers close with a 5 s timeout so they
   leave their group.
 - A JUnit extension skips the variants that cannot run: ZooKeeper quorums and the KIP-848 consumer
