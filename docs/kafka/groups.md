@@ -66,7 +66,7 @@ Offset commits are the other writes. The three timers that matter most:
 | Member | One consumer in a group, known by its member ID. It has a session timeout, a rebalance timeout, and a subscription. |
 | Static member | A member that sends a `group.instance.id`. A restarted process with the same instance ID takes over the old member's place without a rebalance. It is not dropped when it misses a rebalance. |
 | Generation | A counter of the group. It rises by one each time the join phase ends. Every request from a member carries it. The **visible generation** is the one in `g/{num}`. |
-| Member ID | `{client ID}-{random UUID}`, or `{instance ID}-{random UUID}` for a static member. The owner picks it. |
+| Member ID | `{client ID}-{random UUID}`, or `{instance ID}-{random UUID}` for a static member. The owner picks it. Only the first 200 bytes of the client or instance ID go into it (K34). |
 | Protocol type | The class of protocols the group speaks: `consumer`. Set by the first member to join an Empty group. Never cleared. |
 | Protocol name | The assignor the group uses: `range`, `cooperative-sticky`, … Chosen by vote at the end of each join phase. |
 | Fence | The key `ge/{num}`: the node and run of the owner that last loaded the group. Every group `Submit` starts with a check of it, so a replaced owner's writes abort at their first op. |
@@ -114,8 +114,8 @@ of member m, **NEW(m)** new-member join timeout, **PEND(m)** pending-member time
 | T14 | CompletingRebalance | SyncGroup from a follower | CompletingRebalance | none | none | parked |
 | T15 | CompletingRebalance | SyncGroup from the leader | CompletingRebalance until the write ends | none | SYNC-WRITE | on success: every parked SyncGroup gets its assignment; see T16 |
 | T16 | CompletingRebalance | SYNC-WRITE succeeded | Stable | SESS(m) restarted for each member answered; DS ends when every member has synced | none | each member's assignment; protocol type and name |
-| T17 | CompletingRebalance | SYNC-WRITE failed | PreparingRebalance | DS stopped; DJ started | none | every parked SyncGroup: the error from [2.5](#25-write-failures) and an empty assignment |
-| T18 | CompletingRebalance | JoinGroup that changes a member's metadata, or from a new member, or replacing a static member; LeaveGroup; SESS(m) or DS expires | PreparingRebalance | DS stopped; DJ started; NEW(m) for a new member | none | every parked SyncGroup: REBALANCE_IN_PROGRESS |
+| T17 | CompletingRebalance | SYNC-WRITE failed | PreparingRebalance | DS stopped; DJ started; SESS(m) restarted for each member answered | none | every parked SyncGroup: the error from [2.5](#25-write-failures) and an empty assignment |
+| T18 | CompletingRebalance | JoinGroup that changes a member's metadata, or from a new member, or replacing a static member; LeaveGroup; SESS(m) or DS expires | PreparingRebalance | DS stopped; DJ started; NEW(m) for a new member; SESS(m) restarted for each member answered | none | every parked SyncGroup: REBALANCE_IN_PROGRESS |
 | T19 | CompletingRebalance | JoinGroup from a member with unchanged metadata | CompletingRebalance | none | none | now: the current generation; the member list only if it is the leader |
 | T20 | CompletingRebalance | Heartbeat | CompletingRebalance | SESS(m) restarted | none | NONE |
 | T21 | CompletingRebalance | OffsetCommit | CompletingRebalance | none | none | REBALANCE_IN_PROGRESS |
@@ -148,7 +148,8 @@ Rules behind the table:
 - **The protocol is chosen at T9:** each member votes for its first-listed protocol that every
   member supports; the most votes win; a tie goes to the lowest protocol name (**Difference** D7).
 - **A member parked in JoinGroup or SyncGroup cannot expire** (its SESS fires and is ignored). It is
-  re-armed when its join is answered (T9) or its assignment is sent (T16). A new member can expire
+  re-armed when its join is answered (T9) and whenever its SyncGroup is answered, with its
+  assignment (T16) or with an error (T17, T18, a SYNC-WRITE timeout). A new member can expire
   while parked: NEW(m) applies (T7).
 
 ### 2.3 Timers
@@ -185,7 +186,8 @@ Facts about the timers:
   who was given an ID has not rejoined with it, until PEND(m) expires.
 - **SESS(m) restarts on:** Heartbeat in CompletingRebalance, PreparingRebalance and Stable;
   SyncGroup in Stable; OffsetCommit in Stable and PreparingRebalance; the member's join being
-  answered at T9; the member's assignment being sent at T16; a static replacement; loading.
+  answered at T9; the member's waiting SyncGroup being answered, with its assignment or an error;
+  a static replacement; loading.
 - **SESS(m) is never written.** A new owner starts every member's session afresh (T30).
 
 ### 2.4 The writes
@@ -193,28 +195,29 @@ Facts about the timers:
 Every group `Submit` starts with `Check ge/{num} @f`, where `f` is the version of `ge/{num}` that
 the owner's own LOAD or NEW-GROUP returned (`Committed` returns the new version of every key the
 transaction wrote). Writes to `g/{num}` are plain `Put`s: while its fence holds, the owner is the
-only writer. `P` is the generation `g/{num}` holds before the write (not necessarily G−1). Values
+only writer. `P` stands for every generation other than G that still has member keys. Values
 follow [design.md](design.md#groups).
 
 | name | `Submit` | when |
 |---|---|---|
 | NEW-GROUP | `Submit[Put groups = n+1 @v, Put gn/payments-svc = n+1 if absent, Put g/{n+1} = {EMPTY, generation 0, protocol_type "", …} if absent, Put ge/{n+1} = {node, run, now} if absent]` | The group's first write: its first SYNC-WRITE, or its first COMMIT. K33. It returns `f`. If only `groups @v` fails, another group took the number: read `groups` again and retry. If `gn/{name}` is the op that fails, the group exists: LOAD it. |
-| SYNC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G, protocol_type, protocol, leader, state_ms}, Put gm/9/G/{member} = {instance_id, client_id, host, session_ms, rebalance_ms, subscription, assignment} for each member]`; then `Delete gm/9/P/…` in pages, each page starting with `Check ge/9 @f` | T15. See the size bound below. |
-| EMPTY-WRITE | `Submit[Check ge/9 @f, Put g/9 = {EMPTY, generation G, protocol_type kept, protocol "", leader "", state_ms = now}]`; then `Delete gm/9/P/…` in pages, each starting with `Check ge/9 @f` | T10. |
-| STATIC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G (same), …, leader (the new ID if the old member was the leader)}, Delete gm/9/G/{old ID}, Put gm/9/G/{new ID}]` | T26. |
+| SYNC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G, protocol_type, protocol, leader, state_ms}, Put gm/9/G/{member} = {instance_id, client_id, host, session_ms, rebalance_ms, subscription, assignment} for each member, Delete gm/9/P/…]`: the deletes of the other generations' member keys follow the record in the same `Submit` while it fits the bounds, and in further pages, each starting with `Check ge/9 @f`, when it does not | T15. See the size bound below. |
+| EMPTY-WRITE | `Submit[Check ge/9 @f, Put g/9 = {EMPTY, generation G, protocol_type kept, protocol "", leader "", state_ms = now}, Delete gm/9/P/…]`, the deletes in further pages when they do not fit, each starting with `Check ge/9 @f` | T10. |
+| STATIC-WRITE | `Submit[Check ge/9 @f, Put g/9 = {STABLE, generation G (same), …, leader (the new ID if the old member was the leader)}, Delete gm/9/G/{old ID}, Put gm/9/G/{new ID}]`. The deletes name every ID the member may be stored under: the old ID, and the old ID of each earlier STATIC-WRITE of the same member that has not ended. | T26. |
 | COMMIT | `Submit[Check ge/9 @f, Put go/9/17/{p} = {offset, leader_epoch, metadata, commit_ms, expire_ms}]` | An accepted OffsetCommit. `expire_ms` is set only when the request is v2–4 with `retention_time_ms` other than −1: the commit time plus `retention_time_ms`. |
 | OFFSET-DELETE | `Submit[Check ge/9 @f, Delete go/9/17/{p}]` | OffsetDelete (3.11). |
-| RETENTION-DELETE | `Submit[Check ge/9 @f, Delete go/9/… @(each offset's own version)]` | The retention pass (2.7). Read `ge/9` with `Get` when the group is not loaded. |
+| RETENTION-DELETE | `Submit[Check ge/9 @f, Delete go/9/… @(each offset's own version)]` | The retention pass (2.7). A group that is not loaded is loaded first. |
 | DELETE-GROUP | `Submit[Delete ge/9 @f, Delete gn/payments-svc, Delete g/9, Put gd/9 if absent]`; a job clears `gm/9/` and `go/9/` | DeleteGroups on an Empty group; retention (T4). Deleting `ge/9` is its check: it aborts if `f` is stale. |
-| LOAD | `Get gn/payments-svc`; `TransactGet[g/9, ge/9]`; `Scan gm/9/{generation}/` (all Linearizable); then `Submit[Put ge/9 = {node, run, now} @v]` | T30. The `Submit` returns `f`. |
+| LOAD | `Get gn/payments-svc`; `Get ge/9`; `Submit[Put ge/9 = {node, run, now} @v]`; only then `Get g/9` and `Scan gm/9/` (all Linearizable); then `Submit[Check ge/9 @f, Delete gm/9/…]` for member keys of any generation other than the visible one | T30. The first `Submit` returns `f`. The fence is written before the group is read, so a write of the owner before it either landed before the read or aborts: what the new owner holds is what `groups` holds. If `ge/9` is missing the group was deleted meanwhile. |
 
 **Size bound.** One `Submit` holds at most 100 ops and its encoded log entry at most 350 KiB. A
 group `Submit` is limited to 99 ops, the `Check` counting as one, **and** about 300 KiB. COMMIT
 and SYNC-WRITE split into several `Submit`s at whichever limit comes first, each starting with
 `Check ge/9 @f`. A SYNC-WRITE writes the `gm/9/G/…` pages first and `g/9` in the last `Submit`, which
 makes the generation visible. So paging applies also to a group of fewer than 97 members whose
-subscriptions and assignments are large. **Before its first page the owner deletes any `gm/9/G/…`
-left by an earlier failed attempt**, so the visible generation never lists a stranger.
+subscriptions and assignments are large. **A LOAD deletes the `gm/9/…` keys of every generation but
+the visible one**: what an owner that was replaced mid-write left behind, so the visible generation
+never lists a stranger. An owner never writes one generation number twice.
 
 No `Submit` is made for JoinGroup, Heartbeat, LeaveGroup, SyncGroup from a follower, a session
 expiry, a MEMBER_ID_REQUIRED answer, or a rebalance that is still going. Heartbeats and session
@@ -232,7 +235,8 @@ request NOT_COORDINATOR. The owner's own writes never abort each other: it is th
 log positions, applies at most once, and the retry gets the real outcome. So:
 
 - The owner retries the same `Submit`, with the same `txn_id`, through any replica, until pulicat
-  answers. It makes no other write to that group while it waits.
+  answers. It makes no other write to that group while it waits: a group's writes go one at a
+  time, in order, and offset commits that wait share the next `Submit` (K32).
 - After `offsets.commit.timeout.ms` (5 s) with no answer, it answers the waiting requests: COMMIT
   gets REQUEST_TIMED_OUT; SYNC-WRITE and STATIC-WRITE get REBALANCE_IN_PROGRESS (Kafka's answers to
   a timed-out append).
@@ -259,8 +263,8 @@ What the owner does after a failed write:
 | write | then |
 |---|---|
 | SYNC-WRITE (T17) | every parked SyncGroup gets the error; the group goes to PreparingRebalance (a new rebalance). The spent generation is not reused by this owner. |
-| EMPTY-WRITE | log a warning and carry on. The group stays Empty in memory. If the owner dies first, the next owner loads the previous record; its members expire within a session. |
-| STATIC-WRITE | on a definite failure, undo the replacement: the old member ID, protocols and timeouts return, the old ID's session is re-armed, and the join is answered with the error. After a 5 s timeout, keep the old member in memory until the answer arrives. |
+| EMPTY-WRITE | log a warning and carry on. The group stays Empty in memory and is not at rest: the next retention pass asks for the EMPTY-WRITE again, and the group can be dropped from memory once one lands ([2.7](#27-offsets-expiry-and-deleted-topics)). If the owner dies first, the next owner loads the previous record; its members expire within a session. |
+| STATIC-WRITE | on a definite failure, undo the replacement: the old member ID, protocols and timeouts return, the old ID's session is re-armed, and the join is answered with the error. If a later replacement has taken the new ID's place, nothing changes now, and that replacement's undo, if its write fails too, brings back the member as it was before this one. After a 5 s timeout, keep the old member in memory until the answer arrives. |
 | COMMIT | answer the error for every partition. A definite failure is not retried; the client retries. |
 
 ### 2.6 Loading and unloading
@@ -268,10 +272,10 @@ What the owner does after a failed write:
 | rule | what |
 |---|---|
 | O1 Ownership | Every request first checks that this broker is the rendezvous winner over its view of the live brokers. If not: NOT_COORDINATOR. FindCoordinator answers the winner. |
-| O2 Load | On the first request for a group on its owner: LOAD ([2.4](#24-the-writes)): it reads `g/{num}` and `ge/{num}` together, scans the members, and writes `ge/{num}`. If `gn/{name}` does not exist, the group does not exist: a JoinGroup with an empty member ID creates it in memory, an OffsetCommit with generation −1 creates it (NEW-GROUP at its first write), anything else answers as for an unknown group. |
+| O2 Load | On the first request for a group on its owner: LOAD ([2.4](#24-the-writes)): it writes `ge/{num}` over the one it read, then reads `g/{num}` and scans the members, and deletes member keys left over from other generations. If `gn/{name}` does not exist, the group does not exist: a JoinGroup with an empty member ID creates it in memory, an OffsetCommit with generation −1 creates it (NEW-GROUP at its first write), anything else answers as for an unknown group. |
 | O2 Result | State Stable if the visible generation has members, else Empty. Generation, protocol type, protocol, leader and `state_ms` come from `g/{num}`. Each member has its session and rebalance timeouts, subscription and assignment from its `gm` key. Each member's SESS starts at the load time with its full `session_ms`. No pending member, parked request or flag survives. |
 | O2 Fence | The `Put ge/{num} @v` of LOAD changes `ge/{num}`'s version. Every `Submit` the previous owner makes later starts with `Check ge/{num}` at the old version and aborts at op 0. This fences it. |
-| O2 While loading | Requests for the group answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does. ListGroups answers the groups it has with COORDINATOR_LOAD_IN_PROGRESS. |
+| O2 While loading | A request for the group waits for the load, up to 5 s, and is then handled as usual: a load is a few reads and one write. Only when the load takes longer do requests answer COORDINATOR_LOAD_IN_PROGRESS, except Heartbeat (NONE) and SyncGroup (REBALANCE_IN_PROGRESS), as Kafka does while it loads. ListGroups waits for a load too. A load that fails answers COORDINATOR_NOT_AVAILABLE, and the next request loads again. |
 | O2 Capacity | If the loaded group has more members than `group.max.size`, a rebalance starts at once. |
 | O2 Protocols | Each loaded member keeps only the selected protocol and its subscription. A later JoinGroup from a follower that offers more than one protocol does not match it and starts a rebalance (Kafka does the same after its own load). |
 | O3 Unload | When the broker stops being the winner, or a write is fenced: stop every timer; answer every parked JoinGroup and SyncGroup NOT_COORDINATOR; drop the group from memory. Nothing is written. |
@@ -285,7 +289,12 @@ JoinGroups, but its first write is fenced.
 A group that exists only in memory (a join phase not yet synced, or an Empty group never committed
 to) has no number and nothing in `groups` (K33): if its owner fails, it is lost, and its members
 rejoin from scratch. Kafka's default coordinator behaves the same, since it writes no record before
-the first sync.
+the first sync. The owner forgets such a group at once when it has nothing to remember: Empty,
+with no pending member and no write on its way, and nothing of it in `groups` because it was not
+loaded and none of its writes landed, as when its first write fails. Kafka keeps it
+until its next retention pass; DescribeGroups shows `Dead` here and `Empty` there meanwhile. A
+group whose members all go before its first sync is written like any other that turns Empty: its
+EMPTY-WRITE is then its first write, after NEW-GROUP.
 
 ### 2.7 Offsets: expiry and deleted topics
 
@@ -293,6 +302,15 @@ The owner runs a retention pass every `offsets.retention.check.interval.ms` (10 
 groups it owns, including groups not loaded (K35). It deletes with
 RETENTION-DELETE, `Submit[Check ge/{num} @f, Delete go/… @(each offset's own version)]`, so a commit
 that arrives meanwhile keeps its offset.
+
+The pass lists `g/` and asks each group it owns, 32 at a time. A group the broker does not hold is
+loaded for it, like on a first request: so a Stable group whose members are all gone has its
+sessions run out and turns Empty, and an Empty group nobody talks to is still looked at. The
+deletes go through the group's own queue of writes. Afterwards a group at rest (Empty, no pending
+member, no write on its way, no request waiting, and its record in `groups`) is dropped from memory
+again; its next request loads it. An Empty group whose last EMPTY-WRITE failed is not at rest: the
+pass asks for the EMPTY-WRITE again, with the same generation and `state_ms`, and the group stays
+in memory until one lands.
 
 | group | rule | clock | deletes |
 |---|---|---|---|
@@ -354,7 +372,7 @@ Every request runs these first, in this order (Kafka: `validateGroupStatus`).
 |---|---|---|
 | P1 | group ID is null; or empty, for every request except OffsetCommit, OffsetFetch, DescribeGroups and DeleteGroups; **or longer than 1,000 bytes (K34)** | INVALID_GROUP_ID |
 | P2 | the owner is not ready (starting up or shutting down) | COORDINATOR_NOT_AVAILABLE |
-| P3 | the group is loading | COORDINATOR_LOAD_IN_PROGRESS (Heartbeat: NONE. SyncGroup: REBALANCE_IN_PROGRESS) |
+| P3 | the group has been loading for more than 5 s (a request that arrives sooner waits for the load) | COORDINATOR_LOAD_IN_PROGRESS (Heartbeat: NONE. SyncGroup: REBALANCE_IN_PROGRESS) |
 | P4 | this broker is not the owner (O1) | NOT_COORDINATOR |
 
 ### 3.1 JoinGroup v0–9
@@ -602,7 +620,7 @@ with `include_authorized_operations`, no ACLs means every group operation is all
 | # | check | answer |
 |---|---|---|
 | Z1 | not ready | COORDINATOR_NOT_AVAILABLE, no groups |
-| Z2 | a group is loading on this broker | the groups it has, with COORDINATOR_LOAD_IN_PROGRESS |
+| Z2 | a group is loading on this broker | ListGroups waits for the load, like any request (D12) |
 | Z3 | `states_filter` (v4+) non-empty | only groups whose state name, compared in lower case, is listed |
 | Z4 | `types_filter` (v5) non-empty | the types are read in lower case; unknown names read as `unknown`; if `classic` is not among them, no group is listed |
 
@@ -636,7 +654,9 @@ Duplicate IDs are dropped. Each group is answered separately.
 
 Time is seconds on the owner's clock. The owner is broker 3. "Written" is a name from
 [2.4](#24-the-writes). "State" is the owner's state after the row. Heartbeats not listed are
-answered NONE and only restart SESS.
+answered NONE and only restart SESS. The tables show the deletes of the old generation's member
+keys as a `Submit` of their own, in the row after the write; they are in the same `Submit` as the
+record whenever it fits the bounds of [2.4](#24-the-writes).
 
 ### (a) The first join of three consumers
 
@@ -778,7 +798,7 @@ wins `payments-svc` once broker 3 is dead (design G3).
 | 1 | 0.00 | broker 3 | freezes (a long pause, or a partition) with a commit in flight | the group is not loaded anywhere else | none | none |
 | 2 | 1.10 | c1 | Heartbeat to broker 3 | not loaded | none | no answer; c1 asks FindCoordinator and keeps getting broker 3 |
 | 3 | 8.50 | broker 5 | its read of `b/` finds broker 3 dead (heartbeat 9.5 s old) | broker 5 now wins `payments-svc` | none | none |
-| 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 | loading | LOAD: `Get gn/payments-svc` (9), `TransactGet[g/9, ge/9]`, `Scan gm/9/7/`; then `Submit[Put ge/9 = {5, run 17, 10.00} @v]` | NONE (Heartbeat while loading) |
+| 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 (it waits for the load) | loading | LOAD: `Get gn/payments-svc` (9), `Get ge/9`, `Submit[Put ge/9 = {5, run 17, 10.00} @v]`; then `Get g/9`, `Scan gm/9/` | NONE, once the load is done (row 5) |
 | 5 | 10.05 | broker 5 | LOAD done | Stable, generation 7, leader c1, 3 members; SESS 45 s for each from 10.05 | | |
 | 6 | 10.10 | c1, c3 | Heartbeat generation 7 | Stable | none | NONE |
 | 7 | 10.30 | broker 3 | wakes and sends the COMMIT it had in flight: `Submit[Check ge/9 @f-old, Put go/9/17/3]` | broker 3 unloads (T29) | the `Submit` aborts at op 0, `Check ge/9`: broker 5 wrote `ge/9` | NOT_COORDINATOR |
@@ -805,8 +825,8 @@ fails at 2.50.
 | 1 | 0.00–1.12 | c4, c2 | as (b) rows 1–4 | broker 3: PreparingRebalance, c4 and c2 parked, c1 and c3 not yet rejoined | none | |
 | 2 | 2.50 | broker 3 | crashes | the rebalance exists nowhere else; nothing of it was written; pending member c4's ID is lost; parked joins are lost with the connections | none | none |
 | 3 | 10.00 | broker 5 | finds broker 3 dead and wins the group | | | |
-| 4 | 10.20 | c2 | JoinGroup, its ID, offering `range` and `cooperative-sticky` | LOAD first: Stable, generation 7, 3 members (each holding only `range`); SESS 45 s | LOAD | COORDINATOR_LOAD_IN_PROGRESS; the client retries |
-| 5 | 10.40 | c2 | JoinGroup again | the loaded c2 holds one protocol, c2 offers two: no match: PreparingRebalance; DJ 300 s | none | parked |
+| 4 | 10.20 | c2 | JoinGroup, its ID, offering `range` and `cooperative-sticky` | LOAD first: Stable, generation 7, 3 members (each holding only `range`); SESS 45 s | LOAD | none yet: the request waits for the load |
+| 5 | 10.25 | broker 5 | LOAD done; c2's JoinGroup is handled | the loaded c2 holds one protocol, c2 offers two: no match: PreparingRebalance; DJ 300 s | none | parked |
 | 6 | 10.45 | c4 | JoinGroup with its old ID | PreparingRebalance | none | UNKNOWN_MEMBER_ID (it is no member and not pending); the client resets its ID |
 | 7 | 10.46 | c4 | JoinGroup `""` | | none | MEMBER_ID_REQUIRED |
 | 8 | 10.50 | c4 | JoinGroup with the new ID | PreparingRebalance; c4 and c2 joined, pending none | none | parked |
@@ -831,7 +851,7 @@ same number.
 | 5 | 2.25 | c3 | OffsetCommit generation 7 | CompletingRebalance | none | ILLEGAL_GENERATION (the generation has moved on) |
 | 6 | 2.26 | c3 | OffsetCommit generation 8 | CompletingRebalance | none | REBALANCE_IN_PROGRESS |
 | 7 | 2.40 | c1 | SyncGroup with the assignments | CompletingRebalance, write in flight | SYNC-WRITE | parked |
-| 8 | 2.44 | owner | the COMMIT of row 3 and the SYNC-WRITE both land, in either order: both start with `Check ge/9 @f`, which neither changes | Stable, generation 8 | deletes of `gm/9/7/…` | row 3: NONE (it was valid when accepted); the assignments |
+| 8 | 2.44 | owner | the COMMIT of row 3 lands, then the SYNC-WRITE (a group's writes go in order): both start with `Check ge/9 @f`, which neither changes | Stable, generation 8 | deletes of `gm/9/7/…` | row 3: NONE (it was valid when accepted); the assignments |
 | 9 | 2.50 | c3 | OffsetCommit generation 7 | Stable | none | ILLEGAL_GENERATION (G4) |
 | 10 | 2.51 | c9 | OffsetCommit, an unknown member ID | Stable | none | UNKNOWN_MEMBER_ID |
 | 11 | 2.52 | c4 | OffsetCommit generation 8 | Stable; SESS(c4) restarted | COMMIT | NONE |
@@ -865,7 +885,7 @@ A deterministic simulation can check these after every step. "Visible" means in 
 |---|---|
 | I1 | **One visible generation.** For each group at most one generation is visible: `g/{num}` names it, and `gm/{num}/{gen}/` holds exactly its members (once the `Submit`, or the last page, has landed). The visible generation never decreases, and rises by at least 1 with each SYNC-WRITE and EMPTY-WRITE. A STATIC-WRITE leaves it unchanged. |
 | I2 | **A replaced owner's writes abort.** After a LOAD of group g by broker B, no `Submit` made by any other broker that starts with `Check ge/{num}` at an older version commits. |
-| I3 | **A commit lands only for the current generation, or generation −1 on a group with no members.** At the moment COMMIT is issued: either the commit's generation equals the owner's current generation, its member exists, the instance ID (if any) is mapped to it, and the state is Stable or PreparingRebalance; or the generation is −1, no member ID and no instance ID were sent, and the group is Empty. |
+| I3 | **A commit lands only for the current generation, or generation −1 on a group with no members.** At the moment COMMIT is issued: either the commit's generation equals the owner's current generation, its member exists, the instance ID (if any) is mapped to it, and the state is Stable or PreparingRebalance; or the generation is −1 and the group is Empty, whatever member ID or instance ID was sent, as in Kafka 3.9.1 (row C4 of [3.5](#35-offsetcommit)). |
 | I4 | **No commit during CompletingRebalance, and none from a replaced static member ID.** |
 | I5 | **At most one leader, and it is a member.** In every state with members, the leader is one of them; the visible `leader` of a Stable group is a member of the visible generation. |
 | I6 | **One member ID per instance ID, one instance ID per member ID.** After a replacement the old ID answers FENCED_INSTANCE_ID everywhere. |
@@ -887,13 +907,15 @@ A deterministic simulation can check these after every step. "Visible" means in 
 
 | # | difference | reason |
 |---|---|---|
-| D1 | **A group is loaded when its first request reaches the owner,** one group at a time, from `groups`. Kafka loads the whole offsets partition when a broker becomes its leader. | There is no offsets topic or partition to replay (K32). The answers while loading are the same. |
+| D1 | **A group is loaded when its first request reaches the owner,** one group at a time, from `groups`. Kafka loads the whole offsets partition when a broker becomes its leader. | There is no offsets topic or partition to replay (K32). A load takes milliseconds, so requests wait for it; one that lasts over 5 s answers as Kafka does while loading. |
 | D2 | **Fencing is the key `ge/{num}`, checked first by every group `Submit`,** not a coordinator epoch. A fenced write answers NOT_COORDINATOR. | K32. A key separate from `g/{num}` keeps the owner's own writes from aborting each other. |
 | D3 | **A write is a pulicat `Submit`,** retried with the same `txn_id` until pulicat answers. After 5 s (`offsets.commit.timeout.ms`) the waiting requests get Kafka's timeout errors; the outcome is applied when it arrives. Failures map to Kafka's errors ([2.5](#25-write-failures)). | There is no log append. |
 | D4 | **Offsets of a deleted topic are removed by the next retention pass (within 10 minutes), not at deletion.** OffsetFetch hides them at once. | Topics are keyed by number (K20); no coordinator call is made on topic deletion. |
-| D5 | **Limits (K34):** a group name of at most 1,000 bytes, and a member's subscription and assignment of at most 64 KiB together. Offset metadata is limited to 4,096 **characters**, as in Kafka. | Pulicat's key and value limits. |
+| D5 | **Limits (K34):** a group name of at most 1,000 bytes, and a member's subscription and assignment of at most 64 KiB together. A member ID holds at most the first 200 bytes of the client or instance ID. Offset metadata is limited to 4,096 **characters**, as in Kafka. | Pulicat's key and value limits. |
 | D6 | **`ge/{num}` is written at load.** Kafka writes nothing at load. | It is the fence (K32). |
 | D7 | **Where Kafka leaves a choice to hash-map order, the owner picks:** the new leader after the leader leaves or expires is the member with the lowest member ID; a tie in the protocol vote goes to the lowest protocol name. | A deterministic simulation needs one answer; Kafka's order is not a promise. |
 | D8 | **No ACLs.** GROUP_AUTHORIZATION_FAILED and TOPIC_AUTHORIZATION_FAILED are never answered; DescribeGroups `authorized_operations` lists every operation. | compatibility.md: no ACLs. |
-| D9 | **A group `Submit` is bounded by 99 ops and about 300 KiB,** so a SYNC-WRITE or COMMIT pages at whichever comes first. A paged SYNC-WRITE clears `gm/{num}/{G}/` first. | Pulicat's limits of 100 ops and 350 KiB; a failed attempt must not leave members of a generation that was never visible. |
+| D9 | **A group `Submit` is bounded by 99 ops and about 300 KiB,** so a SYNC-WRITE or COMMIT pages at whichever comes first. A LOAD deletes the member keys of every generation but the visible one. | Pulicat's limits of 100 ops and 350 KiB; a write cut short by a change of owner must not leave members of a generation that was never visible. |
 | D10 | **ListGroups lists groups from `groups` for groups the owner has not loaded,** and live state for loaded ones. | The owner loads lazily (D1). |
+| D11 | **A member's waiting JoinGroup or SyncGroup that is replaced by a second one from the same member is answered REBALANCE_IN_PROGRESS.** Kafka keeps only the newer request and never answers the older one. | Every waiting request ends in an answer (I11). |
+| D12 | **A request that arrives while its group loads waits for the load, up to 5 s.** Kafka answers COORDINATOR_LOAD_IN_PROGRESS at once. | A load is a few reads and one write, and the first request for a new group would otherwise fail once ([2.6](#26-loading-and-unloading)). |

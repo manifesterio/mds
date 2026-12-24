@@ -3,8 +3,12 @@
 //! Faults happen in the first part of a run and end in a heal. Clients work all through it, and
 //! after the heal and the settling of the live set they ask every broker for Metadata and group
 //! owners, so that the settled answers can be compared.
+mod groups;
+
+pub use groups::owner_of;
+
 use super::{Action, Consumer, Ending, Layout, Planned, Producer, Scripted, Stall, Timed};
-use crate::history::Op;
+use crate::history::{CommitOffset, Op};
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 use std::collections::BTreeMap;
@@ -20,6 +24,9 @@ const PRODUCE_UNTIL_MS: u64 = HEAL_MS + 30_000;
 
 const NAMES: [&str; 4] = ["t0", "t1", "t2", "t3"];
 const GROUPS: [&str; 4] = ["g0", "g1", "g2", "g3"];
+
+/// The scripted client that sends the group requests.
+const GROUP_CLIENT: usize = 6;
 
 /// Everything one seed decides.
 #[derive(Clone, Debug)]
@@ -39,11 +46,15 @@ pub fn scenario(seed: u64) -> Scenario {
         .iter()
         .map(|z| (Zone::from(*z), u8::try_from(rng.range(1, 2)).unwrap_or(1)))
         .collect();
-    let layout = Layout { zones, replicas: 3 };
+    let layout = Layout {
+        zones,
+        replicas: 3,
+        group_replicas: 3,
+    };
     let nodes: Vec<NodeId> = layout.brokers().into_iter().map(|(n, _)| n).collect();
     let mut plan = faults(&mut rng, &nodes, usize::from(layout.replicas));
     plan.extend(slow_commits(seed, &nodes));
-    let producers = producers(seed, &layout, &nodes);
+    let mut producers = producers(seed, &layout, &nodes);
     let not_idempotent = producers.iter().find(|p| !p.idempotent);
     let zone = not_idempotent
         .or(producers.first())
@@ -54,6 +65,13 @@ pub fn scenario(seed: u64) -> Scenario {
         .collect();
     plan.extend(write_faults(seed, &nodes, &busy));
     plan.extend(read_faults(seed, &nodes, usize::from(layout.replicas)));
+    plan.extend(group_faults(
+        seed,
+        &nodes,
+        usize::from(layout.group_replicas),
+    ));
+    let drawn = groups::draw(seed, &layout, &nodes);
+    plan.extend(drawn.plan);
     plan.push(Timed {
         at_ms: HEAL_MS,
         action: Action::Heal,
@@ -61,8 +79,12 @@ pub fn scenario(seed: u64) -> Scenario {
     let mut script = script(&mut rng, &layout, &nodes);
     let calls = producer_id_calls(seed, &script, &nodes);
     script.extend(calls);
+    script.extend(group_calls(seed, &nodes));
+    script.extend(drawn.script);
     script.sort_by_key(|s| (s.client, s.at_ms));
-    let consumers = consumers(seed, &layout, &nodes);
+    producers.extend(drawn.producers);
+    let mut consumers = consumers(seed, &layout, &nodes);
+    consumers.extend(drawn.consumers);
     Scenario {
         layout,
         script,
@@ -234,6 +256,110 @@ fn read_faults(seed: u64, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
     plan
 }
 
+/// Faults of the `groups` table, each in some seeds, before the heal: a broker cut off from its
+/// replicas or its link held, lossy or slow to commit, a replica that is down, and a replica that
+/// answers stale reads with what it held a while ago. Drawn from a stream of its own, so that the
+/// other faults of a seed stay as they are.
+fn group_faults(seed: u64, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
+    let mut rng = Rng::new(derive(seed, 0x6772_6661));
+    let mut plan = Vec::new();
+    let mut at = |at_ms: u64, action: Action| plan.push(Timed { at_ms, action });
+    let window = |rng: &mut Rng, lo: u64, hi: u64| {
+        let start = rng.range(FAULTS_FROM_MS, HEAL_MS - 16_000);
+        (start, (start + rng.range(lo, hi)).min(HEAL_MS - 1))
+    };
+    if rng.percent(40) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 3_000, 15_000);
+        at(start, Action::CutOffGroups(node));
+        at(end, Action::ReconnectGroups(node));
+    }
+    if rng.percent(25) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 1_000, 6_000);
+        at(start, Action::HoldGroups(node));
+        at(end, Action::ReleaseGroups(node));
+    }
+    if rng.percent(40) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 3_000, 14_000);
+        at(start, Action::LossyGroups(node));
+        at(end, Action::SteadyGroups(node));
+    }
+    if rng.percent(30) {
+        let node = *rng.pick(nodes);
+        let (start, end) = window(&mut rng, 10_000, 20_000);
+        at(start, Action::SlowGroupCommits(node));
+        at(end, Action::FastGroupCommits(node));
+    }
+    if rng.percent(40) {
+        let replica = usize::try_from(rng.below(replicas as u64)).unwrap_or(0);
+        let (start, end) = window(&mut rng, 2_000, 10_000);
+        at(start, Action::CrashGroupReplica(replica));
+        at(end, Action::RestartGroupReplica(replica));
+    }
+    if rng.percent(30) {
+        let replica = usize::try_from(rng.below(replicas as u64)).unwrap_or(0);
+        let (start, end) = window(&mut rng, 5_000, 20_000);
+        at(start, Action::LagGroups(replica));
+        at(end, Action::CatchUpGroups(replica));
+    }
+    plan
+}
+
+/// One client that every second or so asks for the coordinator of a group, and then commits
+/// offsets of a topic the other clients create, fetches the group's offsets or describes the
+/// group, at the coordinator it was told. Drawn from a stream of its own, so that the rest of a
+/// seed stays as it is.
+fn group_calls(seed: u64, nodes: &[NodeId]) -> Vec<Scripted> {
+    let mut rng = Rng::new(derive(seed, 0x6772_7073));
+    let mut calls = Vec::new();
+    let mut at_ms = rng.range(3_000, 5_000);
+    while at_ms < RUN_MS - 6_000 {
+        let group = (*rng.pick(&GROUPS)).to_owned();
+        let connect_to = *rng.pick(nodes);
+        let topic = (*rng.pick(&NAMES)).to_owned();
+        let ops = [
+            Op::FindCoordinator {
+                group: group.clone(),
+            },
+            match rng.below(10) {
+                0..5 => Op::OffsetCommit {
+                    group: group.clone(),
+                    member_id: String::new(),
+                    instance_id: None,
+                    generation: -1,
+                    offsets: vec![CommitOffset {
+                        topic: topic.clone(),
+                        partition: 0,
+                        offset: i64::try_from(at_ms / 10).unwrap_or(0),
+                    }],
+                },
+                5..8 => Op::OffsetFetch {
+                    group: group.clone(),
+                    partitions: rng.percent(50).then(|| vec![(topic.clone(), 0)]),
+                    require_stable: false,
+                },
+                _ => Op::DescribeGroups {
+                    groups: vec![group.clone()],
+                },
+            },
+        ];
+        for (k, op) in ops.into_iter().enumerate() {
+            calls.push(Scripted {
+                at_ms: at_ms + 100 * k as u64,
+                client: GROUP_CLIENT,
+                zone: None,
+                connect_to,
+                op,
+                by_id: false,
+            });
+        }
+        at_ms += rng.range(400, 1_500);
+    }
+    calls
+}
+
 /// 2 or 3 consumers, each reading every partition of 1 or 2 of the topics from 2 to 4 s until 2 s
 /// before the end of the run. One in four stops reading its answers once before the heal. Drawn
 /// from a stream of its own, so that the rest of a seed stays as it is.
@@ -266,6 +392,7 @@ fn consumers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
                 from_ms: rng.range(2_000, 4_000),
                 until_ms: RUN_MS - 2_000,
                 elsewhere: 10,
+                group: None,
             }
         })
         .collect()

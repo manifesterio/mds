@@ -16,7 +16,9 @@ In the v1 column:
   advertises unless the notes say otherwise. Nothing is advertised until the broker serves it;
   so far the broker serves Produce, Fetch, ListOffsets, ApiVersions, Metadata, FindCoordinator,
   DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
-  IncrementalAlterConfigs and InitProducerId.
+  IncrementalAlterConfigs, InitProducerId and the classic group APIs: JoinGroup, SyncGroup,
+  Heartbeat, LeaveGroup, DescribeGroups, ListGroups, DeleteGroups, OffsetCommit, OffsetFetch and
+  OffsetDelete.
 - **No**: v1 does not serve the API and never advertises it.
 
 A client that sends a request for an API the broker did not advertise gets its connection closed,

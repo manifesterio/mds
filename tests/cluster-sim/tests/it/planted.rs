@@ -446,3 +446,236 @@ fn a_broker_that_holds_too_many_fetched_bytes_is_caught() {
     };
     println!("oversized fetch gate: caught: {}", violation.detail);
 }
+
+#[test]
+fn member_keys_of_old_generations_that_stay_are_caught() {
+    let bugs = Bugs {
+        keep_old_member_keys: true,
+        ..Bugs::default()
+    };
+    caught(
+        "old member keys",
+        bugs,
+        "old_generations_leave_no_member_keys",
+    );
+}
+
+#[test]
+fn a_generation_written_lower_is_caught() {
+    let bugs = Bugs {
+        write_lower_generation: true,
+        ..Bugs::default()
+    };
+    caught("a lower generation", bugs, "generations_never_fall");
+}
+
+#[test]
+fn an_empty_record_with_members_is_caught() {
+    let bugs = Bugs {
+        write_lower_generation: true,
+        ..Bugs::default()
+    };
+    caught("a lower generation", bugs, "empty_groups_have_no_members");
+}
+
+#[test]
+fn writes_of_a_replaced_owner_that_skip_the_fence_are_caught() {
+    let bugs = Bugs {
+        skip_fence_checks: true,
+        ..Bugs::default()
+    };
+    caught(
+        "writes without the fence",
+        bugs,
+        "replaced_owners_write_no_records",
+    );
+}
+
+#[test]
+fn offsets_of_a_replaced_owner_that_skip_the_fence_are_caught() {
+    let bugs = Bugs {
+        unfenced_offset_commits: true,
+        ..Bugs::default()
+    };
+    caught(
+        "offsets without the fence",
+        bugs,
+        "replaced_owners_write_no_offsets",
+    );
+}
+
+#[test]
+fn an_abort_at_the_fence_that_was_never_sent_is_caught() {
+    let bugs = Bugs {
+        abort_unsent_group_submits: true,
+        ..Bugs::default()
+    };
+    caught("unsent aborts", bugs, "aborts_at_the_fence_are_justified");
+}
+
+#[test]
+fn an_old_group_record_that_a_new_owner_reads_is_caught() {
+    let bugs = Bugs {
+        old_group_records: true,
+        ..Bugs::default()
+    };
+    caught("old records", bugs, "generations_never_fall");
+}
+
+#[test]
+fn members_that_a_new_owner_drops_early_are_caught() {
+    let bugs = Bugs {
+        short_loaded_sessions: true,
+        ..Bugs::default()
+    };
+    caught("short sessions", bugs, "sessions_are_kept");
+}
+
+#[test]
+fn another_member_stored_as_leader_is_caught() {
+    let bugs = Bugs {
+        write_another_leader: true,
+        ..Bugs::default()
+    };
+    caught(
+        "another leader",
+        bugs,
+        "stored_leaders_and_instances_are_sound",
+    );
+}
+
+#[test]
+fn swapped_assignments_are_caught() {
+    let bugs = Bugs {
+        swap_assignments: true,
+        ..Bugs::default()
+    };
+    caught(
+        "swapped assignments",
+        bugs,
+        "assignments_are_the_stored_ones",
+    );
+}
+
+#[test]
+fn a_record_written_again_for_nothing_is_caught() {
+    let bugs = Bugs {
+        repeat_group_writes: true,
+        ..Bugs::default()
+    };
+    caught(
+        "a record written again",
+        bugs,
+        "groups_are_written_only_when_asked",
+    );
+}
+
+#[test]
+fn a_first_generation_without_the_initial_delay_is_caught() {
+    let bugs = Bugs {
+        no_initial_rebalance_delay: true,
+        ..Bugs::default()
+    };
+    caught("no initial delay", bugs, "join_phases_end_as_timers_say");
+}
+
+#[test]
+fn a_write_that_is_never_answered_after_the_heal_is_caught() {
+    let bugs = Bugs {
+        hang_group_writes_after_heal: true,
+        ..Bugs::default()
+    };
+    caught("writes never answered", bugs, "leaders_sync_after_the_heal");
+}
+
+#[test]
+fn old_offsets_that_an_offset_fetch_reads_are_caught() {
+    let bugs = Bugs {
+        old_offset_reads: true,
+        ..Bugs::default()
+    };
+    caught(
+        "old offset reads",
+        bugs,
+        "offset_fetches_show_stored_offsets",
+    );
+}
+
+#[test]
+fn offsets_deleted_before_the_retention_are_caught() {
+    let bugs = Bugs {
+        short_retention: true,
+        ..Bugs::default()
+    };
+    caught(
+        "short retention",
+        bugs,
+        "retention_keeps_what_the_rules_keep",
+    );
+}
+
+#[test]
+fn the_keys_of_a_deleted_group_that_stay_are_caught() {
+    let bugs = Bugs {
+        drop_deleted_group_marks: true,
+        ..Bugs::default()
+    };
+    caught("no delete marks", bugs, "deleted_groups_leave_nothing");
+}
+
+#[test]
+fn offsets_past_what_the_members_read_are_caught() {
+    let bugs = Bugs {
+        commit_unread_offsets: true,
+        ..Bugs::default()
+    };
+    caught("unread offsets", bugs, "groups_commit_only_what_they_read");
+}
+
+#[test]
+fn a_member_stored_that_nobody_named_is_caught() {
+    let bugs = Bugs {
+        store_a_ghost_member: true,
+        ..Bugs::default()
+    };
+    caught(
+        "a ghost member",
+        bugs,
+        "stored_members_are_the_leaders_sync",
+    );
+}
+
+#[test]
+fn a_member_stored_that_nobody_heard_from_is_caught() {
+    let bugs = Bugs {
+        store_a_ghost_member: true,
+        ..Bugs::default()
+    };
+    caught("a ghost member", bugs, "silent_members_are_not_stored");
+}
+
+#[test]
+fn a_member_the_leader_named_that_is_not_stored_is_caught() {
+    let bugs = Bugs {
+        drop_a_stored_member: true,
+        ..Bugs::default()
+    };
+    caught(
+        "a dropped member",
+        bugs,
+        "stored_members_are_the_leaders_sync",
+    );
+}
+
+#[test]
+fn an_empty_group_that_is_never_deleted_is_caught() {
+    let bugs = Bugs {
+        ignore_group_deletes: true,
+        ..Bugs::default()
+    };
+    caught(
+        "deletes that are not sent",
+        bugs,
+        "empty_groups_without_offsets_are_deleted",
+    );
+}

@@ -3,7 +3,7 @@ use crate::dispatch::{dispatch, unsupported_version};
 use crate::gate::{Held, ReadGate};
 use crate::handlers::Answer;
 use crate::state::{BrokerState, RequestContext};
-use mds_kafka_broker_core::advertised::served;
+use mds_kafka_broker_core::advertised::handled;
 use mds_kafka_broker_core::cluster::ClientOrigin;
 use mds_kafka_protocol::{Body, Frame, Header};
 use std::io;
@@ -49,7 +49,7 @@ pub struct Accepted<Io> {
 ///
 /// Each connection reads frames (a 4-byte big-endian size, then the request) and reads ahead,
 /// but answers in the order the requests came. The connection is closed for an API that is not
-/// advertised, for a version outside the range served (except ApiVersions, see
+/// advertised, for a version outside the range handled (except ApiVersions, see
 /// `dispatch::unsupported_version`), and for a frame that cannot be decoded. Every other error
 /// is answered in the response.
 ///
@@ -177,7 +177,7 @@ fn classify(frame: &[u8], peer: IpAddr, held: Held) -> Option<Queued> {
     let key = i16::from_be_bytes(frame.get(4..6)?.try_into().ok()?);
     let version = i16::from_be_bytes(frame.get(6..8)?.try_into().ok()?);
     let correlation_id = i32::from_be_bytes(frame.get(8..12)?.try_into().ok()?);
-    let (_, versions) = served().find(|(served, _)| *served == key)?;
+    let (_, versions) = handled().find(|(handled, _)| *handled == key)?;
     let client = |client_id| ClientOrigin {
         client_id,
         address: peer,

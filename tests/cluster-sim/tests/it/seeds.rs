@@ -1,7 +1,7 @@
 //! Every seed of the sweep runs clean, does real work and, together, takes every path.
 use crate::common::{clean, replay, run, seeds, sweep};
 use manifester_cluster_sim::coverage::REQUIRED;
-use manifester_cluster_sim::{Answer, Bugs, Op, check_all};
+use manifester_cluster_sim::{Answer, Bugs, Op, Write, check_all};
 use std::collections::BTreeMap;
 
 #[test]
@@ -22,6 +22,12 @@ fn one_seed() {
     }
     for commit in &history.commits {
         println!("{commit:?}");
+    }
+    for commit in &history.group_commits {
+        println!("group {commit:?}");
+    }
+    for aborted in &history.group_aborts {
+        println!("aborted {aborted:?}");
     }
     println!("{:#?}", history.runs);
     println!("{:#?}", history.membership);
@@ -88,12 +94,43 @@ fn every_run_does_real_work() {
                 (Op::ListOffsets { .. }, Answer::Listed(l)) if l.error_code == 0
             )
         });
-        (created < 3 || listed < 10 || owners < 5 || read < 1 || lists < 1).then(|| {
-            format!(
-                "{created} creates, {listed} Metadata answers with topics, {owners} owners, \
-                 {read} fetches that returned records, {lists} offsets listed"
-            )
-        })
+        let joined = count(&|_, a| matches!(a, Answer::Joined { error_code: 0, .. }));
+        let synced = count(
+            &|_, a| matches!(a, Answer::Synced { error_code: 0, assignment } if !assignment.is_empty()),
+        );
+        let written = run
+            .history
+            .group_commits
+            .iter()
+            .flat_map(|c| &c.writes)
+            .filter(|w| {
+                matches!(
+                    w,
+                    Write::GroupOffset {
+                        offset: Some(_),
+                        ..
+                    }
+                )
+            });
+        let offsets = written.count();
+        let counted = |name: &str| run.counters.get(name).copied().unwrap_or(0);
+        let stable = counted("groups.reached_stable");
+        (created < 3
+            || listed < 10
+            || owners < 5
+            || read < 1
+            || lists < 1
+            || joined < 2
+            || synced < 1
+            || offsets < 1
+            || stable < 1)
+            .then(|| {
+                format!(
+                    "{created} creates, {listed} Metadata answers with topics, {owners} owners, \
+                 {read} fetches that returned records, {lists} offsets listed, {joined} joins and \
+                 {synced} assignments of groups, {offsets} offsets written and {stable} groups stable"
+                )
+            })
     }) {
         assert!(
             problem.is_none(),

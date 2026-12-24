@@ -4,6 +4,9 @@ mod broker;
 mod client;
 mod consumer;
 mod extract;
+mod group_proxy;
+mod group_replicas;
+mod link;
 pub mod plan;
 mod producer;
 mod proxy;
@@ -15,6 +18,8 @@ pub use record::Ending;
 use crate::history::{History, Op};
 use crate::rng::{Rng, derive};
 use broker::{BrokerHost, Held, Measured, Shared};
+use group_replicas::GroupReplicas;
+use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 use pulicat_server_sim::harness::{Action as ReplicaAction, Harness};
 use record::Recorder;
@@ -30,6 +35,8 @@ pub struct Layout {
     pub zones: Vec<(Zone, u8)>,
     /// Pulicat replicas of the `cluster` table.
     pub replicas: u8,
+    /// Pulicat replicas of the `groups` table.
+    pub group_replicas: u8,
 }
 
 impl Layout {
@@ -109,6 +116,28 @@ pub enum Action {
     /// [`Action::CatchUp`].
     Lag(usize),
     CatchUp(usize),
+    /// The faults of a broker's calls to the replicas of the `groups` table, each on its own
+    /// apart from those of the `cluster` table. Drops every message between a broker and the
+    /// replicas until [`Action::ReconnectGroups`].
+    CutOffGroups(NodeId),
+    ReconnectGroups(NodeId),
+    /// Holds the messages between a broker and the replicas until released.
+    HoldGroups(NodeId),
+    ReleaseGroups(NodeId),
+    /// Delays some messages and loses some, until [`Action::SteadyGroups`].
+    LossyGroups(NodeId),
+    SteadyGroups(NodeId),
+    /// Holds every Submit of a broker for 2.1 to 3.2 s before it reaches the replicas, until
+    /// [`Action::FastGroupCommits`].
+    SlowGroupCommits(NodeId),
+    FastGroupCommits(NodeId),
+    /// Stops a replica of the `groups` table and leaves it down.
+    CrashGroupReplica(usize),
+    RestartGroupReplica(usize),
+    /// A replica of the `groups` table answers some stale reads with what it held a while ago,
+    /// until [`Action::CatchUpGroups`].
+    LagGroups(usize),
+    CatchUpGroups(usize),
     /// Ends every fault: repairs and releases the network, restarts what is down, and stops
     /// the second processes.
     Heal,
@@ -128,7 +157,8 @@ pub struct Scripted {
     pub client: usize,
     /// The zone the client names in its client id; `None` for a client that names none.
     pub zone: Option<Zone>,
-    /// The broker the client connects to.
+    /// The broker the client connects to. A request about a group goes instead to the broker the
+    /// client's last `FindCoordinator` for the group named, if it was answered.
     pub connect_to: NodeId,
     pub op: Op,
     /// Send a delete, or a Metadata for names, by the ids the client has seen for the names.
@@ -229,6 +259,55 @@ pub struct Bugs {
     /// The proxy hides the newest `w/{run}/{seq}` found by each read of file records, so that a
     /// broker that rebuilds a producer from its files misses the last of them.
     pub rebuild_one_file_short: bool,
+    /// The proxy drops every delete of a member key from the Submits of a group, so that the
+    /// members of older generations stay.
+    pub keep_old_member_keys: bool,
+    /// The proxy writes the record of a stable group two generations lower than its owner made it,
+    /// from the third generation on.
+    pub write_lower_generation: bool,
+    /// The proxy drops the check of the fence from every Submit of a group, so that an owner that
+    /// was replaced still writes.
+    pub skip_fence_checks: bool,
+    /// The proxy drops the check of the fence from the Submits that write offsets.
+    pub unfenced_offset_commits: bool,
+    /// The proxy answers one Submit in eight that checks a group's fence as aborted at that check,
+    /// without sending it.
+    pub abort_unsent_group_submits: bool,
+    /// The proxy answers some reads of a group's record with what the table held a few seconds
+    /// before, as a new owner that read a replica far behind would see it.
+    pub old_group_records: bool,
+    /// The proxy gives every member a scan of a group's members returns the shortest session a
+    /// member may ask for, so that a new owner drops members early.
+    pub short_loaded_sessions: bool,
+    /// The proxy writes another member as the leader of every stable record.
+    pub write_another_leader: bool,
+    /// The proxy swaps the assignments of the first two members of a generation it is asked to
+    /// write.
+    pub swap_assignments: bool,
+    /// The proxy sends the write of a stable record a second time, as a new transaction, after it
+    /// committed.
+    pub repeat_group_writes: bool,
+    /// The brokers are given no initial delay before the first generation of a group, while the
+    /// history says what it should be.
+    pub no_initial_rebalance_delay: bool,
+    /// The proxy never answers a write of a stable record once the heal has settled.
+    pub hang_group_writes_after_heal: bool,
+    /// The proxy answers some reads of a group's offsets with what the table held a few seconds
+    /// before.
+    pub old_offset_reads: bool,
+    /// The brokers are told to keep offsets for 2 seconds, while the history says what it should be.
+    pub short_retention: bool,
+    /// The proxy drops the mark of a group that a delete leaves for the job that clears its keys.
+    pub drop_deleted_group_marks: bool,
+    /// The proxy adds a million to every offset a group writes.
+    pub commit_unread_offsets: bool,
+    /// The proxy adds a member nobody named to every generation a group writes.
+    pub store_a_ghost_member: bool,
+    /// The proxy leaves the last member out of every generation of two or more that a group
+    /// writes.
+    pub drop_a_stored_member: bool,
+    /// The proxy answers a Submit that deletes a group as committed, without sending it.
+    pub ignore_group_deletes: bool,
 }
 
 /// A producer client: the batches it makes, and how it sends them.
@@ -303,6 +382,39 @@ pub struct Consumer {
     /// How often, in percent, it fetches from a broker other than the one Metadata names for a
     /// while.
     pub elsewhere: u64,
+    /// The group it takes part in; `None` for a consumer that assigns itself.
+    pub group: Option<Membership>,
+}
+
+/// How a consumer takes part in a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Membership {
+    pub group: String,
+    pub assignor: Assignor,
+    /// A static member's instance id.
+    pub instance: Option<String>,
+    pub session_ms: u32,
+    pub rebalance_ms: u32,
+    /// It commits the offsets it has read this often.
+    pub commit_every_ms: u64,
+    /// When it stops without leaving, and how long it stays away each time.
+    pub crashes: Vec<(u64, u64)>,
+    /// When its poll loop stops, and for how long: it goes on heartbeating but joins, fetches
+    /// and commits nothing, as a client that does not call poll for a while.
+    pub hangs: Vec<(u64, u64)>,
+    /// Whether it leaves the group with `LeaveGroup` when it stops fetching, and not just goes away.
+    pub leaves: bool,
+    /// Whether it sends commits that were in flight when a rebalance began: once a `JoinGroup` is
+    /// answered, one at the generation it left and one at the new generation before it syncs,
+    /// and one at the generation it left after it has synced.
+    pub stale_commits: bool,
+}
+
+/// How a group's members divide its partitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assignor {
+    Range,
+    CooperativeSticky,
 }
 
 /// The bytes of requests the broker of `node` may hold: 64 times more for node 1 with the bug
@@ -341,15 +453,34 @@ pub struct Run {
     pub trace_hash: u64,
 }
 
+/// How often each broker looks at the offsets of the groups it owns for those to delete, in
+/// milliseconds.
+pub const GROUP_RETENTION_INTERVAL_MS: u64 = 2_000;
+
+/// The settings every broker runs its groups with: Kafka's, with the times cut to fit a run of 80
+/// seconds. A group with no generation yet waits half a second for more members, a member may ask
+/// for a session of a second, and an offset is kept for 28 seconds after its group stops using it.
+pub fn group_config() -> group::Config {
+    group::Config {
+        min_session_ms: 1_000,
+        initial_rebalance_delay_ms: 500,
+        offsets_retention_ms: 28_000,
+        ..group::Config::default()
+    }
+}
+
 /// How far a broker's wall clock may be from true time.
 pub const MAX_SKEW_MS: u64 = 250;
 
 const REPLICAS: [&str; 5] = ["r0", "r1", "r2", "r3", "r4"];
+const GROUP_REPLICAS: [&str; 5] = ["g0", "g1", "g2", "g3", "g4"];
 const BROKERS: [&str; 9] = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"];
 const DUPLICATES: [&str; 9] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
 const CLIENTS: [&str; 8] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
-const PRODUCERS: [&str; 4] = ["p0", "p1", "p2", "p3"];
-const CONSUMERS: [&str; 4] = ["k0", "k1", "k2", "k3"];
+const PRODUCERS: [&str; 6] = ["p0", "p1", "p2", "p3", "p4", "p5"];
+const CONSUMERS: [&str; 12] = [
+    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11",
+];
 
 /// The host a node's broker runs on.
 pub fn broker_host(node: NodeId) -> &'static str {
@@ -393,6 +524,12 @@ impl World {
         for replica in &replicas {
             harness.server(replica);
         }
+        let group_replicas: Vec<&'static str> = GROUP_REPLICAS
+            .iter()
+            .take(usize::from(self.layout.group_replicas))
+            .copied()
+            .collect();
+        let groups = GroupReplicas::start(&mut harness.sim, self.seed, group_replicas.clone());
         let brokers = self.layout.brokers();
         let recorder = Recorder::default();
         let shared = Shared {
@@ -400,7 +537,9 @@ impl World {
             bugs: self.bugs,
             recorder: recorder.clone(),
             replicas: replicas.clone(),
+            group_replicas,
             lag: Arc::default(),
+            group_lag: Arc::default(),
             zones: self.layout.zones.iter().map(|(z, _)| z.0.clone()).collect(),
             hiding: (self.bugs.hide_broker && brokers.len() > 1)
                 .then(|| (brokers[0].0, brokers[brokers.len() - 1].0)),
@@ -415,6 +554,7 @@ impl World {
             shared,
             hosts: BTreeMap::new(),
             replicas,
+            groups,
             down: BTreeSet::new(),
             restart_on_exit: BTreeSet::new(),
             healed_ms: None,
@@ -460,6 +600,7 @@ struct Cluster<'a> {
     /// Every broker host by name, with its own and the second processes.
     hosts: BTreeMap<&'static str, Arc<BrokerHost>>,
     replicas: Vec<&'static str>,
+    groups: GroupReplicas,
     /// Broker hosts that are crashed or stopped.
     down: BTreeSet<&'static str>,
     /// Broker hosts to start again once their process has returned.
@@ -586,6 +727,14 @@ impl Cluster<'_> {
         }
     }
 
+    /// Changes the links between a broker and each replica of the `groups` table.
+    fn group_links(&self, node: NodeId, change: impl Fn(&turmoil::Sim<'_>, &str, &str)) {
+        let host = broker_host(node);
+        for replica in &self.groups.hosts {
+            change(&self.harness.sim, host, replica);
+        }
+    }
+
     fn apply(&mut self, action: Action) {
         let up = |c: &Self, node: NodeId| !c.down.contains(broker_host(node));
         match action {
@@ -685,6 +834,49 @@ impl Cluster<'_> {
             | Action::TakeGets
             | Action::Lag(_)
             | Action::CatchUp(_) => self.apply_read_fault(action),
+            _ => self.apply_group_fault(action),
+        }
+    }
+
+    /// Does an action of the faults of the `groups` table.
+    fn apply_group_fault(&mut self, action: Action) {
+        match action {
+            Action::CutOffGroups(node) => {
+                self.bump("groups.cutoffs");
+                self.group_links(node, |sim, a, b| sim.partition(a, b));
+            }
+            Action::ReconnectGroups(node) => self.group_links(node, |sim, a, b| sim.repair(a, b)),
+            Action::HoldGroups(node) => {
+                self.bump("groups.holds");
+                self.group_links(node, |sim, a, b| sim.hold(a, b));
+            }
+            Action::ReleaseGroups(node) => self.group_links(node, |sim, a, b| sim.release(a, b)),
+            Action::LossyGroups(node) | Action::SteadyGroups(node) => {
+                if let Some(broker) = self.host(node) {
+                    let lossy = matches!(action, Action::LossyGroups(_));
+                    broker.group_faults.lossy.store(lossy, Ordering::SeqCst);
+                }
+            }
+            Action::SlowGroupCommits(node) | Action::FastGroupCommits(node) => {
+                if let Some(broker) = self.host(node) {
+                    let slow = matches!(action, Action::SlowGroupCommits(_));
+                    broker
+                        .group_faults
+                        .slow_commits
+                        .store(slow, Ordering::SeqCst);
+                }
+            }
+            Action::CrashGroupReplica(i) => {
+                if self.groups.crash(&mut self.harness.sim, i) {
+                    self.bump("groups.replica_crashes");
+                }
+            }
+            Action::RestartGroupReplica(i) => self.groups.restart(&mut self.harness.sim, i),
+            Action::LagGroups(replica) => {
+                self.bump("groups.replica_lags");
+                self.shared.group_lag.set(replica, true);
+            }
+            Action::CatchUpGroups(replica) => self.shared.group_lag.set(replica, false),
             _ => {}
         }
     }
@@ -726,10 +918,15 @@ impl Cluster<'_> {
     fn heal(&mut self) {
         let hosts: Vec<Arc<BrokerHost>> = self.hosts.values().cloned().collect();
         for broker in &hosts {
-            for replica in &self.replicas {
+            for replica in self.replicas.iter().chain(&self.groups.hosts) {
                 self.harness.sim.repair(broker.host, *replica);
                 self.harness.sim.release(broker.host, *replica);
             }
+            broker.group_faults.lossy.store(false, Ordering::SeqCst);
+            broker
+                .group_faults
+                .slow_commits
+                .store(false, Ordering::SeqCst);
             broker.faults.lossy.store(false, Ordering::SeqCst);
             broker.faults.slow_commits.store(false, Ordering::SeqCst);
             broker
@@ -752,8 +949,11 @@ impl Cluster<'_> {
             }
         }
         self.harness.apply(ReplicaAction::Heal);
+        self.groups.restart_all(&mut self.harness.sim);
         self.shared.lag.clear();
+        self.shared.group_lag.clear();
         self.shared.s3.heal(self.now_ms());
         self.healed_ms = Some(self.now_ms());
+        self.shared.recorder.lock().healed_ms = self.healed_ms;
     }
 }

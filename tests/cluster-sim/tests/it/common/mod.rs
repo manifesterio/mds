@@ -54,7 +54,14 @@ pub fn run(seed: u64, bugs: Bugs) -> Result<Run, String> {
         }
         *free -= 1;
     }
-    let run = run_seed(seed, bugs);
+    let run = std::panic::catch_unwind(|| run_seed(seed, bugs)).unwrap_or_else(|panic| {
+        let why = panic.downcast_ref::<String>().cloned();
+        let why = why.or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string));
+        Err(format!(
+            "the simulation panicked: {}",
+            why.unwrap_or_default()
+        ))
+    });
     *free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
     freed.notify_one();
     run

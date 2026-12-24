@@ -1,8 +1,9 @@
-//! The keys of the `cluster` table. Numbers are plain decimal, except the 20-digit place of a file
-//! record. Every scan prefix ends with `/`.
+//! The keys of the `cluster` and `groups` tables. Numbers are plain decimal, except the 20-digit
+//! place of a file record. Every scan prefix ends with `/`.
 use crate::values::{decode_counter, encode_counter};
 use mds_kafka_broker_core::ids::{
-    FileName, IngestSeq, NodeId, ProducerId, RunId, TopicId, TopicName, TopicNum, TopicPartition,
+    FileName, GroupNum, IngestSeq, MemberId, NodeId, ProducerId, RunId, TopicId, TopicName,
+    TopicNum, TopicPartition,
 };
 
 /// The prefix of every topic record, for listing all topics.
@@ -13,6 +14,12 @@ pub const BROKERS_PREFIX: &[u8] = b"b/";
 
 /// The prefix of every file record, for reading the files committed after one.
 pub const INGEST_PREFIX: &[u8] = b"i/";
+
+/// The prefix of every group record, for listing all groups.
+pub const GROUPS_PREFIX: &[u8] = b"g/";
+
+/// The prefix of every deleted group's mark, for finding the groups whose data is left to clear.
+pub const DELETED_GROUPS_PREFIX: &[u8] = b"gd/";
 
 /// The cluster-wide settings.
 pub fn cluster() -> Vec<u8> {
@@ -145,6 +152,92 @@ pub fn entry_end(key: &[u8]) -> Option<u64> {
     decode_counter(place).ok()
 }
 
+/// The last group number given out, as a 20-digit counter.
+pub fn groups() -> Vec<u8> {
+    b"groups".to_vec()
+}
+
+/// The number of the group with this name.
+pub fn group_name(name: &str) -> Vec<u8> {
+    format!("gn/{name}").into_bytes()
+}
+
+/// The group with this number.
+pub fn group(num: GroupNum) -> Vec<u8> {
+    format!("g/{}", num.0).into_bytes()
+}
+
+/// The number in the key of a group record; `None` when the key is not one.
+pub fn group_num(key: &[u8]) -> Option<GroupNum> {
+    let num = std::str::from_utf8(key.strip_prefix(GROUPS_PREFIX)?).ok()?;
+    num.parse().ok().map(GroupNum)
+}
+
+/// Who owns the group and since when. Every write of the group checks it first.
+pub fn group_fence(num: GroupNum) -> Vec<u8> {
+    format!("ge/{}", num.0).into_bytes()
+}
+
+/// The prefix of the members of every generation of a group.
+pub fn group_members(num: GroupNum) -> Vec<u8> {
+    format!("gm/{}/", num.0).into_bytes()
+}
+
+/// The prefix of the members of one generation of a group.
+pub fn generation_members(num: GroupNum, generation: i32) -> Vec<u8> {
+    format!("gm/{}/{generation}/", num.0).into_bytes()
+}
+
+/// One member of a generation of a group.
+pub fn group_member(num: GroupNum, generation: i32, member: &MemberId) -> Vec<u8> {
+    format!("gm/{}/{generation}/{}", num.0, member.0).into_bytes()
+}
+
+/// The generation and the member in the key of a member record; `None` when the key is not one.
+/// A member id may contain `/`: it is everything after the generation's.
+pub fn group_member_at(key: &[u8]) -> Option<(i32, MemberId)> {
+    let rest = std::str::from_utf8(key.strip_prefix(b"gm/")?).ok()?;
+    let (num, rest) = rest.split_once('/')?;
+    let (generation, member) = rest.split_once('/')?;
+    num.parse::<u64>().ok()?;
+    let generation = generation.parse().ok()?;
+    (!member.is_empty()).then(|| (generation, MemberId(member.to_owned())))
+}
+
+/// The prefix of the offsets a group committed.
+pub fn group_offsets(num: GroupNum) -> Vec<u8> {
+    format!("go/{}/", num.0).into_bytes()
+}
+
+/// The offset a group committed for a partition.
+pub fn group_offset(num: GroupNum, at: TopicPartition) -> Vec<u8> {
+    format!("go/{}/{}/{}", num.0, at.topic.0, at.partition).into_bytes()
+}
+
+/// The partition in the key of an offset record; `None` when the key is not one.
+pub fn group_offset_at(key: &[u8]) -> Option<TopicPartition> {
+    let rest = std::str::from_utf8(key.strip_prefix(b"go/")?).ok()?;
+    let mut parts = rest.split('/');
+    let (num, topic, partition) = (parts.next()?, parts.next()?, parts.next()?);
+    num.parse::<u64>().ok()?;
+    let at = TopicPartition {
+        topic: TopicNum(topic.parse().ok()?),
+        partition: partition.parse().ok()?,
+    };
+    parts.next().is_none().then_some(at)
+}
+
+/// A group that is being deleted, until its members and offsets are cleared.
+pub fn deleted_group(num: GroupNum) -> Vec<u8> {
+    format!("gd/{}", num.0).into_bytes()
+}
+
+/// The number in the key of a deleted group's mark; `None` when the key is not one.
+pub fn deleted_group_num(key: &[u8]) -> Option<GroupNum> {
+    let num = std::str::from_utf8(key.strip_prefix(DELETED_GROUPS_PREFIX)?).ok()?;
+    num.parse().ok().map(GroupNum)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +322,139 @@ mod tests {
             b"i/00000000000000001250",
         ] {
             assert_eq!(entry_end(key), None, "{:?}", String::from_utf8_lossy(key));
+        }
+    }
+
+    #[test]
+    fn the_keys_of_a_group() {
+        let num = GroupNum(9);
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        assert_eq!(groups(), b"groups");
+        assert_eq!(group_name("payments-svc"), b"gn/payments-svc");
+        assert_eq!(group(num), b"g/9");
+        assert_eq!(group_fence(num), b"ge/9");
+        assert_eq!(group_members(num), b"gm/9/");
+        assert_eq!(generation_members(num, 7), b"gm/9/7/");
+        let member = MemberId("consumer-1-9b2e".to_owned());
+        assert_eq!(group_member(num, 7, &member), b"gm/9/7/consumer-1-9b2e");
+        assert!(group_member(num, 7, &member).starts_with(&generation_members(num, 7)));
+        assert!(generation_members(num, 7).starts_with(&group_members(num)));
+        assert_eq!(group_offsets(num), b"go/9/");
+        assert_eq!(group_offset(num, at), b"go/9/17/3");
+        assert!(group_offset(num, at).starts_with(&group_offsets(num)));
+        assert_eq!(deleted_group(num), b"gd/9");
+    }
+
+    #[test]
+    fn a_group_number_is_not_the_prefix_of_another() {
+        let (nine, ninety) = (GroupNum(9), GroupNum(90));
+        assert!(!group_members(ninety).starts_with(&group_members(nine)));
+        assert!(!group_offsets(ninety).starts_with(&group_offsets(nine)));
+        assert!(!generation_members(nine, 70).starts_with(&generation_members(nine, 7)));
+    }
+
+    #[test]
+    fn the_prefixes_of_groups_do_not_cover_the_other_group_keys() {
+        let num = GroupNum(9);
+        for key in [
+            group_name("x"),
+            group_fence(num),
+            group_member(num, 1, &MemberId("m".to_owned())),
+            deleted_group(num),
+        ] {
+            assert!(!key.starts_with(GROUPS_PREFIX), "{key:?}");
+        }
+        assert!(group(num).starts_with(GROUPS_PREFIX));
+        assert!(deleted_group(num).starts_with(DELETED_GROUPS_PREFIX));
+    }
+
+    #[test]
+    fn a_group_and_a_deleted_group_give_their_number() {
+        for num in [0, 1, 9, u64::MAX] {
+            assert_eq!(group_num(&group(GroupNum(num))), Some(GroupNum(num)));
+            let deleted = deleted_group(GroupNum(num));
+            assert_eq!(deleted_group_num(&deleted), Some(GroupNum(num)));
+        }
+        for key in [
+            &b"g/"[..],
+            b"g/x",
+            b"g/-1",
+            b"ge/9",
+            b"gd/9",
+            b"t/9",
+            b"g/9/1",
+        ] {
+            assert_eq!(group_num(key), None, "{:?}", String::from_utf8_lossy(key));
+        }
+        for key in [&b"gd/"[..], b"gd/x", b"g/9", b"gd/9/1"] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(deleted_group_num(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_member_id_may_contain_slashes() {
+        let num = GroupNum(9);
+        for id in ["consumer-1-9b2e", "a/b", "/", "a//b/", "x/7/y", "-1"] {
+            let member = MemberId(id.to_owned());
+            for generation in [0, 7, i32::MAX] {
+                let key = group_member(num, generation, &member);
+                assert_eq!(
+                    group_member_at(&key),
+                    Some((generation, member.clone())),
+                    "{id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_member_has_no_member_id() {
+        for key in [
+            &b"gm/9/7/"[..],
+            b"gm/9/7",
+            b"gm/9/",
+            b"gm/x/7/m",
+            b"gm/9/x/m",
+            b"gm/9/99999999999/m",
+            b"go/9/7/m",
+            b"g/9/7/m",
+        ] {
+            assert_eq!(
+                group_member_at(key),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+
+    #[test]
+    fn an_offset_key_gives_its_partition_and_other_keys_give_none() {
+        let num = GroupNum(9);
+        for (topic, partition) in [(0, 0), (17, 3), (u64::MAX, u32::MAX)] {
+            let at = TopicPartition {
+                topic: TopicNum(topic),
+                partition,
+            };
+            assert_eq!(group_offset_at(&group_offset(num, at)), Some(at));
+        }
+        for key in [
+            &b"go/9/"[..],
+            b"go/9/17",
+            b"go/9/17/",
+            b"go/9/17/x",
+            b"go/9/17/-1",
+            b"go/9/17/3/",
+            b"go/9/17/3/4",
+            b"go/x/17/3",
+            b"gm/9/17/3",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(group_offset_at(key), None, "{shown:?}");
         }
     }
 }

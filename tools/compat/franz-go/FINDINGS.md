@@ -209,3 +209,51 @@ Why the other 5 fail:
 - Groups, 4: `TestGroupETL`, `TestGroupSimple` and `TestIssue523` (JoinGroup: "broker is too
   old"), and `TestConsumeRegex` (expects `__consumer_offsets` in Metadata).
 - Too slow, 1: `TestClient_Produce`, as before. It timed out at 120 s.
+
+## Against manifester with consumer groups (2026-12-23)
+
+The broker now serves the classic group protocol as well: JoinGroup, SyncGroup, Heartbeat,
+LeaveGroup, DescribeGroups, ListGroups, DeleteGroups, OffsetCommit, OffsetFetch and OffsetDelete,
+with the groups in a second pulicat table. This section replaces the reasons above.
+
+Started as in the section on Produce, with the `groups` table on its own key prefixes and ports,
+and with more open files than the 256 that macOS gives a process started over ssh:
+
+```
+ulimit -n 65536
+PULICAT_BACKEND=s3 PULICAT_S3_ENDPOINT=http://localhost:8333 PULICAT_S3_BUCKET=pulicat \
+PULICAT_STATIC_ACCESS_KEY=dummy PULICAT_STATIC_SECRET_KEY=dummysecret \
+PULICAT_META_TABLE=compat-<run>-meta PULICAT_LOGLET_TABLE=compat-<run>-log \
+PULICAT_LISTEN=127.0.0.1:39051 PULICAT_ADMIN_LISTEN=127.0.0.1:39052 \
+PULICAT_GROUPS_META_TABLE=compat-<run>-groups-meta PULICAT_GROUPS_LOGLET_TABLE=compat-<run>-groups-log \
+PULICAT_GROUPS_LISTEN=127.0.0.1:39053 PULICAT_GROUPS_ADMIN_LISTEN=127.0.0.1:39054 \
+MANIFESTER_METRICS_LISTEN=127.0.0.1:39093 \
+MDS_KAFKA_LISTEN=[::]:39092 MDS_KAFKA_ADVERTISED=localhost:39092 MDS_NUM_PARTITIONS=1 \
+MDS_S3_BUCKET=pulicat MDS_S3_ENDPOINT=http://localhost:8333 \
+MDS_STATIC_ACCESS_KEY=dummy MDS_STATIC_SECRET_KEY=dummysecret \
+target/release/manifester serve
+```
+
+Runs (`BOOTSTRAP_SERVERS=localhost:39092`), each on a fresh cluster:
+
+1. `MODE=ceiling TEST_TIMEOUT=120s`, with the limit of 256 open files: all 147 names of
+   `reference.pass`; passed 144, failed 3 (404 s).
+2. to 4. The 145 in allow mode, with 65,536 open files: passed 145 each time (209, 208 and 211 s).
+
+`tests.allow` holds the 145: the 142 of before and three group tests:
+
+- `TestGroupSimple`: consumers in one group read every record of a topic once.
+- `TestIssue523`: a group consumer that starts before its topic has records reads them.
+- `TestGroupETL`: groups of consumers, with the range, cooperative-sticky and static-member
+  assignors, read a topic and produce each record to the next topic, joining and leaving while they
+  run, and every record arrives once. In run 1 it failed: the broker ran out of open files
+  ("could not accept a connection error=Too many open files", 258 times in the 26 s the test ran)
+  and its consumers stopped with "unable to join group session: UNKNOWN_MEMBER_ID". The broker
+  held up to 335 files during the test in runs 2 to 4, so it needs a limit above 256. Its three
+  KIP-848 subtests skip: the broker does not list ConsumerGroupHeartbeat.
+
+Why the other 2 fail:
+
+- A broker difference, 1: `TestConsumeRegex` expects `__consumer_offsets` in Metadata ("topic
+  __consumer_offsets is not in metadata"); the broker never creates it (K14).
+- Too slow, 1: `TestClient_Produce`, as before. It timed out at 120 s.

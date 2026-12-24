@@ -123,6 +123,14 @@ pub enum Submitted {
     Aborted { failed_op: usize, kind: AbortKind },
 }
 
+/// What `submit_until_answered` learned.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answered {
+    pub outcome: Submitted,
+    /// An earlier send of this transaction may have been applied before the one that was answered.
+    pub resent: bool,
+}
+
 /// Why a store call did not give an answer.
 #[derive(Debug)]
 pub enum StoreError {
@@ -191,7 +199,7 @@ impl Kv {
         self.random.fill(bytes);
     }
 
-    /// Sends the call `attempt` makes until it is answered, or until `retry_for` has passed when
+    /// Sends the call `attempt` makes until it is answered, or until `give_up_after` has passed when
     /// the answer is one [`is_retriable`] accepts. A call that is not answered within
     /// `ATTEMPT_TIMEOUT` counts as `DEADLINE_EXCEEDED`. With the answer comes whether an earlier
     /// attempt may have been carried out: one that ended other than `RESOURCE_EXHAUSTED`, which
@@ -199,6 +207,7 @@ impl Kv {
     /// for one, and holds it until this returns.
     async fn retrying<T, F: Future<Output = Result<Response<T>, Status>>>(
         &self,
+        give_up_after: Duration,
         attempt: impl Fn(KvClient<Channel>) -> F,
     ) -> Result<(T, bool), Status> {
         let _slot = match &self.slots {
@@ -214,7 +223,7 @@ impl Kv {
                 Ok(Err(status)) => status,
                 Err(_) => Status::deadline_exceeded("no answer in time"),
             };
-            if !is_retriable(&status) || started.elapsed() >= self.retry_for {
+            if !is_retriable(&status) || started.elapsed() >= give_up_after {
                 return Err(status);
             }
             maybe_applied |= status.code() != Code::ResourceExhausted;
@@ -227,7 +236,10 @@ impl Kv {
         &self,
         attempt: impl Fn(KvClient<Channel>) -> F,
     ) -> Result<T, StoreError> {
-        let answer = self.retrying(attempt).await.map(|(answer, _)| answer);
+        let answer = self
+            .retrying(self.retry_for, attempt)
+            .await
+            .map(|(answer, _)| answer);
         answer.map_err(|status| {
             if is_retriable(&status) {
                 StoreError::Unavailable(status.message().to_owned())
@@ -367,6 +379,14 @@ impl Kv {
         }
     }
 
+    /// Sends one transaction again and again under one transaction id until pulicat answers it, for a
+    /// caller that must not go on without the outcome. An abort is returned as it is, also after a
+    /// resend. Only a corrupt answer or a refused request is an error.
+    pub async fn submit_until_answered(&self, ops: Vec<Op>) -> Result<Answered, StoreError> {
+        let (outcome, resent) = self.send(ops, Duration::MAX).await?;
+        Ok(Answered { outcome, resent })
+    }
+
     /// Applies `ops` atomically with a fresh 16-byte transaction id. When the outcome is unknown
     /// (the status is one [`is_retriable`] accepts) the same request is sent again with the same
     /// transaction id until the retry deadline, so the transaction is applied at most once.
@@ -376,6 +396,19 @@ impl Kv {
     /// it abort. So an abort that answers a resend after an attempt that may have been applied is
     /// `OutcomeUnknown`. A commit is a commit however late it answers.
     pub async fn submit(&self, ops: Vec<Op>) -> Result<Submitted, StoreError> {
+        match self.send(ops, self.retry_for).await? {
+            (Submitted::Aborted { .. }, true) => Err(StoreError::OutcomeUnknown),
+            (outcome, _) => Ok(outcome),
+        }
+    }
+
+    /// Sends `ops` under a fresh transaction id for up to `give_up_after`, and says whether an
+    /// earlier send may have been applied before the one that was answered.
+    async fn send(
+        &self,
+        ops: Vec<Op>,
+        give_up_after: Duration,
+    ) -> Result<(Submitted, bool), StoreError> {
         let mut txn_id = [0_u8; 16];
         self.random(&mut txn_id);
         let request = pb::SubmitRequest {
@@ -383,7 +416,7 @@ impl Kv {
             ops,
         };
         let (response, maybe_applied) = self
-            .retrying(|mut client| {
+            .retrying(give_up_after, |mut client| {
                 let request = request.clone();
                 async move { client.submit(request).await }
             })
@@ -395,18 +428,15 @@ impl Kv {
                     StoreError::Rejected(status)
                 }
             })?;
-        match response.outcome {
+        let outcome = match response.outcome {
             Some(submit_response::Outcome::Committed(done)) => {
                 let version = done
                     .version
                     .ok_or_else(|| corrupt(b"", "a commit without a version"))?;
-                Ok(Submitted::Committed {
+                Submitted::Committed {
                     version,
                     counters: done.counters,
-                })
-            }
-            Some(submit_response::Outcome::Aborted(_)) if maybe_applied => {
-                Err(StoreError::OutcomeUnknown)
+                }
             }
             Some(submit_response::Outcome::Aborted(aborted)) => {
                 let kind = match aborted.reason.and_then(|r| r.reason) {
@@ -416,13 +446,14 @@ impl Kv {
                     Some(Reason::NotACounter(_) | Reason::CounterOverflow(_)) => AbortKind::Counter,
                     None => return Err(corrupt(b"", "an abort without a reason")),
                 };
-                Ok(Submitted::Aborted {
+                Submitted::Aborted {
                     failed_op: aborted.failed_op as usize,
                     kind,
-                })
+                }
             }
-            None => Err(corrupt(b"", "an answer without an outcome")),
-        }
+            None => return Err(corrupt(b"", "an answer without an outcome")),
+        };
+        Ok((outcome, maybe_applied))
     }
 }
 

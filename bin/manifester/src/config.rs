@@ -5,14 +5,17 @@
 //! | `MANIFESTER_ROLES`       | `broker`, `pulicat` or `broker,pulicat`; `--roles=` overrides it | `broker,pulicat`   |
 //! | `PULICAT_*`              | pulicat role: the variables of `pulicat_server::config::Config` and `Listen`, for every table. `PULICAT_VIRTUAL_TABLE` is ignored: the virtual table is the table's name | see there |
 //! | `PULICAT_CLUSTER_*`      | pulicat role: the same for the `cluster` table, over `PULICAT_*`; for example `PULICAT_CLUSTER_META_TABLE`, `PULICAT_CLUSTER_LISTEN` | -  |
+//! | `PULICAT_GROUPS_*`       | pulicat role: the same for the `groups` table. It listens on ports 50053 (clients) and 50054 (admin) unless `PULICAT_GROUPS_LISTEN` and `PULICAT_GROUPS_ADMIN_LISTEN` say otherwise: `PULICAT_LISTEN` and `PULICAT_ADMIN_LISTEN` do not reach it | - |
 //! | `MANIFESTER_METRICS_LISTEN` | either role: address of the metrics endpoint; read by `manifester serve` | `127.0.0.1:9464` |
 //! | `MDS_BROKER_ID`          | broker role: this broker's node id                               | `0`                |
 //! | `MDS_KAFKA_LISTEN`       | broker role: where the Kafka listener binds                      | `0.0.0.0:9092`     |
 //! | `MDS_KAFKA_ADVERTISED`   | broker role: the `host:port` clients are told to connect to      | `localhost` and the bound port |
 //! | `MDS_ZONE`               | broker role: the zone the broker is in                           | none               |
 //! | `MDS_CLUSTER_ADDR`       | broker role: `host:port` of the pulicat server of `cluster`; required when the process has no pulicat role, ignored otherwise | - |
+//! | `MDS_GROUPS_ADDR`        | broker role: `host:port` of the pulicat server of `groups`; required when the process has no pulicat role, ignored otherwise | - |
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
+//! | `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS` | broker role: how long the broker waits for more members before the first rebalance of a new group completes, in milliseconds; Kafka's `group.initial.rebalance.delay.ms` | `3000` |
 //! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
 //! | `MDS_FETCH_MEMORY_BYTES` | broker role: the most bytes of fetched records the broker holds in answers not yet sent; past them a connection that has fetched reads no request until some are sent | an eighth of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
 //! | `MDS_SEGMENT_CACHE_BYTES` | broker role: the most bytes of files the broker keeps in memory for reads; past them the least recently used file is dropped | a quarter of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
@@ -32,10 +35,18 @@ use std::str::FromStr;
 use std::time::Duration;
 
 /// The virtual tables of the pulicat role, one server each.
-pub const TABLES: &[&str] = &["cluster"];
+pub const TABLES: &[&str] = &["cluster", "groups"];
 
 /// The table the broker keeps its catalog and registry in.
 pub const CLUSTER: &str = "cluster";
+
+/// The table the broker keeps its consumer groups in.
+pub const GROUPS: &str = "groups";
+
+/// Where the server of `groups` listens for clients and for the administrator unless told
+/// otherwise: not where `cluster` listens.
+const GROUPS_LISTEN: &str = "0.0.0.0:50053";
+const GROUPS_ADMIN_LISTEN: &str = "127.0.0.1:50054";
 
 /// The memory a process is taken to have when nothing says how much it may use.
 const UNKNOWN_MEMORY: u64 = 1 << 30;
@@ -72,6 +83,8 @@ pub struct BrokerRole {
     pub listen: SocketAddr,
     /// `host:port` of the pulicat server of `cluster`, for a process without the pulicat role.
     pub cluster_addr: Option<String>,
+    /// `host:port` of the pulicat server of `groups`, for a process without the pulicat role.
+    pub groups_addr: Option<String>,
     /// The bucket the broker puts its files in, and how to reach it.
     pub bucket: String,
     pub s3: S3Endpoint,
@@ -124,13 +137,21 @@ impl Config {
     }
 }
 
-/// The settings of the table `name`: `PULICAT_<NAME>_X` where it is set, else `PULICAT_X`.
+/// The settings of the table `name`: `PULICAT_<NAME>_X` where it is set, else `PULICAT_X`. The
+/// server of `groups` takes its listen addresses from `PULICAT_GROUPS_LISTEN` and
+/// `PULICAT_GROUPS_ADMIN_LISTEN` alone, else its own ports.
 fn table(name: &str, get: &impl Fn(&str) -> Option<String>) -> Result<TableConfig, ConfigError> {
     let own = |variable: &str| {
         variable.replacen("PULICAT_", &format!("PULICAT_{}_", name.to_uppercase()), 1)
     };
     let lookup = |variable: &str| match variable {
         "PULICAT_VIRTUAL_TABLE" => Some(name.to_owned()),
+        "PULICAT_LISTEN" if name == GROUPS => {
+            get(&own(variable)).or(Some(GROUPS_LISTEN.to_owned()))
+        }
+        "PULICAT_ADMIN_LISTEN" if name == GROUPS => {
+            get(&own(variable)).or(Some(GROUPS_ADMIN_LISTEN.to_owned()))
+        }
         _ => get(&own(variable)).or_else(|| get(variable)),
     };
     let named = |e: pulicat_server::config::ConfigError| error(&own(e.variable), e.problem);
@@ -180,6 +201,8 @@ fn broker(
     }
     broker.auto_create_topics =
         parsed(get, "MDS_AUTO_CREATE_TOPICS")?.unwrap_or(broker.auto_create_topics);
+    broker.group.initial_rebalance_delay_ms = parsed(get, "MDS_GROUP_INITIAL_REBALANCE_DELAY_MS")?
+        .unwrap_or(broker.group.initial_rebalance_delay_ms);
     broker.request_memory_bytes = match parsed(get, "MDS_REQUEST_MEMORY_BYTES")? {
         Some(bytes) => bytes,
         None => memory_share(read_file, REQUEST_SHARE),
@@ -192,13 +215,16 @@ fn broker(
         Some(bytes) => bytes,
         None => memory_share(read_file, SEGMENT_CACHE_SHARE),
     };
-    let cluster_addr = get("MDS_CLUSTER_ADDR");
-    if cluster_addr.is_none() && !with_pulicat {
-        return Err(error(
-            "MDS_CLUSTER_ADDR",
-            "is not set; a broker without the pulicat role needs it",
-        ));
-    }
+    let addr = |variable: &str| {
+        let addr = get(variable);
+        if addr.is_none() && !with_pulicat {
+            let problem = "is not set; a broker without the pulicat role needs it";
+            return Err(error(variable, problem));
+        }
+        Ok(addr)
+    };
+    let cluster_addr = addr("MDS_CLUSTER_ADDR")?;
+    let groups_addr = addr("MDS_GROUPS_ADDR")?;
     let bucket = get("MDS_S3_BUCKET");
     let bucket = bucket.ok_or_else(|| error("MDS_S3_BUCKET", "is not set"))?;
     let static_credentials = match (get("MDS_STATIC_ACCESS_KEY"), get("MDS_STATIC_SECRET_KEY")) {
@@ -220,6 +246,7 @@ fn broker(
         broker,
         listen,
         cluster_addr,
+        groups_addr,
         bucket,
         s3,
     })
@@ -277,11 +304,12 @@ mod tests {
     #[test]
     fn both_roles_by_default() {
         let config = with_pulicat(&[]).unwrap();
-        let [table] = &config.tables[..] else {
-            panic!("expected one table, got {:?}", config.tables);
+        let [cluster, groups] = &config.tables[..] else {
+            panic!("expected two tables, got {:?}", config.tables);
         };
-        assert_eq!(table.pulicat.virtual_table.as_str(), "cluster");
-        assert_eq!(table.listen.client, "0.0.0.0:50051".parse().unwrap());
+        assert_eq!(cluster.pulicat.virtual_table.as_str(), "cluster");
+        assert_eq!(cluster.listen.client, "0.0.0.0:50051".parse().unwrap());
+        assert_eq!(groups.pulicat.virtual_table.as_str(), "groups");
         let role = config.broker.unwrap();
         let mut expected = BrokerConfig::new(NodeId(0), "localhost".to_owned(), 9092);
         expected.ready_timeout = role.broker.ready_timeout;
@@ -290,7 +318,43 @@ mod tests {
         expected.segment_cache_bytes = role.broker.segment_cache_bytes;
         assert_eq!(role.broker, expected);
         assert_eq!(role.listen, "0.0.0.0:9092".parse().unwrap());
-        assert_eq!(role.cluster_addr, None);
+        assert_eq!((role.cluster_addr, role.groups_addr), (None, None));
+    }
+
+    #[test]
+    fn the_groups_table_does_not_listen_where_the_cluster_table_does() {
+        let config = with_pulicat(&[]).unwrap();
+        let groups = &config.tables[1];
+        assert_eq!(groups.listen.client, "0.0.0.0:50053".parse().unwrap());
+        assert_eq!(groups.listen.admin, "127.0.0.1:50054".parse().unwrap());
+        assert_eq!(
+            config.tables[0].listen.admin,
+            "127.0.0.1:50052".parse().unwrap()
+        );
+        let common = with_pulicat(&[
+            ("PULICAT_LISTEN", "127.0.0.1:7000"),
+            ("PULICAT_ADMIN_LISTEN", "127.0.0.1:7001"),
+        ])
+        .unwrap();
+        assert_eq!(
+            common.tables[0].listen.client,
+            "127.0.0.1:7000".parse().unwrap()
+        );
+        assert_eq!(common.tables[1].listen, groups.listen);
+        let own = with_pulicat(&[
+            ("PULICAT_GROUPS_LISTEN", "127.0.0.1:7100"),
+            ("PULICAT_GROUPS_ADMIN_LISTEN", "127.0.0.1:7101"),
+        ])
+        .unwrap();
+        assert_eq!(
+            own.tables[1].listen.client,
+            "127.0.0.1:7100".parse().unwrap()
+        );
+        assert_eq!(
+            own.tables[1].listen.admin,
+            "127.0.0.1:7101".parse().unwrap()
+        );
+        assert_eq!(own.tables[0].listen, config.tables[0].listen);
     }
 
     #[test]
@@ -309,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn a_broker_alone_reads_its_variables_and_needs_the_cluster_address() {
+    fn a_broker_alone_reads_its_variables_and_needs_the_address_of_each_table() {
         let broker = [
             ("MANIFESTER_ROLES", "broker"),
             ("MDS_BROKER_ID", "7"),
@@ -322,7 +386,10 @@ mod tests {
         ];
         let err = Config::from_lookup(lookup(&broker)).unwrap_err();
         assert_eq!(err.variable, "MDS_CLUSTER_ADDR");
-        let with_addr = [&broker[..], &[("MDS_CLUSTER_ADDR", "pulicat:50051")]].concat();
+        let cluster = [&broker[..], &[("MDS_CLUSTER_ADDR", "pulicat:50051")]].concat();
+        let err = Config::from_lookup(lookup(&cluster)).unwrap_err();
+        assert_eq!(err.variable, "MDS_GROUPS_ADDR");
+        let with_addr = [&cluster[..], &[("MDS_GROUPS_ADDR", "pulicat:50053")]].concat();
         let config = Config::from_lookup(lookup(&with_addr)).unwrap();
         assert!(config.tables.is_empty(), "{:?}", config.tables);
         let role = config.broker.unwrap();
@@ -338,6 +405,7 @@ mod tests {
         assert_eq!((b.num_partitions, b.auto_create_topics), (4, false));
         assert_eq!(role.listen, "127.0.0.1:0".parse().unwrap());
         assert_eq!(role.cluster_addr.as_deref(), Some("pulicat:50051"));
+        assert_eq!(role.groups_addr.as_deref(), Some("pulicat:50053"));
     }
 
     #[test]
@@ -396,7 +464,7 @@ mod tests {
         let config = with_pulicat(&[("MANIFESTER_ROLES", "pulicat"), ("MDS_BROKER_ID", "x")]);
         let config = config.unwrap();
         assert!(config.broker.is_none());
-        assert_eq!(config.tables.len(), 1);
+        assert_eq!(config.tables.len(), 2);
     }
 
     /// A reader of files that holds these.
@@ -454,6 +522,20 @@ mod tests {
         assert_eq!(set.broker.unwrap().broker.request_memory_bytes, 12345);
         let err = with_pulicat(&[("MDS_REQUEST_MEMORY_BYTES", "lots")]).unwrap_err();
         assert_eq!(err.variable, "MDS_REQUEST_MEMORY_BYTES");
+    }
+
+    #[test]
+    fn the_initial_rebalance_delay_variable_wins_and_zero_is_allowed() {
+        let set = with_pulicat(&[("MDS_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")]).unwrap();
+        assert_eq!(
+            set.broker.unwrap().broker.group.initial_rebalance_delay_ms,
+            0
+        );
+        let set = with_pulicat(&[]).unwrap();
+        let default = set.broker.unwrap().broker.group.initial_rebalance_delay_ms;
+        assert_eq!(default, 3_000);
+        let err = with_pulicat(&[("MDS_GROUP_INITIAL_REBALANCE_DELAY_MS", "soon")]).unwrap_err();
+        assert_eq!(err.variable, "MDS_GROUP_INITIAL_REBALANCE_DELAY_MS");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! What the clients and the brokers did, as data the checkers read.
 use mds_kafka_broker_core::batch::Sequenced;
+use mds_kafka_broker_core::group::{self, CommittedOffset, GroupRecord, MemberRecord};
 use mds_kafka_broker_core::ids::{
-    FileName, IngestSeq, NodeId, RunId, TopicNum, TopicPartition, Zone,
+    FileName, GroupNum, IngestSeq, MemberId, NodeId, RunId, TopicNum, TopicPartition, Zone,
 };
 use mds_kafka_broker_storage::files::Slice;
 use std::collections::BTreeMap;
@@ -56,6 +57,71 @@ pub enum Op {
         partition: i32,
         moment: Moment,
     },
+    /// A `JoinGroup`. `member_id` is empty when the member has none yet.
+    JoinGroup {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        /// The names of the protocols it offers, in order.
+        protocols: Vec<String>,
+        session_ms: i32,
+        rebalance_ms: i32,
+    },
+    /// A `SyncGroup`, with the assignments a leader sends: each member and its bytes.
+    SyncGroup {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        generation: i32,
+        assignments: Vec<(String, Vec<u8>)>,
+    },
+    Heartbeat {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        generation: i32,
+    },
+    /// A `LeaveGroup` naming these members, each by its member id and instance id.
+    LeaveGroup {
+        group: String,
+        members: Vec<(String, Option<String>)>,
+    },
+    /// An `OffsetCommit`. A simple consumer sends generation -1 and no ids.
+    OffsetCommit {
+        group: String,
+        member_id: String,
+        instance_id: Option<String>,
+        generation: i32,
+        offsets: Vec<CommitOffset>,
+    },
+    /// An `OffsetFetch` of one group; `None` asks for every committed partition.
+    OffsetFetch {
+        group: String,
+        partitions: Option<Vec<(String, i32)>>,
+        require_stable: bool,
+    },
+    OffsetDelete {
+        group: String,
+        partitions: Vec<(String, i32)>,
+    },
+    DescribeGroups {
+        groups: Vec<String>,
+    },
+    /// A `ListGroups` keeping only the states named; all when it names none.
+    ListGroups {
+        states: Vec<String>,
+    },
+    DeleteGroups {
+        groups: Vec<String>,
+    },
+}
+
+/// An offset a commit asked to store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitOffset {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
 }
 
 /// What a consumer asked of a partition in a Fetch.
@@ -144,8 +210,69 @@ pub enum Answer {
     Fetched(Fetched),
     /// The partition's answer to a `ListOffsets` call.
     Listed(Listed),
+    /// A `JoinGroup`'s answer. `protocol` is the one the group chose, and `members` the members it
+    /// lists with their instance ids, which only the leader gets. `skip_assignment` tells a
+    /// restarted static leader to leave the assignments as they are.
+    Joined {
+        error_code: i16,
+        generation: i32,
+        protocol: String,
+        leader: String,
+        member_id: String,
+        members: Vec<(String, Option<String>)>,
+        skip_assignment: bool,
+    },
+    /// A `SyncGroup`'s answer: the member's assignment.
+    Synced {
+        error_code: i16,
+        assignment: Vec<u8>,
+    },
+    /// A Heartbeat's answer.
+    Beat {
+        error_code: i16,
+    },
+    /// The answer of a `LeaveGroup`, an `OffsetCommit`, an `OffsetDelete` or a `DeleteGroups`: the
+    /// code of the whole request and one code for each member, offset, partition or group, in
+    /// order.
+    GroupCodes {
+        error_code: i16,
+        codes: Vec<i16>,
+    },
+    /// An `OffsetFetch`'s answer.
+    OffsetsFetched {
+        error_code: i16,
+        offsets: Vec<FetchedOffset>,
+    },
+    /// A `DescribeGroups` answer, a group each.
+    Described(Vec<DescribedGroup>),
+    /// A `ListGroups` answer: the code and each group with its state.
+    Listing {
+        error_code: i16,
+        groups: Vec<(String, String)>,
+    },
     /// The call ended without an answer, with the reason.
     None(String),
+}
+
+/// A partition of an `OffsetFetch` answer; the offset is -1 when none is committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedOffset {
+    pub topic: String,
+    pub partition: i32,
+    pub offset: i64,
+    pub error_code: i16,
+}
+
+/// A group of a `DescribeGroups` answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescribedGroup {
+    pub group: String,
+    pub error_code: i16,
+    pub state: String,
+    pub protocol_type: String,
+    pub protocol: String,
+    /// The member ids.
+    pub members: Vec<String>,
 }
 
 /// A partition's answer to a fetch: the code, the bounds it reports and the batches it holds.
@@ -246,11 +373,48 @@ pub enum Write {
         at: TopicPartition,
         value: Option<u64>,
     },
+    /// `groups`, the last group number given out.
+    GroupCounter(u64),
+    /// `gn/{name}`.
+    GroupName { name: String, num: Option<GroupNum> },
+    /// `g/{num}`: the group's name and record.
+    Group {
+        num: GroupNum,
+        group: Option<(String, GroupRecord)>,
+    },
+    /// `ge/{num}`: the node and run that own the group.
+    GroupFence {
+        num: GroupNum,
+        owner: Option<(NodeId, RunId)>,
+    },
+    /// `gm/{num}/{generation}/{member}`.
+    GroupMember {
+        num: GroupNum,
+        generation: i32,
+        id: MemberId,
+        member: Option<MemberRecord>,
+    },
+    /// `go/{num}/{topic}/{partition}`.
+    GroupOffset {
+        num: GroupNum,
+        at: TopicPartition,
+        offset: Option<CommittedOffset>,
+    },
+    /// `gd/{num}`: the name of a group that is being deleted.
+    DeletedGroup { num: GroupNum, name: Option<String> },
     /// Any other key.
     Other(String),
 }
 
-/// One transaction the `cluster` table applied, in the table's commit order.
+/// The broker process that sent a Submit to the `groups` table, and the run it served when it
+/// first sent it; `None` when it had registered none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub node: NodeId,
+    pub run: Option<RunId>,
+}
+
+/// One transaction a table applied, in the table's commit order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
     /// The log position of the entry that holds it. Reads see whole entries.
@@ -261,6 +425,26 @@ pub struct Commit {
     /// past it: it committed no later. `None` when nothing was seen past it.
     pub seen_ms: Option<u64>,
     pub writes: Vec<Write>,
+    /// Who sent it, for a commit of the `groups` table.
+    pub sender: Option<Sender>,
+}
+
+/// A Submit to the `groups` table that was answered aborted: the table applied none of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbortedSubmit {
+    /// The host of the broker process that sent it, its node, and the run it served.
+    pub host: &'static str,
+    pub node: NodeId,
+    pub run: Option<RunId>,
+    /// Whether its first operation checks, or deletes, the group's fence `ge/{num}`.
+    pub fence_first: bool,
+    /// When the proxy first received it, and when it was answered.
+    pub sent_ms: u64,
+    pub answered_ms: u64,
+    /// The index of the operation that failed.
+    pub failed_op: usize,
+    /// The key of each operation, in order.
+    pub keys: Vec<Vec<u8>>,
 }
 
 /// One run of a broker: what the table cannot say about it.
@@ -296,6 +480,11 @@ pub struct History {
     pub events: Vec<Event>,
     /// Every transaction the `cluster` table applied, in commit order.
     pub commits: Vec<Commit>,
+    /// Every transaction the `groups` table applied, in commit order. `sent_ms` and `seen_ms` are
+    /// those of its own log.
+    pub group_commits: Vec<Commit>,
+    /// Every Submit the `groups` table answered aborted, in the order of the answers.
+    pub group_aborts: Vec<AbortedSubmit>,
     pub runs: Vec<RunRecord>,
     /// Every change of the live set, in the order of `at_ms`.
     pub membership: Vec<MembershipChange>,
@@ -306,6 +495,11 @@ pub struct History {
     /// Each moment a broker's call to pulicat met a fault of the link or of a replica: it was
     /// delayed, refused, lost, or its replica failed or did not answer in time.
     pub link_faults: Vec<(NodeId, u64)>,
+    /// The same for a broker's calls to the `groups` table.
+    pub group_link_faults: Vec<(NodeId, u64)>,
+    /// The settings every broker runs its groups with, and how often it looks at their offsets.
+    pub group_config: group::Config,
+    pub group_retention_interval_ms: u64,
     /// When the plan's faults ended, if they did.
     pub healed_ms: Option<u64>,
     /// Every object S3 held at the end, by the file it is.

@@ -7,7 +7,7 @@ every claim, and a stop at every checkpoint and every deviation. Before every co
 docs-only one, `make check` and `make check-all` run on the Air: tests read docs such as
 compatibility.md.
 
-## Where things stand (2026-12-22)
+## Where things stand (2026-12-23)
 
 - Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
@@ -28,29 +28,49 @@ compatibility.md.
   C15b (one S3 object and one commit for many partitions), C15c (idempotent producers), C15d
   (the timestamp configs and the request-memory limit, measured on the Air) and C15e (the
   simulation of produce and the external suites); see its outcome below.
-- E16 is done on `exp/E16-fetch`, not yet on `main`: Fetch (versions 4 to 17) and ListOffsets (0
-  to 9); see its outcome below. 59 conformance cases are on `manifester.allow`. The suites'
-  allow-lists: franz-go 142, librdkafka 37, kafka-java 43, kafka-cli 8. librdkafka now produces,
-  so the open point of C15e is closed.
-- Moved to later experiments: the rest of those suites needs groups, `__consumer_offsets`
-  included (E17), except franz-go's `TestClient_Produce` (too slow), librdkafka's `0081_admin`
-  (ACLs, never passes) and kafka-java's `testBatchSizeZero` and `testClose` (E15's known
-  difference). api_versions::ranges_equal_the_apis_table waits for the last slice, as planned.
-  kafka-cli's broker_api_versions expects Fetch from version 0 and cannot pass as written (K37).
+- E16 is on `main` (2012968): Fetch (versions 4 to 17) and ListOffsets (0 to 9); see its outcome
+  below. 59 conformance cases are on `manifester.allow`. The suites' allow-lists: franz-go 142,
+  librdkafka 37, kafka-java 43, kafka-cli 8. librdkafka now produces, so the open point of C15e is
+  closed. Three findings of the model checking are open as issues 9, 10 and 11: a broker can hold
+  more than the fetch limit in memory, a reader that stops reading is never closed, and a waiting
+  fetch is not answered when its topic is deleted.
+- E17, consumer groups, is in progress on `exp/E17-groups`: C17-0 is done (the `groups` table
+  wired through the process on its own pulicat server, its keys and values, and the types of the
+  group state machine, the table layer, the handlers and the simulation's consumers). C17a is
+  done: a group's number, loading with the fence written before the group is read, every write
+  of a group within 99 operations and 300 KiB a transaction, and a submit that is sent again
+  under one transaction id until pulicat answers. C17b is done: the state machine of one group,
+  the task that drives it on its owner, and JoinGroup, SyncGroup, Heartbeat, LeaveGroup and
+  DescribeGroups; 16 group cases joined `manifester.allow`, 75 of 90 in all. C17c is done:
+  OffsetCommit, OffsetFetch, OffsetDelete, ListGroups and DeleteGroups, offset commits that
+  share a write, the retention pass and the clearing of deleted groups; 11 more cases joined,
+  86 of 90, and every group request is listed and served. C17d is done: the whole-cluster
+  simulation has a `groups` table with its own faults, group members with range and
+  cooperative-sticky assignors, 15 fixed scenarios, and 24 checkers for the group invariants,
+  each shown on hand-made histories and 19 of them by a planted bug as well; 1,000 seeds are
+  clean and no broker fault showed. C17e is done: the external suites run with groups, and the
+  allow-lists hold franz-go 145, librdkafka 75, kafka-java 113 and kafka-cli 15; see the outcome
+  below. Four faults that model checking found are fixed, and issues 14 to 17 are open from it.
+  E17 is not on `main` yet.
+- Still off the suites' allow-lists, 10 tests: those that expect `__consumer_offsets` (K14, 3),
+  ACLs (1), compaction (1) and DeleteRecords (1, E18); franz-go's `TestClient_Produce` (too
+  slow); kafka-java's `testBatchSizeZero` and `testClose` (E15's known difference); and
+  kafka-cli's broker_api_versions, which expects Fetch from version 0 and cannot pass as written
+  (K37). api_versions::ranges_equal_the_apis_table waits for the last slice, as planned.
 
 ## Roadmap
 
-| Exp | What | Gate it leaves behind |
-|---|---|---|
-| **E12** | Compatibility gates and the vendored protocol code | Every check that broker code must pass, proven against Apache Kafka 3.9.1 |
-| **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka |
-| **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 |
-| **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation |
-| **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists |
-| **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists |
-| **E17** | Consumer groups ([groups.md](groups.md)) | 27 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and walk-throughs (a)–(j) in the simulation |
-| **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation |
-| **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation |
+| Exp | What | Gate it leaves behind | State |
+|---|---|---|---|
+| **E12** | Compatibility gates and the vendored protocol code | Every check that broker code must pass, proven against Apache Kafka 3.9.1 | on `main` |
+| **E13** | Pulicat Append and prefix Scan (D84, D85) | The two operations with contract checks and simulation, free of Kafka | on `main` |
+| **E13b** | Pulicat Append with extra counters and conditional puts (D91), [experiments.md](../pulicat/experiments.md#e13b-append-with-extra-counters-and-conditional-puts-sonnet-opus-for-refactors) | One `Submit` per level-0 file whatever the partition count; runs before E15 | on `main` |
+| **E14** | Topics and metadata: the catalog, the broker registry, configs | 30 conformance cases and 8 kafka-cli tests on the allow-lists; a whole-cluster simulation | on `main` (6924d25) |
+| **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
+| **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
+| **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | done on `exp/E17-groups`, not merged |
+| **E18** | Retention, DeleteRecords, topic delete, liveness, GC and the orphan sweep | 4 conformance cases and 2 kafka-cli tests on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation | planned |
+| **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
 done before E15. Broker slices start when E12 and E13 are done.
@@ -584,7 +604,7 @@ path and cache 350, ListOffsets 200, poller 150, backpressure 50, other 50.
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
 
-**Outcome (2026-12-22):**
+**Outcome (2026-12-22), merged to `main` as 2012968 on 2026-12-23:**
 - The broker serves Fetch (versions 4 to 17) and ListOffsets (0 to 9). 19 fetch and list_offsets
   conformance cases pass, fetch (6) and list_offsets (13), 59 of 90 in all.
 - The whole-cluster simulation gains consumers that fetch by topic name and by topic ID and list
@@ -723,18 +743,98 @@ unavailable; a consumer crashing; a static member restarting; network delay.
   Red, then green: unit tests from groups.md 2.4–2.6.
 - **C17b: the state machine.** T1–T31 and the timers as table-driven tests from groups.md 2.2–2.3,
   red, then green; then JoinGroup, SyncGroup, Heartbeat, LeaveGroup and static members. Red, then
-  green: join_group, sync_group, heartbeat, leave_group and rebalance.
-- **C17c: offsets and the rest.** OffsetCommit, OffsetFetch, OffsetDelete, DescribeGroups,
-  ListGroups, DeleteGroups, group retention and the `gd/` job. Red, then green: the remaining
-  group cases and the seven kafka-cli tests.
+  green: join_group, sync_group, heartbeat, leave_group and rebalance. DescribeGroups is built
+  here too, moved from C17c on 2026-12-23: every one of those cases calls it.
+- **C17c: offsets and the rest.** OffsetCommit, OffsetFetch, OffsetDelete, ListGroups,
+  DeleteGroups, group retention and the `gd/` job. Red, then green: the remaining group cases and
+  the seven kafka-cli tests.
 - **C17d: the simulation.** I1–I19 with their planted bugs, and the scenarios.
 - **C17e: gates.** The external suites; the allow-lists grown; the docs updated.
 
 **Line budget:** `kafka` goes from 8,100 to 10,400, about 2,300 lines added: state machine and timers
 900, request handlers 600, table layer and fence 350, offsets 250, retention and the `gd/` job 200.
+Raised to 11,800 on 2026-12-23: the state machine took 1,408 lines, not 900 (31 transitions,
+static members, and six kinds of write with their failure paths), and the task that drives a
+group was not in the estimate. The signal of 13,520 lines stays.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
+
+**Outcome (2026-12-23), on `exp/E17-groups`, not merged:**
+- The broker serves the ten requests of the classic group protocol. 28 group conformance cases
+  pass, the 27 planned and one added for DescribeGroups' authorized operations: 87 of 91 in all.
+- A group is a state machine free of I/O (K45), driven by one task on its owner. The task writes
+  one transaction at a time; offset commits that wait behind a write share the next one (K32).
+- The whole-cluster simulation gains the `groups` table on its own replicas, with its own link
+  faults, and one or two groups a seed of two to four members, with a range assignor and
+  cooperative-sticky's two rounds; members crash, hang, leave and restart as static members, and
+  owners crash while a group is Stable or in the middle of a rebalance. 24 new checkers cover
+  I1–I19, each shown on hand-made histories. 19 of them also catch a bug planted in the proxy or
+  in a broker's settings. The other five judge only what an owner answers its members (I3, I4,
+  I11, I13, and what answers show of I5 and I6), which nothing outside the broker can make wrong.
+  15 scenarios with fixed seeds run the walk-throughs and the three cases that fail on nisshi.
+  1,000 seeds are clean and 254 tests pass; no fault of the broker showed. Over the 1,000 seeds:
+  105,190 transactions with offsets, 7,567 generations stored (4,858 with two members or more),
+  4,861 groups loaded by a second broker, 1,127 changes of owner with no rebalance, 690
+  transactions refused at the fence, 3,326 members removed when their session ended and 436 at
+  the rebalance timeout, 218 static members replaced, and 8,086 groups and 20,669 offsets
+  deleted by retention. Not run as scenarios: the frozen owner whose late commit is refused at
+  the fence (walk-through (g), row 7) and one row of (j); the random seeds reach the first.
+- The external suites against `manifester`, each new test three times in a row: franz-go 142 →
+  145 of 147, librdkafka 37 → 75 of 77, kafka-java 43 → 113 of 117, kafka-cli 8 → 15 of 17, with
+  all seven of its group tests. Each FINDINGS.md says why the others fail, test by test: three
+  expect `__consumer_offsets` (K14), one ACLs, one compaction (K13), one DeleteRecords, one Fetch
+  listed from version 0 (K37), two are E15's known difference, and one is too slow.
+- Found by the suites:
+  - kafka-java's `testCloseDuringRebalance` gives a new group's first rebalance 2 s. The broker
+    waited Kafka's default of 3 s and had no setting; the reference runs with 0. Added:
+    `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS`, 3000 by default. With 0 the test passes.
+  - A broker started over ssh on macOS may open 256 files. franz-go's `TestGroupETL` needs 335,
+    and the broker then refused connections until clients closed theirs. With a higher limit the
+    test passes; the README says to raise it.
+- Found in review, before any test showed it, and fixed:
+  - Loading read the group and then wrote the fence, as groups.md said, so a write of the old
+    owner between the two was missed. Loading now writes the fence first (groups.md 2.4).
+  - A request that reached a group's task as the task was forgetting the group was answered
+    NOT_COORDINATOR. The task now loads the group again when requests still wait.
+- Found by model checking (three TLA+ models of the fence, the group's task and the state
+  machine, then a failing test for each) and fixed:
+  - A static member that restarted twice, the first restart's write failing while the second
+    waited, was stored under two member ids, and the next owner could answer the live consumer
+    FENCED_INSTANCE_ID. A STATIC-WRITE now deletes every id the member may be stored under.
+  - A member whose waiting SyncGroup was answered with an error had no session timer, so a dead
+    member stayed, and a lone static one held its group in PreparingRebalance for good. The
+    session now restarts whenever a SyncGroup is answered, as in 3.9.1.
+  - After a failed EMPTY-WRITE the next retention pass dropped the group from memory, and its
+    last generation came back with its departed members. The group now knows the table is
+    behind: it is not dropped, and each pass asks for the write again.
+  - A group whose first write failed was never forgotten. It is now, when nothing of it is
+    stored.
+  No fault was found in the fence. Open as issues 14 to 17: a replaced owner can answer
+  DeleteGroups NONE for a group that was made again; a load that meets a delete and a
+  re-creation reports the table corrupt; and two points that no test reproduced, a request that
+  waits for a reload past 5 s and a SyncGroup that arrives after the write timer fired.
+- Settled against Kafka 3.9.1: DescribeGroups asked for authorized operations answers 328
+  (READ, DELETE and DESCRIBE), with an authorizer and without, for a group that exists and for
+  one that does not; not asked, it answers the smallest 32-bit integer. The broker answers the
+  same; the case
+  `describe_groups::authorized_operations_are_read_delete_and_describe_when_asked` is on
+  `manifester.allow`.
+- Changed from the plan:
+  - DescribeGroups was built with the membership requests, since their cases call it.
+  - A member id holds at most the first 200 bytes of the client or instance id (K34).
+  - The retention pass has one path, through each group's task: it loads a group the broker
+    does not hold, 32 at a time, and drops groups at rest again (K35).
+  - A request for a group that is loading waits for the load, up to 5 s (groups.md, D12). A
+    JoinGroup or SyncGroup that another request of the same member replaces is answered
+    REBALANCE_IN_PROGRESS (D11).
+  - The member keys of other generations are deleted in the transaction that writes a
+    generation, when they fit.
+  - The simulation's members have their own loop; they are not built on the conformance suite's
+    client.
+- Known: the retention pass writes the fence of each idle group it loads, every pass.
+- Lines: `kafka` 11,683 of 11,800, `manifester` 540 of 600 (`tools/loc.sh`). The budget was
+  raised from 10,400: see above.
 
 ## E18. Retention, DeleteRecords and the background jobs
 

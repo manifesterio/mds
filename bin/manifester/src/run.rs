@@ -1,5 +1,5 @@
 //! Brings the chosen roles up and stops them.
-use crate::config::{BrokerRole, CLUSTER, Config};
+use crate::config::{BrokerRole, CLUSTER, Config, GROUPS};
 use mds_kafka_broker_core::cluster::Cluster;
 use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle;
@@ -46,7 +46,7 @@ struct Broker {
 }
 
 /// Starts the roles `config` names: the pulicat servers first, then the broker, which dials the
-/// pulicat server of `cluster` over TCP. A failure stops whatever had started.
+/// pulicat servers of `cluster` and `groups` over TCP. A failure stops whatever had started.
 pub async fn start(config: Config) -> Result<Running, BoxError> {
     let mut running = Running::default();
     if let Err(e) = start_roles(config, &mut running).await {
@@ -66,39 +66,48 @@ async fn start_roles(config: Config, running: &mut Running) -> Result<(), BoxErr
         running.pulicat.push((name, bound, server));
     }
     if let Some(role) = config.broker {
-        let local = running.pulicat_addr(CLUSTER).map(|bound| bound.client_addr);
-        running.broker = Some(start_broker(role, local).await?);
+        let local = |table| running.pulicat_addr(table).map(|bound| bound.client_addr);
+        let locals = (local(CLUSTER), local(GROUPS));
+        running.broker = Some(start_broker(role, locals).await?);
     }
     Ok(())
 }
 
-/// Binds the Kafka listener, opens the cluster through pulicat at `local` or the configured
-/// address, and only then runs the broker, which registers and serves.
-async fn start_broker(role: BrokerRole, local: Option<SocketAddr>) -> Result<Broker, BoxError> {
-    let address = match (local, role.cluster_addr) {
-        (Some(bound), _) => reachable(bound).to_string(),
-        (None, Some(address)) => address,
-        (None, None) => return Err("the broker has no address of the pulicat server".into()),
+/// Binds the Kafka listener, opens the cluster through pulicat at the local servers of `cluster`
+/// and `groups` or the configured addresses, and only then runs the broker, which registers and
+/// serves.
+async fn start_broker(
+    role: BrokerRole,
+    (cluster, groups): (Option<SocketAddr>, Option<SocketAddr>),
+) -> Result<Broker, BoxError> {
+    let address = |local: Option<SocketAddr>, configured: Option<String>| match (local, configured)
+    {
+        (Some(bound), _) => Ok(reachable(bound).to_string()),
+        (None, Some(address)) => Ok(address),
+        (None, None) => Err("the broker has no address of a pulicat server"),
     };
+    let cluster_address = address(cluster, role.cluster_addr)?;
+    let groups_address = address(groups, role.groups_addr)?;
     let store = bucket(&role.bucket, &role.s3)?;
     let (incoming, addr) = listener::bind(role.listen).await?;
     let mut config = role.broker;
     if config.advertised_port == 0 {
         config.advertised_port = addr.port();
     }
-    let channel = Endpoint::from_shared(format!("http://{address}"))?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .connect_lazy();
     let env = Env::real();
-    let kv = Kv::new(
-        KvClient::new(channel),
-        env.random.clone(),
-        env.wall.clone(),
-        RETRY_FOR,
-    );
-    let process = lifecycle::start(config, kv, store, env)
+    let client = |address: &str| -> Result<Kv, BoxError> {
+        let channel = Endpoint::from_shared(format!("http://{address}"))?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .connect_lazy();
+        let (random, wall) = (env.random.clone(), env.wall.clone());
+        Ok(Kv::new(KvClient::new(channel), random, wall, RETRY_FOR))
+    };
+    let (cluster_kv, groups_kv) = (client(&cluster_address)?, client(&groups_address)?);
+    let process = lifecycle::start(config, cluster_kv, groups_kv, store, env)
         .await
-        .map_err(|e| format!("the broker could not open the cluster at pulicat {address}: {e}"))?;
+        .map_err(|e| {
+            format!("the broker could not open the cluster at pulicat {cluster_address}: {e}")
+        })?;
     tracing::info!(%addr, "broker listening");
     let cluster = process.cluster().clone();
     let (stop, stopped) = oneshot::channel();

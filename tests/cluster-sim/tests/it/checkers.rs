@@ -31,6 +31,7 @@ fn commit(pos: u64, sent_ms: u64, seen_ms: u64, writes: Vec<Write>) -> Commit {
         sent_ms,
         seen_ms: Some(seen_ms),
         writes,
+        sender: None,
     }
 }
 

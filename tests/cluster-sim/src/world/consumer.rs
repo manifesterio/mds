@@ -2,6 +2,8 @@
 //! each from the position after what it read last, and now and then asks `ListOffsets`. It finds a
 //! broker of its zone from Metadata and now and then uses another one for a while. Every call is
 //! an event of the history.
+mod member;
+
 use super::broker::KAFKA_PORT;
 use super::record::{Recorder, now_ms};
 use super::{Consumer, broker_host};
@@ -88,9 +90,15 @@ pub async fn run(plan: Consumer, seed: u64, recorder: Recorder) -> turmoil::Resu
         turn: 0,
         streak: 0,
         probing: false,
+        member: member::Member::default(),
+        answer_within: ANSWER_TIMEOUT,
         plan,
     };
-    session.work().await;
+    if session.plan.group.is_some() {
+        session.member_work().await;
+    } else {
+        session.work().await;
+    }
     Ok(())
 }
 
@@ -132,6 +140,10 @@ struct Session {
     streak: u32,
     /// Whether the call being made leaves the position as it is.
     probing: bool,
+    /// What it holds as a member of a group.
+    member: member::Member,
+    /// How long an answer is waited for before the connection is dropped.
+    answer_within: Duration,
 }
 
 impl Session {
@@ -238,13 +250,20 @@ impl Session {
 
     async fn connect(&mut self) -> bool {
         let broker = self.target(now_ms());
+        let connected = self.connect_to(broker).await;
+        if !connected {
+            self.maybe_elsewhere(broker, true);
+        }
+        connected
+    }
+
+    async fn connect_to(&mut self, broker: NodeId) -> bool {
         let connect = timeout(
             CONNECT_TIMEOUT,
             TcpStream::connect((broker_host(broker), KAFKA_PORT)),
         )
         .await;
         let Ok(Ok(stream)) = connect else {
-            self.maybe_elsewhere(broker, true);
             return false;
         };
         if let Some((node, lasts, until @ None)) = &mut self.elsewhere
@@ -648,6 +667,16 @@ impl Session {
     /// Writes a request frame and reads its answer frame. A request that fails drops the
     /// connection.
     async fn send<Q: Request>(&mut self, version: i16, request: Q) -> Result<Q::Response, String> {
+        self.send_within(self.answer_within, version, request).await
+    }
+
+    /// Like [`Self::send`], with `limit` as the time the answer may take.
+    async fn send_within<Q: Request>(
+        &mut self,
+        limit: Duration,
+        version: i16,
+        request: Q,
+    ) -> Result<Q::Response, String> {
         self.correlation += 1;
         let header = Header::Request {
             api_key: Q::KEY,
@@ -667,7 +696,7 @@ impl Session {
             conn.stream.read_exact(&mut bytes[4..]).await?;
             Ok::<_, std::io::Error>(bytes)
         };
-        let bytes = match timeout(ANSWER_TIMEOUT, exchange).await {
+        let bytes = match timeout(limit, exchange).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => {
                 self.lost();

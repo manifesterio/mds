@@ -293,6 +293,15 @@ fn unbounded(ask: &Fetch, got: &crate::history::Fetched) -> Option<String> {
     None
 }
 
+/// The clients that joined a group.
+fn group_members(history: &History) -> BTreeSet<usize> {
+    let joins = history
+        .events
+        .iter()
+        .filter(|e| matches!(e.op, Op::JoinGroup { .. }));
+    joins.map(|e| e.client).collect()
+}
+
 /// The final name of each topic number that exists once the log ends.
 fn alive_at_the_end(history: &History) -> BTreeMap<TopicNum, String> {
     let mut alive = BTreeMap::new();
@@ -316,12 +325,18 @@ fn alive_at_the_end(history: &History) -> BTreeMap<TopicNum, String> {
 /// Every batch stored for a produce that was answered without an error, in a topic that exists at
 /// the end, is read by a consumer of its partition, as stored, once the consumers had
 /// [`READ_ALL_BY_MS`] since its commit. A partition no consumer fetched from is not judged, and
-/// neither is what was committed too near the last answer a consumer got.
+/// neither is what was committed too near the last answer a consumer got. A member of a group
+/// reads what the group assigns it and from where its offsets say, which can be late and in
+/// pieces after a rebalance; its fetches are not counted.
 pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
+    let members = group_members(history);
     let mut deadline: BTreeMap<(&str, i32), u64> = BTreeMap::new();
     let mut read: BTreeSet<(&str, i32, i64, u32, u32)> = BTreeSet::new();
     for event in &history.events {
         let Op::Fetch(ask) = &event.op else { continue };
+        if members.contains(&event.client) {
+            continue;
+        }
         let key = (ask.topic.as_str(), ask.partition);
         if let Answer::Fetched(got) = &event.answer {
             let last = deadline.entry(key).or_default();

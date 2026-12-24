@@ -7,31 +7,23 @@
 //! planted bugs alter a Submit or an answer, and where the simulation watches what the broker
 //! sends and what pulicat holds.
 use super::Bugs;
+use super::link::{Answers, FORWARD_TIMEOUT, Lag, Level, Link, level_of, lock};
 use super::record::{Ending, Recorder, now_ms};
-use crate::rng::Rng;
 use mds_kafka_broker_core::ids::{IngestSeq, NodeId, RunId};
 use mds_kafka_broker_storage::keys::file_record;
 use mds_kafka_broker_storage::producer_ids::BLOCK;
 use mds_kafka_broker_storage::values::{BrokerValue, TopicValue, decode_counter, encode_counter};
 use prost::Message as _;
 use pulicat_proto::v1::condition;
-use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::Kv;
 use pulicat_proto::v1::{self as pb, op, read_consistency, submit_response};
-use pulicat_server_sim::harness::CLIENT_PORT;
 use pulicat_server_sim::harness::EPOCH_MS;
-use pulicat_server_sim::net::{Closing, tracked_channel};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
-use tonic::transport::Channel;
-use tonic::{Code, Request, Response, Status};
-
-/// How long the proxy waits for a replica before it gives up on it.
-const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
+use tonic::{Request, Response, Status};
 
 /// How old, at most, an answer is that the bug that answers reads of the catalog late gives: less
 /// than the time a broker may keep a topic it read.
@@ -39,55 +31,6 @@ const LATE_MS: u64 = 1_500;
 
 /// How late a file commit reaches pulicat while a broker loses its heartbeats.
 const LATE_COMMITS: Duration = Duration::from_secs(4);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The faults the plan puts on one broker host's link to pulicat, beyond the simulated network.
-#[derive(Debug, Default)]
-pub struct Faults {
-    /// Delay some messages and lose some.
-    pub lossy: AtomicBool,
-    /// Hold every Submit before it is sent on.
-    pub slow_commits: AtomicBool,
-    /// Keep the answer of the next registration, then end the broker this way.
-    pub armed: Mutex<Option<Ending>>,
-    /// Keep the answer of the next file commit that is applied, then crash the broker.
-    pub crash_after_commit: AtomicBool,
-    /// Lose every heartbeat, and send file commits late.
-    pub lose_heartbeats: AtomicBool,
-}
-
-/// The pulicat replicas that answer some reads of the logs with what they held a while ago.
-#[derive(Debug, Default)]
-pub struct Lag(Mutex<BTreeSet<usize>>);
-
-impl Lag {
-    pub fn set(&self, replica: usize, behind: bool) {
-        let mut replicas = lock(&self.0);
-        if behind {
-            replicas.insert(replica);
-        } else {
-            replicas.remove(&replica);
-        }
-    }
-
-    pub fn clear(&self) {
-        lock(&self.0).clear();
-    }
-
-    fn any(&self) -> bool {
-        !lock(&self.0).is_empty()
-    }
-
-    fn behind(&self, replica: usize) -> bool {
-        lock(&self.0).contains(&replica)
-    }
-}
-
-/// The answers to one read, each with when it was given, oldest first.
-type Answers = VecDeque<(u64, Vec<u8>)>;
 
 /// What a read of the logs reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,22 +41,6 @@ enum LogRead {
     Files,
     /// The entries of a partition.
     Entries,
-}
-
-/// How new the state a read asks for is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Level {
-    /// The replica's own state, which may be old.
-    Stale,
-    /// The newest state.
-    Newest,
-}
-
-fn level_of(consistency: Option<&pb::ReadConsistency>) -> Level {
-    match consistency.and_then(|c| c.level.as_ref()) {
-        Some(read_consistency::Level::Stale(_)) => Level::Stale,
-        _ => Level::Newest,
-    }
 }
 
 /// What a read of keys reads, if it is a read of the logs' bounds.
@@ -161,44 +88,12 @@ enum Kind {
     Other,
 }
 
-/// The replicas and the connection to each.
-#[derive(Debug)]
-struct Upstream {
-    replicas: Vec<&'static str>,
-    current: usize,
-    clients: Vec<Option<KvClient<Channel>>>,
-    closing: Arc<Closing>,
-}
-
-impl Upstream {
-    fn client(&mut self) -> (usize, KvClient<Channel>) {
-        let at = self.current;
-        let name = self.replicas[at];
-        let closing = Arc::clone(&self.closing);
-        let client = self.clients[at]
-            .get_or_insert_with(|| KvClient::new(tracked_channel(name, CLIENT_PORT, closing)));
-        (at, client.clone())
-    }
-
-    /// Drops the connection to replica `at` and moves on from it. Whether it moved.
-    fn failed(&mut self, at: usize) -> bool {
-        self.clients[at] = None;
-        let moved = self.current == at;
-        if moved {
-            self.current = (at + 1) % self.replicas.len();
-        }
-        moved
-    }
-}
-
 /// Who a proxy serves and how.
 #[derive(Debug)]
 pub struct Setup {
     pub host: &'static str,
     pub node: NodeId,
     pub duplicate: bool,
-    pub replicas: Vec<&'static str>,
-    pub seed: u64,
     pub bugs: Bugs,
     /// The zones of the layout, in order, for the bug that rewrites zones.
     pub zones: Vec<String>,
@@ -213,10 +108,8 @@ pub struct Setup {
 pub struct Proxy {
     setup: Setup,
     recorder: Recorder,
-    faults: Arc<Faults>,
+    link: Link,
     process: Arc<Mutex<Process>>,
-    upstream: Mutex<Upstream>,
-    rng: Mutex<Rng>,
     /// The first answer to each read, for the bug that answers old reads.
     remembered: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// The high watermarks file commits added to, for the bug that resets one.
@@ -229,28 +122,12 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub fn new(
-        setup: Setup,
-        recorder: Recorder,
-        faults: Arc<Faults>,
-        process: Arc<Mutex<Process>>,
-        closing: Arc<Closing>,
-    ) -> Self {
-        let mut rng = Rng::new(setup.seed);
-        let replicas = setup.replicas.clone();
-        let upstream = Upstream {
-            current: usize::try_from(rng.below(replicas.len() as u64)).unwrap_or(0),
-            clients: vec![None; replicas.len()],
-            replicas,
-            closing,
-        };
+    pub fn new(setup: Setup, recorder: Recorder, link: Link, process: Arc<Mutex<Process>>) -> Self {
         Self {
             setup,
             recorder,
-            faults,
+            link,
             process,
-            upstream: Mutex::new(upstream),
-            rng: Mutex::new(rng),
             remembered: Mutex::default(),
             marks: Mutex::default(),
             aborted: Mutex::default(),
@@ -259,99 +136,29 @@ impl Proxy {
     }
 
     fn chance(&self, percent: u64) -> bool {
-        lock(&self.rng).percent(percent)
+        self.link.chance(percent)
     }
 
     fn millis(&self, lo: u64, hi: u64) -> Duration {
-        Duration::from_millis(lock(&self.rng).range(lo, hi))
-    }
-
-    /// Sends `call` to the current replica, and moves on from a replica that fails or does not
-    /// answer in time. Faults on the link may delay the message, refuse it before it is sent as a
-    /// busy pulicat does (`RESOURCE_EXHAUSTED`, nothing applied), or lose it or its answer (see
-    /// `lost`). Each fault the call meets is noted as a link fault of the broker.
-    async fn forward<T, F, Fut>(&self, call: F) -> Result<T, Status>
-    where
-        F: FnOnce(KvClient<Channel>) -> Fut,
-        Fut: Future<Output = Result<Response<T>, Status>>,
-    {
-        let lossy = self.faults.lossy.load(Ordering::SeqCst);
-        if lossy && self.chance(20) {
-            self.fault("proxy.delayed");
-            sleep(self.millis(50, 1_500)).await;
-        }
-        if lossy && self.chance(5) {
-            self.fault("proxy.busy_refusals");
-            return Err(Status::resource_exhausted("too many requests in progress"));
-        }
-        if lossy && self.chance(8) {
-            self.fault("proxy.lost_requests");
-            return self.lost().await;
-        }
-        let (at, client) = lock(&self.upstream).client();
-        let answer = match timeout(FORWARD_TIMEOUT, call(client)).await {
-            Ok(Ok(answer)) => answer.into_inner(),
-            Ok(Err(status)) => return Err(self.failed(at, status)),
-            Err(_) => return Err(self.failed(at, Status::unavailable("no answer in time"))),
-        };
-        if lossy && self.chance(8) {
-            self.fault("proxy.lost_answers");
-            return self.lost().await;
-        }
-        Ok(answer)
+        self.link.millis(lo, hi)
     }
 
     /// Sends `request` to the current replica after [`LATE_COMMITS`], from a task of its own: once
     /// sent, it reaches pulicat even when the broker no longer waits for it.
     async fn late(&self, request: pb::SubmitRequest) -> Result<pb::SubmitResponse, Status> {
         self.recorder.bump("proxy.late_commits");
-        let (at, mut client) = lock(&self.upstream).client();
+        let (at, mut client) = self.link.client();
         let sent = tokio::spawn(async move {
             sleep(LATE_COMMITS).await;
             timeout(FORWARD_TIMEOUT, client.submit(request)).await
         });
         match sent.await {
             Ok(Ok(Ok(answer))) => Ok(answer.into_inner()),
-            Ok(Ok(Err(status))) => Err(self.failed(at, status)),
-            _ => Err(self.failed(at, Status::unavailable("no answer in time"))),
+            Ok(Ok(Err(status))) => Err(self.link.failed(at, status)),
+            _ => Err(self
+                .link
+                .failed(at, Status::unavailable("no answer in time"))),
         }
-    }
-
-    /// Counts a fault of the link and notes it for the broker.
-    fn fault(&self, name: &'static str) {
-        self.recorder.bump(name);
-        self.recorder.link_fault(self.setup.node);
-    }
-
-    fn failed(&self, at: usize, status: Status) -> Status {
-        let refused = matches!(
-            status.code(),
-            Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange
-        );
-        if refused {
-            return status;
-        }
-        self.recorder.link_fault(self.setup.node);
-        if lock(&self.upstream).failed(at) {
-            self.recorder.bump("proxy.failovers");
-        }
-        Status::unavailable(format!("the replica failed: {}", status.message()))
-    }
-
-    /// A lost message: never answered, or answered as a broken connection is, `UNKNOWN`
-    /// ("transport error", what tonic reports when the connection closes under a call) or
-    /// `UNAVAILABLE`.
-    async fn lost<T>(&self) -> Result<T, Status> {
-        let how = lock(&self.rng).below(3);
-        if how == 0 {
-            std::future::pending::<()>().await;
-        }
-        sleep(self.millis(0, 200)).await;
-        if how == 1 {
-            self.recorder.bump("proxy.broken_connections");
-            return Err(Status::unknown("transport error"));
-        }
-        Err(Status::unavailable("the connection was reset"))
     }
 }
 
@@ -599,14 +406,15 @@ impl Proxy {
             return;
         }
         let mut txn_id = [0; 16];
-        txn_id[..8].copy_from_slice(&lock(&self.rng).next_u64().to_le_bytes());
-        txn_id[8..].copy_from_slice(&lock(&self.rng).next_u64().to_le_bytes());
+        txn_id[..8].copy_from_slice(&self.link.rng().next_u64().to_le_bytes());
+        txn_id[8..].copy_from_slice(&self.link.rng().next_u64().to_le_bytes());
         self.recorder.sent(&txn_id, self.setup.host);
         let request = pb::SubmitRequest {
             txn_id: txn_id.to_vec(),
             ops: ops[1..].to_vec(),
         };
         let _ = self
+            .link
             .forward(|mut c| async move { c.submit(request).await })
             .await;
     }
@@ -736,13 +544,13 @@ impl Proxy {
             return R::decode(old.as_slice()).ok();
         }
         let behind = {
-            let at = lock(&self.upstream).current;
+            let at = self.link.current();
             self.setup.lag.behind(at)
         };
         if !behind || level != Level::Stale || !self.chance(60) {
             return None;
         }
-        let until = now_ms().saturating_sub(lock(&self.rng).range(300, 3_000));
+        let until = now_ms().saturating_sub(self.link.rng().range(300, 3_000));
         let old = {
             let kept = lock(&self.kept);
             let answers = kept.get(request)?;
@@ -802,7 +610,12 @@ impl Proxy {
 
     /// Crashes the broker, keeping the answer of the file commit just applied, if it was armed to.
     async fn crash_if_armed(&self) {
-        if !self.faults.crash_after_commit.swap(false, Ordering::SeqCst) {
+        if !self
+            .link
+            .faults()
+            .crash_after_commit
+            .swap(false, Ordering::SeqCst)
+        {
             return;
         }
         self.recorder
@@ -815,7 +628,7 @@ impl Proxy {
 
     /// Ends the broker if a registration was armed to, keeping its answer. Whether it did.
     async fn armed_registration(&self) -> bool {
-        let Some(ending) = lock(&self.faults.armed).take() else {
+        let Some(ending) = lock(&self.link.faults().armed).take() else {
             return false;
         };
         self.recorder.lock().fired.push((self.setup.node, ending));
@@ -850,12 +663,12 @@ impl Kv for Proxy {
             return Ok(Response::new(Self::unsent(&request.ops)));
         }
         let ops = file_commit.then(|| request.ops.clone());
-        let losing = self.faults.lose_heartbeats.load(Ordering::SeqCst);
+        let losing = self.link.faults().lose_heartbeats.load(Ordering::SeqCst);
         if losing && kind == Kind::Heartbeat {
-            self.fault("proxy.lost_heartbeats");
+            self.link.fault("proxy.lost_heartbeats");
             return Err(Status::unavailable("the heartbeat was lost"));
         }
-        if self.faults.slow_commits.load(Ordering::SeqCst) {
+        if self.link.faults().slow_commits.load(Ordering::SeqCst) {
             self.recorder.bump("proxy.slowed_commits");
             sleep(self.millis(2_100, 3_200)).await;
         }
@@ -863,7 +676,8 @@ impl Kv for Proxy {
         let answer = if losing && file_commit {
             self.late(request).await?
         } else {
-            self.forward(|mut c| async move { c.submit(request).await })
+            self.link
+                .forward(|mut c| async move { c.submit(request).await })
                 .await?
         };
         let committed = match &answer.outcome {
@@ -907,6 +721,7 @@ impl Kv for Proxy {
             return Ok(Response::new(old));
         }
         let answer = self
+            .link
             .forward(|mut c| async move { c.get(request).await })
             .await?;
         self.recorder.saw(answer.at);
@@ -948,6 +763,7 @@ impl Kv for Proxy {
             .collect();
         let files = keys.iter().all(|k| k.starts_with(b"w/"));
         let mut answer = self
+            .link
             .forward(|mut c| async move { c.transact_get(request).await })
             .await?;
         self.recorder.saw(answer.at);
@@ -995,6 +811,7 @@ impl Kv for Proxy {
             return Ok(Response::new(old));
         }
         let mut answer = self
+            .link
             .forward(|mut c| async move { c.scan(request).await })
             .await?;
         self.recorder.saw(answer.at);

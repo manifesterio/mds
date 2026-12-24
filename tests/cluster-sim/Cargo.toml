@@ -17,6 +17,7 @@ metrics = "0.25"
 object_store = { version = "0.14.2", default-features = false }
 prost = "0.14"
 pulicat-proto = { path = "../../pulicat/proto" }
+pulicat-server = { path = "../../pulicat/server" }
 pulicat-server-sim = { path = "../../pulicat/server-sim" }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
 turmoil = "=0.7.2"

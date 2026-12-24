@@ -12,6 +12,7 @@
 pub mod catalog;
 pub mod commits;
 pub mod files;
+pub mod groups;
 pub mod keys;
 pub mod kv;
 pub mod log;

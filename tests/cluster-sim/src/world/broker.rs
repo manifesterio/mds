@@ -1,11 +1,16 @@
 //! A broker process on a simulated host, put together as the `manifester` binary puts one
 //! together: `lifecycle::start`, then `Process::run` on the Kafka listener until stopped. Its
 //! connection to pulicat goes through the proxy, which runs on the same host.
-use super::proxy::{Faults, Lag, Process, Proxy, Setup};
-use super::record::{Recorder, now_ms};
+use super::group_proxy::GroupProxy;
+use super::link::{Faults, Lag, Link};
+use super::proxy::{Process, Proxy, Setup};
+use super::record::{Recorder, Table, now_ms};
 use super::s3::{Bucket, S3};
-use super::{Bugs, SEGMENT_CACHE, fetch_memory, request_memory};
+use super::{
+    Bugs, GROUP_RETENTION_INTERVAL_MS, SEGMENT_CACHE, fetch_memory, group_config, request_memory,
+};
 use crate::rng::{Rng, derive};
+use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 use mds_kafka_broker_server::config::BrokerConfig;
 use mds_kafka_broker_server::env::Env;
@@ -16,7 +21,7 @@ use metrics::{
     Counter, CounterFn, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, SharedString, Unit,
 };
 use pulicat_proto::v1::kv_client::KvClient;
-use pulicat_proto::v1::kv_server::KvServer;
+use pulicat_proto::v1::kv_server::{self, KvServer};
 use pulicat_server_sim::Signal;
 use pulicat_server_sim::harness::EPOCH_MS;
 use pulicat_server_sim::net::{self, Closing};
@@ -29,7 +34,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::task::JoinHandle;
 use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
 use turmoil::net::TcpListener;
 
 /// Where brokers listen for Kafka clients.
@@ -49,7 +57,9 @@ pub struct BrokerHost {
     pub skew_ms: i64,
     pub duplicate: bool,
     pub closing: Arc<Closing>,
+    /// The faults on the broker's calls to the `cluster` table, and to the `groups` table.
     pub faults: Arc<Faults>,
+    pub group_faults: Arc<Faults>,
     /// Completing it stops the current process cleanly.
     pub stop: Mutex<Signal>,
     /// When the current process started.
@@ -66,8 +76,11 @@ pub struct Shared {
     pub bugs: Bugs,
     pub recorder: Recorder,
     pub replicas: Vec<&'static str>,
-    /// The replicas that are behind.
+    /// The replicas of the `groups` table.
+    pub group_replicas: Vec<&'static str>,
+    /// The replicas of each table that are behind.
     pub lag: Arc<Lag>,
+    pub group_lag: Arc<Lag>,
     pub zones: Vec<String>,
     /// The node whose proxy hides another broker's record, and the node it hides.
     pub hiding: Option<(NodeId, NodeId)>,
@@ -92,6 +105,7 @@ impl BrokerHost {
             duplicate,
             closing: Arc::default(),
             faults: Arc::default(),
+            group_faults: Arc::default(),
             stop: Mutex::new(Signal::new()),
             started_ms: AtomicU64::new(0),
             starts: AtomicU64::new(0),
@@ -115,9 +129,8 @@ impl BrokerHost {
         let stop = Signal::new();
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = stop.clone();
         let seed = derive(derive(shared.seed, 0x6272_6f6b + self.index), incarnation);
-        let listener = TcpListener::bind((IpAddr::from(Ipv4Addr::UNSPECIFIED), KAFKA_PORT)).await?;
         let process = Arc::new(Mutex::new(Process::default()));
-        let (incoming, channel) = pulicat_proto::in_process::pair();
+        let listener = TcpListener::bind((IpAddr::from(Ipv4Addr::UNSPECIFIED), KAFKA_PORT)).await?;
         let hides = shared
             .hiding
             .filter(|(by, _)| *by == self.node && !self.duplicate)
@@ -126,27 +139,49 @@ impl BrokerHost {
             host: self.host,
             node: self.node,
             duplicate: self.duplicate,
-            replicas: shared.replicas.clone(),
-            seed: derive(seed, 1),
             bugs: shared.bugs,
             zones: shared.zones.clone(),
             hides,
             lag: Arc::clone(&shared.lag),
         };
-        let proxy = Proxy::new(
-            setup,
+        let link = Link::new(
+            Table::Cluster,
+            self.node,
+            shared.replicas.clone(),
+            derive(seed, 1),
             shared.recorder.clone(),
             Arc::clone(&self.faults),
-            Arc::clone(&process),
             Arc::clone(&self.closing),
         );
-        tokio::spawn(async move {
-            let server = tonic::transport::Server::builder().add_service(KvServer::new(proxy));
-            let _ = server.serve_with_incoming(incoming).await;
-        });
+        let proxy = Proxy::new(setup, shared.recorder.clone(), link, Arc::clone(&process));
+        let channel = serve_in_process(proxy);
+        let group_link = Link::new(
+            Table::Groups,
+            self.node,
+            shared.group_replicas.clone(),
+            derive(seed, 3),
+            shared.recorder.clone(),
+            Arc::clone(&self.group_faults),
+            Arc::clone(&self.closing),
+        );
+        let group_proxy = GroupProxy::new(
+            (self.host, self.node),
+            shared.bugs,
+            Arc::clone(&process),
+            shared.recorder.clone(),
+            group_link,
+            Arc::clone(&shared.group_lag),
+        );
+        let group_channel = serve_in_process(group_proxy);
         let env = self.env(derive(seed, 2));
         let kv = Kv::new(
             KvClient::new(channel),
+            env.random.clone(),
+            env.wall.clone(),
+            RETRY_FOR,
+        );
+        let groups = Kv::new(
+            KvClient::new(group_channel),
             env.random.clone(),
             env.wall.clone(),
             RETRY_FOR,
@@ -158,18 +193,26 @@ impl BrokerHost {
         let fetch_limit = fetch_memory(shared.bugs, self.node);
         config.fetch_memory_bytes = usize::try_from(fetch_limit).unwrap_or(usize::MAX);
         config.segment_cache_bytes = usize::try_from(SEGMENT_CACHE).unwrap_or(usize::MAX);
+        config.group = group_settings(shared.bugs);
+        config.group_retention_interval = Duration::from_millis(GROUP_RETENTION_INTERVAL_MS);
         let started = loop {
             let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host));
-            if let Ok(started) =
-                lifecycle::start(config.clone(), kv.clone(), bucket, env.clone()).await
-            {
+            let started = lifecycle::start(
+                config.clone(),
+                kv.clone(),
+                groups.clone(),
+                bucket,
+                env.clone(),
+            );
+            if let Ok(started) = started.await {
                 break started;
             }
             shared.recorder.bump("broker.start_failures");
             tokio::time::sleep(Duration::from_secs(1)).await;
         };
+        let incoming = accepting(listener, Arc::clone(&self.closing));
         let kafka = Kafka {
-            inner: net::incoming(Arc::new(listener), Arc::clone(&self.closing)),
+            inner: incoming,
             host: self.host,
             process,
             recorder: shared.recorder.clone(),
@@ -204,10 +247,76 @@ impl BrokerHost {
     }
 }
 
+/// The settings the brokers run their groups with: those the history reports, or the wrong ones a
+/// bug gives them.
+fn group_settings(bugs: Bugs) -> group::Config {
+    let mut settings = group_config();
+    if bugs.no_initial_rebalance_delay {
+        settings.initial_rebalance_delay_ms = 0;
+    }
+    if bugs.short_retention {
+        settings.offsets_retention_ms = 2_000;
+    }
+    settings
+}
+
+/// Serves `proxy` over an in-process connection, and returns the channel a client of the broker
+/// reaches it by.
+fn serve_in_process(proxy: impl kv_server::Kv) -> tonic::transport::Channel {
+    let (incoming, channel) = pulicat_proto::in_process::pair();
+    tokio::spawn(async move {
+        let server = tonic::transport::Server::builder().add_service(KvServer::new(proxy));
+        let _ = server.serve_with_incoming(incoming).await;
+    });
+    channel
+}
+
+/// The connections a listener accepts, as the simulation's `net::incoming` takes them, except that
+/// one that finds no room among those nobody has taken yet is closed. A broker that registers
+/// again takes no connection for as long as it takes, and clients that keep trying would
+/// otherwise fill the queue of the simulated network, which ends the simulation.
+struct Accepting {
+    accepted: ReceiverStream<io::Result<net::Accepted>>,
+    task: JoinHandle<()>,
+}
+
+fn accepting(listener: TcpListener, closing: Arc<Closing>) -> Accepting {
+    let (send, accepted) = mpsc::channel(16);
+    let task = tokio::spawn(async move {
+        loop {
+            let next = listener
+                .accept()
+                .await
+                .map(|(stream, peer)| closing.track(stream, peer));
+            if matches!(send.try_send(next), Err(TrySendError::Closed(_))) {
+                break;
+            }
+        }
+    });
+    Accepting {
+        accepted: ReceiverStream::new(accepted),
+        task,
+    }
+}
+
+impl Stream for Accepting {
+    type Item = io::Result<net::Accepted>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.accepted).poll_next(cx)
+    }
+}
+
+impl Drop for Accepting {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// The Kafka connections a broker takes, each marked with the run that takes it: a run takes
 /// connections only while it serves, and closes them all when it ends.
 struct Kafka {
-    inner: net::Incoming,
+    inner: Accepting,
     host: &'static str,
     process: Arc<Mutex<Process>>,
     recorder: Recorder,

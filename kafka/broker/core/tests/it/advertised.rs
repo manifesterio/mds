@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use mds_kafka_broker_core::advertised::{APIS, V1, Versions, advertised, served};
+use mds_kafka_broker_core::advertised::{APIS, V1, Versions, advertised, handled, served};
 
 use crate::common::table_rows;
 
@@ -18,10 +18,14 @@ fn advertised_yields_only_served_rows() {
     );
     assert_eq!(
         actual,
-        [0, 1, 2, 3, 10, 18, 19, 20, 22, 32, 33, 37, 44, 60],
-        "Produce, Fetch, ListOffsets, Metadata, FindCoordinator, ApiVersions, CreateTopics, DeleteTopics, \
-         InitProducerId, DescribeConfigs, AlterConfigs, CreatePartitions, \
-         IncrementalAlterConfigs and DescribeCluster are served so far"
+        [
+            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 32, 33, 37, 42, 44, 47,
+            60
+        ],
+        "Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, FindCoordinator, \
+         JoinGroup, Heartbeat, LeaveGroup, SyncGroup, DescribeGroups, ListGroups, ApiVersions, \
+         CreateTopics, DeleteTopics, InitProducerId, DescribeConfigs, AlterConfigs, CreatePartitions, \
+         DeleteGroups, IncrementalAlterConfigs, OffsetDelete and DescribeCluster are served so far"
     );
 }
 
@@ -30,15 +34,32 @@ fn produce_is_served_from_version_3_and_advertised_from_version_0() {
     let produce = |ranges: Vec<(i16, Versions)>| ranges.into_iter().find(|(key, _)| *key == 0);
     let range = |min, max| Some((0, Versions { min, max }));
     assert_eq!(produce(served().collect()), range(3, 11), "served");
+    assert_eq!(produce(handled().collect()), range(3, 11), "handled");
     assert_eq!(produce(advertised().collect()), range(0, 11), "advertised");
+}
+
+#[test]
+fn offset_commit_and_fetch_are_served_from_version_1_and_handled_and_advertised_from_version_0() {
+    for key in [8, 9] {
+        let of = |ranges: Vec<(i16, Versions)>| ranges.into_iter().find(|(k, _)| *k == key);
+        let range = |min| Some((key, Versions { min, max: 9 }));
+        assert_eq!(of(served().collect()), range(1), "served {key}");
+        assert_eq!(of(handled().collect()), range(0), "handled {key}");
+        assert_eq!(of(advertised().collect()), range(0), "advertised {key}");
+    }
+}
+
+#[test]
+fn every_other_api_is_handled_and_advertised_as_served() {
     let others = |ranges: Vec<(i16, Versions)>| -> Vec<(i16, Versions)> {
-        ranges.into_iter().filter(|(key, _)| *key != 0).collect()
+        let special = [0, 8, 9];
+        ranges
+            .into_iter()
+            .filter(|(key, _)| !special.contains(key))
+            .collect()
     };
-    assert_eq!(
-        others(served().collect()),
-        others(advertised().collect()),
-        "every other API is advertised as served"
-    );
+    assert_eq!(others(served().collect()), others(advertised().collect()));
+    assert_eq!(others(served().collect()), others(handled().collect()));
 }
 
 #[test]

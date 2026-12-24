@@ -5,12 +5,15 @@ use crate::common::{self, Backend};
 use manifester::{Config, Running, start};
 use std::time::{Duration, Instant};
 
-/// A broker-only configuration of node `node` that reaches the pulicat server of `cluster` at
-/// `address`.
-fn broker_only(address: &str, node: &str) -> Config {
+/// Where the pulicat servers of `cluster` and of `groups` are.
+type Addresses = (String, String);
+
+/// A broker-only configuration of node `node` that reaches the pulicat servers at `addresses`.
+fn broker_only((cluster, groups): &Addresses, node: &str) -> Config {
     let vars = [
         ("MANIFESTER_ROLES", "broker"),
-        ("MDS_CLUSTER_ADDR", address),
+        ("MDS_CLUSTER_ADDR", cluster.as_str()),
+        ("MDS_GROUPS_ADDR", groups.as_str()),
         ("MDS_KAFKA_LISTEN", "127.0.0.1:0"),
         ("MDS_BROKER_ID", node),
     ];
@@ -20,8 +23,8 @@ fn broker_only(address: &str, node: &str) -> Config {
     Config::from_lookup(common::lookup(&bucket, &vars)).unwrap()
 }
 
-/// A pulicat-only process on `backend`, and the address of its `cluster` server.
-async fn pulicat_only(backend: Backend, test: &str, tag: &str) -> Option<(Running, String)> {
+/// A pulicat-only process on `backend`, and the addresses of its servers.
+async fn pulicat_only(backend: Backend, test: &str, tag: &str) -> Option<(Running, Addresses)> {
     let vars = common::pulicat_variables(backend, test, tag).await?;
     let roles = [("MANIFESTER_ROLES", "pulicat")];
     let pulicat = start(Config::from_lookup(common::lookup(&vars, &roles)).unwrap()).await;
@@ -31,11 +34,12 @@ async fn pulicat_only(backend: Backend, test: &str, tag: &str) -> Option<(Runnin
         None,
         "a pulicat-only process runs a broker"
     );
-    let Some(bound) = pulicat.pulicat_addr("cluster") else {
-        panic!("the pulicat-only process does not serve the cluster table");
+    let address = |table| match pulicat.pulicat_addr(table) {
+        Some(bound) => bound.client_addr.to_string(),
+        None => panic!("the pulicat-only process does not serve the {table} table"),
     };
-    let address = bound.client_addr.to_string();
-    Some((pulicat, address))
+    let addresses = (address("cluster"), address("groups"));
+    Some((pulicat, addresses))
 }
 
 #[track_caller]
@@ -46,10 +50,10 @@ fn kafka(running: &Running) -> std::net::SocketAddr {
 }
 
 async fn separate_roles(backend: Backend, test: &str) {
-    let Some((pulicat, address)) = pulicat_only(backend, test, "sep").await else {
+    let Some((pulicat, addresses)) = pulicat_only(backend, test, "sep").await else {
         return;
     };
-    let broker = start(broker_only(&address, "0")).await.unwrap();
+    let broker = start(broker_only(&addresses, "0")).await.unwrap();
     assert!(
         broker.pulicat_addr("cluster").is_none(),
         "a broker-only process runs pulicat"
@@ -58,7 +62,7 @@ async fn separate_roles(backend: Backend, test: &str) {
         common::api_versions(kafka(&broker)).await.unwrap(),
         common::served()
     );
-    let other = start(broker_only(&address, "1")).await.unwrap();
+    let other = start(broker_only(&addresses, "1")).await.unwrap();
     for running in [&broker, &other] {
         common::until_described(kafka(running), &[0, 1], Duration::from_secs(5)).await;
     }
@@ -77,7 +81,7 @@ async fn separate_roles(backend: Backend, test: &str) {
     let cluster = broker.cluster().cloned();
     broker.stop().await;
 
-    let broker = start(broker_only(&address, "0")).await.unwrap();
+    let broker = start(broker_only(&addresses, "0")).await.unwrap();
     assert_eq!(
         broker.cluster(),
         cluster.as_ref(),
@@ -111,7 +115,7 @@ async fn a_broker_whose_pulicat_answers_nothing_fails_to_start() {
     // Connections reach the listen queue but are never accepted, so nothing ever answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = silent.local_addr().unwrap().to_string();
-    let mut config = broker_only(&address, "0");
+    let mut config = broker_only(&(address.clone(), address.clone()), "0");
     let Some(role) = config.broker.as_mut() else {
         panic!("a broker-only configuration has no broker");
     };
@@ -129,13 +133,13 @@ async fn a_broker_whose_pulicat_answers_nothing_fails_to_start() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broker_that_dies_without_deregistering_drops_out_after_9_s() {
     let test = "a_broker_that_dies_without_deregistering_drops_out_after_9_s";
-    let Some((pulicat, address)) = pulicat_only(Backend::Postgres, test, "dead").await else {
+    let Some((pulicat, addresses)) = pulicat_only(Backend::Postgres, test, "dead").await else {
         return;
     };
-    let survivor = start(broker_only(&address, "0")).await.unwrap();
+    let survivor = start(broker_only(&addresses, "0")).await.unwrap();
     // The doomed broker runs on a runtime of its own: shutting that runtime down ends every task
     // of the broker at once, as a crash would, so it never deregisters.
-    let config = broker_only(&address, "1");
+    let config = broker_only(&addresses, "1");
     let (runtime, doomed) = std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let doomed = runtime.block_on(start(config)).unwrap();

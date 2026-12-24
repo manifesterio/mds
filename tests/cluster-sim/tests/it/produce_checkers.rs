@@ -139,6 +139,7 @@ pub(crate) fn file_commit(
         sent_ms: pos * 10,
         seen_ms: Some(pos * 10 + 5),
         writes,
+        sender: None,
     }
 }
 
@@ -156,6 +157,7 @@ pub(crate) fn topic_write(num: u64, name: &str, alive: bool) -> Commit {
             num: TopicNum(num),
             topic: alive.then_some(record),
         }],
+        sender: None,
     }
 }
 
@@ -429,6 +431,7 @@ fn fence(run: u64) -> Commit {
             run: RunId(run),
             by: NodeId(2),
         }],
+        sender: None,
     }
 }
 

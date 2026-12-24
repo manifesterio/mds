@@ -3,6 +3,13 @@
 configs_broker_describe
 configs_topic_describe_alter
 configs_topic_unknown_config_fails
+console_consumer_group_resumes
+console_consumer_partitioned_keys
+console_roundtrip_keyed
+groups_delete
+groups_delete_offsets
+groups_list_describe
+groups_reset_offsets
 topics_alter_partitions
 topics_create_describe_delete
 topics_create_duplicate_fails
