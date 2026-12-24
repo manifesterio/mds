@@ -24,7 +24,7 @@ LIBRDKAFKA_VERSION=v2.16.0
 LIBRDKAFKA_COMMIT=c6c9973cf1b25394c58e0cade13a36f386856f77
 KAFKA_VERSION=3.9.1
 BOOTSTRAP_SERVERS="${BOOTSTRAP_SERVERS:-localhost:19092}"
-BROKERS="${BROKERS:-$BOOTSTRAP_SERVERS}"
+if [[ -n "${BROKERS:-}" ]]; then brokers=($BROKERS); else brokers=("$BOOTSTRAP_SERVERS"); fi
 MODE="${MODE:-allow}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-900}"
 TEST_TIMEOUT_MULTIPLIER="${TEST_TIMEOUT_MULTIPLIER:-1.0}"
@@ -92,7 +92,7 @@ guard=(); for t in timeout gtimeout; do command -v "$t" >/dev/null && { guard=("
 
 results="$WORK/results.txt"; : >"$results"
 extra="$WORK/extra.txt"; : >"$extra"
-claims="$WORK/claims"; rm -rf "$claims"; mkdir -p "$claims"
+rm -rf "$WORK"/claims.*; claims="$WORK/claims.$$"; mkdir -p "$claims"
 mkdir -p "$WORK/logs"
 start=$SECONDS
 nums="$(awk '{sub(/_.*/, ""); print}' <<<"$names" | sort -u)"
@@ -130,7 +130,7 @@ worker() {
 # the workers ignore Ctrl-C (background jobs do); without the claims directory they claim nothing more
 trap 'rm -rf "$claims"; exit 130' INT TERM
 i=0
-for broker in $BROKERS; do
+for broker in "${brokers[@]}"; do
     i=$((i + 1))
     if (( i == 1 )); then first="$broker"; else worker "$broker" "-$i" & fi
 done
@@ -149,7 +149,7 @@ if [[ "$MODE" == reference ]]; then
     echo "candidates: $(wc -l <<<"$candidates" | tr -d ' '), skipped: $skipped, excluded: $(excluded | wc -l | tr -d ' '), local-only: $(awk '$2 ~ /L/' <<<"$reg" | wc -l | tr -d ' '), manual: $(awk '$2 ~ /M/ && $2 !~ /L/' <<<"$reg" | wc -l | tr -d ' ')"
     echo "run time: $((SECONDS - start)) s"
 fi
-echo "librdkafka $LIBRDKAFKA_VERSION ($MODE) against $BROKERS: passed $passed, failed $failed, no result $((noresult + skipped))"
+echo "librdkafka $LIBRDKAFKA_VERSION ($MODE) against ${brokers[*]}: passed $passed, failed $failed, no result $((noresult + skipped))"
 if [[ "$MODE" == ceiling && -s "$extra" ]]; then echo "passing outside the ceiling: $(tr '\n' ' ' <"$extra")"; fi
 if [[ "$MODE" != reference ]]; then
     grep -vE ' PASS$' "$results" | awk '{print "not passing: " $1}' >&2

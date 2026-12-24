@@ -104,19 +104,19 @@ tree() {
 cleanup() {
     trap '' INT TERM HUP
     local i procs="" waited=0
-    for i in "${!suites[@]}"; do
-        [[ -n "${pids[i]:-}" ]] && procs="$procs $(tree "${pids[i]}")"
-    done
+    for i in $(jobs -p); do procs="$procs $(tree "$i")"; done
     if [[ -n "${procs// /}" ]]; then
         kill -TERM $procs 2>/dev/null
         kill -CONT $procs 2>/dev/null
         while kill -0 $procs 2>/dev/null && (( waited < 10 )); do sleep 1; waited=$((waited + 1)); done
         kill -KILL $procs 2>/dev/null
     fi
-    # only now that nothing writes any more: remove the brokers still up and put reference.pass back
+    # only now that nothing writes any more: put reference.pass back, then remove the brokers, which can hang
     for i in "${!suites[@]}"; do
-        [[ -n "${pids[i]:-}" ]] && stop_brokers "${suites[i]}"
         [[ -f "$scratch/${suites[i]}.pass" ]] && cp "$scratch/${suites[i]}.pass" "$(pass_file "${suites[i]}")"
+    done
+    for i in "${!suites[@]}"; do
+        [[ -n "${began[i]:-}" ]] && stop_brokers "${suites[i]}"
     done
     rm -rf "$scratch"
 }
