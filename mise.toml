@@ -1,0 +1,24 @@
+# Every tool the make targets need on Ubuntu. On a new machine, install mise and then run:
+#   mise trust && mise bootstrap --only packages,tools --yes
+#   mise exec -- make check
+# On macOS this installs [tools] only; Podman and Apple's command line tools must already be there.
+min_version = "2026.10.19"
+
+[settings]
+# Rust has no entry under [tools]: its version and components come from rust-toolchain.toml.
+idiomatic_version_file_enable_tools = ["rust"]
+lockfile = true
+
+[tools]
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152" # check, check-all
+go = "1.27.5"                                       # compat-franz-go
+java = "temurin-17.0.21+9"                          # compat-kafka-java; Kafka 3.9.1 builds on JDK 17
+
+# compat-reference runs every compat suite, so it needs all of the tools above and below.
+[bootstrap.packages]
+"apt:build-essential" = "latest" # C compiler for the -sys crates and librdkafka, and make
+"apt:curl" = "latest"            # compat-kafka-java: Kafka's gradlew downloads its wrapper with it
+"apt:git" = "latest"
+"apt:podman" = "latest"          # compat-kafka-cli
+"apt:python3" = "latest"         # check-deps.sh, compat-kafka-java
+"apt:zlib1g-dev" = "latest"      # compat-librdkafka: without it gzip is silently left out
