@@ -79,6 +79,7 @@ compat-kafka-java:
 
 # The ceiling against Kafka 3.9.1, each suite on its own freshly started reference broker (Podman): only
 # the tests named in each reference.pass run, and any of them that does not pass fails. FULL=1 runs every
-# candidate instead and fails if a suite's passing names differ from its reference.pass (45 to 60 minutes).
+# candidate instead and fails if a suite's passing names differ from its reference.pass. The suites run
+# side by side, kafka-java after the rest unless ALL_AT_ONCE=1.
 compat-reference:
 	tools/compat-reference.sh

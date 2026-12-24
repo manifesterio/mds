@@ -3,6 +3,9 @@
 #   tools/kafka-reference.sh start   single-node KRaft in Podman, container mds-kafka-ref,
 #                                    reachable at localhost:19092; returns once the broker answers
 #   tools/kafka-reference.sh stop    removes the container
+# KAFKA_REF_NAME and KAFKA_REF_PORT, when set, replace the container name and the port, so that several
+# brokers can run side by side. KAFKA_REF_HEAP, when set, is passed to the container as KAFKA_HEAP_OPTS
+# (unset: the image's own heap).
 # KAFKA_NUM_PARTITIONS, when set, is passed as the broker's num.partitions (unset: Kafka's default, 1).
 # Settings are Kafka's defaults, with two exceptions. The StandardAuthorizer allows everything that
 # has no ACL, and one ACL denies every transactional id, so that the broker itself answers
@@ -10,9 +13,9 @@
 # One internal-topic setting is lowered to 1 replica because there is one node.
 set -euo pipefail
 
-NAME=mds-kafka-ref
+NAME="${KAFKA_REF_NAME:-mds-kafka-ref}"
 IMAGE=docker.io/apache/kafka:3.9.1
-PORT=19092
+PORT="${KAFKA_REF_PORT:-19092}"
 KAFKA_BIN=/opt/kafka/bin
 
 ready() {
@@ -28,6 +31,10 @@ start() {
     local partitions=()
     if [[ -n "${KAFKA_NUM_PARTITIONS:-}" ]]; then
         partitions=(-e "KAFKA_NUM_PARTITIONS=$KAFKA_NUM_PARTITIONS")
+    fi
+    local heap=()
+    if [[ -n "${KAFKA_REF_HEAP:-}" ]]; then
+        heap=(-e "KAFKA_HEAP_OPTS=$KAFKA_REF_HEAP")
     fi
     podman run -d --name "$NAME" -p "$PORT:$PORT" \
         -e KAFKA_NODE_ID=1 \
@@ -45,6 +52,7 @@ start() {
         -e KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer \
         -e KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND=true \
         ${partitions[@]+"${partitions[@]}"} \
+        ${heap[@]+"${heap[@]}"} \
         "$IMAGE" >/dev/null
 
     local waited=0
