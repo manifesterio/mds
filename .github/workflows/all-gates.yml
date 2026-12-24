@@ -1,0 +1,53 @@
+# Runs every make target that is a gate, one after another, each night on main and when started by hand.
+# Each gate is its own job, so one failure does not hide the others, and a push gets its turn in between.
+name: All gates
+
+on:
+  schedule:
+    - cron: "30 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: ${{ matrix.gate }}
+    runs-on: [self-hosted, mds]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        gate:
+          - check
+          - check-all
+          - sim-pulicat-sm
+          - sim-pulicat
+          - sim-kafka
+          - compat-reference
+        include:
+          # These four need a broker at localhost:19092. It is the reference broker, Apache Kafka.
+          - { gate: compat-franz-go, broker: true }
+          - { gate: compat-kafka-cli, broker: true }
+          - { gate: compat-librdkafka, broker: true, partitions: 4 }
+          - { gate: compat-kafka-java, broker: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # check-allow-lists.sh compares with origin/main
+          persist-credentials: false
+          clean: false # would delete target/ and with it the warm build
+      - run: git clean -ffd
+      - run: mise install
+      - name: Start the reference broker
+        if: matrix.broker
+        run: tools/kafka-reference.sh stop && tools/kafka-reference.sh start
+        env:
+          KAFKA_NUM_PARTITIONS: ${{ matrix.partitions }}
+      - run: mise exec -- make ${{ matrix.gate }}
+        env:
+          BASE_REF: origin/main
+      - name: Stop the reference broker
+        if: always() && matrix.broker
+        run: tools/kafka-reference.sh stop

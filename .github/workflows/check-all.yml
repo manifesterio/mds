@@ -1,0 +1,23 @@
+# Runs `make check-all` on every push to any branch. The runner is our own machine, so there is no
+# pull_request trigger: a push needs write access, and a pull request from a fork does not run this.
+name: check-all
+
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-all:
+    runs-on: [self-hosted, mds]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: false # would delete target/ and with it the warm build
+      - run: git clean -ffd
+      - run: mise install
+      - run: mise exec -- make check-all
