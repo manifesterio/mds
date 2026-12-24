@@ -12,7 +12,7 @@ fn code(error: ErrorCode) -> i16 {
 
 /// The (error code, producer id, epoch) of an `InitProducerId` at `version`, carrying the producer
 /// id and epoch `carried` from version 3, which has them.
-async fn init(
+pub async fn init(
     conn: &mut Conn,
     version: i16,
     transactional_id: Option<&str>,

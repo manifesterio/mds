@@ -4,6 +4,7 @@
 //! counts.
 use crate::common::{Conn, EPOCH_MS, Serving, api_versions_request, decode_answer};
 use crate::fetch::{Asked, Limits, fetch_request};
+use crate::producer_ids::init;
 use crate::topics::{create, create_ok, creates, delete, deletes_by_name, topic, with_configs};
 use bytes::Bytes;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
@@ -158,6 +159,48 @@ async fn a_produce_that_takes_a_deleted_topic_is_refused_stores_nothing_and_its_
     );
     let again = conn.call("app", 11, request(1, "t", &[0], 1)).await;
     assert_eq!(codes(&again), [row("t", 0, ErrorCode::None, 0)]);
+}
+
+/// A batch of 2 records of the idempotent producer `producer`, from sequence `sequence`.
+fn sequenced(producer: i64, sequence: i32) -> deflated::Frame {
+    let mut frame = records(2);
+    let batch = &mut frame.batches[0];
+    (batch.producer_id, batch.producer_epoch) = (producer, 0);
+    batch.base_sequence = sequence;
+    batch.crc = batch.computed_crc();
+    frame
+}
+
+/// Kafka 3.9.1 can name a leader for a new topic before it takes writes (KAFKA-14313), and a later
+/// batch in flight is then stored first (KAFKA-14312).
+#[tokio::test(start_paused = true)]
+async fn a_new_topic_takes_its_first_write_at_once_through_a_broker_that_did_not_create_it() {
+    let creating = Serving::start().await;
+    let producing = creating.beside(1).await;
+    let (mut admin, mut conn) = (creating.connect().await, producing.connect().await);
+    let (code, producer, _) = init(&mut conn, 5, None, (-1, -1)).await;
+    assert_eq!(code, 0);
+    for name in ["a", "b", "c"] {
+        let unknown = conn.call("app", 11, request(1, name, &[0], 1)).await;
+        assert_eq!(
+            codes(&unknown),
+            [row(name, 0, ErrorCode::UnknownTopicOrPartition, -1)]
+        );
+        create_ok(&mut admin, &[name], 1).await;
+        let mut sent = Vec::new();
+        for (correlation_id, sequence) in [(1, 0), (2, 2)] {
+            let batch = sending(name, sequenced(producer, sequence));
+            sent.extend_from_slice(&framed(11, correlation_id, batch));
+        }
+        conn.send(&sent).await;
+        for (correlation_id, offset) in [(1, 0), (2, 2)] {
+            let (answered, answer) = read_answer(&mut conn, 11).await;
+            assert_eq!(
+                (answered, codes(&answer)),
+                (correlation_id, vec![row(name, 0, ErrorCode::None, offset)])
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
