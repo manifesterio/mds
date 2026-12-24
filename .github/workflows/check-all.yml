@@ -1,5 +1,6 @@
 # Runs `make check-all` on every push to any branch. The runner is our own machine, so there is no
 # pull_request trigger: a push needs write access, and a pull request from a fork does not run this.
+# Pushes by GitHub Apps do not run it either, as some Apps act on a stranger's comment.
 name: check-all
 
 on:
@@ -11,6 +12,7 @@ permissions:
 
 jobs:
   check-all:
+    if: github.event.sender.type == 'User'
     runs-on: [self-hosted, mds]
     timeout-minutes: 45
     steps:

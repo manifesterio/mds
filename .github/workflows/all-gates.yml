@@ -1,4 +1,5 @@
-# Runs every make target that is a gate, one after another, each night on main and when started by hand.
+# Runs every make target that is a gate, one after another: each night on main, from the Run workflow
+# button, and for a pull request when the owner comments `/run-all` on it.
 # Each gate is its own job, so one failure does not hide the others, and a push gets its turn in between.
 name: All gates
 
@@ -6,13 +7,54 @@ on:
   schedule:
     - cron: "30 19 * * *"
   workflow_dispatch:
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
 
 jobs:
+  # Picks the commit. This runs on GitHub's machine, as its token can write to the pull request.
+  start:
+    # 91831655 is arunlakshmanr. An account keeps its id when it is renamed.
+    if: >-
+      github.event_name == 'schedule' || (github.actor_id == '91831655' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request && startsWith(github.event.comment.body, '/run-all'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      statuses: write
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+          COMMENT: ${{ github.event.comment.body }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        # A fork's owner can push at any moment, so for a fork the comment must name the commit that
+        # was read: `/run-all SHA`, in full, as two commits with the same short name are easy to make.
+        run: |
+          if [[ -z "$PR" ]]; then echo "sha=$GITHUB_SHA" >>"$GITHUB_OUTPUT"; exit; fi
+          read -r command commit _ <<<"${COMMENT//$'\r'/}"
+          [[ "$command" == /run-all ]] || { echo "not a /run-all comment"; exit 1; }
+          read -r head fork < <(gh pr view "$PR" --json headRefOid,isCrossRepository \
+            --jq '"\(.headRefOid) \(.isCrossRepository)"')
+          if [[ "$head" != "$commit"* || ( "$fork" != false && "$commit" != "$head" ) ]]; then
+            gh pr comment "$PR" --body "Not started. After reading the pull request at its latest commit, comment \`/run-all $head\`."
+            exit 1
+          fi
+          gh api "repos/$GH_REPO/statuses/$head" -f context="All gates" -f state=pending \
+            -f description="Running" -f target_url="$RUN_URL" --silent
+          echo "sha=$head" >>"$GITHUB_OUTPUT"
+
   gate:
     name: ${{ matrix.gate }}
+    needs: start
     runs-on: [self-hosted, mds]
     timeout-minutes: 60
     strategy:
@@ -35,7 +77,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # check-allow-lists.sh compares with origin/main
+          ref: ${{ needs.start.outputs.sha }}
+          fetch-depth: 0 # check-allow-lists.sh needs the commit the branch started from
           persist-credentials: false
           clean: false # would delete target/ and with it the warm build
       - run: git clean -ffd
@@ -45,9 +88,25 @@ jobs:
         run: tools/kafka-reference.sh stop && tools/kafka-reference.sh start
         env:
           KAFKA_NUM_PARTITIONS: ${{ matrix.partitions }}
-      - run: mise exec -- make ${{ matrix.gate }}
-        env:
-          BASE_REF: origin/main
+      - run: BASE_REF="$(git merge-base HEAD origin/main)" mise exec -- make ${{ matrix.gate }}
       - name: Stop the reference broker
         if: always() && matrix.broker
         run: tools/kafka-reference.sh stop
+
+  # Shows the result among the pull request's checks.
+  report:
+    needs: [start, gate]
+    if: always() && github.event_name == 'issue_comment' && needs.start.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.start.outputs.sha }}
+          STATE: ${{ needs.gate.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f context="All gates" -f state="$STATE"
+          -f description="All ten gates: $STATE" -f target_url="$RUN_URL" --silent
