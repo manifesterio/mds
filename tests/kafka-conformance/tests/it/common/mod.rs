@@ -8,8 +8,9 @@ pub mod config;
 pub mod group;
 pub mod local;
 
+use crate::list_offsets::{LATEST, Query, list_all};
 use bytes::Bytes;
-use mds_kafka_conformance::{Client, Ctx, Failure};
+use mds_kafka_conformance::{Client, Ctx, Failure, Target, TargetKind};
 use mds_kafka_protocol::{
     ErrorCode, InitProducerIdRequest, InitProducerIdResponse, ProduceRequest, Request,
     create_topics_request::{CreatableTopic, CreatableTopicConfig, CreateTopicsRequest},
@@ -118,8 +119,9 @@ pub fn topic_of<'a>(
         .ok_or_else(|| missing(step, name))
 }
 
-/// Creates a topic and expects success, then waits until every partition has a leader: Kafka
-/// answers a produce request with NOT_LEADER_OR_FOLLOWER for a moment after it creates a topic.
+/// Creates a topic and expects success, then waits until every partition has a leader. Kafka names
+/// a leader a moment before that leader takes requests (KAFKA-14313), so on the reference this also
+/// waits until every leader answers. On `manifester` it does not: a new topic must work at once.
 pub async fn create_topic(
     client: &mut Client,
     step: &'static str,
@@ -144,6 +146,19 @@ pub async fn create_topic(
                 .iter()
                 .all(|p| p.error_code == 0 && p.leader_id >= 0)
     });
+    if Target::from_env().is_ok_and(|target| target.kind == TargetKind::Reference) {
+        let partitions: Vec<_> = (0..partitions_wanted).map(|p| (p, LATEST)).collect();
+        let query = Query {
+            topic: name,
+            partitions: &partitions,
+            max_num_offsets: 1,
+            isolation: 0,
+        };
+        crate::until!(step, {
+            let answers = list_all(client, step, 9, &query).await?;
+            answers.iter().all(|answer| answer.error_code == 0)
+        });
+    }
     Ok(())
 }
 
