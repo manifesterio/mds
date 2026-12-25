@@ -5,12 +5,11 @@
 //! Messages are put in a task's inbox under the lock of the task map. When the machine forgets
 //! the group, the task takes that lock: with nothing in its inbox it removes its entry and ends;
 //! otherwise it starts over as a new task would, by loading the group, and goes on with what waits.
-use super::{Groups, Tasks};
-use crate::env::Env;
+use super::Shared;
 use mds_kafka_broker_core::cluster::Broker;
 use mds_kafka_broker_core::group::retention::{Kept, Standing, expired};
 use mds_kafka_broker_core::group::{
-    self, Action, Answer, Asker, Described, Event, Group, Outcome, Request, Timer, Write, WriteId,
+    Action, Answer, Asker, Described, Event, Group, Outcome, Request, Timer, Write, WriteId,
 };
 use mds_kafka_broker_core::ids::{TopicNum, TopicPartition};
 use mds_kafka_broker_storage::catalog::Catalog;
@@ -19,7 +18,6 @@ use mds_kafka_protocol::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::PoisonError;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
@@ -120,12 +118,7 @@ type Working = Pin<Box<dyn Future<Output = Finished> + Send>>;
 
 pub(super) struct Driver {
     name: String,
-    table: GroupTable,
-    this: Broker,
-    config: group::Config,
-    env: Env,
-    tasks: Tasks,
-    catalog: Catalog,
+    shared: Shared,
     id: u64,
     group: Group,
     /// What the table gave the group when it was loaded or first written; none before.
@@ -139,17 +132,12 @@ pub(super) struct Driver {
 }
 
 impl Driver {
-    pub(super) fn new(groups: &Groups, name: &str, id: u64) -> Self {
+    pub(super) fn new(shared: &Shared, name: &str, id: u64) -> Self {
         Self {
             name: name.to_owned(),
-            table: groups.table.clone(),
-            this: groups.this.clone(),
-            config: groups.config,
-            env: groups.env.clone(),
-            tasks: groups.tasks.clone(),
-            catalog: groups.catalog.clone(),
+            shared: shared.clone(),
             id,
-            group: Group::new(groups.config),
+            group: Group::new(shared.config),
             hold: None,
             askers: BTreeMap::new(),
             asked: 0,
@@ -195,10 +183,11 @@ impl Driver {
 
     /// Reads the group from the table into the machine. False when it could not be read.
     async fn load(&mut self) -> bool {
-        match self.table.load(&self.name, &self.this).await {
+        match self.shared.table.load(&self.name, &self.shared.this).await {
             Ok(None) => true,
             Ok(Some(loaded)) => {
-                let (group, actions) = Group::loaded(self.config, loaded.record, loaded.members);
+                let (group, actions) =
+                    Group::loaded(self.shared.config, loaded.record, loaded.members);
                 (self.group, self.hold) = (group, Some(loaded.hold));
                 self.apply(actions);
                 true
@@ -297,7 +286,7 @@ impl Driver {
             };
             for event in events {
                 let unowned = matches!(event, Event::Unowned);
-                let actions = self.group.handle(self.env.wall.now_ms(), event);
+                let actions = self.group.handle(self.shared.env.wall.now_ms(), event);
                 if self.apply(actions) {
                     return if unowned {
                         Ended::Unowned
@@ -318,7 +307,7 @@ impl Driver {
         waiting: &mut VecDeque<Msg>,
         leave: bool,
     ) -> bool {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tasks = self.shared.tasks();
         while let Ok(msg) = inbox.try_recv() {
             waiting.push_back(msg);
         }
@@ -333,7 +322,7 @@ impl Driver {
     /// Drops all the task knew of the group, as a task that has just started: the machine, the
     /// hold, the timers, the writes that wait or are on their way, and the requests not answered.
     fn start_over(&mut self) {
-        self.group = Group::new(self.config);
+        self.group = Group::new(self.shared.config);
         self.hold = None;
         self.askers.clear();
         self.timers.clear();
@@ -373,13 +362,13 @@ impl Driver {
         let Some(next) = self.queue.pop_front() else {
             return;
         };
-        let (table, this) = (self.table.clone(), self.this.clone());
+        let (table, this) = (self.shared.table.clone(), self.shared.this.clone());
         let (name, hold) = (self.name.clone(), self.hold);
         self.writing = Some(match next {
             Queued::Retain(done) => {
-                let catalog = self.catalog.clone();
-                let (standing, now_ms) = (self.group.standing(), self.env.wall.now_ms());
-                let retention_ms = self.config.offsets_retention_ms;
+                let catalog = self.shared.catalog.clone();
+                let (standing, now_ms) = (self.group.standing(), self.shared.env.wall.now_ms());
+                let retention_ms = self.shared.config.offsets_retention_ms;
                 Box::pin(async move {
                     let pass = Pass {
                         table: &table,
@@ -422,7 +411,7 @@ impl Driver {
 impl Drop for Driver {
     /// A task that ends leaves no way to reach it.
     fn drop(&mut self) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tasks = self.shared.tasks();
         if tasks.get(&self.name).is_some_and(|task| task.id == self.id) {
             tasks.remove(&self.name);
         }
