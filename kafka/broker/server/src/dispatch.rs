@@ -1,11 +1,14 @@
 //! One request in, one answer out: chooses the handler by the kind of request.
+use crate::handlers::groups::describe_groups;
+use crate::handlers::groups::{
+    delete_groups, list_groups, offset_commit, offset_delete, offset_fetch,
+};
+use crate::handlers::groups::{find_coordinator, heartbeat, join_group, leave_group, sync_group};
 use crate::handlers::list_offsets;
 use crate::handlers::produce;
 use crate::handlers::{Answer, fetch, incremental_alter_configs, init_producer_id, metadata};
 use crate::handlers::{alter_configs, api_versions, create_partitions, create_topics};
-use crate::handlers::{delete_groups, list_groups, offset_commit, offset_delete, offset_fetch};
-use crate::handlers::{delete_topics, describe_cluster, describe_configs, describe_groups};
-use crate::handlers::{find_coordinator, heartbeat, join_group, leave_group, sync_group};
+use crate::handlers::{delete_topics, describe_cluster, describe_configs};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, Body, ErrorCode};
 

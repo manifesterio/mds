@@ -1,6 +1,7 @@
 //! OffsetFetch.
-use super::{Answer, Later, store_failure, topics_named};
+use super::topics_named;
 use crate::groups::{Fetch, Found};
+use crate::handlers::{Answer, Later, store_failure};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::group::CommittedOffset;
 use mds_kafka_broker_core::ids::{TopicNum, TopicPartition};

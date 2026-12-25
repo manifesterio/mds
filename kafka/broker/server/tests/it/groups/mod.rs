@@ -2,8 +2,11 @@
 //! member's life in a group, a rebalance, a session that ends, an owner that is not the broker asked
 //! or that changes, a group that is loaded or written slowly, requests that arrive together, and
 //! the fields of each version.
+
+pub mod offsets;
+pub mod retention;
 use crate::common::{Conn, EPOCH_MS, Serving, Step, broker};
-use crate::offsets::{commit_at, commit_request, serving_with_topics, subscribed_join};
+use crate::groups::offsets::{commit_at, commit_request, serving_with_topics, subscribed_join};
 use bytes::Bytes;
 use mds_kafka_broker_core::cluster::LiveBrokers;
 use mds_kafka_broker_core::group::GroupRecord;

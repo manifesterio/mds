@@ -1,5 +1,5 @@
 //! ListGroups.
-use super::{Answer, Later};
+use crate::handlers::{Answer, Later};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_protocol::list_groups_response::ListedGroup;
 use mds_kafka_protocol::{ErrorCode, ListGroupsRequest, ListGroupsResponse};

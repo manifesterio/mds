@@ -6,7 +6,9 @@
 //! Actions come back in the order the effects happen: a member's timers before its answer, and the
 //! timers that end a wait before the answers that follow from it. The code is split by what a
 //! reader looks for: `join` and `rebalance` (the join phase), `sync`, `liveness` (heartbeats and
-//! leaving), `offsets`, `members`, `timers` and `writes`.
+//! leaving), `offsets`, `members`, `actions` (what every handler emits), and `timers` and `writes`
+//! (what a timer that fires and a write that ends do).
+mod actions;
 mod join;
 mod liveness;
 mod members;
@@ -19,10 +21,10 @@ mod timers;
 mod writes;
 
 use crate::ids::{InstanceId, MemberId, TopicPartition};
+use actions::Waiting;
 use bytes::Bytes;
 use mds_kafka_protocol::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
-use writes::Waiting;
 
 /// The owner's settings, with Kafka 3.9.1's defaults (`Default`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

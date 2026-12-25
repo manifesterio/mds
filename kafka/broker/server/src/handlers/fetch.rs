@@ -221,7 +221,7 @@ async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
             .collect();
         // A fetch that reached the end of a partition says so, whether it waits or not.
         let at_end: Vec<TopicPartition> = ends.iter().map(|&(at, _)| at).collect();
-        reader.watermarks().reached(&at_end);
+        reader.reached(&at_end);
         if failed
             || reads().map(|r| r.bytes).sum::<usize>() >= due.min_bytes
             || reads().map(|r| r.there).sum::<usize>() >= due.min_bytes
@@ -232,7 +232,7 @@ async fn gather_until_due(reader: &Reader, topics: &[Asked], due: Due) -> Got {
         if ends.is_empty() {
             sleep_until(due.by).await;
         } else {
-            let _ = timeout_at(due.by, reader.watermarks().moved(&ends)).await;
+            let _ = timeout_at(due.by, reader.moved(&ends)).await;
         }
     }
 }
@@ -246,7 +246,7 @@ async fn gather(reader: &Reader, topics: &[Asked], mut room: usize) -> Got {
         .flat_map(|topic| &topic.asks)
         .filter_map(|ask| ask.place.ok())
         .collect();
-    let mut bounds = match reader.watermarks().bounds(&places).await {
+    let mut bounds = match reader.bounds(&places).await {
         Ok(found) => found.into_iter().map(Ok).collect(),
         Err(error) => {
             let code = store_failure(&error, ErrorCode::KafkaStorageError);
@@ -295,7 +295,7 @@ async fn read_partition(
     let offset = u64::try_from(ask.offset).map_err(|_| ErrorCode::OffsetOutOfRange)?;
     if offset > bounds.end {
         // The bounds held may be old, and a consumer told OFFSET_OUT_OF_RANGE resets its position.
-        let fresh = reader.watermarks().fresh(at).await;
+        let fresh = reader.fresh(at).await;
         bounds = fresh.map_err(|e| store_failure(&e, ErrorCode::KafkaStorageError))?;
     }
     if offset < bounds.start || offset > bounds.end {

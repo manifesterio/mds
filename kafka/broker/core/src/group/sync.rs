@@ -94,20 +94,6 @@ impl Group {
         }
     }
 
-    /// Answers every waiting SyncGroup with the error and starts the session of its member, which
-    /// waits for nothing now.
-    pub(super) fn answer_syncs(&mut self, error: ErrorCode) {
-        let waiting: Vec<(MemberId, Asker)> = self
-            .members
-            .iter_mut()
-            .filter_map(|(id, m)| Some((id.clone(), m.syncing.take()?)))
-            .collect();
-        for (id, asker) in waiting {
-            self.start_session(&id);
-            self.answer(asker, Answer::Sync(Err(error)));
-        }
-    }
-
     /// The leader's assignments are in: every member gets its own, or none, and the generation is
     /// written.
     fn write_generation(&mut self, assignments: Vec<(MemberId, Bytes)>, chosen: &Chosen) {

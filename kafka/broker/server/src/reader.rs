@@ -42,8 +42,30 @@ impl Reader {
         }
     }
 
-    pub fn watermarks(&self) -> &Watermarks {
-        &self.watermarks
+    /// Each partition's bounds as held, read again when old.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn bounds(&self, at: &[TopicPartition]) -> Result<Vec<Bounds>, StoreError> {
+        self.watermarks.bounds(at).await
+    }
+
+    /// One partition's bounds at the newest state of pulicat, held too when the latest read.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn fresh(&self, at: TopicPartition) -> Result<Bounds, StoreError> {
+        self.watermarks.fresh(at).await
+    }
+
+    /// Says that a fetch reached the end of these partitions, so that the next poll reads them.
+    pub fn reached(&self, at: &[TopicPartition]) {
+        self.watermarks.reached(at);
+    }
+
+    /// Returns once one of these partitions ends past the offset given with it.
+    pub async fn moved(&self, at: &[(TopicPartition, u64)]) {
+        self.watermarks.moved(at).await;
     }
 
     /// Each partition's bounds at the newest state of pulicat, not those held.

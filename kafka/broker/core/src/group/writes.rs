@@ -1,52 +1,11 @@
-//! The writes a group asks for, who waits for each, and what each outcome does.
+//! What each outcome of a write does, and how a group lets go when this broker no longer owns it.
 use super::{
-    Action, Answer, Asker, ErrorCode, Group, Member, Outcome, Phase, Stored, Timer, TopicPartition,
-    Write, WriteId,
+    Action, Answer, ErrorCode, Group, Outcome, Phase, Stored, Timer, TopicPartition, Waiting,
+    WriteId,
 };
 use crate::ids::MemberId;
 
-/// What waits for a write.
-#[derive(Debug)]
-pub(super) enum Waiting {
-    /// The leader's SyncGroup, and the members' behind it: they wait in the members.
-    Generation,
-    Empty,
-    /// A static member under a new id, whose JoinGroup waits in the member.
-    Replaced {
-        old: MemberId,
-        new: MemberId,
-        /// The member as it was, to put back if the write fails.
-        previous: Member,
-        was_leader: bool,
-    },
-    /// A commit; `results` holds an answer for each offset sent and `written` which of them are
-    /// in the write. `asker` is `None` once the request was answered without the outcome.
-    Offsets {
-        asker: Option<Asker>,
-        results: Vec<ErrorCode>,
-        written: Vec<usize>,
-        partitions: Vec<TopicPartition>,
-    },
-    DeleteOffsets {
-        asker: Option<Asker>,
-        results: Vec<ErrorCode>,
-    },
-    DeleteGroup {
-        asker: Option<Asker>,
-    },
-}
-
 impl Group {
-    /// Asks the driver for a write and starts the timer that bounds the wait for it.
-    pub(super) fn ask_write(&mut self, write: Write, waiting: Waiting) -> WriteId {
-        self.last_write += 1;
-        let id = WriteId(self.last_write);
-        self.actions.push(Action::Write(id, write));
-        self.start(Timer::Write(id), self.config.write_timeout_ms);
-        self.writes.insert(id, waiting);
-        id
-    }
-
     /// A write ended.
     pub(super) fn written(&mut self, id: WriteId, outcome: Outcome) {
         if outcome == Outcome::Fenced {

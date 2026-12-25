@@ -62,7 +62,7 @@ impl World {
             }
             return;
         }
-        if self.quiet || !self.rng.chance(600) {
+        if !self.roll(600) {
             return;
         }
         let partition = u32::try_from(self.rng.below(u64::from(self.cfg.partitions))).unwrap_or(0);

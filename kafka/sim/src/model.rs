@@ -39,7 +39,7 @@ pub struct World {
     pub next_txn: u64,
     pub next_record: u64,
     /// A quiet world takes no new batches and has no faults.
-    pub quiet: bool,
+    quiet: bool,
 }
 
 /// What a transaction's ops did, read off the ops and their results.
@@ -121,7 +121,7 @@ impl World {
         }
     }
 
-    /// A fault roll: never true once the world is quiet.
+    /// A roll for a fault or a new batch: never true once the world is quiet.
     pub fn roll(&mut self, per_mille: u32) -> bool {
         !self.quiet && self.rng.chance(per_mille)
     }
@@ -191,6 +191,17 @@ impl World {
         }
     }
 
+    /// Stops new batches and faults, then steps until the world settles or `DRAIN_STEPS` pass.
+    fn drain(&mut self) {
+        self.quiet = true;
+        for _ in 0..DRAIN_STEPS {
+            if self.settled() {
+                break;
+            }
+            self.step();
+        }
+    }
+
     /// Nothing left to do: every producer is answered and every broker is idle.
     fn settled(&self) -> bool {
         self.clients.iter().all(Client::is_idle) && self.brokers.iter().all(Broker::is_idle)
@@ -243,13 +254,7 @@ pub fn run(seed: u64, config: &ModelConfig) -> Outcome {
     for _ in 0..config.steps {
         world.step();
     }
-    world.quiet = true;
-    for _ in 0..DRAIN_STEPS {
-        if world.settled() {
-            break;
-        }
-        world.step();
-    }
+    world.drain();
     for partition in 0..config.partitions {
         world.fetch(partition, 0);
     }

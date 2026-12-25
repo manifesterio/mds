@@ -1,6 +1,7 @@
 //! The join phase: how a rebalance starts, when it ends, and the generation it makes.
 use super::{
-    Answer, Chosen, ErrorCode, Group, GroupRecord, InitialDelay, Phase, Timer, Waiting, Write,
+    Answer, Asker, Chosen, ErrorCode, Group, GroupRecord, InitialDelay, Joined, JoinedMember,
+    Phase, Timer, Waiting, Write,
 };
 use crate::ids::MemberId;
 use std::collections::BTreeSet;
@@ -37,6 +38,20 @@ impl Group {
         };
         if first {
             self.start(Timer::InitialJoin, initial);
+        }
+    }
+
+    /// Answers every waiting SyncGroup with the error and starts the session of its member, which
+    /// waits for nothing now.
+    pub(super) fn answer_syncs(&mut self, error: ErrorCode) {
+        let waiting: Vec<(MemberId, Asker)> = self
+            .members
+            .iter_mut()
+            .filter_map(|(id, m)| Some((id.clone(), m.syncing.take()?)))
+            .collect();
+        for (id, asker) in waiting {
+            self.start_session(&id);
+            self.answer(asker, Answer::Sync(Err(error)));
         }
     }
 
@@ -171,6 +186,34 @@ impl Group {
                 let joined = self.joined(id, &chosen);
                 self.answer(asker, Answer::Join(Ok(joined)));
             }
+        }
+    }
+
+    /// What a member is told of the generation: the whole member list if it leads.
+    pub(super) fn joined(&self, id: &MemberId, chosen: &Chosen) -> Joined {
+        let members = if chosen.leader == *id {
+            self.members
+                .iter()
+                .map(|(member_id, member)| JoinedMember {
+                    id: member_id.clone(),
+                    instance_id: member.instance_id.clone(),
+                    metadata: member
+                        .metadata_for(&chosen.protocol)
+                        .cloned()
+                        .unwrap_or_default(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Joined {
+            generation: self.generation,
+            protocol_type: self.protocol_type.clone(),
+            protocol: chosen.protocol.clone(),
+            leader: chosen.leader.clone(),
+            member_id: id.clone(),
+            members,
+            skip_assignment: false,
         }
     }
 }

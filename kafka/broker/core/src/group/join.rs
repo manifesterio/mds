@@ -1,7 +1,8 @@
 //! JoinGroup: the checks, and what each kind of join does.
-use super::members::millis;
-use super::{Answer, Asker, Chosen, Group, Join, Joined, JoinedMember, Phase, Timer};
+use super::actions::millis;
+use super::{Answer, Asker, Group, Join, Member, NEW_MEMBER_TIMEOUT_MS, Phase, Timer};
 use crate::ids::MemberId;
+use bytes::Bytes;
 use mds_kafka_protocol::ErrorCode;
 
 impl Group {
@@ -123,31 +124,36 @@ impl Group {
         }
     }
 
-    /// What a member is told of the generation: the whole member list if it leads.
-    pub(super) fn joined(&self, id: &MemberId, chosen: &Chosen) -> Joined {
-        let members = if chosen.leader == *id {
-            self.members
-                .iter()
-                .map(|(member_id, member)| JoinedMember {
-                    id: member_id.clone(),
-                    instance_id: member.instance_id.clone(),
-                    metadata: member
-                        .metadata_for(&chosen.protocol)
-                        .cloned()
-                        .unwrap_or_default(),
-                })
-                .collect()
-        } else {
-            Vec::new()
+    /// Adds a member that has just joined; its JoinGroup waits for the join phase to end.
+    pub(super) fn add_member(&mut self, asker: Asker, id: MemberId, join: Join) {
+        if self.members.is_empty() {
+            self.protocol_type = join.protocol_type;
+        }
+        if let Phase::Preparing { delay, leader } = &mut self.phase {
+            leader.get_or_insert_with(|| id.clone());
+            if let Some(delay) = delay {
+                delay.member_joined |= self.generation == 0;
+            }
+        }
+        let member = Member {
+            instance_id: join.instance_id,
+            client_id: join.client_id,
+            host: join.host,
+            session_ms: join.session_ms,
+            rebalance_ms: join.rebalance_ms,
+            protocols: join.protocols,
+            assignment: Bytes::new(),
+            joining: Some((asker, join.version)),
+            syncing: None,
+            new: true,
         };
-        Joined {
-            generation: self.generation,
-            protocol_type: self.protocol_type.clone(),
-            protocol: chosen.protocol.clone(),
-            leader: chosen.leader.clone(),
-            member_id: id.clone(),
-            members,
-            skip_assignment: false,
+        self.members.insert(id.clone(), member);
+        self.start(Timer::NewMember(id), NEW_MEMBER_TIMEOUT_MS);
+        if matches!(
+            self.phase,
+            Phase::Empty | Phase::Stable { .. } | Phase::Completing { .. }
+        ) {
+            self.begin_rebalance();
         }
     }
 }

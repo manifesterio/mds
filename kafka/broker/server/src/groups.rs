@@ -47,15 +47,27 @@ struct Task {
 
 type Tasks = Arc<Mutex<BTreeMap<String, Task>>>;
 
-/// The groups this broker owns and holds in memory, one task for each. Cheap to clone.
+/// What the groups and each group's task both use.
 #[derive(Clone, Debug)]
-pub struct Groups {
+struct Shared {
     table: GroupTable,
     catalog: Catalog,
     this: Broker,
     config: group::Config,
     env: Env,
     tasks: Tasks,
+}
+
+impl Shared {
+    fn tasks(&self) -> MutexGuard<'_, BTreeMap<String, Task>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The groups this broker owns and holds in memory, one task for each. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Groups {
+    shared: Shared,
     next: Arc<AtomicU64>,
     start: mpsc::UnboundedSender<Job>,
     /// The live brokers as `live_changed` was last given them.
@@ -145,12 +157,14 @@ impl Groups {
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (start, mut starting) = mpsc::unbounded_channel::<Job>();
         let groups = Self {
-            table,
-            catalog,
-            this,
-            config,
-            env,
-            tasks: Tasks::default(),
+            shared: Shared {
+                table,
+                catalog,
+                this,
+                config,
+                env,
+                tasks: Tasks::default(),
+            },
             next: Arc::new(AtomicU64::new(1)),
             start,
             live: Arc::default(),
@@ -191,7 +205,7 @@ impl Groups {
     /// are due, and the groups that were deleted since are cleared from the table.
     async fn retain(&self) {
         let live = self.live();
-        let listed = match self.table.list().await {
+        let listed = match self.shared.table.list().await {
             Ok(listed) => listed,
             Err(error) => {
                 tracing::warn!(%error, "could not list the groups for a retention pass");
@@ -207,7 +221,7 @@ impl Groups {
             let passes = join_all(join_all(sent).await.into_iter().flatten()).await;
             drop(passes);
         }
-        if let Err(error) = self.table.clear_deleted(owned).await {
+        if let Err(error) = self.shared.table.clear_deleted(owned).await {
             tracing::warn!(%error, "could not clear the groups that were deleted");
         }
     }
@@ -227,7 +241,7 @@ impl Groups {
             cut -= 1;
         }
         let mut bytes = [0_u8; 16];
-        self.env.random.fill(&mut bytes);
+        self.shared.env.random.fill(&mut bytes);
         let mut id = format!("{}-", &base[..cut]);
         for (index, byte) in bytes.iter().enumerate() {
             let _ = write!(id, "{byte:02x}");
@@ -274,7 +288,7 @@ impl Groups {
                 Ok(Ok(Load::Failed)) => return Err(ErrorCode::CoordinatorNotAvailable),
                 Ok(Ok(_)) => {}
             }
-            let mut tasks = self.tasks();
+            let mut tasks = self.shared.tasks();
             // A task that ended since it was found: a new one takes the message.
             if tasks.get(group).is_none_or(|found| found.id != task.id) {
                 continue;
@@ -289,14 +303,14 @@ impl Groups {
 
     /// The task of `group`, started if there is none.
     fn task(&self, group: &str) -> Result<Task, ErrorCode> {
-        let mut tasks = self.tasks();
+        let mut tasks = self.shared.tasks();
         if let Some(task) = tasks.get(group).filter(|task| !task.msgs.is_closed()) {
             return Ok(task.clone());
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (msgs, inbox) = mpsc::unbounded_channel();
         let (loading, load) = watch::channel(Load::Loading);
-        let driver = Driver::new(self, group, id);
+        let driver = Driver::new(&self.shared, group, id);
         let job: Job = Box::pin(driver.run(inbox, loading));
         self.start
             .send(job)
@@ -306,13 +320,9 @@ impl Groups {
         Ok(task)
     }
 
-    fn tasks(&self) -> MutexGuard<'_, BTreeMap<String, Task>> {
-        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn not_owner(&self, live: &LiveBrokers, group: &str) -> bool {
         let owner = live.group_owner(group);
-        owner.is_none_or(|owner| owner.node_id != self.this.node_id)
+        owner.is_none_or(|owner| owner.node_id != self.shared.this.node_id)
     }
 
     /// The group as DescribeGroups shows it, from its state machine: a group that does not exist
@@ -331,7 +341,7 @@ impl Groups {
         &self,
         live: &LiveBrokers,
     ) -> Result<Vec<(String, State, String)>, ErrorCode> {
-        let stored = self.table.list().await.map_err(|error| {
+        let stored = self.shared.table.list().await.map_err(|error| {
             tracing::warn!(%error, "could not list the groups");
             ErrorCode::CoordinatorNotAvailable
         })?;
@@ -346,7 +356,7 @@ impl Groups {
                 found.insert(group.name, (state, group.record.protocol_type));
             }
         }
-        let held: Vec<String> = self.tasks().keys().cloned().collect();
+        let held: Vec<String> = self.shared.tasks().keys().cloned().collect();
         let held: Vec<String> = held
             .into_iter()
             .filter(|name| !self.not_owner(live, name))
@@ -384,7 +394,7 @@ impl Groups {
         require_stable: bool,
     ) -> Fetch {
         Fetch {
-            table: self.table.clone(),
+            table: self.shared.table.clone(),
             reading: Reply(self.hand_on(live, group, Msg::Offsets).await),
             asked,
             require_stable,
@@ -395,7 +405,7 @@ impl Groups {
     /// NOT_COORDINATOR.
     pub(crate) fn live_changed(&self, live: &LiveBrokers) {
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = live.clone();
-        for (group, task) in self.tasks().iter() {
+        for (group, task) in self.shared.tasks().iter() {
             if self.not_owner(live, group) {
                 let _ = task.msgs.send(Msg::Unowned);
             }

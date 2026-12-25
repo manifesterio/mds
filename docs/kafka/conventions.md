@@ -15,6 +15,11 @@
   `tests/.../common/mod.rs`.
 - Make a function with a receiver a method.
 - Give each file one cohesive unit.
+- `deslop-please --allow tools/deslop.allow`, run from the repository root, lists the structure
+  findings still to fix: modules or types that use each other in a circle, folders with more than
+  15 entries, long files, and fields reached from outside their type. A change should not add one.
+  A finding we decide to keep goes in `tools/deslop.allow` with its reason. The tool is not part of
+  `make check`.
 
 ## Testable design
 
