@@ -47,12 +47,12 @@ fn run(seed: u64) -> World {
         client.get_linearizable("k4").await;
     });
     while !written.is_set() {
-        assert!(!harness.sim.step().unwrap(), "the client ended early");
+        assert!(!harness.step().unwrap(), "the client ended early");
     }
     harness.bounce("server");
     restarted.set();
-    harness.sim.run().unwrap();
-    harness.world
+    harness.run().unwrap();
+    harness.into_world()
 }
 
 fn reads(history: &[Event], key: &str) -> Vec<Option<Vec<u8>>> {
@@ -88,7 +88,7 @@ fn writes_reads_a_snapshot_and_a_restart() {
 
     let snapshot = history.iter().find(|e| e.op == "snapshot").unwrap();
     assert_eq!(snapshot.outcome, Outcome::Done);
-    assert_eq!(world.snapshots.object_ids().len(), 1);
+    assert_eq!(world.snapshots().object_ids().len(), 1);
     assert!(history.iter().all(|e| e.end_ms >= e.start_ms));
 }
 

@@ -33,7 +33,7 @@ fn past_grace(seed: u64) -> Action {
 }
 
 fn count(run: &Run, name: &str) -> u64 {
-    run.world.counters.all().get(name).copied().unwrap_or(0)
+    run.world.counters().all().get(name).copied().unwrap_or(0)
 }
 
 fn correct(seed: u64, run: &Run) {
@@ -42,7 +42,7 @@ fn correct(seed: u64, run: &Run) {
 }
 
 fn garbage_left(run: &Run) -> usize {
-    let stored = run.world.meta.peek(&chain_key()).expect("a chain record");
+    let stored = run.world.meta().peek(&chain_key()).expect("a chain record");
     StoredChain::from_stored(&stored)
         .unwrap()
         .chain()
@@ -54,7 +54,7 @@ fn garbage_left(run: &Run) -> usize {
 fn slots_of(run: &Run, loglet: u64) -> usize {
     let prefix = format!("{loglet:020}/");
     run.world
-        .loglets
+        .loglets()
         .contents()
         .iter()
         .filter(|(key, ..)| key.starts_with(prefix.as_bytes()))
@@ -182,7 +182,7 @@ fn a_crash_after_a_part_or_before_the_publish_leaves_a_snapshot_that_is_cleaned_
             assert!(count(&run, "snapshots.done") >= 1, "{point:?} seed {seed}");
             // The object of the crashed attempt is gone; only the published one is left.
             assert_eq!(
-                run.world.snapshots.object_ids().len(),
+                run.world.snapshots().object_ids().len(),
                 1,
                 "{point:?} seed {seed}"
             );
