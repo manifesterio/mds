@@ -1,5 +1,5 @@
 //! A static member that comes back under a new id takes the place of the one it replaces.
-use super::members::millis;
+use super::actions::millis;
 use super::{Answer, Asker, ErrorCode, Group, Join, Member, Phase, Timer, Waiting, Write};
 use crate::ids::MemberId;
 

@@ -1,8 +1,8 @@
 //! The members of a group: who they are, who may speak as whom, the protocol and subscriptions
 //! they agree on, and how the group is shown.
+use super::actions::millis;
 use super::{
-    Answer, Asker, Chosen, Described, Group, GroupRecord, Join, Member, MemberRecord,
-    NEW_MEMBER_TIMEOUT_MS, Phase, State, Timer,
+    Answer, Chosen, Described, Group, GroupRecord, Join, Member, MemberRecord, Phase, State, Timer,
 };
 use crate::ids::{InstanceId, MemberId};
 use bytes::Bytes;
@@ -16,11 +16,6 @@ impl Member {
         let offered = self.protocols.iter().find(|p| p.name == protocol);
         offered.map(|p| &p.metadata)
     }
-}
-
-/// Milliseconds as a timer length: a negative number is no time.
-pub(super) fn millis(ms: i32) -> u64 {
-    u64::try_from(ms).unwrap_or(0)
 }
 
 impl Group {
@@ -48,39 +43,6 @@ impl Group {
             },
             None if member.is_some_and(|id| self.members.contains_key(id)) => Ok(()),
             None => Err(ErrorCode::UnknownMemberId),
-        }
-    }
-
-    /// Adds a member that has just joined; its JoinGroup waits for the join phase to end.
-    pub(super) fn add_member(&mut self, asker: Asker, id: MemberId, join: Join) {
-        if self.members.is_empty() {
-            self.protocol_type = join.protocol_type;
-        }
-        if let Phase::Preparing { delay, leader } = &mut self.phase {
-            leader.get_or_insert_with(|| id.clone());
-            if let Some(delay) = delay {
-                delay.member_joined |= self.generation == 0;
-            }
-        }
-        let member = Member {
-            instance_id: join.instance_id,
-            client_id: join.client_id,
-            host: join.host,
-            session_ms: join.session_ms,
-            rebalance_ms: join.rebalance_ms,
-            protocols: join.protocols,
-            assignment: Bytes::new(),
-            joining: Some((asker, join.version)),
-            syncing: None,
-            new: true,
-        };
-        self.members.insert(id.clone(), member);
-        self.start(Timer::NewMember(id), NEW_MEMBER_TIMEOUT_MS);
-        if matches!(
-            self.phase,
-            Phase::Empty | Phase::Stable { .. } | Phase::Completing { .. }
-        ) {
-            self.begin_rebalance();
         }
     }
 
