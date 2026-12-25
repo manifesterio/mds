@@ -2,11 +2,11 @@
 //! left with nothing is deleted too, a group that is only loaded by the pass, groups dropped from
 //! memory at rest, and the clearing of the keys of deleted groups.
 use crate::common::{Conn, Serving, Step};
-use crate::groups::{code, describe, failed_over, heartbeat, leave, sync};
-use crate::offsets::{
+use crate::groups::offsets::{
     MINUTE, commit_at, commit_request, fetch, has_group, heartbeating, member, member_commit,
     serving_with_topics, simple_commit, stored, subscribed_join,
 };
+use crate::groups::{code, describe, failed_over, heartbeat, leave, sync};
 use crate::topics::{create_ok, delete, deletes_by_name};
 use mds_kafka_protocol::ErrorCode;
 use std::time::Duration;

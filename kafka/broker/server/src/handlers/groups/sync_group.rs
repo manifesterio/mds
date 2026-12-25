@@ -1,6 +1,7 @@
 //! SyncGroup.
-use super::{Answer, Later, ask_group};
+use super::ask_group;
 use crate::groups::Reply;
+use crate::handlers::{Answer, Later};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::group::{self, Caller, Request, Synced};
 use mds_kafka_broker_core::ids::{InstanceId, MemberId};

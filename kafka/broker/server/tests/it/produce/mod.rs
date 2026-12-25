@@ -2,9 +2,11 @@
 //! the codes of the whole request, how long an answer waits, the versions served, the timestamps
 //! a topic asks for, the topics of a request read together, and batches that claim huge record
 //! counts.
+pub mod producer_ids;
+pub mod writer;
+
 use crate::common::{Conn, EPOCH_MS, Serving, api_versions_request, decode_answer};
 use crate::fetch::{Asked, Limits, fetch_request};
-use crate::producer_ids::init;
 use crate::topics::{create, create_ok, creates, delete, deletes_by_name, topic, with_configs};
 use bytes::Bytes;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
@@ -12,6 +14,7 @@ use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{
     ErrorCode, FetchResponse, Frame, Header, ProduceRequest, ProduceResponse,
 };
+use producer_ids::init;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 

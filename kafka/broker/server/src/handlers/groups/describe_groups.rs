@@ -1,6 +1,7 @@
 //! DescribeGroups.
-use super::{Answer, GROUP_OPERATIONS, Later, MAX_GROUP_ID_BYTES, authorized};
+use super::{GROUP_OPERATIONS, MAX_GROUP_ID_BYTES};
 use crate::groups::Reply;
+use crate::handlers::{Answer, Later, authorized};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::group::Described;
 use mds_kafka_protocol::describe_groups_response::{DescribedGroup, DescribedGroupMember};

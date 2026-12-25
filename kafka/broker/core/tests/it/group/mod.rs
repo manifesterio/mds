@@ -1,4 +1,15 @@
 //! The settings and state names of a consumer group.
+
+pub mod join;
+pub mod liveness;
+pub mod loading;
+pub mod offsets;
+pub mod rebalance;
+pub mod retention;
+pub mod static_members;
+pub mod sync;
+pub mod walkthrough;
+pub mod writes;
 use mds_kafka_broker_core::group::{Config, State};
 
 #[test]
