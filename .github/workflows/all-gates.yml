@@ -82,6 +82,14 @@ jobs:
           persist-credentials: false
           clean: false # would delete target/ and with it the warm build
       - run: git clean -ffd
+      # Cargo never deletes old build files. The client downloads in target/compat stay. Only before the
+      # first gate, as a build from nothing would slow the timing-sensitive tests of compat-reference.
+      - name: Delete the Rust build once target/ is over 60 GB
+        if: matrix.gate == 'check'
+        run: |
+          size=$(du -s --block-size=1G target | cut -f1)
+          echo "target/ is ${size:-0} GB"
+          if (( ${size:-0} > 60 )); then rm -rf target/debug target/release target/all; fi
       - run: mise install
       - name: Start the reference broker
         if: matrix.broker
