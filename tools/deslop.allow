@@ -1,0 +1,39 @@
+# Findings of `deslop-please` (a lint tool for code structure) that we have looked at and leave as
+# they are. Run from the repository root:
+#   deslop-please --allow tools/deslop.allow
+# It then prints only the findings that are not listed here: the ones still to fix, and any that a
+# change adds. Add a line here only for a finding we decide to keep, with the reason above it.
+
+# `BrokerState` is what every handler is given, and its job is to hand out the broker's parts.
+field-leak mds_kafka_broker_server::state::BrokerState::catalog
+field-leak mds_kafka_broker_server::state::BrokerState::cluster
+field-leak mds_kafka_broker_server::state::BrokerState::groups
+field-leak mds_kafka_broker_server::state::BrokerState::producer_ids
+field-leak mds_kafka_broker_server::state::BrokerState::reader
+field-leak mds_kafka_broker_server::state::BrokerState::this
+field-leak mds_kafka_broker_server::state::BrokerState::topics
+field-leak mds_kafka_broker_server::state::BrokerState::wall
+field-leak mds_kafka_broker_server::state::BrokerState::writer
+
+# Stored values are plain records. The simulation's planted bugs overwrite these fields.
+field-leak mds_kafka_broker_storage::values::BrokerValue::heartbeat_ms
+field-leak mds_kafka_broker_storage::values::BrokerValue::rack
+field-leak mds_kafka_broker_storage::values::GroupMemberValue::assignment
+field-leak mds_kafka_broker_storage::values::GroupMemberValue::instance_id
+field-leak mds_kafka_broker_storage::values::GroupMemberValue::session_ms
+field-leak mds_kafka_broker_storage::values::GroupValue::generation
+field-leak mds_kafka_broker_storage::values::GroupValue::leader
+field-leak mds_kafka_broker_storage::values::OffsetValue::offset
+field-leak mds_kafka_broker_storage::values::TopicValue::partitions
+
+# Records of the vendored protocol code and of the model that generates it.
+field-leak mds_kafka_protocol_model::Field::fields
+field-leak mds_kafka_protocol_model::Field::kind
+field-leak mds_kafka_protocol_model::FieldMeta::fields
+field-leak mds_kafka_protocol_model::FieldMeta::kind
+field-leak mds_kafka_protocol_model::FieldMeta::tag
+field-leak mds_kafka_protocol_model::FieldMeta::version
+field-leak mds_kafka_protocol::consumer::ConsumerProtocolSubscription::owned_partitions
+field-leak mds_kafka_protocol::consumer::ConsumerProtocolSubscription::topics
+field-leak mds_kafka_protocol::record::inflated::Batch::records
+field-leak mds_kafka_protocol::record::Record::value
