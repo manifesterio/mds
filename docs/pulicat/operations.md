@@ -65,6 +65,9 @@ Alarm: over 1% refused for 5 minutes. `pulicat_requests_in_progress` (limit 1,02
 `pulicat_txns_queued` (4,096) and `pulicat_driver_events_waiting` (8,192) show how close it is.
 `pulicat_txns_queued` can reach 4,352: a submit is refused from 4,096 on, but an entry that found
 no free slot in time puts its transactions, at most 256, back into the queue.
+`pulicat_entries_past_bound_total` counts those entries. A rising count means that the replica is
+8,192 or more log positions behind the slot it would write; its transactions wait until it catches
+up.
 
 ### 2. The log nears DynamoDB's limit for one partition key
 
@@ -239,6 +242,7 @@ Alarm: any failure.
 | `pulicat_serving` | gauge | `virtual_table` | 1 while serving, 0 while the replica must reload |
 | `pulicat_chain_age_seconds` | gauge | `virtual_table` | age of the server's copy of the chain record |
 | `pulicat_entries_since_snapshot` | gauge | `virtual_table` | log entries applied after the published snapshot |
+| `pulicat_entries_past_bound_total` | counter | `virtual_table` | log entries not written because they would have landed past their dedup bound |
 | `pulicat_keys` | gauge | `virtual_table` | keys in the table |
 | `pulicat_process_resident_bytes` | gauge | none | the process's resident memory (Linux only) |
 | `kafka_request_bytes_held` | gauge | none | bytes of the requests a broker holds: read and not yet answered, or with batches not yet stored or refused |
