@@ -184,6 +184,11 @@ impl KvState {
     pub const fn applied(&self) -> LogPos {
         self.next
     }
+    /// The first position at which an outcome recorded at [`applied`](Self::applied) is
+    /// forgotten. An entry below it still finds every outcome recorded from now on.
+    pub(crate) fn dedup_horizon(&self) -> LogPos {
+        LogPos::new(self.next.get().saturating_add(self.window))
+    }
     /// The version and value of `key`, or `None` if it is absent.
     pub fn get(&self, key: &Key) -> Option<&(Version, Value)> {
         self.map.get(key).map(|entry| &**entry)

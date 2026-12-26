@@ -437,6 +437,7 @@ These are worked through in the design review that follows. Answers will be reco
 - **Replies:** each caller gets its own `Committed { pos, idx }` or `Aborted { .. }`, and only after the entry is applied locally.
 - **Retries while pending:** if a retry with the same `txn_id` arrives while the transaction is still queued or in flight, the reply is redirected to the new caller instead of queuing a duplicate. A transaction that already committed is answered from the dedup window (D13).
 - **Not taken from mds:** epochs, writer roles, heartbeats, ranked takeover, re-batching on retry.
+- Amended on 2026-12-26 by D92: an entry is resent only below its bound. When no slot below the bound is free, its transactions go back to the front of the queue and into a new entry. This is the one case of re-batching.
 
 **D29. Encoding: `serde` and `postcard` are the only dependencies allowed in `core`.**
 - Both are pure and deterministic. The dependency check allows exactly these two and rejects runtimes, clocks and randomness anywhere in core's dependency tree.
@@ -533,6 +534,7 @@ These are worked through in the design review that follows. Answers will be reco
 - `applied()` is the first unapplied position.
 - A retry with the same `txn_id` while the transaction is pending moves the reply to the new caller. The earlier caller is not answered by this replica.
 - The 2,900-line cap for `core` stays a target for E5. It is not enforced in CI.
+- Amended on 2026-12-26 by D92: "within it" is about when an attempt reaches a replica. How long the replica then takes to store its entry does not matter.
 
 **D45. Settled at the end of E5.**
 - **Each call is answered once.** A duplicate that arrives while its call is still waiting is ignored and never answered. A copy that arrives after the answer counts as a new call, so the replica keeps no memory of answered call ids.
@@ -812,6 +814,18 @@ These are worked through in the design review that follows. Answers will be reco
 - Reason: with any-broker, same-zone routing, every level-0 file holds every partition. Today's commit costs 2 ops per partition (an Append that writes an entry row, and a producer-state Put). At the 1 GB/s benchmark (6 brokers, 288 partitions) a file needs 3 + 288 + 288 = 579 ops, 6 `Submit`s and about 53K pulicat ops a second, and it cannot be one `Submit`, which breaks K4. With this op a file is one `Submit` of about 4 ops plus the Append, with one record row instead of 288 entry rows, and counters and producer states changed in place.
 - Considered and kept as the fallback: raise D20's op cap (the real bound is the 350 KB entry) and keep per-partition Puts. Rejected for now because it keeps one entry row per partition per file.
 - Amended on 2026-12-14 by D91: D84's signature gains `also` and `put_if`, and D87's overlap rule covers them.
+
+**D92. A replica writes an entry only where the dedup table can still recognise a repeat.**
+- When a replica builds an entry, it gives the entry a bound: the replica's applied position plus the dedup window. The writer never stores the entry at or past its bound.
+- Reason: an entry had no time limit. A replica that was cut off from the store, or that was still replaying the log, could store its copy of a transaction a window or more after another replica had committed it. The record was gone by then, so every replica applied the transaction again (issue #26).
+- Why the bound is enough: a replica puts a transaction into an entry only while it has not applied it. Any other copy is therefore at the applied position or later, and its record is still there at every position below the bound.
+- The bound stays the same while the entry is in flight, also when the entry is sent again after `Busy` or moves to a new loglet. The replica may have applied the other copy by then, so a newer bound would be too high.
+- When every slot below the bound is taken, the entry is not in the log and can no longer get there. Its transactions go back to the front of the queue, and their callers keep waiting. The next tick or submit puts those not answered yet into a new entry with a new bound.
+- The bound exists only in memory. The entry format, the apply rule and the snapshots do not change, so old and new binaries apply every log the same way. A server that runs an older binary has no bound and can still cause the defect until it is upgraded.
+- Cost: a replica that is more than a window behind builds and drops one entry per tick or accepted submit until it has caught up. It uses no log slots.
+- A loglet whose store assigns the positions must make "below the bound, or not at all" part of its append.
+- Not covered: a client's request that the network delivers after its transaction has left the dedup window. The replica cannot tell it from a new one.
+- Considered and rejected: store the applied position in the entry, and have every replica skip an entry that lands too late. This needs a new entry version, which an older binary takes for the end of the log.
 
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

@@ -400,6 +400,7 @@ impl Replica {
     ) {
         match result {
             VirtualResult::Appended(pos) => self.on_appended(pos, now, out),
+            VirtualResult::PastBound => self.requeue(),
             VirtualResult::Read(read) => self.on_read(read, now, out),
             VirtualResult::Tail(tail) => self.on_tail(tail, now, out),
             VirtualResult::Extend(result) => {
@@ -439,6 +440,17 @@ impl Replica {
         }
     }
 
+    /// The in-flight entry was refused at its bound: its transactions go back to the front of
+    /// the queue, in order, and their callers keep waiting. The next tick or submit builds a new
+    /// entry. This does not flush, because it can run inside the flush that sent the entry.
+    fn requeue(&mut self) {
+        if let Some(flight) = self.batcher.in_flight.take() {
+            for txn in flight.entry.entry().txns().iter().rev() {
+                self.batcher.queue.push_front(txn.clone());
+            }
+        }
+    }
+
     /// The reading role's call was refused: free the role, and let reads that were waiting
     /// on that tail check ask for a new one.
     fn read_refused(&mut self) {
@@ -451,7 +463,7 @@ impl Replica {
     }
 
     /// Starts the next append if none is in flight: as many queued transactions as fit. An
-    /// entry the log refused as busy is sent again first.
+    /// entry the log refused as busy is sent again first, with the bound it was built with.
     fn flush(&mut self, now: Instant, out: &mut Outbox<ReplicaMsg, ReplicaDest>) {
         if self.lost {
             return;
@@ -494,9 +506,13 @@ impl Replica {
                 txns.extend(self.batcher.queue.pop_front());
             }
             let ids: Vec<TxnId> = txns.iter().map(Txn::id).collect();
+            // A transaction with a waiter is not applied here yet, so another replica's copy of
+            // it can only be at `applied()` or later, and is remembered below this bound. The
+            // bound must not move while the entry is in flight: that copy may be applied by then.
+            let before = self.kv.dedup_horizon();
             let built = DataEntry::new(batch, txns)
                 .ok()
-                .and_then(|entry| EncodedEntry::new(entry).ok());
+                .and_then(|entry| EncodedEntry::new(entry, before).ok());
             let Some(entry) = built else {
                 // Not reachable while the size is exact; the transactions are answered, not lost.
                 for id in ids {
@@ -948,9 +964,10 @@ mod tests {
                 break;
             };
             txns.push(next.clone());
+            let before = LogPos::new(crate::DEDUP_WINDOW);
             let encoded = DataEntry::new(batch, txns.clone())
                 .ok()
-                .and_then(|entry| EncodedEntry::new(entry).ok());
+                .and_then(|entry| EncodedEntry::new(entry, before).ok());
             let Some(encoded) = encoded else {
                 let rejected = txns.pop();
                 if let (true, Some(txn)) = (txns.is_empty(), rejected) {
@@ -1106,7 +1123,8 @@ mod tests {
 
     fn occupy_append_role(r: &mut Replica) {
         let batch = BatchId::new(ReplicaId::new(9), 0);
-        let entry = EncodedEntry::new(DataEntry::new(batch, vec![txn(99, 1, 1)]).unwrap()).unwrap();
+        let data = DataEntry::new(batch, vec![txn(99, 1, 1)]).unwrap();
+        let entry = EncodedEntry::new(data, LogPos::new(u64::MAX)).unwrap();
         let held = VirtualMsg::Call {
             call: CallId::new(1000),
             req: VirtualRequest::Append(entry),
@@ -1363,8 +1381,8 @@ mod tests {
         /// A data entry another replica wrote at `pos`, put straight into the store.
         fn foreign(&mut self, pos: u64, id: u64) {
             let batch = BatchId::new(ReplicaId::new(7), pos);
-            let entry =
-                EncodedEntry::new(DataEntry::new(batch, vec![txn(id, 1, 1)]).unwrap()).unwrap();
+            let data = DataEntry::new(batch, vec![txn(id, 1, 1)]).unwrap();
+            let entry = EncodedEntry::new(data, LogPos::new(u64::MAX)).unwrap();
             let key = crate::StoreKey::for_slot(LogletId::new(1), LogPos::new(pos));
             self.slots.insert(key, entry.bytes().clone());
         }
@@ -1665,6 +1683,70 @@ mod tests {
         let batch = BatchId::new(ReplicaId::new(7), pos);
         let entry = DataEntry::new(batch, vec![put_txn(id, 1, None)]).unwrap();
         (LogPos::new(pos), entry)
+    }
+
+    /// Two other entries fill the slots below the bound while the entry waits to be sent again.
+    /// A bound taken anew at the resend would let the entry land past the window.
+    #[test]
+    fn an_entry_sent_again_after_busy_keeps_its_bound() {
+        let new_log = || VirtualLog::new(ReplicaId::new(1));
+        let mut rig = Rig::new();
+        rig.r = Replica::from_state(new_log(), KvState::new(2));
+        occupy_append_role(&mut rig.r);
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        assert_eq!(rig.r.busy_retries(), 1);
+        for pos in [0, 1] {
+            rig.foreign(pos, 50 + pos);
+            let (at, entry) = other_writers_entry(pos, 50 + pos);
+            assert!(rig.r.kv.apply_entry(at, &entry).is_ok());
+        }
+        // The log is free again.
+        rig.r.log = new_log();
+        rig.tick();
+        rig.run();
+        assert_eq!((rig.slots.len(), rig.r.queued()), (2, 1));
+        assert_eq!(rig.answered(1), None);
+        // The next tick builds a new entry, whose bound counts from the position applied now.
+        rig.tick();
+        rig.run();
+        assert_eq!(rig.answered(1), Some(&committed(2)));
+        assert_eq!((rig.slots.len(), rig.r.queued()), (3, 0));
+    }
+
+    /// The transactions of a refused entry go first in the next one, in their order. One that
+    /// another replica's entry has answered meanwhile is left out.
+    #[test]
+    fn a_refused_entry_goes_back_to_the_front_of_the_queue() {
+        let mut rig = Rig::new();
+        rig.r = Replica::from_state(VirtualLog::new(ReplicaId::new(1)), KvState::new(1));
+        rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
+        rig.settle(|req| matches!(req, crate::StoreRequest::PutIfAbsent { .. }));
+        // The first write is out, so the next three transactions go as one entry.
+        for n in 2..=4 {
+            rig.call(n, ReplicaRequest::Submit(put_txn(n, 1, None)));
+        }
+        let (_, copy) = other_writers_entry(1, 3);
+        let copy = EncodedEntry::new(copy, LogPos::new(u64::MAX)).unwrap();
+        let key = crate::StoreKey::for_slot(LogletId::new(1), LogPos::new(1));
+        rig.slots.insert(key, copy.bytes().clone());
+        rig.release();
+        assert_eq!((rig.r.queued(), rig.r.pending_txns()), (3, 3));
+        rig.call(5, ReplicaRequest::Submit(put_txn(5, 1, None)));
+        for _ in 0..3 {
+            rig.run();
+            rig.tick();
+        }
+        rig.run();
+        assert_eq!(rig.answered(3), Some(&committed(1)));
+        let at = |idx| {
+            ReplicaResult::Txn(TxnOutcome::Committed {
+                version: Version::new(LogPos::new(2), idx),
+                counters: vec![],
+            })
+        };
+        for (n, idx) in [(2, 0), (4, 1), (5, 2)] {
+            assert_eq!(rig.answered(n), Some(&at(idx)), "call {n}");
+        }
     }
 
     fn linearizable_get() -> ReplicaRequest {

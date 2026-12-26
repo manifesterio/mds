@@ -23,8 +23,9 @@ use std::collections::BTreeMap;
 /// What a caller asks of the virtual log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VirtualRequest {
-    /// Write the entry at the next virtual position. Never fails: when the tail loglet turns
-    /// out to be sealed, the entry is written to the tail of the newer chain instead.
+    /// Write the entry at the next virtual position, if that is below the entry's bound. When
+    /// the tail loglet turns out to be sealed, the entry is written to the tail of the newer
+    /// chain instead.
     Append(EncodedEntry),
     /// Read data entries from the segment that holds `from`, at most `limit`.
     ReadNext { from: LogPos, limit: ListLimit },
@@ -74,6 +75,9 @@ pub enum ExtendResult {
 pub enum VirtualResult {
     /// The entry is durable at this virtual position.
     Appended(LogPos),
+    /// Every position below the entry's bound is taken. The entry is not in the log and never
+    /// will be.
+    PastBound,
     Read(VirtualRead),
     /// The first virtual position with no entry.
     Tail(LogPos),
@@ -546,6 +550,9 @@ impl VirtualLog {
                 self.reply_role(true, VirtualResult::Appended(pos), out);
             }
             LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(true, id, out),
+            LogletResult::Append(AppendResult::PastBound) => {
+                self.reply_role(true, VirtualResult::PastBound, out);
+            }
             LogletResult::Tail(Tail::Open { next }) if self.read.is_some() => {
                 self.reply_role(false, VirtualResult::Tail(next), out);
             }
@@ -1039,7 +1046,8 @@ mod tests {
         };
         let txn = Txn::new(TxnId::new([1; 16]), vec![op]).unwrap();
         let batch = BatchId::new(ReplicaId::new(1), 0);
-        EncodedEntry::new(DataEntry::new(batch, vec![txn]).unwrap()).unwrap()
+        let data = DataEntry::new(batch, vec![txn]).unwrap();
+        EncodedEntry::new(data, LogPos::new(u64::MAX)).unwrap()
     }
 
     /// A log whose cached chain is `chain`, read at time 0, with no call in progress. An

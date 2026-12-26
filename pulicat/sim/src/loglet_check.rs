@@ -32,6 +32,7 @@ impl Ledger {
                 self.rejected.push(batch);
                 self.seals.push(end);
             }
+            AppendResult::PastBound => self.rejected.push(batch),
         }
     }
     pub fn seal_told(&mut self, result: SealResult) {
@@ -181,7 +182,7 @@ pub enum ViolationKind {
     SealDisagree,
     /// More than one seal marker exists.
     MultipleSeals,
-    /// An append answered `Sealed` is nevertheless in the loglet.
+    /// An append answered `Sealed` or `PastBound` is nevertheless in the loglet.
     RejectedPresent,
 }
 
@@ -286,7 +287,7 @@ pub fn seal_agreement(contents: &Contents, ledger: &Ledger) -> Check {
     }
 }
 
-/// No append answered `Sealed` is in the loglet.
+/// No append answered `Sealed` or `PastBound` is in the loglet.
 pub fn rejected_absent(contents: &Contents, ledger: &Ledger) -> Check {
     let rejected: BTreeSet<&BatchId> = ledger.rejected.iter().collect();
     for (pos, batch) in contents.data_batches() {

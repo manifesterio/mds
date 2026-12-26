@@ -276,7 +276,8 @@ fn restored_rig() -> Rig {
         .handle(chain_create_request(&chain).unwrap());
     let layout = LogletLayout::new(loglet, LogPos::new(FIRST));
     for p in FIRST..TAIL {
-        let value = EncodedEntry::new(entries[usize::try_from(p).unwrap()].clone()).unwrap();
+        let entry = entries[usize::try_from(p).unwrap()].clone();
+        let value = EncodedEntry::new(entry, LogPos::new(u64::MAX)).unwrap();
         stores
             .store_for(&VirtualDest::Loglet(config()))
             .unwrap()

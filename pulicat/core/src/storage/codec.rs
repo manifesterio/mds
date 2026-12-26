@@ -1,6 +1,7 @@
 //! Byte encoding of stored records (postcard). Decoding runs every validation check.
 use crate::{
-    BatchId, Chain, ChainVersion, DataEntry, Entry, EntryV, OpenSegment, SealedSegment, StoreValue,
+    BatchId, Chain, ChainVersion, DataEntry, Entry, EntryV, LogPos, OpenSegment, SealedSegment,
+    StoreValue,
 };
 use std::sync::Arc;
 
@@ -78,10 +79,13 @@ pub struct EncodedEntry {
     batch: BatchId,
     bytes: StoreValue,
     entry: Arc<DataEntry>,
+    before: LogPos,
 }
 
 impl EncodedEntry {
-    pub fn new(entry: DataEntry) -> Result<Self, EncodedEntryError> {
+    /// `before` is the entry's bound: a writer stores the entry below that position or not at
+    /// all. The bound is not part of the bytes.
+    pub fn new(entry: DataEntry, before: LogPos) -> Result<Self, EncodedEntryError> {
         let batch = entry.batch();
         let wrapped = EntryV::V1(Entry::Data(entry));
         let bytes = encode_entry(&wrapped).map_err(|_| EncodedEntryError::Encode)?;
@@ -96,6 +100,7 @@ impl EncodedEntry {
             batch,
             bytes,
             entry: Arc::new(entry),
+            before,
         })
     }
     pub fn batch(&self) -> BatchId {
@@ -107,6 +112,10 @@ impl EncodedEntry {
     /// The entry that [`bytes`](Self::bytes) encodes.
     pub fn entry(&self) -> &DataEntry {
         &self.entry
+    }
+    /// The entry may be stored only below this position.
+    pub fn before(&self) -> LogPos {
+        self.before
     }
 }
 
@@ -308,15 +317,16 @@ mod tests {
         DataEntry::new(BatchId::new(ReplicaId::new(1), 0), txns).unwrap()
     }
 
+    fn encoded(entry: DataEntry) -> Result<EncodedEntry, EncodedEntryError> {
+        EncodedEntry::new(entry, LogPos::new(u64::MAX))
+    }
+
     #[test]
     fn encoded_entry_size_limit() {
-        let ok = EncodedEntry::new(entry_of_puts(5)).unwrap();
+        let ok = encoded(entry_of_puts(5)).unwrap();
         assert!(ok.bytes().as_bytes().len() <= MAX_ENTRY_BYTES);
         assert_eq!(ok.batch(), BatchId::new(ReplicaId::new(1), 0));
-        assert_eq!(
-            EncodedEntry::new(entry_of_puts(6)),
-            Err(EncodedEntryError::TooLarge)
-        );
+        assert_eq!(encoded(entry_of_puts(6)), Err(EncodedEntryError::TooLarge));
     }
 
     fn append_of_size(extra: usize) -> DataEntry {
@@ -341,10 +351,10 @@ mod tests {
     #[test]
     fn an_append_with_many_extras_is_refused_past_the_size_limit() {
         // Each extra counter takes about 920 bytes, so 380 fit and 400 do not.
-        let ok = EncodedEntry::new(append_of_size(380)).unwrap();
+        let ok = encoded(append_of_size(380)).unwrap();
         assert!(ok.bytes().as_bytes().len() <= MAX_ENTRY_BYTES);
         assert_eq!(
-            EncodedEntry::new(append_of_size(400)),
+            encoded(append_of_size(400)),
             Err(EncodedEntryError::TooLarge)
         );
     }
