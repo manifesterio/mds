@@ -1,6 +1,7 @@
 //! An Extend that stops halfway leaves the tail loglet sealed while the chain record does not name
 //! the next loglet yet. These tests send linearizable reads to a server that is behind while the
-//! log is in that state.
+//! log is in that state. One test sends the read after a finished Extend, to a server that was idle
+//! during it.
 //!
 //! The servers are real `Replica` state machines with their production constants, over one
 //! in-memory store. The tests use only the public interface: `receive`, `tick`, and the store
@@ -156,6 +157,21 @@ impl Table {
         }
         panic!("server B does not answer")
     }
+
+    /// The operator replaces the first loglet through B, and B commits a write in the next one,
+    /// while server A does nothing.
+    fn extend_and_write(&mut self) {
+        let extended = self.ask_b(extend());
+        assert!(
+            matches!(
+                extended,
+                ReplicaResult::Extend(ExtendResult::Extended { .. })
+            ),
+            "{extended:?}"
+        );
+        let written = self.ask_b(put(ENTRIES, "new"));
+        assert_eq!(committed_at(&written), Some(ENTRIES));
+    }
 }
 
 fn key() -> Key {
@@ -207,9 +223,16 @@ fn extend() -> ReplicaRequest {
     }
 }
 
-/// Server B has committed `ENTRIES` entries. The server that ran the Extend wrote the seal and
-/// stopped before it wrote the chain record. Server A has just started and has applied nothing.
-fn interrupted_extend() -> Table {
+/// What a read answers once the write of `extend_and_write` is applied.
+fn new_write() -> ReplicaResult {
+    ReplicaResult::Got {
+        at: LogPos::new(ENTRIES + 1),
+        found: Some((Version::new(LogPos::new(ENTRIES), 0), value("new"))),
+    }
+}
+
+/// Server B has committed `ENTRIES` entries. Server A has just started and has applied nothing.
+fn written_log() -> Table {
     let mut store = MemStore::new(1, StoreFaults::default());
     store.handle(chain_create_request(&Chain::genesis(config())).unwrap());
     let mut table = Table {
@@ -221,7 +244,13 @@ fn interrupted_extend() -> Table {
     for n in 0..ENTRIES {
         assert_eq!(committed_at(&table.ask_b(put(n, "old"))), Some(n));
     }
+    table
+}
 
+/// The log of `written_log`, after the server that ran the Extend wrote the seal and stopped before
+/// it wrote the chain record.
+fn interrupted_extend() -> Table {
+    let mut table = written_log();
     let mut stopped = Server::start(0xC);
     stopped.call(extend(), table.now);
     while !matches!(
@@ -270,25 +299,12 @@ fn a_linearizable_read_sees_a_write_in_the_loglet_after_the_seal() {
     let early = table.a.call(get(ReadConsistency::Linearizable), table.now);
     table.run(SEC);
 
-    let extended = table.ask_b(extend());
-    assert!(
-        matches!(
-            extended,
-            ReplicaResult::Extend(ExtendResult::Extended { .. })
-        ),
-        "{extended:?}"
-    );
-    let written = table.ask_b(put(ENTRIES, "new"));
-    assert_eq!(committed_at(&written), Some(ENTRIES));
+    table.extend_and_write();
     let late = table.a.call(get(ReadConsistency::Linearizable), table.now);
 
     table.run(SEC);
-    let new_write = ReplicaResult::Got {
-        at: LogPos::new(ENTRIES + 1),
-        found: Some((Version::new(LogPos::new(ENTRIES), 0), value("new"))),
-    };
     for call in [early, late] {
-        assert_eq!(table.a.answers.get(&call), Some(&new_write));
+        assert_eq!(table.a.answers.get(&call), Some(&new_write()));
     }
 
     // A also writes again.
@@ -297,4 +313,33 @@ fn a_linearizable_read_sees_a_write_in_the_loglet_after_the_seal() {
     let position = table.a.answers.get(&write).and_then(committed_at);
     assert_eq!(position, Some(ENTRIES + 1));
     assert_eq!(table.a.replica.state(), table.b.replica.state());
+}
+
+/// A has applied every entry and is idle while B replaces the loglet and commits a write in the next
+/// one. A still takes the sealed loglet for the tail, so its tail check finds the seal. The write
+/// was acknowledged before the read arrived, so A must not answer with the value below the seal.
+#[test]
+fn a_linearizable_read_at_an_idle_server_sees_a_write_in_the_loglet_after_the_seal() {
+    let mut table = written_log();
+    table.run(SEC);
+    assert_eq!(table.a.applied(), ENTRIES);
+    assert!(table.a.wire.is_empty(), "A is not idle");
+
+    table.extend_and_write();
+    let read = table.a.call(get(ReadConsistency::Linearizable), table.now);
+    let sealed = LogletId::new(1);
+    assert!(
+        matches!(table.a.wire.front(), Some(Pending::Loglet(asked, ..)) if *asked == sealed),
+        "A does not check the tail in the sealed loglet"
+    );
+    // A gets no tick here, so it reads the chain record only because it has found the seal.
+    while !matches!(table.a.wire.front(), Some(Pending::Meta(..))) {
+        let served = table.a.serve_one(&mut table.store, table.now);
+        assert!(served, "A does not find the seal");
+    }
+    assert_eq!(table.a.answers.get(&read), None);
+
+    // The stores answer, so the read does not have to wait until its time is up.
+    table.run(SEC);
+    assert_eq!(table.a.answers.get(&read), Some(&new_write()));
 }
