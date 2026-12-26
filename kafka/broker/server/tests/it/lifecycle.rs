@@ -3,7 +3,7 @@ use crate::common::{
     start_with,
 };
 use mds_kafka_broker_storage::kv::WallClock;
-use mds_kafka_broker_storage::values::{BrokerValue, FenceValue};
+use mds_kafka_broker_storage::values::{BrokerValue, FenceValue, decode_counter};
 use mds_kafka_protocol::{DescribeClusterRequest, MetadataRequest};
 use prost::Message as _;
 use std::sync::Arc;
@@ -295,6 +295,40 @@ async fn a_dead_broker_is_fenced_and_left_out() {
     assert_eq!(described(&serving).await, [0]);
     assert_eq!(holder(&fake, 7), None);
     assert!(fenced(&fake, 40));
+}
+
+/// Only the difference between clocks counts, so the peers of a broker with a fast clock are
+/// brokers with a slow one.
+#[tokio::test(start_paused = true)]
+async fn a_broker_a_minute_ahead_of_its_peers_lists_them_and_lets_them_keep_their_runs() {
+    let fake = Fake::default();
+    let wall = fake.wall();
+    let ahead = WallClock::from_fn(move || wall.now_ms() + 60_000);
+    let fast = Serving::with_wall(&fake, ahead).await;
+    // Half a second apart: a fence sent as its run heartbeats finds a new version and aborts, so
+    // brokers in step would keep their runs whatever the clocks say.
+    sleep(Duration::from_millis(500)).await;
+    let _first_peer = fast.beside(1).await;
+    sleep(Duration::from_millis(500)).await;
+    let _second_peer = fast.beside(2).await;
+    // Broker 0 reads the brokers again at 2 s.
+    sleep(Duration::from_millis(1_500)).await;
+    let mut listed_all = 0;
+    for _ in 0..60 {
+        sleep(Duration::from_secs(1)).await;
+        listed_all += u32::from(described(&fast).await == [0, 1, 2]);
+    }
+    let runs = decode_counter(&fake.value(b"runs").unwrap()).unwrap();
+    assert_eq!(
+        (runs, listed_all),
+        (3, 60),
+        "(runs the 3 healthy brokers needed in a minute, checks of 60 in which broker 0 listed all)"
+    );
+    assert_eq!(
+        (holder(&fake, 1), holder(&fake, 2)),
+        (Some(2), Some(3)),
+        "the runs that hold nodes 1 and 2; their first are 2 and 3"
+    );
 }
 
 #[tokio::test(start_paused = true)]
