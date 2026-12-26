@@ -81,6 +81,10 @@ pub enum VirtualResult {
     Read(VirtualRead),
     /// The first virtual position with no entry.
     Tail(LogPos),
+    /// The loglet that was checked is sealed. A newer chain may already name another tail with
+    /// entries in it, so the end of the log is not known. The chain is being read again; check
+    /// the tail again later.
+    TailSealed,
     Extend(ExtendResult),
     /// The call's role was already busy; this one was not started.
     Busy,
@@ -524,14 +528,9 @@ impl VirtualLog {
         }
     }
 
-    /// The loglet `sealed` is closed: its call waits for a chain whose tail is another loglet.
-    fn wait_for_chain(
-        &mut self,
-        append: bool,
-        sealed: LogletId,
-        out: &mut Outbox<VirtualMsg, VirtualDest>,
-    ) {
-        if let Some(r) = self.role(append) {
+    /// The loglet `sealed` is closed: the append waits for a chain whose tail is another loglet.
+    fn wait_for_chain(&mut self, sealed: LogletId, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        if let Some(r) = self.append.as_mut() {
             r.step = Step::Waiting {
                 sealed: Some(sealed),
             };
@@ -549,7 +548,7 @@ impl VirtualLog {
             LogletResult::Append(AppendResult::Appended(pos)) => {
                 self.reply_role(true, VirtualResult::Appended(pos), out);
             }
-            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(true, id, out),
+            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(id, out),
             LogletResult::Append(AppendResult::PastBound) => {
                 self.reply_role(true, VirtualResult::PastBound, out);
             }
@@ -557,7 +556,8 @@ impl VirtualLog {
                 self.reply_role(false, VirtualResult::Tail(next), out);
             }
             LogletResult::Tail(Tail::Sealed { .. }) if self.read.is_some() => {
-                self.wait_for_chain(false, id, out);
+                self.reply_role(false, VirtualResult::TailSealed, out);
+                self.poll(out);
             }
             // No read is waiting, so this answers the extend's own tail check.
             LogletResult::Tail(Tail::Open { next: end } | Tail::Sealed { end }) => {
@@ -633,7 +633,7 @@ impl VirtualLog {
                     limit: *limit,
                 },
             };
-            if matches!(r.step, Step::Waiting { sealed: Some(_) }) && append {
+            if matches!(r.step, Step::Waiting { sealed: Some(_) }) {
                 bump(&mut self.stats.moved);
             }
             r.step = Step::Asking(seg.id);
