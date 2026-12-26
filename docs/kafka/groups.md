@@ -123,7 +123,7 @@ of member m, **NEW(m)** new-member join timeout, **PEND(m)** pending-member time
 | T23 | Stable | JoinGroup from the leader, or from a follower with changed metadata, or from a new member | PreparingRebalance | DJ started; NEW(m) for a new member | none | parked |
 | T24 | Stable | JoinGroup from a follower with unchanged metadata | Stable | none | none | now: current generation, protocol, leader; no member list |
 | T25 | Stable | LeaveGroup; or SESS(m) expires | PreparingRebalance | DJ started; the member's timers stopped | none | LeaveGroup answered NONE |
-| T26 | Stable | static member replaced, protocol of the next generation unchanged | Stable | SESS(new ID) started | STATIC-WRITE | the replacing join, after the write |
+| T26 | Stable | static member replaced, protocol of the next generation unchanged | Stable | SESS(new ID) started, and restarted when the join is answered | STATIC-WRITE | the replacing join, after the write |
 | T27 | Stable | static member replaced, the protocol would change | PreparingRebalance | DJ started; SESS(new ID) started | none | parked |
 | T28 | Stable | DS expires: a member of the generation never sent SyncGroup | PreparingRebalance | DJ started; the members that did not sync are removed | none | none |
 | T29 | any | the owner stops being the owner, or a group `Submit` aborts at op 0 | gone from this broker | every timer stopped | none | every parked JoinGroup and SyncGroup: NOT_COORDINATOR |
@@ -148,9 +148,9 @@ Rules behind the table:
 - **The protocol is chosen at T9:** each member votes for its first-listed protocol that every
   member supports; the most votes win; a tie goes to the lowest protocol name (**Difference** D7).
 - **A member parked in JoinGroup or SyncGroup cannot expire** (its SESS fires and is ignored). It is
-  re-armed when its join is answered (T9) and whenever its SyncGroup is answered, with its
-  assignment (T16) or with an error (T17, T18, a SYNC-WRITE timeout). A new member can expire
-  while parked: NEW(m) applies (T7).
+  re-armed when its join is answered (T9, T26, a STATIC-WRITE timeout) and whenever its SyncGroup
+  is answered, with its assignment (T16) or with an error (T17, T18, a SYNC-WRITE timeout). A new
+  member can expire while parked: NEW(m) applies (T7).
 
 ### 2.3 Timers
 
@@ -187,7 +187,7 @@ Facts about the timers:
 - **SESS(m) restarts on:** Heartbeat in CompletingRebalance, PreparingRebalance and Stable;
   SyncGroup in Stable; OffsetCommit in Stable and PreparingRebalance; the member's join being
   answered at T9; the member's waiting SyncGroup being answered, with its assignment or an error;
-  a static replacement; loading.
+  a static replacement, and again when the replacing join is answered; loading.
 - **SESS(m) is never written.** A new owner starts every member's session afresh (T30).
 
 ### 2.4 The writes
@@ -747,7 +747,7 @@ the leader. Stable, generation 7, protocol `range`.
 |---|---|---|---|---|---|---|
 | 1 | 0.00 | c2 | its process is killed | Stable | none | none |
 | 2 | 10.00 | c2′ | JoinGroup v9, member ID `""`, instance ID `payments-svc-2` | Stable; member c2 renamed to `payments-svc-2-b3f1…`; SESS 45 s from 10.00; protocol unchanged | STATIC-WRITE: `Submit[Check ge/9 @f, Put g/9 = {STABLE, 7, …, leader c1}, Delete gm/9/7/payments-svc-2-5d90…, Put gm/9/7/payments-svc-2-b3f1…]` | parked until the write |
-| 3 | 10.04 | owner | STATIC-WRITE succeeded | Stable, generation 7 | none | c2′: member ID `payments-svc-2-b3f1…`, generation 7, leader c1, no members, `skip_assignment` false |
+| 3 | 10.04 | owner | STATIC-WRITE succeeded | Stable, generation 7; SESS 45 s from 10.04 | none | c2′: member ID `payments-svc-2-b3f1…`, generation 7, leader c1, no members, `skip_assignment` false |
 | 4 | 10.06 | c2′ | SyncGroup generation 7 | Stable | none | its stored assignment (the same partitions as before) |
 | 5 | 12.00 | zombie | Heartbeat with `payments-svc-2-5d90…` | Stable | none | FENCED_INSTANCE_ID |
 | 6 | 44.00 | owner | the old SESS fires | Stable; nothing: the old ID is no longer a member | none | none |
