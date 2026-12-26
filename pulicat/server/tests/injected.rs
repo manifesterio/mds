@@ -7,13 +7,17 @@ use common::mem::{
     GRACE_MS, Mem, config, env_of, gated, injected, numbered, overload, put, start, submit,
 };
 use pulicat_core::{CasStore, Chain, KvState, ReplicaId, StoredChain, VirtualTableId};
+use pulicat_proto::in_process;
 use pulicat_server::MAX_REQUESTS_IN_PROGRESS;
+use pulicat_server::config::Config;
 use pulicat_server::driver::Driver;
-use pulicat_server::env::{DynStore, ReplicaIds, WallClock};
+use pulicat_server::env::{DynStore, Injected, ReplicaIds, WallClock};
 use pulicat_server::pb;
+use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
+use pulicat_server::pb::read_consistency::Level;
 use pulicat_server::pb::submit_response::Outcome;
-use pulicat_server::run::MAX_REQUESTS_PER_CONNECTION;
+use pulicat_server::run::{Connections, MAX_REQUESTS_PER_CONNECTION, Running, serve_with};
 use pulicat_server::stores::{AnyStore, BackendClient, StoreFactory, Stores};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -96,6 +100,88 @@ async fn the_snapshot_and_trim_grace_use_the_injected_clock() {
     now.store(1_000_000 + GRACE_MS, Ordering::SeqCst);
     let due = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
     assert!(!due.deleted.is_empty(), "{due:?}");
+}
+
+async fn snapshot(admin: &mut AdminClient<Channel>) -> pb::SnapshotResponse {
+    let done = admin.snapshot(pb::SnapshotRequest {}).await;
+    done.unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn a_snapshot_with_nothing_new_answers_the_published_one_and_changes_nothing() {
+    let mut s = start(config("injected"), |i| {
+        env_of(i, WallClock::system(), ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, numbered(1)).await;
+    let first = snapshot(&mut s.admin).await;
+    let chain = chain_of(&s.meta).await;
+
+    for _ in 0..3 {
+        assert_eq!(snapshot(&mut s.admin).await, first);
+    }
+    assert_eq!(chain_of(&s.meta).await, chain);
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 1);
+
+    // One new commit is enough for the next snapshot to be a new one.
+    submit(&mut s.kv, numbered(2)).await;
+    let next = snapshot(&mut s.admin).await;
+    assert!(next.covers > first.covers, "{next:?} after {first:?}");
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 2);
+    s.running.stop().await;
+}
+
+/// A server configured by `config` on the stores of `injected`, which other servers may share.
+async fn server_on(
+    injected: &Injected,
+    config: Config,
+) -> (Running, KvClient<Channel>, AdminClient<Channel>) {
+    let (client, kv_channel) = in_process::pair();
+    let (admin, admin_channel) = in_process::pair();
+    let env = env_of(injected.clone(), WallClock::system(), ReplicaIds::random());
+    let running = serve_with(env, Connections { client, admin }, config)
+        .await
+        .unwrap();
+    let kv = KvClient::new(kv_channel);
+    (running, kv, AdminClient::new(admin_channel))
+}
+
+async fn has_key(kv: &mut KvClient<Channel>, key: &str, level: Level) -> bool {
+    let request = pb::GetRequest {
+        key: key.as_bytes().to_vec(),
+        consistency: Some(pb::ReadConsistency { level: Some(level) }),
+    };
+    let got = kv.get(request).await.unwrap().into_inner();
+    got.state.unwrap().found.is_some()
+}
+
+/// Server B looks for the entries of other servers only every 3 s. So when it is asked for a
+/// snapshot, its own state ends exactly where the published snapshot does, although server A has
+/// committed one more transaction.
+#[tokio::test]
+async fn a_server_that_is_behind_snapshots_what_another_server_committed() {
+    let (injected, meta, _snapshots) = injected();
+    let (a, mut a_kv, mut a_admin) = server_on(&injected, config("injected")).await;
+    submit(&mut a_kv, numbered(1)).await;
+    let first = snapshot(&mut a_admin).await;
+
+    let mut slow = config("injected");
+    slow.tick = Duration::from_secs(3);
+    let (b, mut b_kv, mut b_admin) = server_on(&injected, slow).await;
+    let linearizable = Level::Linearizable(pb::Linearizable {});
+    assert!(has_key(&mut b_kv, "k1", linearizable).await);
+    submit(&mut a_kv, numbered(2)).await;
+    let behind = !has_key(&mut b_kv, "k2", Level::Stale(pb::Stale {})).await;
+    assert!(behind, "server B already applied the new entry");
+
+    let second = snapshot(&mut b_admin).await;
+    assert!(second.covers > first.covers, "{second:?} after {first:?}");
+    let chain = chain_of(&meta).await;
+    let published = chain.snapshot().unwrap();
+    assert_eq!(published.id().get(), second.snapshot_id);
+    assert_eq!(published.covers().get(), second.covers);
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test]
