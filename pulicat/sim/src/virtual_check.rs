@@ -414,7 +414,7 @@ pub fn extend_results_match_chain(history: &ChainHistory, ledger: &VirtualLedger
         let ok = match t.result {
             ExtendResult::Extended { .. } | ExtendResult::AlreadyExtended { .. } => holds,
             ExtendResult::Diverged { .. } => !holds,
-            ExtendResult::Exhausted => true,
+            ExtendResult::Exhausted | ExtendResult::ChainFull => true,
         };
         if !ok {
             return Err(fail(

@@ -679,6 +679,11 @@ These are worked through in the design review that follows. Answers will be reco
 - A loglet on a backend the process does not run, or with a table name or prefix it cannot use, answers `INVALID_ARGUMENT`.
 - A loglet whose storage cannot be read answers `FAILED_PRECONDITION`. The check reads one slot no loglet uses (loglet 0, position 0); a read error does not tell a missing table or bucket from an outage, so one code covers both.
 - Before this, either case sealed the tail and left an unreachable one, and no later `Extend` could seal it, so the log was stuck for good.
+- Amended on 2026-12-26: `Extend` also checks that the next chain record fits in one stored value (D53). If it may not fit, the answer is `FAILED_PRECONDITION`, and the table can still be written. `Trim` frees the space.
+  - Reason: the size was checked after the seal. The table then had a sealed tail and no new one, and no write completed until a `Trim` and another `Extend` (issue #37).
+  - The end of the tail is not known before the seal. The record holds it twice, as the end of the sealed loglet and as the start of the new one. A position takes 1 to 10 bytes, so the check counts 10 bytes for each. For a short log that is up to 18 bytes more than the record will take.
+  - Not covered: the record grows between the check and the chain write, because a snapshot records its attempt at that moment. The size is checked again before the write, and the answer is the same, but the tail is sealed. Writes wait until a `Trim` makes room and another `Extend` adds the tail.
+  - An `Extend` of a tail that another server has already sealed gets the same check and the same answer. It cannot open the tail again.
 
 **D67. Snapshots and trim follow the Delos and Corfu pattern, at loglet granularity, plus a time-based grace period (like Delta Lake VACUUM).**
 - In v1, operators call the Admin `Snapshot` and `Trim` RPCs by hand.

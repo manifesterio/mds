@@ -6,7 +6,10 @@ mod common;
 use common::mem::{
     GRACE_MS, Mem, config, env_of, gated, injected, numbered, overload, put, start, submit,
 };
-use pulicat_core::{CasStore, Chain, KvState, ReplicaId, StoredChain, VirtualTableId};
+use pulicat_core::{
+    BucketName, CasStore, Chain, KeyPrefix, KvState, PutIfVersionOutcome, ReplicaId,
+    SnapshotLocation, StoreValue, StoredChain, VirtualTableId, WallTime, chain_key, encode_chain,
+};
 use pulicat_server::MAX_REQUESTS_IN_PROGRESS;
 use pulicat_server::driver::Driver;
 use pulicat_server::env::{DynStore, ReplicaIds, WallClock};
@@ -23,7 +26,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 async fn chain_of(meta: &Mem) -> Chain {
-    let stored = meta.get(pulicat_core::chain_key()).await.unwrap().unwrap();
+    let stored = meta.get(chain_key()).await.unwrap().unwrap();
     StoredChain::from_stored(&stored).unwrap().chain().clone()
 }
 
@@ -70,6 +73,68 @@ async fn an_extend_to_a_backend_the_injected_stores_do_not_serve_is_invalid() {
     };
     let status: Status = s.admin.extend(extend).await.unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument, "{status}");
+}
+
+/// Adds snapshot attempts to the stored chain until its record has less than 10 bytes left. That
+/// is too little for one more attempt or one more sealed loglet.
+async fn fill_chain_record(meta: &Mem) {
+    let stored = meta.get(chain_key()).await.unwrap().unwrap();
+    let mut chain = StoredChain::from_stored(&stored).unwrap().chain().clone();
+    // Long prefixes fill most of the record quickly, and empty ones fill what is left.
+    for prefix in ["p".repeat(512), String::new()] {
+        let at = SnapshotLocation {
+            bucket: BucketName::try_from("old".to_owned()).unwrap(),
+            prefix: KeyPrefix::try_from(prefix).unwrap(),
+        };
+        loop {
+            let (next, _) = chain.with_attempt(WallTime::new(0), at.clone()).unwrap();
+            if encode_chain(&next).unwrap().len() > StoreValue::MAX_LEN {
+                break;
+            }
+            chain = next;
+        }
+    }
+    let value = StoreValue::try_from(encode_chain(&chain).unwrap()).unwrap();
+    let version = stored.version().clone();
+    let written = meta.put_if_version(chain_key(), value, version).await;
+    assert!(matches!(written, Ok(PutIfVersionOutcome::Written(_))));
+}
+
+#[tokio::test]
+async fn a_full_chain_record_refuses_an_extend_until_a_trim_makes_room() {
+    let mut s = start(config("injected"), |i| {
+        env_of(
+            i,
+            WallClock::from_fn(|| 1_000_000),
+            ReplicaIds::from_fn(|| ReplicaId::new(1)),
+        )
+    })
+    .await;
+    submit(&mut s.kv, numbered(0)).await;
+    fill_chain_record(&s.meta).await;
+    let full = chain_of(&s.meta).await;
+    let extend = pb::ExtendRequest {
+        after: 1,
+        new: Some(pb::LogletConfig {
+            backend: Some(pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet {
+                table: "loglet".to_owned(),
+            })),
+        }),
+    };
+    let refused = s.admin.extend(extend.clone()).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    let refused = s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    assert!(chain_of(&s.meta).await == full, "the chain changed");
+    submit(&mut s.kv, numbered(1)).await;
+
+    s.admin.trim(pb::TrimRequest {}).await.unwrap();
+    let extended = s.admin.extend(extend).await.unwrap().into_inner().result;
+    assert!(
+        matches!(extended, Some(pb::extend_response::Result::Extended(_))),
+        "{extended:?}"
+    );
+    submit(&mut s.kv, numbered(2)).await;
 }
 
 #[tokio::test]

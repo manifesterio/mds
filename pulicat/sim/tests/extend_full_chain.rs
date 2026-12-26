@@ -20,7 +20,7 @@ const SEC: u64 = 1_000_000_000;
 const TICK: u64 = SEC / 20;
 
 /// The most bytes an `Extend` can add to a record that `chain_of` builds. The tail becomes a
-/// sealed segment of at most 25 bytes: 1 for the loglet id, 13 for the table name, 1 for the
+/// sealed segment of at most 25 bytes: 1 for the loglet id, 13 for its configuration, 1 for the
 /// start and up to 10 for the end. The new tail starts at that end, which takes up to 10 bytes
 /// where the old start took 1.
 const MOST_ADDED: usize = 25 + 9;
@@ -198,8 +198,7 @@ fn put(id: u8) -> ReplicaRequest {
 fn an_extend_with_no_room_is_refused_and_the_table_can_still_be_written() {
     let full = chain_of(StoreValue::MAX_LEN);
     let mut world = World::new(&full);
-    let refused = world.extend();
-    assert!(!is_extended(refused), "{refused:?}");
+    assert_eq!(world.extend(), ExtendResult::ChainFull);
     assert!(*world.stored().chain() == full, "the chain changed");
     let write = world.send(put(1));
     world.expect_commit(write);
@@ -221,8 +220,7 @@ fn an_extend_is_refused_from_one_byte_over_the_longest_record_it_could_write() {
     assert!(is_extended(extended), "{extended:?}");
 
     let mut world = World::new(&chain_of(StoreValue::MAX_LEN - MOST_ADDED + 1));
-    let refused = world.extend();
-    assert!(!is_extended(refused), "{refused:?}");
+    assert_eq!(world.extend(), ExtendResult::ChainFull);
     let write = world.send(put(1));
     world.expect_commit(write);
 }
@@ -237,8 +235,7 @@ fn a_tail_that_is_already_sealed_gets_a_successor_after_a_trim() {
     let value = StoreValue::try_from(seal).unwrap();
     world.store.handle(StoreRequest::PutIfAbsent { key, value });
     let write = world.send(put(1));
-    let refused = world.extend();
-    assert!(!is_extended(refused), "{refused:?}");
+    assert_eq!(world.extend(), ExtendResult::ChainFull);
     assert_eq!(world.answer(write, 10), None);
 
     world.trim();

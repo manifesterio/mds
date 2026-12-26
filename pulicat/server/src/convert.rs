@@ -362,6 +362,11 @@ pub fn extend_result(r: ReplicaResult) -> Result<pb::ExtendResponse, Status> {
                 }
                 ExtendResult::Diverged { version: v } => Outcome::Diverged(chain_version(v)),
                 ExtendResult::Exhausted => Outcome::Exhausted(pb::Exhausted {}),
+                ExtendResult::ChainFull => {
+                    return Err(Status::failed_precondition(
+                        "the chain record is full: run Trim to free space, then Extend again",
+                    ));
+                }
             }),
         }),
         ReplicaResult::Refused(why) => Err(refusal(why)),
