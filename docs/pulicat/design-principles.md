@@ -685,7 +685,7 @@ These are worked through in the design review that follows. Answers will be reco
 - There are no automatic triggers and no background jobs.
 
 **D68. Snapshot flow.**
-- Check that there is something new. Read the chain, then the slot of the first position the published snapshot does not cover, if that position is in the tail loglet. When the slot is empty, answer with the published snapshot and change nothing. In every other case, also when the read fails, go on.
+- Check that there is something to do. Read the chain. If it has a published snapshot and lists no sealed loglet, read the slot of the first position the snapshot does not cover. When the slot is empty, answer with the published snapshot and change nothing. In every other case, also when the read fails, go on.
 - Seal the tail with `Extend` (same config). P is the seal position.
 - The replica answers `Capture` with an O(1) copy of its state, once it has applied P. Q is its applied position, and Q ≥ P.
 - The attempt is recorded in the chain's garbage list. Its id is that chain version.
@@ -695,6 +695,8 @@ These are worked through in the design review that follows. Answers will be reco
 - Amended on 2026-12-26: the first step is new. Without it, a snapshot of a quiet table did all the work and was then refused (issue #36).
   - The check reads the stores and not the replica's applied position, because the replica may not have applied another server's commits yet.
   - One empty slot is enough. A loglet's slots fill in order and the seal takes the next free one, so no later entry exists and the tail is not sealed.
+  - The chain must list no sealed loglet, for two reasons. The tail then holds every position the snapshot does not cover, because a chain's first loglet never starts past its snapshot. And there is no loglet that a snapshot should retire.
+  - An `Extend` of a quiet table leaves a sealed loglet listed, and `Trim` cannot delete it before a snapshot retires it. An `ok` would hide that. The snapshot goes on, and it answers `ABORTED` until there is a new commit.
   - A tail check through the replica was rejected. When an `Extend` stopped between the seal and the chain write, the tail check waits for a chain that only another `Extend` writes, and the snapshot would never get to its own `Extend`.
 
 **D69. Snapshots live only in S3, whatever backend holds the log.**

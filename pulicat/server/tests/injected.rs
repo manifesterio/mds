@@ -4,7 +4,7 @@
 mod common;
 
 use common::mem::{
-    GRACE_MS, Mem, config, env_of, gated, injected, numbered, overload, put, start, submit,
+    GRACE_MS, Mem, Served, config, env_of, gated, injected, numbered, overload, put, start, submit,
 };
 use pulicat_core::{CasStore, Chain, KvState, ReplicaId, StoredChain, VirtualTableId};
 use pulicat_proto::in_process;
@@ -128,6 +128,67 @@ async fn a_snapshot_with_nothing_new_answers_the_published_one_and_changes_nothi
     let next = snapshot(&mut s.admin).await;
     assert!(next.covers > first.covers, "{next:?} after {first:?}");
     assert_eq!(s.snapshots.objects.lock().unwrap().len(), 2);
+    s.running.stop().await;
+}
+
+/// Moves the log to another table, as an operator does. Returns the id of the loglet this seals.
+async fn move_log(s: &mut Served) -> u64 {
+    let after = chain_of(&s.meta).await.tail().loglet().get();
+    let table = "elsewhere".to_owned();
+    let dynamo = pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table });
+    let new = Some(pb::LogletConfig {
+        backend: Some(dynamo),
+    });
+    let done = s.admin.extend(pb::ExtendRequest { after, new }).await;
+    let result = done.unwrap().into_inner().result;
+    let extended = matches!(result, Some(pb::extend_response::Result::Extended(_)));
+    assert!(extended, "{result:?}");
+    after
+}
+
+/// The commit is in the loglet that the extend sealed. The new tail is empty, which must not be
+/// taken for a table with nothing new.
+#[tokio::test]
+async fn a_snapshot_after_an_extend_covers_the_commit_before_the_extend() {
+    let mut s = start(config("injected"), |i| {
+        env_of(i, WallClock::system(), ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, numbered(1)).await;
+    let first = snapshot(&mut s.admin).await;
+    submit(&mut s.kv, numbered(2)).await;
+    move_log(&mut s).await;
+
+    let next = snapshot(&mut s.admin).await;
+    assert!(next.covers > first.covers, "{next:?} after {first:?}");
+    assert_ne!(next.snapshot_id, first.snapshot_id);
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 2);
+    s.running.stop().await;
+}
+
+/// Only a new snapshot lets `Trim` delete the loglet that the extend sealed. While nothing is
+/// committed there is no new snapshot, and the caller must be told.
+#[tokio::test]
+async fn a_snapshot_after_an_extend_of_a_quiet_table_is_refused_until_the_next_commit() {
+    let mut s = start(config("injected"), |i| {
+        env_of(i, WallClock::from_fn(|| 1_000_000), ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, numbered(1)).await;
+    snapshot(&mut s.admin).await;
+    let moved = move_log(&mut s).await;
+
+    let refused = s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Aborted, "{refused}");
+
+    submit(&mut s.kv, numbered(2)).await;
+    snapshot(&mut s.admin).await;
+    let trim = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
+    let old = pb::GarbageItem {
+        item: Some(pb::garbage_item::Item::Loglet(moved)),
+    };
+    let waits = trim.waiting.iter().any(|w| w.item.as_ref() == Some(&old));
+    assert!(waits, "loglet {moved} is not waiting: {trim:?}");
     s.running.stop().await;
 }
 

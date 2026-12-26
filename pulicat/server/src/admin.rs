@@ -76,19 +76,21 @@ impl PulicatAdmin {
     }
 
     /// `Admin.Snapshot`: seals the tail loglet, captures the state past it, registers the attempt
-    /// in the chain, uploads the object and publishes it. If nothing was committed since the
-    /// published snapshot, answers with that one and changes nothing.
+    /// in the chain, uploads the object and publishes it. If nothing was committed and the chain
+    /// was not extended since the published snapshot, answers with that one and changes nothing.
     pub async fn snapshot(&self) -> Result<pb::SnapshotResponse, Status> {
         let admin = self.snapshot_admin()?;
         let (driver, meta) = (&self.driver, &*self.meta);
         let _guard = admin.gate.acquire()?;
         let chain = read_chain(meta).await?;
         // This replica may not have applied another server's commits yet, so the stores decide
-        // whether there is something new. Slots fill in order and a seal takes the next one: when
-        // the first slot past the snapshot is empty, no later entry exists and the tail is open.
-        // A failed read decides nothing, and the snapshot goes on.
+        // whether there is something new. A chain's first loglet never starts past its snapshot,
+        // so with no sealed loglet listed the tail holds every position the snapshot does not
+        // cover, and there is no loglet to retire. Slots fill in order and a seal takes the next
+        // one: when the first slot past the snapshot is empty, no later entry exists and the tail
+        // is open. A failed read decides nothing, and the snapshot goes on.
         if let Some(m) = chain.snapshot()
-            && chain.tail().start() <= m.covers()
+            && chain.sealed().is_empty()
             && let Ok(store) = self.factory.build(chain.tail().config())
         {
             let key = StoreKey::for_slot(chain.tail().loglet(), m.covers());
