@@ -795,7 +795,7 @@
       "title": "DynamoDB throttles",
       "description": "Requests that DynamoDB turned away for going too fast, counted since the process started; any increase is an alarm (scenario 2).",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 36},
+      "gridPos": {"h": 7, "w": 8, "x": 0, "y": 36},
       "fieldConfig": {
         "defaults": {
           "unit": "none",
@@ -836,7 +836,7 @@
       "title": "Lost append races",
       "description": "The share of log writes that another server beat to the same position; over 5% means servers compete for the log (scenario 9).",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
-      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 36},
+      "gridPos": {"h": 7, "w": 8, "x": 8, "y": 36},
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -865,6 +865,45 @@
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
           "expr": "(sum by (virtual_table) (rate(pulicat_store_calls_total{virtual_table=~\"$virtual_table\",store=\"log\",operation=\"put_if_absent\",result=\"already_exists\"}[$__rate_interval])) or 0 * sum by (virtual_table) (rate(pulicat_store_calls_total{virtual_table=~\"$virtual_table\",store=\"log\",operation=\"put_if_absent\"}[$__rate_interval])))\n/ clamp_min(sum by (virtual_table) (rate(pulicat_store_calls_total{virtual_table=~\"$virtual_table\",store=\"log\",operation=\"put_if_absent\"}[$__rate_interval])), 1e-9)",
           "legendFormat": "{{virtual_table}}",
+          "editorMode": "code",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "Entries refused past their bound",
+      "description": "Log entries a server did not write because it was 8,192 or more log positions behind the slot; their transactions wait until it catches up (scenario 1).",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {"h": 7, "w": 8, "x": 16, "y": 36},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {"mode": "off"}
+          },
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": []},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum by (virtual_table, instance) (rate(pulicat_entries_past_bound_total{virtual_table=~\"$virtual_table\"}[$__rate_interval]))",
+          "legendFormat": "{{virtual_table}} {{instance}}",
           "editorMode": "code",
           "range": true
         }

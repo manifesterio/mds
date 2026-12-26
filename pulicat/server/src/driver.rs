@@ -322,6 +322,7 @@ impl Driver {
                 self.reloading = false;
                 if let Some(kv) = state {
                     let keys = kv.iter().count();
+                    self.metrics.replaced(&self.replica);
                     self.replica = self.fresh_replica(kv);
                     tracing::info!(keys, "reloaded from a snapshot");
                 }
