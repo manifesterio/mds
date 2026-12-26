@@ -139,7 +139,7 @@ pub struct VirtualStats {
     pub moved: u64,
     /// Chain reads started because a call was waiting for a newer chain.
     pub polls: u64,
-    /// Chain reads sent again because no reply came or the reply was an error.
+    /// Chain reads and chain writes that had no reply in time.
     pub reasked: u64,
     /// Chain writes sent.
     pub chain_writes: u64,
@@ -242,7 +242,8 @@ pub struct VirtualLog {
     replica: ReplicaId,
     next_req: u64,
     cached: Option<StoredChain>,
-    /// When the read that obtained `cached` was sent, or the write if it is our own extend.
+    /// When the first copy of the read that obtained `cached` was sent, or the write if it is our
+    /// own extend.
     cached_at: Instant,
     now: Instant,
     chain_read_at: Instant,
@@ -339,11 +340,7 @@ impl VirtualLog {
             self.write_at = self.now;
         }
         out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
-        Pending {
-            id,
-            waited: 0,
-            errored: false,
-        }
+        Pending::new(id)
     }
 
     /// Starts a fresh read of the chain record; a reply to an earlier one is then ignored.
@@ -794,7 +791,7 @@ impl VirtualLog {
             };
             let Some(found) = found else {
                 if let Some(p) = self.chain_read.as_mut() {
-                    p.errored = true;
+                    p.failed();
                 }
                 return;
             };
@@ -834,31 +831,27 @@ impl VirtualLog {
     }
 
     fn tick_chain(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
-        let due = self.chain_read.as_mut().map(|p| (p.due(), p.errored));
-        match due {
-            Some((true, errored)) => {
-                if !errored {
-                    bump(&mut self.stats.reasked);
-                }
-                self.read_chain(out);
+        if let Some(p) = self.chain_read.as_mut() {
+            if p.due(&mut self.stats.reasked) {
+                // `chain_read_at` stays: the reply that counts may be the one to the first copy.
+                let (id, req) = (p.id, chain_get_request());
+                out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
             }
-            Some(_) => {}
-            None => {
-                let waiting = [&self.append, &self.read]
-                    .into_iter()
-                    .flatten()
-                    .any(|r| matches!(r.step, Step::Waiting { .. }));
-                let age = self.now.get().saturating_sub(self.cached_at.get());
-                if waiting || (self.cached.is_some() && age >= self.refresh_age) {
-                    self.poll(out);
-                }
+        } else {
+            let waiting = [&self.append, &self.read]
+                .into_iter()
+                .flatten()
+                .any(|r| matches!(r.step, Step::Waiting { .. }));
+            let age = self.now.get().saturating_sub(self.cached_at.get());
+            if waiting || (self.cached.is_some() && age >= self.refresh_age) {
+                self.poll(out);
             }
         }
         if let Some(Extend {
             step: ExtendStep::Writing { ask, .. },
             ..
         }) = self.extend.as_mut()
-            && ask.due()
+            && ask.due(&mut self.stats.reasked)
         {
             self.extend_decide(out);
         }
@@ -1182,6 +1175,24 @@ mod tests {
         assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
         assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
         assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS + 1))).is_empty());
+    }
+
+    /// The chain is read at 0 s and asked for again at 20 s. The reply to the first copy may be
+    /// older than the second, so the chain counts as read at 0 s: it is read again at 30 s.
+    #[test]
+    fn a_late_reply_to_the_first_copy_of_a_chain_read_is_as_old_as_that_copy() {
+        let mut vl = VirtualLog::new(ReplicaId::new(1));
+        let out = call(&mut vl, 1, VirtualRequest::Append(an_entry()), 0);
+        let first = chain_reads(&out).first().copied().unwrap();
+        let mut copies = 0;
+        for n in 1..=u64::from(REASK_TICKS) {
+            copies += chain_reads(&vl.tick(at(n * SEC))).len();
+        }
+        assert_eq!(copies, 1);
+        let out = vl.receive(chain_reply(first, &v8()), at(21 * SEC));
+        assert!(!loglet_requests(&out).is_empty(), "{out:?}");
+        assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
+        assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
     }
 
     #[test]

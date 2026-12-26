@@ -65,7 +65,8 @@ newtype!(
     CallId(u64)
 );
 
-/// Matches a store reply to the store call it answers.
+/// Matches a store reply to the store call it answers. Every copy of a call that is asked again
+/// carries the same id, so the reply to any copy answers it.
 ///
 /// `replica` is the id of the incarnation that issued the call and `seq` counts that
 /// incarnation's calls from zero. A restarted machine is built with a new `ReplicaId`, so a
@@ -230,25 +231,47 @@ fn bump(n: &mut u64) {
 #[derive(Debug)]
 pub(crate) struct Pending {
     pub(crate) id: ReqId,
-    pub(crate) waited: u32,
-    /// The reply was an error: ask again on the next tick without counting a missing reply.
-    pub(crate) errored: bool,
+    /// Ticks since the newest copy was sent.
+    waited: u32,
+    /// The copies sent that have not failed. A lost copy stays counted, so this can be too high,
+    /// and then only the wait of `REASK_TICKS` repeats the call.
+    open: u32,
 }
 
 impl Pending {
-    /// A stand-in until the first call is sent; its id never matches a real one.
-    fn unsent(replica: ReplicaId) -> Self {
+    /// A call whose first copy is about to be sent.
+    pub(crate) fn new(id: ReqId) -> Self {
         Self {
-            id: ReqId::new(replica, u64::MAX),
+            id,
             waited: 0,
-            errored: false,
+            open: 1,
         }
     }
 
-    /// Counts one tick; true when the call should be asked again.
-    pub(crate) fn due(&mut self) -> bool {
+    /// A stand-in until the first call is sent; its id never matches a real one.
+    fn unsent(replica: ReplicaId) -> Self {
+        Self::new(ReqId::new(replica, u64::MAX))
+    }
+
+    /// The reply to one copy was an error. Another copy may still bring the answer, so the call
+    /// is asked again on the next tick only when none is open.
+    pub(crate) fn failed(&mut self) {
+        self.open = self.open.saturating_sub(1);
+    }
+
+    /// Counts one tick; true when the call should be asked again, because every copy failed or
+    /// the newest was sent `REASK_TICKS` ago. The caller then sends one more copy, or a new call.
+    /// `reasked` counts the repeats made while a copy had no reply.
+    pub(crate) fn due(&mut self, reasked: &mut u64) -> bool {
         self.waited = self.waited.saturating_add(1);
-        self.errored || self.waited >= REASK_TICKS
+        if self.open > 0 {
+            if self.waited < REASK_TICKS {
+                return false;
+            }
+            bump(reasked);
+        }
+        (self.waited, self.open) = (0, self.open.saturating_add(1));
+        true
     }
 }
 
@@ -331,20 +354,16 @@ impl CasLoglet {
     pub const fn stats(&self) -> Stats {
         self.stats
     }
-    /// The id the next store call will carry.
+    /// The id the next new store call will carry.
     pub const fn next_req(&self) -> ReqId {
         ReqId::new(self.replica, self.next_req)
     }
 
-    fn ask(&mut self, req: StoreRequest, out: &mut Outbox<LogletMsg, Dest>) -> Pending {
+    /// A store call that is about to be sent. Its id is new: no reply to an earlier call counts.
+    fn new_call(&mut self) -> Pending {
         let id = self.next_req();
         self.next_req = self.next_req.saturating_add(1);
-        out.push((LogletMsg::ToStore { id, req }, Dest::Store));
-        Pending {
-            id,
-            waited: 0,
-            errored: false,
-        }
+        Pending::new(id)
     }
 
     fn reply(call: CallId, result: LogletResult, out: &mut Outbox<LogletMsg, Dest>) {
@@ -429,9 +448,9 @@ impl CasLoglet {
         }
     }
 
-    /// Sends the store call for `step` and keeps the claim as its role's current one. A data
-    /// claim at or past its entry's bound ends instead: every slot below holds another value
-    /// by then, so its entry is in none of them and no late write can add it.
+    /// Moves the claim on to `step`, with a new store call. A data claim at or past its entry's
+    /// bound ends instead: every slot below holds another value by then, so its entry is in none
+    /// of them and no late write can add it.
     fn resume(&mut self, mut c: Claim, step: Step, out: &mut Outbox<LogletMsg, Dest>) {
         if let Placing::Data(own) = &c.what
             && step != Step::Read
@@ -444,19 +463,24 @@ impl CasLoglet {
         if step == Step::Put {
             c.writes = c.writes.saturating_add(1);
         }
-        c.pending = self.ask(self.slot_req(step, c.pos, &c.what), out);
+        c.pending = self.new_call();
+        self.send(c, out);
+    }
+
+    /// Sends the claim's store call, or one more copy of it, and keeps the claim as its role's
+    /// current one.
+    fn send(&mut self, c: Claim, out: &mut Outbox<LogletMsg, Dest>) {
+        let (id, req) = (c.pending.id, self.slot_req(c.step, c.pos, &c.what));
+        out.push((LogletMsg::ToStore { id, req }, Dest::Store));
         self.park(c);
     }
 
-    fn resume_read(&mut self, mut r: Reading, out: &mut Outbox<LogletMsg, Dest>) {
-        let from = self.layout.slot_key(r.from);
-        r.pending = self.ask(
-            StoreRequest::ListFrom {
-                from,
-                limit: r.limit.unwrap_or(ListLimit::new(PAGE)),
-            },
-            out,
-        );
+    /// Sends the reader's store call, or one more copy of it.
+    fn send_read(&mut self, r: Reading, out: &mut Outbox<LogletMsg, Dest>) {
+        let (id, from) = (r.pending.id, self.layout.slot_key(r.from));
+        let limit = r.limit.unwrap_or(ListLimit::new(PAGE));
+        let req = StoreRequest::ListFrom { from, limit };
+        out.push((LogletMsg::ToStore { id, req }, Dest::Store));
         self.reader = Some(r);
     }
 
@@ -548,7 +572,7 @@ impl CasLoglet {
                 } else if outcome.is_err() {
                     // A failed write is read back on the next tick, so a store that throttles
                     // or fails is not asked again at once.
-                    c.pending.errored = true;
+                    c.pending.failed();
                     self.park(c);
                 } else {
                     // Any outcome other than `Written` is settled by reading the slot back.
@@ -598,11 +622,10 @@ impl CasLoglet {
                 self.resume(c, Step::Put, out);
             }
             (_, resp) => {
-                // A failed read is asked again on the next tick; anything else is not for this step.
-                c.pending.errored |= matches!(
-                    resp,
-                    StoreResponse::ListFrom(Err(_)) | StoreResponse::Get(Err(_))
-                );
+                // Anything but a failed read is not for this step.
+                if let StoreResponse::ListFrom(Err(_)) | StoreResponse::Get(Err(_)) = resp {
+                    c.pending.failed();
+                }
                 self.park(c);
             }
         }
@@ -615,7 +638,9 @@ impl CasLoglet {
         out: &mut Outbox<LogletMsg, Dest>,
     ) {
         let StoreResponse::ListFrom(Ok(page)) = resp else {
-            r.pending.errored = matches!(resp, StoreResponse::ListFrom(Err(_)));
+            if let StoreResponse::ListFrom(Err(_)) = resp {
+                r.pending.failed();
+            }
             self.reader = Some(r);
             return;
         };
@@ -641,7 +666,8 @@ impl CasLoglet {
             }
             None if self.more_pages(&page, found.len()) => {
                 bump(&mut self.stats.paged_on);
-                self.resume_read(r, out);
+                r.pending = self.new_call();
+                self.send_read(r, out);
             }
             None => Self::reply(r.call, LogletResult::Tail(Tail::Open { next: r.from }), out),
         }
@@ -671,14 +697,14 @@ impl StateMachine for CasLoglet {
                         }
                         _ => (self.floor, None),
                     };
-                    let pending = Pending::unsent(self.replica);
+                    let pending = self.new_call();
                     let r = Reading {
                         call,
                         from,
                         limit,
                         pending,
                     };
-                    self.resume_read(r, &mut out);
+                    self.send_read(r, &mut out);
                 }
                 LogletRequest::Append(_)
                 | LogletRequest::Seal
@@ -697,28 +723,21 @@ impl StateMachine for CasLoglet {
         let mut out = Vec::new();
         for slot in [self.writer.take(), self.sealer.take()] {
             let Some(mut c) = slot else { continue };
-            if c.pending.due() {
-                if !c.pending.errored {
-                    bump(&mut self.stats.reasked);
-                }
-                // A write with no reply or a failed one is never asked again as a write: its
-                // fate is read back.
-                let step = if c.step == Step::Scan {
-                    Step::Scan
+            if c.pending.due(&mut self.stats.reasked) {
+                if c.step == Step::Put {
+                    // A write with no reply or a failed one is never asked again as a write: its
+                    // fate is read back.
+                    self.resume(c, Step::Read, &mut out);
                 } else {
-                    Step::Read
-                };
-                self.resume(c, step, &mut out);
+                    self.send(c, &mut out);
+                }
             } else {
                 self.park(c);
             }
         }
         if let Some(mut r) = self.reader.take() {
-            if r.pending.due() {
-                if !r.pending.errored {
-                    bump(&mut self.stats.reasked);
-                }
-                self.resume_read(r, &mut out);
+            if r.pending.due(&mut self.stats.reasked) {
+                self.send_read(r, &mut out);
             } else {
                 self.reader = Some(r);
             }
@@ -824,6 +843,115 @@ mod tests {
             let out = l.receive(LogletMsg::FromStore { id, resp }, Instant::new(0));
             assert!(is_get_of(&out, &key), "{req:?}: {out:?}");
         }
+    }
+
+    /// The store calls that `l` sends in `ticks` ticks without a reply.
+    fn unanswered_for(l: &mut CasLoglet, ticks: u32) -> Vec<(ReqId, StoreRequest)> {
+        (0..ticks)
+            .flat_map(|n| l.tick(Instant::new(n.into())))
+            .filter_map(|(msg, _)| match msg {
+                LogletMsg::ToStore { id, req } => Some((id, req)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_late_reply_to_the_first_copy_of_a_listing_is_used() {
+        for req in [
+            LogletRequest::Append(entry(1, u64::MAX)),
+            LogletRequest::Seal,
+            LogletRequest::CheckTail,
+        ] {
+            let mut l = CasLoglet::new(layout(), ReplicaId::new(1));
+            let call = LogletMsg::Call {
+                call: CallId::new(1),
+                req: req.clone(),
+            };
+            let out = l.receive(call, Instant::new(0));
+            let [(LogletMsg::ToStore { id, req: first }, Dest::Store)] = out.as_slice() else {
+                unreachable!("{out:?}");
+            };
+            let copies = unanswered_for(&mut l, REASK_TICKS * 3);
+            assert_eq!(copies.len(), 3, "{req:?}: {copies:?}");
+            assert!(copies.iter().all(|(_, copy)| copy == first), "{copies:?}");
+            let resp = StoreResponse::ListFrom(Ok(crate::Page::new(Vec::new(), true)));
+            let out = l.receive(LogletMsg::FromStore { id: *id, resp }, Instant::new(0));
+            // The append and the seal write next; the tail check is answered.
+            assert_eq!(out.len(), 1, "{req:?}: {out:?}");
+        }
+    }
+
+    /// Every copy of a listing fails, each `delay` ticks after it was sent. In a minute the store
+    /// gets no more copies than when the errors never came, and the call goes on once a copy
+    /// succeeds.
+    #[test]
+    fn a_listing_that_fails_slowly_is_sent_once_per_wait() {
+        let listing = |id, page| {
+            let resp = StoreResponse::ListFrom(page);
+            LogletMsg::FromStore { id, resp }
+        };
+        for req in [
+            LogletRequest::Append(entry(1, u64::MAX)),
+            LogletRequest::Seal,
+            LogletRequest::CheckTail,
+        ] {
+            for delay in [REASK_TICKS, REASK_TICKS * 2, REASK_TICKS * 5] {
+                let mut l = CasLoglet::new(layout(), ReplicaId::new(1));
+                let call = LogletMsg::Call {
+                    call: CallId::new(1),
+                    req: req.clone(),
+                };
+                let out = l.receive(call, Instant::new(0));
+                let [(LogletMsg::ToStore { id, .. }, Dest::Store)] = out.as_slice() else {
+                    unreachable!("{out:?}");
+                };
+                // Each copy, with the tick in which its error arrives.
+                let mut copies = vec![(delay, *id)];
+                for tick in 1..=REASK_TICKS * 60 {
+                    let sent = unanswered_for(&mut l, 1);
+                    copies.extend(sent.into_iter().map(|(id, _)| (tick + delay, id)));
+                    for (_, id) in copies.iter().filter(|(due, _)| *due == tick) {
+                        let error = listing(*id, Err(crate::ReadError::Throttled));
+                        let out = l.receive(error, Instant::new(0));
+                        assert!(out.is_empty(), "{req:?}, {delay} ticks: {out:?}");
+                    }
+                }
+                // The first copy and one after each wait.
+                let count = copies.len();
+                assert!(count <= 61, "{req:?}, {delay} ticks: {count} copies");
+                let (_, last) = copies.pop().unwrap();
+                let page = crate::Page::new(Vec::new(), true);
+                let out = l.receive(listing(last, Ok(page)), Instant::new(0));
+                // The append and the seal write next; the tail check is answered.
+                assert_eq!(out.len(), 1, "{req:?}, {delay} ticks: {out:?}");
+            }
+        }
+    }
+
+    /// The entry is stored, but every reply is late. Only a read-back may settle the write, and
+    /// the reply to its first copy does.
+    #[test]
+    fn a_late_reply_to_the_first_read_back_settles_the_write() {
+        let (mut l, write, key) = at_first_write(LogletRequest::Append(entry(1, u64::MAX)));
+        let copies = unanswered_for(&mut l, REASK_TICKS * 2);
+        let get = StoreRequest::Get { key: key.clone() };
+        assert!(copies.iter().all(|(_, req)| *req == get), "{copies:?}");
+        let [(read, _), _] = copies.as_slice() else {
+            unreachable!("{copies:?}");
+        };
+        let resp = StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists));
+        let out = l.receive(LogletMsg::FromStore { id: write, resp }, Instant::new(0));
+        assert!(out.is_empty(), "{out:?}");
+        let version = crate::StoreVersion::try_from(vec![1]).unwrap();
+        let own = Stored::new(key, entry(1, u64::MAX).bytes().clone(), version);
+        let resp = StoreResponse::Get(Ok(Some(own)));
+        let out = l.receive(LogletMsg::FromStore { id: *read, resp }, Instant::new(0));
+        let done = LogletMsg::Done {
+            call: CallId::new(1),
+            result: LogletResult::Append(AppendResult::Appended(LogPos::new(100))),
+        };
+        assert_eq!(out, vec![(done, Dest::Caller)]);
     }
 
     /// What another replica has stored at the loglet's first position, 100.
