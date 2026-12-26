@@ -312,9 +312,12 @@ impl Groups {
         let (loading, load) = watch::channel(Load::Loading);
         let driver = Driver::new(&self.shared, group, id);
         let job: Job = Box::pin(driver.run(inbox, loading));
-        self.start
-            .send(job)
-            .map_err(|_| ErrorCode::NotCoordinator)?;
+        if let Err(unsent) = self.start.send(job) {
+            // The run has ended. The job holds a `Driver`, which locks the map when it is dropped.
+            drop(tasks);
+            drop(unsent);
+            return Err(ErrorCode::NotCoordinator);
+        }
         let task = Task { id, msgs, load };
         tasks.insert(group.to_owned(), task.clone());
         Ok(task)
@@ -410,5 +413,63 @@ impl Groups {
                 let _ = task.msgs.send(Msg::Unowned);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mds_kafka_broker_core::ids::{NodeId, RunId};
+    use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
+    use pulicat_proto::v1::kv_client::KvClient;
+    use tokio::runtime::Handle;
+    use tonic::transport::Endpoint;
+
+    /// The request is made on a thread of its own, so that one that never returns fails the test
+    /// instead of hanging it.
+    #[tokio::test]
+    async fn a_request_after_the_run_ended_is_answered_not_coordinator() {
+        let env = Env {
+            wall: WallClock::from_fn(|| 0),
+            random: RandomBytes::from_fn(|_| {}),
+        };
+        // Pulicat is never called.
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let kv = Kv::new(
+            KvClient::new(channel),
+            env.random.clone(),
+            env.wall.clone(),
+            Duration::from_secs(1),
+        );
+        let this = Broker {
+            node_id: NodeId(0),
+            run: RunId(1),
+            host: "host-0".to_owned(),
+            port: 9092,
+            zone: None,
+            heartbeat_ms: 0,
+        };
+        let live = LiveBrokers::at(vec![this.clone()], 0);
+        let (groups, work) = Groups::new(
+            GroupTable::new(kv.clone()),
+            Catalog::new(kv),
+            this,
+            group::Config::default(),
+            Duration::from_secs(1),
+            env,
+        );
+        // A run that ends drops the work of its groups, while a connection may still ask one.
+        drop(work);
+        let (answered, answer) = std::sync::mpsc::channel();
+        let runtime = Handle::current();
+        std::thread::spawn(move || {
+            let got = runtime.block_on(async {
+                let reply = groups.ask(&live, "payments", Request::Delete).await;
+                reply.wait().await
+            });
+            let _ = answered.send(got);
+        });
+        let got = answer.recv_timeout(Duration::from_secs(10));
+        assert_eq!(got, Ok(Err(ErrorCode::NotCoordinator)));
     }
 }
