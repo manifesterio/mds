@@ -235,6 +235,8 @@ pub struct Replica {
     busy_retries: u64,
     /// Client calls ignored because the same call id was already waiting for its answer.
     ignored_calls: u64,
+    /// Entries the log refused to write at their bound.
+    past_bound: u64,
     /// The log reported the replica's position trimmed: it refuses everything and makes no log
     /// calls until it is rebuilt from the snapshot.
     lost: bool,
@@ -261,6 +263,7 @@ impl Replica {
             extend: None,
             busy_retries: 0,
             ignored_calls: 0,
+            past_bound: 0,
             lost: false,
             #[cfg(feature = "planted-bugs")]
             bug: None,
@@ -311,6 +314,10 @@ impl Replica {
     /// Transactions queued and not yet in an entry.
     pub fn queued(&self) -> usize {
         self.batcher.queue.len()
+    }
+    /// Entries refused at their bound since this replica was made.
+    pub const fn past_bound(&self) -> u64 {
+        self.past_bound
     }
     /// Reads waiting for a tail check or a position.
     pub fn waiting_reads(&self) -> usize {
@@ -445,6 +452,7 @@ impl Replica {
     /// entry. This does not flush, because it can run inside the flush that sent the entry.
     fn requeue(&mut self) {
         if let Some(flight) = self.batcher.in_flight.take() {
+            self.past_bound = self.past_bound.saturating_add(1);
             for txn in flight.entry.entry().txns().iter().rev() {
                 self.batcher.queue.push_front(txn.clone());
             }
@@ -1694,7 +1702,7 @@ mod tests {
         rig.r = Replica::from_state(new_log(), KvState::new(2));
         occupy_append_role(&mut rig.r);
         rig.call(1, ReplicaRequest::Submit(put_txn(1, 1, None)));
-        assert_eq!(rig.r.busy_retries(), 1);
+        assert_eq!((rig.r.busy_retries(), rig.r.past_bound()), (1, 0));
         for pos in [0, 1] {
             rig.foreign(pos, 50 + pos);
             let (at, entry) = other_writers_entry(pos, 50 + pos);
@@ -1705,12 +1713,14 @@ mod tests {
         rig.tick();
         rig.run();
         assert_eq!((rig.slots.len(), rig.r.queued()), (2, 1));
+        assert_eq!(rig.r.past_bound(), 1);
         assert_eq!(rig.answered(1), None);
         // The next tick builds a new entry, whose bound counts from the position applied now.
         rig.tick();
         rig.run();
         assert_eq!(rig.answered(1), Some(&committed(2)));
         assert_eq!((rig.slots.len(), rig.r.queued()), (3, 0));
+        assert_eq!(rig.r.past_bound(), 1);
     }
 
     /// The transactions of a refused entry go first in the next one, in their order. One that
@@ -1725,12 +1735,14 @@ mod tests {
         for n in 2..=4 {
             rig.call(n, ReplicaRequest::Submit(put_txn(n, 1, None)));
         }
+        assert_eq!(rig.r.past_bound(), 0);
         let (_, copy) = other_writers_entry(1, 3);
         let copy = EncodedEntry::new(copy, LogPos::new(u64::MAX)).unwrap();
         let key = crate::StoreKey::for_slot(LogletId::new(1), LogPos::new(1));
         rig.slots.insert(key, copy.bytes().clone());
         rig.release();
         assert_eq!((rig.r.queued(), rig.r.pending_txns()), (3, 3));
+        assert_eq!(rig.r.past_bound(), 1);
         rig.call(5, ReplicaRequest::Submit(put_txn(5, 1, None)));
         for _ in 0..3 {
             rig.run();

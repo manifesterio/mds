@@ -249,6 +249,8 @@ struct StuckEntry {
     overwrite_at: u64,
     /// The position in A's answer to the copy of T that A received.
     a_answered: Option<u64>,
+    /// The entries A was refused at their bound.
+    a_past_bound: u64,
     read: Read,
 }
 
@@ -276,6 +278,7 @@ fn stuck_entry(others: u64) -> StuckEntry {
         t_at,
         overwrite_at,
         a_answered: table.a.committed_at(first_try),
+        a_past_bound: table.a.replica.past_bound(),
         read: table.read_k(),
     }
 }
@@ -287,6 +290,7 @@ fn an_entry_that_lands_inside_the_window_is_a_repeat() {
     // Positions: T at 0, the overwrite at 1, others at 2..=8190, A's entry at 8191.
     let seen = stuck_entry(DEDUP_WINDOW - 3);
     assert_eq!(seen.a_answered, Some(seen.t_at));
+    assert_eq!(seen.a_past_bound, 0);
     let expected = Read {
         // A's entry is in the log, at the last position.
         log_length: DEDUP_WINDOW,
@@ -303,6 +307,7 @@ fn an_entry_that_would_land_past_the_window_is_not_written() {
     // Positions: T at 0, the overwrite at 1, others at 2..=8191.
     let seen = stuck_entry(DEDUP_WINDOW - 2);
     assert_eq!(seen.a_answered, Some(seen.t_at));
+    assert!(seen.a_past_bound > 0);
     let expected = Read {
         // The entries that B wrote, and none from A.
         log_length: DEDUP_WINDOW,
