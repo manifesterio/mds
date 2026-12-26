@@ -81,6 +81,10 @@ pub enum VirtualResult {
     Read(VirtualRead),
     /// The first virtual position with no entry.
     Tail(LogPos),
+    /// The loglet that was checked is sealed. A newer chain may already name another tail with
+    /// entries in it, so the end of the log is not known. The chain is being read again; check
+    /// the tail again later.
+    TailSealed,
     Extend(ExtendResult),
     /// The call's role was already busy; this one was not started.
     Busy,
@@ -524,14 +528,9 @@ impl VirtualLog {
         }
     }
 
-    /// The loglet `sealed` is closed: its call waits for a chain whose tail is another loglet.
-    fn wait_for_chain(
-        &mut self,
-        append: bool,
-        sealed: LogletId,
-        out: &mut Outbox<VirtualMsg, VirtualDest>,
-    ) {
-        if let Some(r) = self.role(append) {
+    /// The loglet `sealed` is closed: the append waits for a chain whose tail is another loglet.
+    fn wait_for_chain(&mut self, sealed: LogletId, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        if let Some(r) = self.append.as_mut() {
             r.step = Step::Waiting {
                 sealed: Some(sealed),
             };
@@ -549,7 +548,7 @@ impl VirtualLog {
             LogletResult::Append(AppendResult::Appended(pos)) => {
                 self.reply_role(true, VirtualResult::Appended(pos), out);
             }
-            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(true, id, out),
+            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(id, out),
             LogletResult::Append(AppendResult::PastBound) => {
                 self.reply_role(true, VirtualResult::PastBound, out);
             }
@@ -557,7 +556,8 @@ impl VirtualLog {
                 self.reply_role(false, VirtualResult::Tail(next), out);
             }
             LogletResult::Tail(Tail::Sealed { .. }) if self.read.is_some() => {
-                self.wait_for_chain(false, id, out);
+                self.reply_role(false, VirtualResult::TailSealed, out);
+                self.poll(out);
             }
             // No read is waiting, so this answers the extend's own tail check.
             LogletResult::Tail(Tail::Open { next: end } | Tail::Sealed { end }) => {
@@ -633,7 +633,7 @@ impl VirtualLog {
                     limit: *limit,
                 },
             };
-            if matches!(r.step, Step::Waiting { sealed: Some(_) }) && append {
+            if matches!(r.step, Step::Waiting { sealed: Some(_) }) {
                 bump(&mut self.stats.moved);
             }
             r.step = Step::Asking(seg.id);
@@ -1157,6 +1157,31 @@ mod tests {
             let asked: Vec<_> = loglet_requests(&out).iter().map(|(l, _)| *l).collect();
             assert_eq!((asked, answers(&out)), expected, "bound {bound}");
         }
+    }
+
+    /// Loglet 3 is sealed at 90, and the chain does not name the next loglet yet. The end of the
+    /// log is not known, but loglet 2 can still be read.
+    #[test]
+    fn a_tail_check_that_finds_a_seal_leaves_the_log_readable() {
+        let mut vl = primed(&v7());
+        let out = call(&mut vl, 1, VirtualRequest::CheckTail, SEC);
+        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(loglet, LogletId::new(3));
+        let key = crate::StoreKey::for_slot(loglet, LogPos::new(90));
+        let seal = Stored::new(key, crate::seal_marker(), token());
+        let resp = StoreResponse::ListFrom(Ok(Page::new(vec![seal], true)));
+        let out = vl.receive(VirtualMsg::FromLoglet { loglet, id, resp }, at(SEC));
+        let told = answers(&out);
+        assert!(
+            !told
+                .iter()
+                .any(|(_, r)| matches!(r, VirtualResult::Tail(_))),
+            "{told:?}"
+        );
+        assert_eq!(chain_reads(&out).len(), 1);
+        let out = call(&mut vl, 2, read_next(40), SEC);
+        let asked: Vec<_> = loglet_requests(&out).iter().map(|(l, _)| *l).collect();
+        assert_eq!((asked, answers(&out)), (vec![LogletId::new(2)], vec![]));
     }
 
     #[test]
