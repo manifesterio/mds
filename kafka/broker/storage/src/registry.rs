@@ -44,7 +44,7 @@ pub struct Registered {
     /// against it.
     pub version: Version,
     /// When the write of `version` was started, by the monotonic clock; no later than the moment
-    /// its heartbeat was taken. For a record read by `brokers`, the moment of the read.
+    /// its heartbeat was taken. For a record read by `brokers`, when that read was started.
     pub sent: Instant,
 }
 
@@ -130,13 +130,13 @@ impl Registry {
     ///
     /// Reads the node's broker record and the run counter together (linearizable). While another
     /// run holds the node, it reads again every half second until that run counts as gone: its
-    /// heartbeat is the dead-after time old by the wall clock; or its record has not changed for
-    /// that long by this process's monotonic clock, so that a heartbeat stamped in the future
-    /// cannot block a start for ever; or it is `registration.replaces`. Then one Submit raises
-    /// the run counter (checked against the version read, or if absent), puts the run record if
-    /// absent, puts the broker record (checked against the version read, or if absent) and puts
-    /// the old run's fence if absent. Registering and fencing the previous run are therefore one
-    /// commit.
+    /// heartbeat is the dead-after time old by the wall clock, so that a restart after a crash
+    /// need not wait; or its record has not changed for that long by this process's monotonic
+    /// clock, so that a heartbeat stamped in the future cannot block a start for ever; or it is
+    /// `registration.replaces`. Then one Submit raises the run counter (checked against the version
+    /// read, or if absent), puts the run record if absent, puts the broker record (checked against
+    /// the version read, or if absent) and puts the old run's fence if absent. Registering and
+    /// fencing the previous run are therefore one commit.
     ///
     /// A Submit that aborts, because another broker took the next run number or the record moved,
     /// or whose outcome is unknown, goes back to the read after the same pause. A run this call
@@ -161,8 +161,9 @@ impl Registry {
                     .filter(|(v, _)| v == version)
                     .map_or(sent, |(_, at)| at);
                 holder = Some((*version, since));
+                let age = Duration::from_millis(now_ms.saturating_sub(broker.heartbeat_ms));
                 let gone = Some(broker.run) == registration.replaces
-                    || broker.is_dead_at(now_ms)
+                    || age >= BROKER_DEAD_AFTER
                     || sent.duration_since(since) >= BROKER_DEAD_AFTER;
                 if !gone {
                     sleep(REREAD).await;
@@ -321,8 +322,8 @@ impl Registry {
         }
     }
 
-    /// Every broker record with its version, from a stale scan. It may be a little behind; the
-    /// caller drops the dead ones with `LiveBrokers::at`.
+    /// Every broker record with its version, from a stale scan. It may be a little behind, and
+    /// holds the records of dead brokers too.
     pub async fn brokers(&self) -> Result<Vec<Registered>, StoreError> {
         let sent = Instant::now();
         let entries = self.kv.scan_all(keys::BROKERS_PREFIX, Stale).await?;

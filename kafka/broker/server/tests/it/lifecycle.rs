@@ -285,10 +285,11 @@ async fn a_second_process_with_the_node_id_waits_until_the_first_is_9_s_dead() {
     assert!(fenced(&fake, 1));
 }
 
+/// The dead broker's heartbeat is stamped 60 s ahead: the time in it does not keep it listed.
 #[tokio::test(start_paused = true)]
 async fn a_dead_broker_is_fenced_and_left_out() {
     let fake = Fake::default();
-    fake.put(b"b/7", &record(40, EPOCH_MS));
+    fake.put(b"b/7", &record(40, EPOCH_MS + 60_000));
     let serving = Serving::on(&fake, 0, None).await;
     assert_eq!(described(&serving).await, [0, 7]);
     sleep(Duration::from_millis(10_500)).await;
@@ -328,6 +329,28 @@ async fn a_broker_a_minute_ahead_of_its_peers_lists_them_and_lets_them_keep_thei
         (holder(&fake, 1), holder(&fake, 2)),
         (Some(2), Some(3)),
         "the runs that hold nodes 1 and 2; their first are 2 and 3"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_peer_is_left_out_on_time_although_the_run_ended_meanwhile() {
+    let fake = Fake::default();
+    fake.put(b"b/7", &record(40, EPOCH_MS));
+    let serving = Serving::on(&fake, 0, None).await;
+    assert_eq!(described(&serving).await, [0, 7]);
+    sleep(Duration::from_secs(5)).await;
+    let fence = FenceValue {
+        fenced_ms: EPOCH_MS + 5_000,
+        by_node: 5,
+    };
+    fake.put(b"f/1", &fence.encode_to_vec());
+    fake.delete(b"b/0");
+    sleep(Duration::from_millis(5_500)).await;
+    assert_eq!(holder(&fake, 0), Some(2), "broker 0 serves as a new run");
+    assert_eq!(
+        described(&serving).await,
+        [0],
+        "10.5 s after broker 0 first read the record of the dead broker 7"
     );
 }
 
@@ -430,8 +453,8 @@ async fn the_live_brokers_are_set_before_the_dead_are_fenced() {
 }
 
 /// Brokers 7 and 8, live when broker 0 starts, stop heartbeating at once; then every commit
-/// takes `commit`. Checks each second for 40 s that broker 0 leaves them out from 2 s after
-/// their heartbeat is 9 s old, fences both (one after the other) and keeps its own run.
+/// takes `commit`. Checks each second for 40 s that broker 0 leaves them out within 2 s of their
+/// records being unchanged for 9 s, fences both (one after the other) and keeps its own run.
 async fn dead_while_commits_take(commit: Duration) {
     let fake = Fake::default();
     for (node, run) in [(7, 40), (8, 41)] {
@@ -487,8 +510,8 @@ const STALL: Duration = Duration::from_secs(3);
 
 /// Broker 0 runs on a thread and runtime of its own, as a process. Once armed, its next reading
 /// of the wall clock (a heartbeat's) stalls that thread for [`STALL`]; the heartbeat then
-/// commits and pulicat is cut off. Another broker with the same clock fences the run the moment
-/// that heartbeat is 9 s old. Returns how long after the fence broker 0 still answered.
+/// commits and pulicat is cut off. The run is fenced the moment that heartbeat is 9 s old; no
+/// broker fences it sooner. Returns how long after the fence broker 0 still answered.
 fn answered_after_a_stalled_heartbeat_was_fenced() -> Duration {
     let fake = Fake::default();
     let (armed, stalled_at) = (

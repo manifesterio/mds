@@ -449,7 +449,7 @@ mod tests {
             zone: None,
             heartbeat_ms: 0,
         };
-        let live = LiveBrokers::at(vec![this.clone()], 0);
+        let live = LiveBrokers::new(vec![this.clone()]);
         let (groups, work) = Groups::new(
             GroupTable::new(kv.clone()),
             Catalog::new(kv),

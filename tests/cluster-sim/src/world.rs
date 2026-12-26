@@ -197,8 +197,8 @@ pub struct Bugs {
     /// The proxy of the first broker leaves the last broker out of the broker records it
     /// answers, so that brokers disagree about group owners after the live set has settled.
     pub hide_broker: bool,
-    /// The proxy answers every broker record a scan returns with a heartbeat of the present
-    /// moment, so that a dead broker looks live.
+    /// The proxy answers every broker record a scan returns with a heartbeat and a version of the
+    /// present moment, so that a dead broker looks live.
     pub fresh_heartbeats: bool,
     /// The proxy answers some Submits of a create, a delete or a grow with an `INTERNAL` status
     /// of its own, as a pulicat that refuses the call, so that the broker answers

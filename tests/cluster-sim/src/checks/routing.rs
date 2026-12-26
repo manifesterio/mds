@@ -1,31 +1,36 @@
 //! Which broker a client is told to use, which broker owns a group, and that dead brokers are
 //! left out.
 use crate::history::{Answer, Event, History, MembershipChange, Op, Violation, Write};
-use crate::table::{Timeline, sim_time};
-use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
+use crate::table::{EntryTimes, Timeline};
+use mds_kafka_broker_core::ids::{NodeId, Zone};
 use std::collections::BTreeMap;
 
 const ZONE: &str = "metadata_answers_the_clients_zone";
 const DEAD: &str = "dead_brokers_are_left_out";
 
-/// How long the live set must have been the same, by the design: 9 s for a stopped broker's
-/// heartbeat to count as dead, and 2 s for every broker to read the records again.
-pub const SETTLE_MS: u64 = 11_000;
+/// How long the live set must have been the same, by the design: 2 s for every broker to read a
+/// stopped broker's last heartbeat, and 10 s from there to the first of its reads, one every 2 s,
+/// that finds the record unchanged for 9 s.
+pub const SETTLE_MS: u64 = 12_000;
 
-/// What the design's 11 s leave out when reads meet no fault: the read of the records (two
+/// What the design's 12 s leave out when reads meet no fault: the read of the records (two
 /// messages of at most 40 ms each), and how far a stale read of a replica may lag. One second
 /// covers them.
 pub const READ_SLACK_MS: u64 = 1_000;
 
-/// No answer names a broker that has been dead for 11 s, plus the clock spread and
-/// [`READ_SLACK_MS`], unless the broker that answered could not read pulicat meanwhile.
+/// How long a broker waits for the answer to a read that was lost before it reads again.
+const LOST_READ_MS: u64 = 5_000;
+
+/// No answer names a broker that has been dead for 12 s, plus the clock spread and
+/// [`READ_SLACK_MS`], unless the broker that answered could not read pulicat meanwhile or
+/// registered in that time.
 ///
-/// A broker lists a node only if a read of the broker records found a heartbeat of it younger
-/// than 9 s by the reader's clock, and every broker reads the records every 2 s, whatever its
-/// commits take. So an answer names a node only if a heartbeat of the node taken at most that
-/// long before the answer started committed before the answer ended, or the answering broker's
-/// calls met a link fault (see [`History::link_faults`]) in that time. This holds during faults
-/// as well as after them.
+/// A broker lists a node until it has seen the node's record unchanged for 9 s, and every broker
+/// reads the records every 2 s, whatever its commits take. So an answer names a node only if a
+/// heartbeat of the node committed at most that long before the answer started, or the answering
+/// broker's calls met a link fault (see [`History::link_faults`]) in that time or were still
+/// waiting because of one, or its process started in that time and has not watched the record for
+/// 9 s yet. This holds during faults as well as after them.
 pub fn dead_brokers_are_left_out(history: &History) -> Vec<Violation> {
     let beats = heartbeats(history);
     let mut found = Vec::new();
@@ -46,7 +51,7 @@ pub fn dead_brokers_are_left_out(history: &History) -> Vec<Violation> {
                 DEAD,
                 format!(
                     "broker {} answered client {} at {} ms naming broker {}, whose last \
-                     heartbeat committed by then was taken before {} ms",
+                     heartbeat committed before {} ms",
                     event.broker.0,
                     event.client,
                     event.start_ms,
@@ -75,57 +80,61 @@ fn dead_bound(history: &History) -> u64 {
     SETTLE_MS + history.clock_spread_ms + READ_SLACK_MS
 }
 
-/// Every committed write of a broker record that names a run: the node, when its heartbeat was
-/// taken in simulated time, and the earliest moment it may have committed.
-fn heartbeats(history: &History) -> Vec<(NodeId, u64, u64)> {
-    let timeline = Timeline::new(&history.commits);
-    let offsets: BTreeMap<RunId, i64> = history
-        .runs
-        .iter()
-        .map(|r| (r.run, r.clock_offset_ms))
-        .collect();
-    let writes = history
-        .commits
-        .iter()
-        .enumerate()
-        .flat_map(|(i, commit)| commit.writes.iter().map(move |write| (i, write)));
-    writes
-        .filter_map(|(i, write)| match write {
-            Write::Broker {
-                node,
-                held: Some((run, heartbeat_ms)),
-            } => {
-                let taken = sim_time(*heartbeat_ms, offsets.get(run).copied().unwrap_or_default());
-                Some((*node, taken, timeline.times_of(i)?.earliest))
-            }
-            _ => None,
-        })
-        .collect()
+/// A committed write of a broker record that names a run.
+struct Beat {
+    node: NodeId,
+    /// Whether it is the run's first, which registers it.
+    registers: bool,
+    committed: EntryTimes,
 }
 
-/// The nodes none of whose heartbeats taken from [`dead_bound`] before the call started on may
-/// have committed before it ended. `None` when the call started too early to tell, or the
-/// broker that answered met a link fault from that moment on.
-fn long_dead(
-    history: &History,
-    beats: &[(NodeId, u64, u64)],
-    event: &Event,
-) -> Option<Vec<NodeId>> {
+fn heartbeats(history: &History) -> Vec<Beat> {
+    let timeline = Timeline::new(&history.commits);
+    let mut beats = Vec::new();
+    for (i, commit) in history.commits.iter().enumerate() {
+        let registers = commit.writes.iter().any(|w| matches!(w, Write::Run { .. }));
+        for write in &commit.writes {
+            if let Write::Broker {
+                node,
+                held: Some(_),
+            } = write
+                && let Some(committed) = timeline.times_of(i)
+            {
+                beats.push(Beat {
+                    node: *node,
+                    registers,
+                    committed,
+                });
+            }
+        }
+    }
+    beats
+}
+
+/// The nodes none of whose heartbeats may have committed between [`dead_bound`] before the call
+/// started and its end. `None` when the call started too early to tell, or when from that moment
+/// on the broker that answered met a link fault, waited for a lost read or may have registered.
+fn long_dead(history: &History, beats: &[Beat], event: &Event) -> Option<Vec<NodeId>> {
     let since = event.start_ms.checked_sub(dead_bound(history))?;
+    let faults = since.saturating_sub(LOST_READ_MS)..=event.end_ms;
     let faulted = history
         .link_faults
         .iter()
-        .any(|(node, at)| *node == event.broker && (since..=event.end_ms).contains(at));
-    if faulted {
+        .any(|(node, at)| *node == event.broker && faults.contains(at));
+    let recent: Vec<&Beat> = beats
+        .iter()
+        .filter(|b| b.committed.earliest <= event.end_ms)
+        .filter(|b| b.committed.latest.is_none_or(|at| at >= since))
+        .collect();
+    if faulted || recent.iter().any(|b| b.registers && b.node == event.broker) {
         return None;
     }
-    let fresh = |node: &NodeId| {
-        beats
-            .iter()
-            .any(|(n, taken, committed)| n == node && *taken >= since && *committed <= event.end_ms)
-    };
     let nodes = history.zones.iter().map(|(node, _)| *node);
-    Some(nodes.filter(|n| !fresh(n)).collect())
+    Some(
+        nodes
+            .filter(|node| !recent.iter().any(|b| b.node == *node))
+            .collect(),
+    )
 }
 
 /// Metadata names one broker of the zone a client names for every partition, and once the live
@@ -136,7 +145,7 @@ fn long_dead(
 /// holds a broker of it, the broker named is of that zone; when it holds none, it is the broker
 /// that answered. A client that names no zone may be told a broker of any zone.
 ///
-/// A call is settled when it starts 11 s (plus the clock spread and [`READ_SLACK_MS`]) after
+/// A call is settled when it starts 12 s (plus the clock spread and [`READ_SLACK_MS`]) after
 /// both the end of the faults and the latest moment of the last change of the live set, and
 /// ends before the next change may take effect. In each settled period: every `FindCoordinator`
 /// answer for a group names the same live broker; every Metadata answer to one client names the
