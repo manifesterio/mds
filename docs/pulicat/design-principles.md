@@ -685,12 +685,17 @@ These are worked through in the design review that follows. Answers will be reco
 - There are no automatic triggers and no background jobs.
 
 **D68. Snapshot flow.**
+- Check that there is something new. Read the chain, then the slot of the first position the published snapshot does not cover, if that position is in the tail loglet. When the slot is empty, answer with the published snapshot and change nothing. In every other case, also when the read fails, go on.
 - Seal the tail with `Extend` (same config). P is the seal position.
 - The replica answers `Capture` with an O(1) copy of its state, once it has applied P. Q is its applied position, and Q ≥ P.
 - The attempt is recorded in the chain's garbage list. Its id is that chain version.
 - Upload the object.
 - A version-checked chain replace publishes the manifest. It retires the previous snapshot into garbage, and it drops every sealed loglet that ends at or before Q into garbage.
 - At most one snapshot runs per process. Snapshots from different processes are not prevented. The first to publish wins, and the others answer `ABORTED` and stay as garbage.
+- Amended on 2026-12-26: the first step is new. Without it, a snapshot of a quiet table did all the work and was then refused (issue #36).
+  - The check reads the stores and not the replica's applied position, because the replica may not have applied another server's commits yet.
+  - One empty slot is enough. A loglet's slots fill in order and the seal takes the next free one, so no later entry exists and the tail is not sealed.
+  - A tail check through the replica was rejected. When an `Extend` stopped between the seal and the chain write, the tail check waits for a chain that only another `Extend` writes, and the snapshot would never get to its own `Extend`.
 
 **D69. Snapshots live only in S3, whatever backend holds the log.**
 - One object per snapshot, at `<prefix>/vt:<virtual table>/snap:<id>`.

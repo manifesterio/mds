@@ -191,7 +191,9 @@ Alarm: lost races over 5% of appends.
 ### 10. A snapshot or a trim fails
 
 What happens: the admin calls `Snapshot` and `Trim` fail (storage, a race on the chain record, a
-missing permission). Old loglets and snapshots then stay, and scenario 7 follows.
+missing permission). Old loglets and snapshots then stay, and scenario 7 follows. A snapshot of a
+table with no commit since the last one is not a failure: it uploads nothing and answers with the
+last snapshot, result `ok`.
 
 What callers see: the admin caller gets the error; clients see nothing.
 

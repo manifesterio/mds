@@ -16,8 +16,9 @@ use crate::stores::{AnyStore, StoreFactory};
 use crate::telemetry::Telemetry;
 use pulicat_adapters::{S3SnapshotStore, connect_s3};
 use pulicat_core::{
-    GarbageItem, Publish, ReplicaRequest, ReplicaResult, SNAPSHOT_PART_BYTES, SealedSegment,
-    SnapshotLocation, SnapshotManifest, SnapshotWriter, StoreKey, TrimError,
+    Chain, GarbageItem, Publish, ReplicaRequest, ReplicaResult, SNAPSHOT_PART_BYTES,
+    SnapshotLocation, SnapshotManifest, SnapshotWriter, StoreKey, StoreRequest, StoreResponse,
+    TrimError,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,27 +76,34 @@ impl PulicatAdmin {
     }
 
     /// `Admin.Snapshot`: seals the tail loglet, captures the state past it, registers the attempt
-    /// in the chain, uploads the object and publishes it.
+    /// in the chain, uploads the object and publishes it. If nothing was committed since the
+    /// published snapshot, answers with that one and changes nothing.
     pub async fn snapshot(&self) -> Result<pb::SnapshotResponse, Status> {
         let admin = self.snapshot_admin()?;
         let (driver, meta) = (&self.driver, &*self.meta);
-        let virtual_table = self.factory.virtual_table.as_str();
         let _guard = admin.gate.acquire()?;
         let chain = read_chain(meta).await?;
-        let after = chain.tail().loglet();
+        // This replica may not have applied another server's commits yet, so the stores decide
+        // whether there is something new. Slots fill in order and a seal takes the next one: when
+        // the first slot past the snapshot is empty, no later entry exists and the tail is open.
+        // A failed read decides nothing, and the snapshot goes on.
+        if let Some(m) = chain.snapshot()
+            && chain.tail().start() <= m.covers()
+            && let Ok(store) = self.factory.build(chain.tail().config())
+        {
+            let key = StoreKey::for_slot(chain.tail().loglet(), m.covers());
+            if store.execute(StoreRequest::Get { key }).await == StoreResponse::Get(Ok(None)) {
+                return Ok(self.answer(m, &chain));
+            }
+        }
         let extend = ReplicaRequest::Extend {
-            after,
+            after: chain.tail().loglet(),
             new: chain.tail().config().clone(),
         };
         if !matches!(driver.call(extend).await?, ReplicaResult::Extend(_)) {
             return Err(Status::unavailable("the log cannot be extended now"));
         }
-        let chain = read_chain(meta).await?;
-        let at_least = chain
-            .sealed()
-            .iter()
-            .find(|s| s.loglet() == after)
-            .map_or_else(|| chain.first_readable(), SealedSegment::end);
+        let at_least = read_chain(meta).await?.tail().start();
         let ReplicaResult::Captured(kv) = driver.call(ReplicaRequest::Capture { at_least }).await?
         else {
             return Err(Status::unavailable("the state cannot be captured now"));
@@ -119,8 +127,7 @@ impl PulicatAdmin {
         let (bytes, count, checksum) = finished
             .ok_or_else(|| Status::internal("the snapshot writer is gone"))?
             .finish();
-        let manifest =
-            SnapshotManifest::new(id, covers, admin.location.clone(), bytes, count, checksum);
+        let manifest = SnapshotManifest::new(id, covers, at.clone(), bytes, count, checksum);
 
         let (chain, ()) = update_chain(meta, |c| match c.published(&manifest, admin.wall.now()) {
             Publish::Next(next) => Ok(Step::Write(next, ())),
@@ -130,18 +137,21 @@ impl PulicatAdmin {
             }
         })
         .await?;
-        Ok(pb::SnapshotResponse {
-            covers: covers.get(),
-            snapshot_id: id.get(),
-            bytes,
-            location: format!(
-                "s3://{}/{}/vt:{virtual_table}/snap:{}",
-                admin.location.bucket.as_str(),
-                admin.location.prefix.as_str(),
-                id.get()
-            ),
+        Ok(self.answer(&manifest, &chain))
+    }
+
+    /// The answer that names `m`, the snapshot `chain` publishes.
+    fn answer(&self, m: &SnapshotManifest, chain: &Chain) -> pb::SnapshotResponse {
+        let (id, at) = (m.id().get(), m.at());
+        let (bucket, prefix) = (at.bucket.as_str(), at.prefix.as_str());
+        let virtual_table = self.factory.virtual_table.as_str();
+        pb::SnapshotResponse {
+            covers: m.covers().get(),
+            snapshot_id: id,
+            bytes: m.bytes(),
+            location: format!("s3://{bucket}/{prefix}/vt:{virtual_table}/snap:{id}"),
             chain_version: chain.version().get(),
-        })
+        }
     }
 
     /// `Admin.Trim`: marks the garbage past its grace period as being deleted, deletes it from
