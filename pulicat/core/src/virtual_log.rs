@@ -139,7 +139,7 @@ pub struct VirtualStats {
     pub moved: u64,
     /// Chain reads started because a call was waiting for a newer chain.
     pub polls: u64,
-    /// Chain reads sent again because no reply came or the reply was an error.
+    /// Chain reads and chain writes that had no reply in time.
     pub reasked: u64,
     /// Chain writes sent.
     pub chain_writes: u64,
@@ -242,7 +242,8 @@ pub struct VirtualLog {
     replica: ReplicaId,
     next_req: u64,
     cached: Option<StoredChain>,
-    /// When the read that obtained `cached` was sent, or the write if it is our own extend.
+    /// When the first copy of the read that obtained `cached` was sent, or the write if it is our
+    /// own extend.
     cached_at: Instant,
     now: Instant,
     chain_read_at: Instant,
@@ -834,31 +835,27 @@ impl VirtualLog {
     }
 
     fn tick_chain(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
-        let due = self.chain_read.as_mut().map(|p| (p.due(), p.errored));
-        match due {
-            Some((true, errored)) => {
-                if !errored {
-                    bump(&mut self.stats.reasked);
-                }
-                self.read_chain(out);
+        if let Some(p) = self.chain_read.as_mut() {
+            if p.due(&mut self.stats.reasked) {
+                // `chain_read_at` stays: the reply that counts may be the one to the first copy.
+                let (id, req) = (p.id, chain_get_request());
+                out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
             }
-            Some(_) => {}
-            None => {
-                let waiting = [&self.append, &self.read]
-                    .into_iter()
-                    .flatten()
-                    .any(|r| matches!(r.step, Step::Waiting { .. }));
-                let age = self.now.get().saturating_sub(self.cached_at.get());
-                if waiting || (self.cached.is_some() && age >= self.refresh_age) {
-                    self.poll(out);
-                }
+        } else {
+            let waiting = [&self.append, &self.read]
+                .into_iter()
+                .flatten()
+                .any(|r| matches!(r.step, Step::Waiting { .. }));
+            let age = self.now.get().saturating_sub(self.cached_at.get());
+            if waiting || (self.cached.is_some() && age >= self.refresh_age) {
+                self.poll(out);
             }
         }
         if let Some(Extend {
             step: ExtendStep::Writing { ask, .. },
             ..
         }) = self.extend.as_mut()
-            && ask.due()
+            && ask.due(&mut self.stats.reasked)
         {
             self.extend_decide(out);
         }

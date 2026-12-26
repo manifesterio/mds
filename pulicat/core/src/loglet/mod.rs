@@ -65,7 +65,8 @@ newtype!(
     CallId(u64)
 );
 
-/// Matches a store reply to the store call it answers.
+/// Matches a store reply to the store call it answers. Every copy of a call that is asked again
+/// carries the same id, so the reply to any copy answers it.
 ///
 /// `replica` is the id of the incarnation that issued the call and `seq` counts that
 /// incarnation's calls from zero. A restarted machine is built with a new `ReplicaId`, so a
@@ -245,10 +246,19 @@ impl Pending {
         }
     }
 
-    /// Counts one tick; true when the call should be asked again.
-    pub(crate) fn due(&mut self) -> bool {
+    /// Counts one tick; true when the call should be asked again, and its wait then starts over.
+    /// `reasked` counts the calls that had no reply.
+    pub(crate) fn due(&mut self, reasked: &mut u64) -> bool {
         self.waited = self.waited.saturating_add(1);
-        self.errored || self.waited >= REASK_TICKS
+        let silent = self.waited >= REASK_TICKS;
+        if silent && !self.errored {
+            bump(reasked);
+        }
+        let due = silent || self.errored;
+        if due {
+            (self.waited, self.errored) = (0, false);
+        }
+        due
     }
 }
 
@@ -331,15 +341,15 @@ impl CasLoglet {
     pub const fn stats(&self) -> Stats {
         self.stats
     }
-    /// The id the next store call will carry.
+    /// The id the next new store call will carry.
     pub const fn next_req(&self) -> ReqId {
         ReqId::new(self.replica, self.next_req)
     }
 
-    fn ask(&mut self, req: StoreRequest, out: &mut Outbox<LogletMsg, Dest>) -> Pending {
+    /// A store call that is about to be sent. Its id is new: no reply to an earlier call counts.
+    fn new_call(&mut self) -> Pending {
         let id = self.next_req();
         self.next_req = self.next_req.saturating_add(1);
-        out.push((LogletMsg::ToStore { id, req }, Dest::Store));
         Pending {
             id,
             waited: 0,
@@ -429,9 +439,9 @@ impl CasLoglet {
         }
     }
 
-    /// Sends the store call for `step` and keeps the claim as its role's current one. A data
-    /// claim at or past its entry's bound ends instead: every slot below holds another value
-    /// by then, so its entry is in none of them and no late write can add it.
+    /// Moves the claim on to `step`, with a new store call. A data claim at or past its entry's
+    /// bound ends instead: every slot below holds another value by then, so its entry is in none
+    /// of them and no late write can add it.
     fn resume(&mut self, mut c: Claim, step: Step, out: &mut Outbox<LogletMsg, Dest>) {
         if let Placing::Data(own) = &c.what
             && step != Step::Read
@@ -444,19 +454,24 @@ impl CasLoglet {
         if step == Step::Put {
             c.writes = c.writes.saturating_add(1);
         }
-        c.pending = self.ask(self.slot_req(step, c.pos, &c.what), out);
+        c.pending = self.new_call();
+        self.send(c, out);
+    }
+
+    /// Sends the claim's store call, or one more copy of it, and keeps the claim as its role's
+    /// current one.
+    fn send(&mut self, c: Claim, out: &mut Outbox<LogletMsg, Dest>) {
+        let (id, req) = (c.pending.id, self.slot_req(c.step, c.pos, &c.what));
+        out.push((LogletMsg::ToStore { id, req }, Dest::Store));
         self.park(c);
     }
 
-    fn resume_read(&mut self, mut r: Reading, out: &mut Outbox<LogletMsg, Dest>) {
-        let from = self.layout.slot_key(r.from);
-        r.pending = self.ask(
-            StoreRequest::ListFrom {
-                from,
-                limit: r.limit.unwrap_or(ListLimit::new(PAGE)),
-            },
-            out,
-        );
+    /// Sends the reader's store call, or one more copy of it.
+    fn send_read(&mut self, r: Reading, out: &mut Outbox<LogletMsg, Dest>) {
+        let (id, from) = (r.pending.id, self.layout.slot_key(r.from));
+        let limit = r.limit.unwrap_or(ListLimit::new(PAGE));
+        let req = StoreRequest::ListFrom { from, limit };
+        out.push((LogletMsg::ToStore { id, req }, Dest::Store));
         self.reader = Some(r);
     }
 
@@ -641,7 +656,8 @@ impl CasLoglet {
             }
             None if self.more_pages(&page, found.len()) => {
                 bump(&mut self.stats.paged_on);
-                self.resume_read(r, out);
+                r.pending = self.new_call();
+                self.send_read(r, out);
             }
             None => Self::reply(r.call, LogletResult::Tail(Tail::Open { next: r.from }), out),
         }
@@ -671,14 +687,14 @@ impl StateMachine for CasLoglet {
                         }
                         _ => (self.floor, None),
                     };
-                    let pending = Pending::unsent(self.replica);
+                    let pending = self.new_call();
                     let r = Reading {
                         call,
                         from,
                         limit,
                         pending,
                     };
-                    self.resume_read(r, &mut out);
+                    self.send_read(r, &mut out);
                 }
                 LogletRequest::Append(_)
                 | LogletRequest::Seal
@@ -697,28 +713,21 @@ impl StateMachine for CasLoglet {
         let mut out = Vec::new();
         for slot in [self.writer.take(), self.sealer.take()] {
             let Some(mut c) = slot else { continue };
-            if c.pending.due() {
-                if !c.pending.errored {
-                    bump(&mut self.stats.reasked);
-                }
-                // A write with no reply or a failed one is never asked again as a write: its
-                // fate is read back.
-                let step = if c.step == Step::Scan {
-                    Step::Scan
+            if c.pending.due(&mut self.stats.reasked) {
+                if c.step == Step::Put {
+                    // A write with no reply or a failed one is never asked again as a write: its
+                    // fate is read back.
+                    self.resume(c, Step::Read, &mut out);
                 } else {
-                    Step::Read
-                };
-                self.resume(c, step, &mut out);
+                    self.send(c, &mut out);
+                }
             } else {
                 self.park(c);
             }
         }
         if let Some(mut r) = self.reader.take() {
-            if r.pending.due() {
-                if !r.pending.errored {
-                    bump(&mut self.stats.reasked);
-                }
-                self.resume_read(r, &mut out);
+            if r.pending.due(&mut self.stats.reasked) {
+                self.send_read(r, &mut out);
             } else {
                 self.reader = Some(r);
             }

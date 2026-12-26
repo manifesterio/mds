@@ -90,7 +90,13 @@ and rounds each write up to 1 KB, so the real use is a little higher than the by
 What happens: store calls take long, fail or time out (`PULICAT_REQUEST_TIMEOUT_MILLIS`, 5 s).
 The server retries; a write that may have landed is read back.
 
-What callers see: slow commits, then `UNAVAILABLE`.
+A call with no answer after 20 ticks (1 s) is sent again, and again every 20 ticks. The first good
+answer to any copy counts, so commits are as slow as the store but do not stop. With the default
+timeout, about 5 copies of a call can be running at once. `pulicat_store_calls_total` counts each.
+A shorter `PULICAT_TICK_MILLIS` means more copies.
+
+What callers see: slow commits, then `UNAVAILABLE`. A submit is given up after 30 s and an
+up-to-date read after 10 s, which a store that takes several seconds per call can exceed.
 
 Metric: commit latency, and store calls by result.
 
