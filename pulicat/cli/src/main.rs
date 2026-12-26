@@ -154,6 +154,7 @@ mod tests {
             "pulicat_serving{",
             "pulicat_last_tick_seconds{",
             "pulicat_keys{",
+            "pulicat_entries_past_bound_total{",
         ] {
             assert!(body.contains(name), "{name} is missing:\n{body}");
         }
