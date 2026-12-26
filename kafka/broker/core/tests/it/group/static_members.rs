@@ -70,7 +70,11 @@ fn a_static_member_that_restarts_in_a_stable_group_is_written_in_place_and_answe
     assert_eq!(m.state(), State::Stable);
     assert_eq!(
         m.written(1, Outcome::Committed),
-        [stop_write_timer(1), answer(20, joined(7, "c1", "c2b", &[]))]
+        [
+            stop_write_timer(1),
+            start_session("c2b"),
+            answer(20, joined(7, "c1", "c2b", &[])),
+        ]
     );
 }
 
@@ -108,6 +112,7 @@ fn a_restarted_static_leader_is_told_the_members_and_to_skip_the_assignment_at_v
         actions,
         [
             stop_write_timer(1),
+            start_session("c1b"),
             answer(
                 20,
                 Answer::Join(Ok(Joined {
@@ -131,7 +136,11 @@ fn a_restarted_static_leader_before_version_9_is_answered_as_a_follower_of_the_o
     let actions = m.written(1, Outcome::Committed);
     assert_eq!(
         actions,
-        [stop_write_timer(1), answer(20, joined(7, "c1", "c1b", &[]))]
+        [
+            stop_write_timer(1),
+            start_session("c1b"),
+            answer(20, joined(7, "c1", "c1b", &[])),
+        ]
     );
 }
 
@@ -323,7 +332,10 @@ fn a_write_for_a_restarted_member_that_times_out_answers_rebalance_in_progress_a
     m.send(20, restart("c2b", "i2", 9));
     assert_eq!(
         m.fire(Timer::Write(mds_kafka_broker_core::group::WriteId(1))),
-        [answer(20, refused(ErrorCode::RebalanceInProgress, ""))]
+        [
+            start_session("c2b"),
+            answer(20, refused(ErrorCode::RebalanceInProgress, "")),
+        ]
     );
     assert_eq!(m.written(1, Outcome::Committed), []);
     assert_eq!(

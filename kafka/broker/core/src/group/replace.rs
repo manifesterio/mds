@@ -81,6 +81,8 @@ impl Group {
         let Some((asker, version)) = parked else {
             return;
         };
+        // The session timer may have fired while the join waited, and done nothing.
+        self.start_session(new);
         let mut joined = self.joined(new, &chosen);
         if version >= 9 {
             joined.skip_assignment = was_leader;
