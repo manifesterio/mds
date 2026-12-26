@@ -790,7 +790,7 @@ fn an_owner_that_crashes_while_the_group_is_stable_is_replaced_and_the_group_goe
         )
     });
     let taken = taken.expect("a fence of another broker");
-    // The new owner wins once the old one is dead, 9 s after its last heartbeat.
+    // The new owner wins once it finds the old one dead: its record has not changed for 9 s.
     assert!(
         (22_000..30_000).contains(&taken.sent_ms),
         "{}\n{story}",

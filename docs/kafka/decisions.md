@@ -64,6 +64,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Recorded for pulicat as D84 and D85. Pulicat does not gain expiring keys, range delete or watch.
 - Consequence: deadlines are fields in values, judged by the reader's clock; deletes are paged;
   brokers poll.
+- Amended on 2026-12-26: a peer's death is judged by how long its record has been unchanged on the
+  reader's monotonic clock, not by the time in its heartbeat.
 
 **K9. The protocol code is nisshi-sans-io, vendored.**
 - `nisshi-sans-io` and `nisshi-model` from solace-nisshi (Apache-2.0), generated from the Kafka
@@ -210,6 +212,10 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   A broker whose heartbeat is 9 s old is left out of Metadata, and any broker may fence its run.
 - Reason: failover in about 9 s, as in Kafka. At 20 brokers this is about 10 `Submit`s a second. A
   pause longer than 9 s fences the run, which then starts again as a new run.
+- Amended on 2026-12-26: a peer's death is judged by how long its record has been unchanged on the
+  reader's monotonic clock, not by the time in its heartbeat. So a broker whose wall clock is wrong
+  is not fenced, and a dead one drops out 10 to 12 s after its last heartbeat committed. A broker
+  that has just started lists a dead peer for about 10 s, unless another broker fences it first.
 
 **K24. A broker does not take over a node ID that is still alive.**
 - A broker that finds its node ID registered by another run with a fresh heartbeat waits until that
@@ -217,6 +223,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   registration, so a normal restart does not wait.
 - Reason: Kafka 3.9.1 refuses a live duplicate registration (DUPLICATE_BROKER_REGISTRATION).
   Fencing at once would let two processes configured with one ID fence each other forever.
+- The heartbeat's age is still found by comparing wall clocks, so that a restart after a crash does
+  not wait 9 s from its first read.
 
 **K25. Producer IDs come from one cluster counter, in blocks of 1,000.**
 - A broker takes 1,000 IDs with a version-checked write of `pid` and hands them out from memory.

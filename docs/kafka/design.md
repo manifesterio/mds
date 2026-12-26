@@ -120,7 +120,8 @@ Retention deletes nothing here.
 - A run is one process lifetime of a broker. `reserved` bounds the segment numbers the run may
   have uploaded. A fenced run cannot reserve more, so cleanup knows every object a run may have
   written without listing S3.
-- A broker heartbeats every 2 s and is dead when its heartbeat is 9 s old (K23).
+- A broker heartbeats every 2 s and is dead when its record has not changed for 9 s of the reader's
+  own monotonic clock (K23).
 - `topics`, `runs` and `pid` are plain counters written with `@v`. Append is used only for
   partition logs.
 
@@ -129,9 +130,9 @@ Retention deletes nothing here.
 | Broker start | `TransactGet[b/{id}, runs]` (Linearizable). If `b/{id}` holds another run with a fresh heartbeat, wait until it is 9 s old (K24), reading again every 500 ms; a record that has not changed for 9 s of the waiting broker's own clock also counts as dead, so a heartbeat stamped in the future cannot block a start, and a run of the same process that stopped serving is fenced at once. Then `Submit[Put runs = N @v, Put r/{N} if absent, Put b/{id} @v (or if absent), Put f/{old run} if absent]` | Registering and fencing the previous run are one `Submit`. |
 | Heartbeat, every 2 s | `Submit[Put b/{id} @v]` | On a version mismatch, read `b/{id}` again (Linearizable): an earlier heartbeat whose answer was lost may have moved the version. If it still names this run, take that version and try again. If it is gone or names another run, the run was fenced or its node ID taken: it stops serving and the process starts a new run. The run also stops serving when no heartbeat has succeeded for 9 s (K56). |
 | Reserving 64 segment numbers | `Submit[Put r/{N} with reserved + 64 @v, Check f/{N} absent]` | A fenced run cannot reserve. |
-| A heartbeat 9 s old, seen by any broker | `Submit[Put f/{run} if absent, Delete b/{id} @v]` | Idempotent: the losers abort harmlessly, so it needs no job claim. |
+| A broker record unchanged for 9 s, seen by any broker | `Submit[Put f/{run} if absent, Delete b/{id} @v]` | Idempotent: the losers abort harmlessly, so it needs no job claim. |
 | Clean shutdown | `Submit[Delete b/{id} @v, Put f/{N} if absent]` | Metadata drops the broker at once, and a restart does not wait. |
-| Metadata v0–12, DescribeCluster v0–1, FindCoordinator v0–6 | `Scan b/` (Stale), cached and read again every 2 s; brokers whose heartbeat is 9 s old are left out. Metadata answers each client, for every partition, one live broker of the client's zone (`b/` holds the rack) and never a broker of another zone (K53). The client's zone is the `mds_az` item of its `client.id` (K54); a client that names none is answered a live broker of any zone (K58). | |
+| Metadata v0–12, DescribeCluster v0–1, FindCoordinator v0–6 | `Scan b/` (Stale), cached and read again every 2 s; brokers whose record has not changed for 9 s are left out. Metadata answers each client, for every partition, one live broker of the client's zone (`b/` holds the rack) and never a broker of another zone (K53). The client's zone is the `mds_az` item of its `client.id` (K54); a client that names none is answered a live broker of any zone (K58). | |
 | InitProducerId v0–5 with a null `transactional_id` | From the broker's block of 1,000. When the block is used up: `Get pid` (Linearizable), then `Submit[Put pid = n + 1000 @v]`. Epoch 0, as in Kafka 3.9.1. | On a version mismatch, read again and retry (K25). |
 | InitProducerId v0–5 with a `transactional_id` | No call: TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). | |
 
@@ -140,7 +141,7 @@ Retention deletes nothing here.
 | B1 | no `b/3`, `runs` = 41 | broker 3 starts | Registered as run 42. |
 | B2 | `b/3` holds run 41, heartbeat 20 s old | broker 3 restarts | Run 43 registered and `f/41` put in one `Submit`; run 41's late commits abort. |
 | B3 | `b/3` holds run 41, heartbeat 1 s old | a second process with node ID 3 starts | No `Submit` yet: it waits until the heartbeat is 9 s old, then fences run 41 and registers. |
-| B4 | run 42's heartbeat is 9 s old | brokers 5 and 7 both notice | One commits `f/42` and deletes `b/3`; the other aborts with KeyExists, harmlessly. |
+| B4 | run 42's record has not changed for 9 s | brokers 5 and 7 both notice | One commits `f/42` and deletes `b/3`; the other aborts with KeyExists, harmlessly. |
 | B5 | after B4, run 42 wakes from a pause | its heartbeat | Aborts. Run 42 stops serving and the process starts a new run. |
 | B6 | run 42 has `reserved` = 128 and is fenced | it tries to reserve more | Aborts at the fence check. Cleanup looks at numbers 1 to 128 only. |
 | P1 | the broker's block is used up, `pid` = 48000 | InitProducerId | `pid` = 49000. Answers producer 48000, epoch 0. |

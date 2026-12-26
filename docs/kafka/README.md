@@ -54,13 +54,12 @@ MDS_STATIC_ACCESS_KEY=dummy MDS_STATIC_SECRET_KEY=dummysecret \
 manifester serve
 ```
 
-**Keep the clocks of all brokers within 1 s of each other**, for example with NTP. A heartbeat holds
-the wall-clock time of the broker that wrote it, and every other broker judges its age by its own
-clock:
-- A broker whose clock is about 9 s ahead finds every healthy broker dead and fences it, again and
-  again. Slow commits make heartbeats older, so less is then enough.
-- A broker whose clock is about 9 s behind is itself fenced again and again.
-- A dead broker stays listed for longer by as much as its clock was ahead.
+**Keep the clocks of all brokers synchronized**, for example with NTP. Whether a peer is alive does
+not depend on it: a broker is dead when its record has not changed for 9 s of the reader's own
+monotonic clock. A broker that has just started therefore lists a dead peer for about 10 s, unless
+another broker fences it first. One case still compares wall clocks: a broker that starts with a
+node ID that another process holds takes it at once if that process's heartbeat looks 9 s old.
+Offset retention and producer history also use wall-clock times that other brokers stored.
 
 Nothing checks the clocks yet. The whole-cluster simulation runs with clocks up to 500 ms apart.
 
@@ -165,9 +164,10 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
   shorter than 61 bytes closes the connection, where 3.9.1 keeps it and answers an error
   (`compatibility.md`).
 - The broker registry is built: each run registers (waiting out a live run of its node id),
-  heartbeats every 2 s, fences brokers whose heartbeat is 9 s old, stops answering and registers
-  again when it is fenced or has not heartbeated for 9 s, and deregisters on a clean stop (Ctrl-C
-  or SIGTERM). A `manifester` whose broker or pulicat server ends on its own exits with code 1.
+  heartbeats every 2 s, fences brokers whose record has not changed for 9 s, stops answering and
+  registers again when it is fenced or has not heartbeated for 9 s, and deregisters on a clean stop
+  (Ctrl-C or SIGTERM). A `manifester` whose broker or pulicat server ends on its own exits with
+  code 1.
 - The catalog is built: topics are created, deleted and grown, and their configs changed, in one
   Submit each, and looked up by name, by id or all at once, every read linearizable and nothing
   cached. DescribeConfigs answers broker and broker-logger resources without a call, from Kafka

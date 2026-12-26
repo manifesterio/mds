@@ -3,7 +3,7 @@ use crate::common::{
     start_with,
 };
 use mds_kafka_broker_storage::kv::WallClock;
-use mds_kafka_broker_storage::values::{BrokerValue, FenceValue};
+use mds_kafka_broker_storage::values::{BrokerValue, FenceValue, decode_counter};
 use mds_kafka_protocol::{DescribeClusterRequest, MetadataRequest};
 use prost::Message as _;
 use std::sync::Arc;
@@ -285,16 +285,73 @@ async fn a_second_process_with_the_node_id_waits_until_the_first_is_9_s_dead() {
     assert!(fenced(&fake, 1));
 }
 
+/// The dead broker's heartbeat is stamped 60 s ahead: the time in it does not keep it listed.
 #[tokio::test(start_paused = true)]
 async fn a_dead_broker_is_fenced_and_left_out() {
     let fake = Fake::default();
-    fake.put(b"b/7", &record(40, EPOCH_MS));
+    fake.put(b"b/7", &record(40, EPOCH_MS + 60_000));
     let serving = Serving::on(&fake, 0, None).await;
     assert_eq!(described(&serving).await, [0, 7]);
     sleep(Duration::from_millis(10_500)).await;
     assert_eq!(described(&serving).await, [0]);
     assert_eq!(holder(&fake, 7), None);
     assert!(fenced(&fake, 40));
+}
+
+/// Only the difference between clocks counts, so the peers of a broker with a fast clock are
+/// brokers with a slow one.
+#[tokio::test(start_paused = true)]
+async fn a_broker_a_minute_ahead_of_its_peers_lists_them_and_lets_them_keep_their_runs() {
+    let fake = Fake::default();
+    let wall = fake.wall();
+    let ahead = WallClock::from_fn(move || wall.now_ms() + 60_000);
+    let fast = Serving::with_wall(&fake, ahead).await;
+    // Half a second apart: a fence sent as its run heartbeats finds a new version and aborts, so
+    // brokers in step would keep their runs whatever the clocks say.
+    sleep(Duration::from_millis(500)).await;
+    let _first_peer = fast.beside(1).await;
+    sleep(Duration::from_millis(500)).await;
+    let _second_peer = fast.beside(2).await;
+    // Broker 0 reads the brokers again at 2 s.
+    sleep(Duration::from_millis(1_500)).await;
+    let mut listed_all = 0;
+    for _ in 0..60 {
+        sleep(Duration::from_secs(1)).await;
+        listed_all += u32::from(described(&fast).await == [0, 1, 2]);
+    }
+    let runs = decode_counter(&fake.value(b"runs").unwrap()).unwrap();
+    assert_eq!(
+        (runs, listed_all),
+        (3, 60),
+        "(runs the 3 healthy brokers needed in a minute, checks of 60 in which broker 0 listed all)"
+    );
+    assert_eq!(
+        (holder(&fake, 1), holder(&fake, 2)),
+        (Some(2), Some(3)),
+        "the runs that hold nodes 1 and 2; their first are 2 and 3"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_peer_is_left_out_on_time_although_the_run_ended_meanwhile() {
+    let fake = Fake::default();
+    fake.put(b"b/7", &record(40, EPOCH_MS));
+    let serving = Serving::on(&fake, 0, None).await;
+    assert_eq!(described(&serving).await, [0, 7]);
+    sleep(Duration::from_secs(5)).await;
+    let fence = FenceValue {
+        fenced_ms: EPOCH_MS + 5_000,
+        by_node: 5,
+    };
+    fake.put(b"f/1", &fence.encode_to_vec());
+    fake.delete(b"b/0");
+    sleep(Duration::from_millis(5_500)).await;
+    assert_eq!(holder(&fake, 0), Some(2), "broker 0 serves as a new run");
+    assert_eq!(
+        described(&serving).await,
+        [0],
+        "10.5 s after broker 0 first read the record of the dead broker 7"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -396,8 +453,8 @@ async fn the_live_brokers_are_set_before_the_dead_are_fenced() {
 }
 
 /// Brokers 7 and 8, live when broker 0 starts, stop heartbeating at once; then every commit
-/// takes `commit`. Checks each second for 40 s that broker 0 leaves them out from 2 s after
-/// their heartbeat is 9 s old, fences both (one after the other) and keeps its own run.
+/// takes `commit`. Checks each second for 40 s that broker 0 leaves them out within 2 s of their
+/// records being unchanged for 9 s, fences both (one after the other) and keeps its own run.
 async fn dead_while_commits_take(commit: Duration) {
     let fake = Fake::default();
     for (node, run) in [(7, 40), (8, 41)] {
@@ -453,8 +510,8 @@ const STALL: Duration = Duration::from_secs(3);
 
 /// Broker 0 runs on a thread and runtime of its own, as a process. Once armed, its next reading
 /// of the wall clock (a heartbeat's) stalls that thread for [`STALL`]; the heartbeat then
-/// commits and pulicat is cut off. Another broker with the same clock fences the run the moment
-/// that heartbeat is 9 s old. Returns how long after the fence broker 0 still answered.
+/// commits and pulicat is cut off. The run is fenced the moment that heartbeat is 9 s old; no
+/// broker fences it sooner. Returns how long after the fence broker 0 still answered.
 fn answered_after_a_stalled_heartbeat_was_fenced() -> Duration {
     let fake = Fake::default();
     let (armed, stalled_at) = (

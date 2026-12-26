@@ -672,7 +672,7 @@ fn the_run_checker_refuses_an_answer_past_the_limit_and_an_early_fence() {
     let commits = vec![
         commit(1, 0, 10, register(1, 1, 0, None)),
         commit(2, 0, 10, register(2, 2, 0, None)),
-        commit(3, 5_000, 5_010, fence_by(1, 1, 2)),
+        commit(3, 8_900, 8_910, fence_by(1, 1, 2)),
     ];
     let mut early = history(commits, Vec::new());
     early.clock_spread_ms = 200;
@@ -828,34 +828,36 @@ fn the_zone_checker_refuses_a_client_that_names_no_zone_split_or_sent_apart() {
     }
 }
 
-/// Nodes 1 and 2 stay live; node 3 last heartbeats at 1 s and registers again at 30 s. The
-/// clock spread is 100 ms, so an answer from 13.1 s until node 3 is back may not name it.
+/// Nodes 1 and 2 stay live, node 2 as a new run from 26 s; node 3 last heartbeats at 1 s and
+/// registers again at 30 s. The clock spread is 100 ms, so an answer that starts after 14.11 s may
+/// not name node 3 until it is back.
 fn dead_history(events: Vec<Event>) -> History {
+    let live = |run_of_2, at| [beat(1, 1, at), beat(run_of_2, 2, at)].concat();
     let commits = vec![
-        commit(1, 0, 10, register(1, 1, 1_000_000, None)),
-        commit(2, 0, 10, register(2, 2, 1_000_000, None)),
+        commit(1, 0, 10, register(1, 1, 0, None)),
+        commit(2, 0, 10, register(2, 2, 0, None)),
         commit(3, 0, 10, register(3, 3, 0, None)),
         commit(4, 1_000, 1_010, beat(3, 3, 1_000)),
-        commit(5, 30_000, 30_010, register(4, 3, 30_000, Some(3))),
+        commit(5, 10_000, 10_010, live(2, 10_000)),
+        commit(6, 20_000, 20_010, live(2, 20_000)),
+        commit(7, 26_000, 26_010, register(4, 2, 26_000, Some(2))),
+        commit(8, 30_000, 30_010, register(5, 3, 30_000, Some(3))),
+        commit(9, 30_000, 30_010, live(4, 30_000)),
     ];
     let mut history = history(commits, events);
     zoned(&mut history);
     history.clock_spread_ms = 100;
-    history.runs = vec![
-        run_record(1, 1, None),
-        run_record(2, 2, None),
-        run_record(3, 3, None),
-        run_record(4, 3, None),
-    ];
     history
 }
 
 #[test]
-fn the_dead_checker_accepts_a_dead_broker_named_early_late_or_by_a_broker_that_could_not_read() {
+fn the_dead_checker_accepts_a_dead_broker_named_early_late_or_by_one_that_could_not_know() {
     let mut history = dead_history(vec![
-        routed(0, 1, None, 13_000, &[1, 2, 3], 3),
-        owner(1, 2, 29_995, 3),
+        routed(0, 1, None, 14_000, &[1, 2, 3], 3),
+        owner(1, 1, 29_995, 3),
+        // Broker 2 could not read at 9 s, and has watched node 3 only since 26 s.
         routed(2, 2, None, 20_000, &[1, 2, 3], 1),
+        owner(1, 2, 28_000, 3),
         routed(0, 1, None, 40_000, &[1, 2, 3], 3),
     ]);
     history.link_faults = vec![(NodeId(2), 9_000)];
@@ -865,7 +867,7 @@ fn the_dead_checker_accepts_a_dead_broker_named_early_late_or_by_a_broker_that_c
 #[test]
 fn the_dead_checker_refuses_a_broker_named_long_after_it_died() {
     for event in [
-        routed(0, 1, None, 13_200, &[1, 2, 3], 1),
+        routed(0, 1, None, 14_200, &[1, 2, 3], 1),
         owner(1, 2, 20_000, 3),
     ] {
         let mut history = dead_history(vec![event]);

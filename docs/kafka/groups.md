@@ -789,15 +789,15 @@ not rejoin by itself; it joins when its heartbeat answers REBALANCE_IN_PROGRESS.
 
 ### (g) The owner fails over while the group is Stable
 
-`b/3` last heartbeated at −1; a broker is dead 9 s after its heartbeat, and other brokers read
-`b/` every 2 s (K30; design). `g/9` is STABLE, generation 7, members c1, c2, c3, leader c1. Broker 5
-wins `payments-svc` once broker 3 is dead (design G3).
+`b/3` last heartbeated at −2; a broker is dead when its record has not changed for 9 s, and other
+brokers read `b/` every 2 s (K30; design). `g/9` is STABLE, generation 7, members c1, c2, c3, leader
+c1. Broker 5 wins `payments-svc` once broker 3 is dead (design G3).
 
 | # | time | who | request or timer | state after (broker 5) | written | answer |
 |---|---|---|---|---|---|---|
 | 1 | 0.00 | broker 3 | freezes (a long pause, or a partition) with a commit in flight | the group is not loaded anywhere else | none | none |
 | 2 | 1.10 | c1 | Heartbeat to broker 3 | not loaded | none | no answer; c1 asks FindCoordinator and keeps getting broker 3 |
-| 3 | 8.50 | broker 5 | its read of `b/` finds broker 3 dead (heartbeat 9.5 s old) | broker 5 now wins `payments-svc` | none | none |
+| 3 | 8.50 | broker 5 | its read of `b/` finds broker 3 dead (unchanged since the read at −1.50) | broker 5 now wins `payments-svc` | none | none |
 | 4 | 10.00 | c2 | FindCoordinator, then Heartbeat generation 7 to broker 5 (it waits for the load) | loading | LOAD: `Get gn/payments-svc` (9), `Get ge/9`, `Submit[Put ge/9 = {5, run 17, 10.00} @v]`; then `Get g/9`, `Scan gm/9/` | NONE, once the load is done (row 5) |
 | 5 | 10.05 | broker 5 | LOAD done | Stable, generation 7, leader c1, 3 members; SESS 45 s for each from 10.05 | | |
 | 6 | 10.10 | c1, c3 | Heartbeat generation 7 | Stable | none | NONE |
@@ -818,12 +818,12 @@ heartbeats to the new owner. Variants:
 
 `g/9` STABLE, generation 7, members c1 (leader), c2, c3. Each offers two protocols, `range` and
 `cooperative-sticky`, and the group's protocol is `range`. c4 starts joining as in (b). Broker 3
-fails at 2.50.
+fails at 1.50.
 
 | # | time | who | request or timer | state after | written | answer |
 |---|---|---|---|---|---|---|
 | 1 | 0.00–1.12 | c4, c2 | as (b) rows 1–4 | broker 3: PreparingRebalance, c4 and c2 parked, c1 and c3 not yet rejoined | none | |
-| 2 | 2.50 | broker 3 | crashes | the rebalance exists nowhere else; nothing of it was written; pending member c4's ID is lost; parked joins are lost with the connections | none | none |
+| 2 | 1.50 | broker 3 | crashes | the rebalance exists nowhere else; nothing of it was written; pending member c4's ID is lost; parked joins are lost with the connections | none | none |
 | 3 | 10.00 | broker 5 | finds broker 3 dead and wins the group | | | |
 | 4 | 10.20 | c2 | JoinGroup, its ID, offering `range` and `cooperative-sticky` | LOAD first: Stable, generation 7, 3 members (each holding only `range`); SESS 45 s | LOAD | none yet: the request waits for the load |
 | 5 | 10.25 | broker 5 | LOAD done; c2's JoinGroup is handled | the loaded c2 holds one protocol, c2 offers two: no match: PreparingRebalance; DJ 300 s | none | parked |

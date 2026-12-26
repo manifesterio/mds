@@ -1,7 +1,7 @@
 //! `OffsetCommit`, `OffsetFetch`, `OffsetDelete`, `ListGroups` and `DeleteGroups` through a
 //! connection: what a member and a simple consumer commit and read back, the checks of a commit,
 //! commits that share a write, the versions, deleting groups and offsets, and listing groups.
-use crate::common::{Conn, EPOCH_MS, Serving, broker};
+use crate::common::{Conn, Serving, broker};
 use crate::groups::{SESSION_MS, code, describe, enter, heartbeat, join_request, leave, sync};
 use crate::topics::create_ok;
 use bytes::Bytes;
@@ -836,7 +836,7 @@ fn listed(answer: &ListGroupsResponse) -> Vec<(String, String, Option<String>, O
 
 /// A group name that brokers 0 and 1 together make `node` the owner of.
 fn owned_name(node: i32, prefix: &str) -> String {
-    let live = LiveBrokers::at(vec![broker(0, None), broker(1, None)], EPOCH_MS);
+    let live = LiveBrokers::new(vec![broker(0, None), broker(1, None)]);
     (0..1_000)
         .map(|i| format!("{prefix}-{i}"))
         .find(|name| live.group_owner(name).unwrap().node_id.0 == node)

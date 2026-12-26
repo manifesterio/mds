@@ -154,7 +154,7 @@ async fn a_broker_that_dies_without_deregistering_drops_out_after_9_s() {
     common::until_described(kafka(&survivor), &[0], Duration::from_secs(15)).await;
     let gone = died.elapsed();
     assert!(
-        (Duration::from_secs(6)..=Duration::from_secs(13)).contains(&gone),
+        (Duration::from_secs(6)..=Duration::from_secs(14)).contains(&gone),
         "the dead broker dropped out after {gone:?}"
     );
     survivor.stop().await;
