@@ -1039,15 +1039,19 @@ mod tests {
         }
     }
     fn an_entry() -> EncodedEntry {
+        entry(1, u64::MAX)
+    }
+    /// An entry of replica `by` that may be stored only below `before`.
+    fn entry(by: u128, before: u64) -> EncodedEntry {
         let op = Op::Put {
             key: Key::try_from(vec![1]).unwrap(),
             value: Value::try_from(vec![1]).unwrap(),
             cond: None,
         };
         let txn = Txn::new(TxnId::new([1; 16]), vec![op]).unwrap();
-        let batch = BatchId::new(ReplicaId::new(1), 0);
+        let batch = BatchId::new(ReplicaId::new(by), 0);
         let data = DataEntry::new(batch, vec![txn]).unwrap();
-        EncodedEntry::new(data, LogPos::new(u64::MAX)).unwrap()
+        EncodedEntry::new(data, LogPos::new(before)).unwrap()
     }
 
     /// A log whose cached chain is `chain`, read at time 0, with no call in progress. An
@@ -1122,6 +1126,36 @@ mod tests {
         );
         for _ in 0..(REASK_TICKS * 2) {
             assert!(loglet_requests(&vl.tick(at(61 * SEC))).is_empty());
+        }
+    }
+
+    /// Loglet 3 turns out to hold another replica's entry at 90 and its seal at 91, so the next
+    /// loglet starts at 91. The entry moves there only if its bound is higher.
+    #[test]
+    fn an_entry_moves_to_the_next_loglet_only_below_its_bound() {
+        let slot = |pos, value| {
+            let key = crate::StoreKey::for_slot(LogletId::new(3), LogPos::new(pos));
+            Stored::new(key, value, token())
+        };
+        let next = v7().extended(dcfg(), LogPos::new(91)).unwrap();
+        let refused = (vec![], vec![(CallId::new(1), VirtualResult::PastBound)]);
+        let moved = (vec![LogletId::new(4)], vec![]);
+        for (bound, expected) in [(91, refused), (92, moved)] {
+            let mut vl = primed(&v7());
+            let out = call(&mut vl, 1, VirtualRequest::Append(entry(1, bound)), SEC);
+            let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
+            assert_eq!(loglet, LogletId::new(3));
+            let items = vec![
+                slot(90, entry(2, u64::MAX).bytes().clone()),
+                slot(91, crate::seal_marker()),
+            ];
+            let resp = StoreResponse::ListFrom(Ok(Page::new(items, true)));
+            let out = vl.receive(VirtualMsg::FromLoglet { loglet, id, resp }, at(SEC));
+            assert!(answers(&out).is_empty(), "bound {bound}: {out:?}");
+            let id = chain_reads(&out).first().copied().unwrap();
+            let out = vl.receive(chain_reply(id, &next), at(SEC));
+            let asked: Vec<_> = loglet_requests(&out).iter().map(|(l, _)| *l).collect();
+            assert_eq!((asked, answers(&out)), expected, "bound {bound}");
         }
     }
 

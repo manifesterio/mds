@@ -437,7 +437,7 @@ These are worked through in the design review that follows. Answers will be reco
 - **Replies:** each caller gets its own `Committed { pos, idx }` or `Aborted { .. }`, and only after the entry is applied locally.
 - **Retries while pending:** if a retry with the same `txn_id` arrives while the transaction is still queued or in flight, the reply is redirected to the new caller instead of queuing a duplicate. A transaction that already committed is answered from the dedup window (D13).
 - **Not taken from mds:** epochs, writer roles, heartbeats, ranked takeover, re-batching on retry.
-- Amended on 2026-12-26 by D92: an entry is resent only below its bound. When no slot below the bound is free, its transactions go back to the front of the queue and into a new entry. This is the one case of re-batching.
+- Amended on 2026-12-26 by D92: an entry is resent only below its bound. When no slot below the bound is free, its transactions go back to the front of the queue, even when the queue is full, and into a new entry. This is the one case of re-batching.
 
 **D29. Encoding: `serde` and `postcard` are the only dependencies allowed in `core`.**
 - Both are pure and deterministic. The dependency check allows exactly these two and rejects runtimes, clocks and randomness anywhere in core's dependency tree.
@@ -496,6 +496,7 @@ These are worked through in the design review that follows. Answers will be reco
 **D39. The loglet's input is bounded by types.**
 - `Append` takes an `EncodedEntry`, which the batcher builds with a size check: `EncodedEntry::new(entry) -> Result<_, TooLarge>`. An oversized entry can't reach the loglet.
 - The loglet keeps no internal queues. It takes one call per role at a time and answers `Busy` to any extra call, so the batcher holds the only queue.
+- Amended on 2026-12-26 by D92: the batcher also gives the entry its bound, `EncodedEntry::new(entry, before)`.
 
 **D40. Liveness is proven with a quiet phase.**
 - Faults run for the first ~70% of each simulated run, with safety checked after every event throughout.
@@ -520,6 +521,7 @@ These are worked through in the design review that follows. Answers will be reco
 - There is no chain compaction.
 - Internal state types are private.
 - `core` must stay at or under 2,100 lines once E4 is complete.
+- Amended on 2026-12-26 by D92: `Append` answers `PastBound` when every position below the entry's bound is taken, also after the entry has moved to the new tail.
 
 **D43. The replica (E5) has three checkpoints, and `core` stays at or under 2,900 lines after E5.**
 - C5-0: types only.

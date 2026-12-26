@@ -404,6 +404,9 @@ impl Cluster {
                 }
                 plan.done += 1;
             }
+            (_, VirtualResult::PastBound) => {
+                panic!("node {i}: an entry was refused at its bound, and this test cannot retry it")
+            }
             _ => {}
         }
     }
