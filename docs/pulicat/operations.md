@@ -63,6 +63,8 @@ requests would look refused.
 
 Alarm: over 1% refused for 5 minutes. `pulicat_requests_in_progress` (limit 1,024),
 `pulicat_txns_queued` (4,096) and `pulicat_driver_events_waiting` (8,192) show how close it is.
+`pulicat_txns_queued` can reach 4,352: a submit is refused from 4,096 on, but an entry that found
+no free slot in time puts its transactions, at most 256, back into the queue.
 
 ### 2. The log nears DynamoDB's limit for one partition key
 
@@ -223,7 +225,7 @@ Alarm: any failure.
 | `pulicat_request_duration_seconds` | histogram | as above | time from receiving a request to its answer |
 | `pulicat_requests_refused_total` | counter | `virtual_table`, `reason` | refused by the server's limit (`server_limit`) or a full driver queue (`event_queue_full`) |
 | `pulicat_requests_in_progress` | gauge | `virtual_table` | Kv requests in progress (limit 1,024) |
-| `pulicat_txns_queued` | gauge | `virtual_table` | transactions waiting for an entry (limit 4,096) |
+| `pulicat_txns_queued` | gauge | `virtual_table` | transactions waiting for an entry (a submit is refused from 4,096 on) |
 | `pulicat_reads_waiting` | gauge | `virtual_table` | reads waiting for a tail check or a position (limit 4,096) |
 | `pulicat_driver_events_waiting` | gauge | `virtual_table` | events in the driver's queue (limit 8,192) |
 | `pulicat_driver_busy_nanoseconds_total` | counter | `virtual_table` | time the driver spent handling events |

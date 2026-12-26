@@ -33,7 +33,8 @@ enum Msg {
 enum Role {
     Writer {
         seq: u64,
-        outstanding: Option<BatchId>,
+        /// The unanswered append's batch and bound.
+        outstanding: Option<(BatchId, LogPos)>,
         /// The loglet answered `Sealed`; this incarnation appends no more.
         sealed: bool,
     },
@@ -77,6 +78,10 @@ struct Cluster {
     first_req: Option<u64>,
     first_told: Option<u64>,
     planted: Planted,
+    /// Writers give their entries bounds near the tail; otherwise entries have none.
+    tight_bounds: bool,
+    /// Appends answered `PastBound`.
+    refused: u64,
 }
 
 fn told_sealed(result: &LogletResult) -> bool {
@@ -132,6 +137,8 @@ impl Cluster {
             first_req: None,
             first_told: None,
             planted,
+            tight_bounds: false,
+            refused: 0,
         };
         cluster.issued = vec![None; cluster.incarnations.len()];
         for i in 0..writers + observers + u8::try_from(cluster.seal_at.len()).unwrap_or(0) {
@@ -195,7 +202,14 @@ impl Cluster {
                 }
                 *seq += 1;
                 let batch = BatchId::new(replica, *seq);
-                *outstanding = Some(batch);
+                // At least three writers fill the log, so twice a writer's own count of appends
+                // falls behind the tail, and each refused append moves it up again.
+                let before = LogPos::new(if self.tight_bounds {
+                    *seq * 2
+                } else {
+                    u64::MAX
+                });
+                *outstanding = Some((batch, before));
                 let key = Key::try_from(vec![1]).ok()?;
                 let txn = Txn::new(
                     TxnId::new([0; 16]),
@@ -205,7 +219,8 @@ impl Cluster {
                     }],
                 )
                 .ok()?;
-                let entry = EncodedEntry::new(DataEntry::new(batch, vec![txn]).ok()?).ok()?;
+                let data = DataEntry::new(batch, vec![txn]).ok()?;
+                let entry = EncodedEntry::new(data, before).ok()?;
                 Some(LogletMsg::Call {
                     call: CallId::new(*seq),
                     req: LogletRequest::Append(entry),
@@ -292,7 +307,11 @@ impl Cluster {
                 LogletResult::Append(r),
             ) => {
                 *sealed |= matches!(r, AppendResult::Sealed { .. });
-                if let Some(batch) = outstanding.take() {
+                self.refused += u64::from(r == AppendResult::PastBound);
+                if let Some((batch, before)) = outstanding.take() {
+                    if let AppendResult::Appended(pos) = r {
+                        assert!(pos < before, "{batch:?} at {pos:?}, bound {before:?}");
+                    }
                     self.ledger.append_told(batch, r);
                 }
             }
@@ -485,6 +504,7 @@ struct Outcome {
     seals_told: usize,
     stats: Stats,
     acked: u64,
+    refused: u64,
     store_calls: u64,
     short_pages: u64,
     store_faults: pulicat_sim::StoreFaultCounts,
@@ -505,11 +525,16 @@ fn seal_plan(seed: u64) -> Vec<u64> {
 }
 
 fn run_seed(seed: u64, planted: Planted) -> Outcome {
+    run_cluster(seed, planted, false)
+}
+
+fn run_cluster(seed: u64, planted: Planted, tight_bounds: bool) -> Outcome {
     let writers = 3 + u8::try_from(seed % 3).unwrap_or(0);
     let observers = 1 + u8::try_from(seed / 3 % 2).unwrap_or(0);
     let plan = seal_plan(seed);
     let admins = plan.len();
     let mut world = Cluster::new(seed, writers, observers, plan, store_faults(), planted);
+    world.tight_bounds = tight_bounds;
     let mut checker = Invariants {
         contents: Contents::new(world.layout),
         last: None,
@@ -537,6 +562,7 @@ fn run_seed(seed: u64, planted: Planted) -> Outcome {
         seals_told: world.ledger.seals().len(),
         stats: world.stats(),
         acked: world.ledger.acked().len() as u64,
+        refused: world.refused,
         store_calls: world.store_calls,
         short_pages: world.store.short_pages(),
         store_faults: world.store.counts(),
@@ -684,6 +710,23 @@ fn correct_loglet_holds_and_makes_progress() {
     ] {
         assert!(n > 0);
     }
+}
+
+/// Under every fault, an append is stored below its bound or is refused and nowhere in the
+/// loglet; the checker looks for refused entries after every event.
+#[test]
+fn an_append_lands_below_its_bound_or_not_at_all() {
+    let (mut acked, mut refused) = (0_u64, 0_u64);
+    for seed in 0..common::seed_count() {
+        let o = run_cluster(seed, Planted::None, true);
+        let failure = o.report.failure;
+        assert!(failure.is_none(), "seed {seed}: {failure:?}");
+        assert_eq!(o.unanswered, 0, "seed {seed}");
+        acked += o.acked;
+        refused += o.refused;
+    }
+    eprintln!("tight bounds: {acked} appends stored, {refused} refused");
+    assert!(acked > 0 && refused > 0);
 }
 
 fn planted_sweep(name: &str, bug: Bug) {

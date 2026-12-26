@@ -254,7 +254,8 @@ impl Cluster {
                     cond: Condition::Exists,
                 };
                 let txn = Txn::new(TxnId::new([0; 16]), vec![op]).ok()?;
-                let entry = EncodedEntry::new(DataEntry::new(batch, vec![txn]).ok()?).ok()?;
+                let data = DataEntry::new(batch, vec![txn]).ok()?;
+                let entry = EncodedEntry::new(data, LogPos::new(u64::MAX)).ok()?;
                 Some(VirtualMsg::Call {
                     call: CallId::new(*seq),
                     req: VirtualRequest::Append(entry),
@@ -402,6 +403,9 @@ impl Cluster {
                     }
                 }
                 plan.done += 1;
+            }
+            (_, VirtualResult::PastBound) => {
+                panic!("node {i}: an entry was refused at its bound, and this test cannot retry it")
             }
             _ => {}
         }

@@ -9,11 +9,12 @@ package pulicat.v1;
 // Every transaction carries a `txn_id` chosen by the client: exactly 16 bytes, unique per
 // logical transaction. If a Submit fails with UNAVAILABLE, RESOURCE_EXHAUSTED or
 // DEADLINE_EXCEEDED, the client does not know whether the transaction was applied. It may send
-// the same request again, with the same `txn_id`, to any replica, as long as the retry reaches a
-// replica within the dedup window (the most recent 8192 transactions of the table). The
-// transaction is applied at most once however many times it is sent, and every attempt that is
-// answered returns the same outcome.
-// A retry sent after the id has left the dedup window may be applied a second time.
+// the same request again, with the same `txn_id`, to any replica, as long as every attempt reaches
+// a replica within the dedup window (8192 log positions after the transaction was first applied).
+// The transaction is applied at most once however many times it is sent, and every attempt that is
+// answered returns the same outcome. It does not matter how long a replica then takes to log it.
+// An attempt that reaches a replica after the id has left the dedup window may be applied a second
+// time: a retry sent too late, or an earlier attempt that the network delivers too late.
 //
 // A client keeps retrying, with backoff, for as long as it still wants the transaction. A store
 // that stalls for a few seconds refuses requests for that long; a client that gives up after a

@@ -104,8 +104,8 @@ pub enum Dest {
 /// What a caller asks of a loglet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogletRequest {
-    /// Write the entry at the first free position after the last data entry. The entry carries
-    /// its own `BatchId`.
+    /// Write the entry at the first free position after the last data entry, if that is below
+    /// the entry's bound. The entry carries its own `BatchId`.
     Append(EncodedEntry),
     /// Close the loglet by writing a seal marker at the first empty position.
     Seal,
@@ -115,8 +115,8 @@ pub enum LogletRequest {
     ReadNext { from: LogPos, limit: ListLimit },
 }
 
-/// Answer to [`LogletRequest::Append`]. An append never reports failure: it keeps trying until
-/// its entry is durable at a position, or the loglet is sealed first.
+/// Answer to [`LogletRequest::Append`]. An append keeps trying until its entry is durable at a
+/// position, the loglet is sealed first, or no position below the entry's bound is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppendResult {
     /// The entry is durable at this position.
@@ -124,6 +124,9 @@ pub enum AppendResult {
     /// The loglet was sealed before the entry was written; `end` is the seal position. The
     /// entry is not in the loglet.
     Sealed { end: LogPos },
+    /// Every position below the entry's bound is taken. The entry is not in the log and never
+    /// will be.
+    PastBound,
 }
 
 /// Answer to [`LogletRequest::Seal`].
@@ -426,8 +429,17 @@ impl CasLoglet {
         }
     }
 
-    /// Sends the store call for `step` and keeps the claim as its role's current one.
+    /// Sends the store call for `step` and keeps the claim as its role's current one. A data
+    /// claim at or past its entry's bound ends instead: every slot below holds another value
+    /// by then, so its entry is in none of them and no late write can add it.
     fn resume(&mut self, mut c: Claim, step: Step, out: &mut Outbox<LogletMsg, Dest>) {
+        if let Placing::Data(own) = &c.what
+            && step != Step::Read
+            && c.pos >= own.before()
+        {
+            let result = LogletResult::Append(AppendResult::PastBound);
+            return Self::reply(c.call, result, out);
+        }
         c.step = step;
         if step == Step::Put {
             c.writes = c.writes.saturating_add(1);
@@ -739,15 +751,17 @@ mod tests {
         assert_eq!(seal_marker().as_bytes(), encoded.as_slice());
     }
 
-    fn entry() -> EncodedEntry {
+    /// An entry of replica `by` that may be stored only below `before`.
+    fn entry(by: u128, before: u64) -> EncodedEntry {
         let op = crate::Op::Put {
             key: crate::Key::try_from(b"k".to_vec()).unwrap(),
             value: crate::Value::try_from(b"v".to_vec()).unwrap(),
             cond: None,
         };
         let txn = crate::Txn::new(crate::TxnId::new([1; 16]), vec![op]).unwrap();
-        let batch = crate::BatchId::new(ReplicaId::new(1), 0);
-        EncodedEntry::new(DataEntry::new(batch, vec![txn]).unwrap()).unwrap()
+        let batch = crate::BatchId::new(ReplicaId::new(by), 0);
+        let data = DataEntry::new(batch, vec![txn]).unwrap();
+        EncodedEntry::new(data, LogPos::new(before)).unwrap()
     }
 
     /// A loglet whose writer or sealer, after listing an empty loglet, has just sent its first
@@ -784,7 +798,10 @@ mod tests {
     #[test]
     fn a_failed_write_is_read_back_on_the_next_tick() {
         use crate::WriteError::{Indeterminate, Throttled, Unavailable};
-        for req in [LogletRequest::Append(entry()), LogletRequest::Seal] {
+        for req in [
+            LogletRequest::Append(entry(1, u64::MAX)),
+            LogletRequest::Seal,
+        ] {
             for error in [Throttled, Unavailable, Indeterminate] {
                 let (mut l, id, key) = at_first_write(req.clone());
                 let resp = StoreResponse::PutIfAbsent(Err(error));
@@ -798,12 +815,77 @@ mod tests {
 
     #[test]
     fn an_occupied_slot_is_read_back_at_once() {
-        for req in [LogletRequest::Append(entry()), LogletRequest::Seal] {
+        for req in [
+            LogletRequest::Append(entry(1, u64::MAX)),
+            LogletRequest::Seal,
+        ] {
             let (mut l, id, key) = at_first_write(req.clone());
             let resp = StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists));
             let out = l.receive(LogletMsg::FromStore { id, resp }, Instant::new(0));
             assert!(is_get_of(&out, &key), "{req:?}: {out:?}");
         }
+    }
+
+    /// What another replica has stored at the loglet's first position, 100.
+    fn taken() -> Stored {
+        let version = crate::StoreVersion::try_from(vec![1]).unwrap();
+        let value = entry(2, u64::MAX).bytes().clone();
+        Stored::new(layout().slot_key(LogPos::new(100)), value, version)
+    }
+
+    fn is_past_bound(out: &Outbox<LogletMsg, Dest>) -> bool {
+        let past = LogletResult::Append(AppendResult::PastBound);
+        matches!(out.as_slice(), [(LogletMsg::Done { result, .. }, Dest::Caller)] if *result == past)
+    }
+
+    #[test]
+    fn an_entry_is_written_in_the_last_slot_below_its_bound() {
+        let (mut l, id, key) = at_first_write(LogletRequest::Append(entry(1, 101)));
+        assert_eq!(key, layout().slot_key(LogPos::new(100)));
+        let version = crate::StoreVersion::try_from(vec![1]).unwrap();
+        let resp = StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(version)));
+        let out = l.receive(LogletMsg::FromStore { id, resp }, Instant::new(0));
+        let done = LogletMsg::Done {
+            call: CallId::new(1),
+            result: LogletResult::Append(AppendResult::Appended(LogPos::new(100))),
+        };
+        assert_eq!(out, vec![(done, Dest::Caller)]);
+    }
+
+    #[test]
+    fn an_entry_whose_slots_are_all_taken_is_refused_without_a_write() {
+        let mut l = CasLoglet::new(layout(), ReplicaId::new(1));
+        let append = |before| LogletMsg::Call {
+            call: CallId::new(1),
+            req: LogletRequest::Append(entry(1, before)),
+        };
+        let out = l.receive(append(101), Instant::new(0));
+        let [(LogletMsg::ToStore { id, .. }, Dest::Store)] = out.as_slice() else {
+            unreachable!("{out:?}");
+        };
+        let resp = StoreResponse::ListFrom(Ok(crate::Page::new(vec![taken()], true)));
+        let out = l.receive(LogletMsg::FromStore { id: *id, resp }, Instant::new(0));
+        assert!(is_past_bound(&out), "{out:?}");
+        // The loglet now knows that the slot is taken, so it refuses the next one at once. An
+        // entry with a higher bound goes to the store.
+        let out = l.receive(append(101), Instant::new(0));
+        assert!(is_past_bound(&out), "{out:?}");
+        let out = l.receive(append(102), Instant::new(0));
+        assert!(matches!(out.as_slice(), [(_, Dest::Store)]), "{out:?}");
+    }
+
+    #[test]
+    fn an_entry_that_loses_the_last_slot_below_its_bound_is_refused() {
+        let (mut l, id, key) = at_first_write(LogletRequest::Append(entry(1, 101)));
+        let resp = StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists));
+        let out = l.receive(LogletMsg::FromStore { id, resp }, Instant::new(0));
+        assert!(is_get_of(&out, &key), "{out:?}");
+        let [(LogletMsg::ToStore { id, .. }, Dest::Store)] = out.as_slice() else {
+            unreachable!("{out:?}");
+        };
+        let resp = StoreResponse::Get(Ok(Some(taken())));
+        let out = l.receive(LogletMsg::FromStore { id: *id, resp }, Instant::new(0));
+        assert!(is_past_bound(&out), "{out:?}");
     }
 
     #[test]
