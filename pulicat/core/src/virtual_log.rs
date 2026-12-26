@@ -1159,6 +1159,31 @@ mod tests {
         }
     }
 
+    /// Loglet 3 is sealed at 90, and the chain does not name the next loglet yet. The end of the
+    /// log is not known, but loglet 2 can still be read.
+    #[test]
+    fn a_tail_check_that_finds_a_seal_leaves_the_log_readable() {
+        let mut vl = primed(&v7());
+        let out = call(&mut vl, 1, VirtualRequest::CheckTail, SEC);
+        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(loglet, LogletId::new(3));
+        let key = crate::StoreKey::for_slot(loglet, LogPos::new(90));
+        let seal = Stored::new(key, crate::seal_marker(), token());
+        let resp = StoreResponse::ListFrom(Ok(Page::new(vec![seal], true)));
+        let out = vl.receive(VirtualMsg::FromLoglet { loglet, id, resp }, at(SEC));
+        let told = answers(&out);
+        assert!(
+            !told
+                .iter()
+                .any(|(_, r)| matches!(r, VirtualResult::Tail(_))),
+            "{told:?}"
+        );
+        assert_eq!(chain_reads(&out).len(), 1);
+        let out = call(&mut vl, 2, read_next(40), SEC);
+        let asked: Vec<_> = loglet_requests(&out).iter().map(|(l, _)| *l).collect();
+        assert_eq!((asked, answers(&out)), (vec![LogletId::new(2)], vec![]));
+    }
+
     #[test]
     fn a_read_of_a_dropped_loglet_is_answered_trimmed() {
         let mut vl = primed(&v7());
