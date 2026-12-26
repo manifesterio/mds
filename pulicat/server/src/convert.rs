@@ -348,6 +348,10 @@ pub fn scan_result(r: ReplicaResult) -> Result<pb::ScanResponse, Status> {
     }
 }
 
+/// The replica does not say whether the tail is sealed, so the text covers both cases.
+const CHAIN_FULL: &str = "the chain record is full: run Trim to free space, then Extend again. \
+    Writes go on, unless the tail is already sealed: then they wait for that Extend";
+
 pub fn extend_result(r: ReplicaResult) -> Result<pb::ExtendResponse, Status> {
     use pb::extend_response::Result as Outcome;
     let chain_version = |v: pulicat_core::ChainVersion| pb::ChainVersion {
@@ -362,11 +366,7 @@ pub fn extend_result(r: ReplicaResult) -> Result<pb::ExtendResponse, Status> {
                 }
                 ExtendResult::Diverged { version: v } => Outcome::Diverged(chain_version(v)),
                 ExtendResult::Exhausted => Outcome::Exhausted(pb::Exhausted {}),
-                ExtendResult::ChainFull => {
-                    return Err(Status::failed_precondition(
-                        "the chain record is full: run Trim to free space, then Extend again",
-                    ));
-                }
+                ExtendResult::ChainFull => return Err(Status::failed_precondition(CHAIN_FULL)),
             }),
         }),
         ReplicaResult::Refused(why) => Err(refusal(why)),

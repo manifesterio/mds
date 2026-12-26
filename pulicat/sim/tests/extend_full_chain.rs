@@ -12,7 +12,7 @@ use pulicat_core::{
     VirtualMsg, WallTime, chain_create_request, chain_get_request, encode_chain, encode_entry,
 };
 use pulicat_sim::{MemStore, StoreFaults};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 /// The clock counts nanoseconds.
 const SEC: u64 = 1_000_000_000;
@@ -32,6 +32,10 @@ struct World {
     now: u64,
     calls: u64,
     answers: BTreeMap<CallId, ReplicaResult>,
+    /// The store's replies that the replica gets on the next tick.
+    replies: Vec<VirtualMsg>,
+    /// The chain record that another server writes as soon as the tail is sealed.
+    on_seal: Option<Chain>,
 }
 
 impl World {
@@ -45,13 +49,16 @@ impl World {
             now: 0,
             calls: 0,
             answers: BTreeMap::new(),
+            replies: Vec::new(),
+            on_seal: None,
         }
     }
 
-    /// Keeps the replica's answers, and lets the store serve its requests until none is left.
-    fn settle(&mut self, sent: Outbox<ReplicaMsg, ReplicaDest>) {
-        let mut sent = VecDeque::from(sent);
-        while let Some((msg, _)) = sent.pop_front() {
+    /// Keeps the replica's answers, and lets the store serve its requests. A reply takes until the
+    /// next tick: a replica reads a sealed tail with no successor again as soon as it has the
+    /// reply, so with replies at once this would never return.
+    fn serve(&mut self, sent: Outbox<ReplicaMsg, ReplicaDest>) {
+        for (msg, _) in sent {
             let reply = match msg {
                 ReplicaMsg::Done { call, result } => {
                     self.answers.insert(call, result);
@@ -62,16 +69,19 @@ impl World {
                     resp: self.store.handle(req),
                 },
                 ReplicaMsg::Log(VirtualMsg::ToLoglet { loglet, id, req }) => {
-                    VirtualMsg::FromLoglet {
-                        loglet,
-                        id,
-                        resp: self.store.handle(req),
+                    let seals = matches!(
+                        &req,
+                        StoreRequest::PutIfAbsent { value, .. } if *value == seal()
+                    );
+                    let resp = self.store.handle(req);
+                    if seals && let Some(next) = self.on_seal.take() {
+                        self.replace(&next);
                     }
+                    VirtualMsg::FromLoglet { loglet, id, resp }
                 }
                 other => panic!("a replica does not send this: {other:?}"),
             };
-            let now = Instant::new(self.now);
-            sent.extend(self.replica.receive(ReplicaMsg::Log(reply), now));
+            self.replies.push(reply);
         }
     }
 
@@ -80,7 +90,7 @@ impl World {
         self.calls += 1;
         let msg = ReplicaMsg::Call { call, req };
         let sent = self.replica.receive(msg, Instant::new(self.now));
-        self.settle(sent);
+        self.serve(sent);
         call
     }
 
@@ -91,8 +101,13 @@ impl World {
                 break;
             }
             self.now += TICK;
-            let sent = self.replica.tick(Instant::new(self.now));
-            self.settle(sent);
+            let now = Instant::new(self.now);
+            for reply in std::mem::take(&mut self.replies) {
+                let sent = self.replica.receive(ReplicaMsg::Log(reply), now);
+                self.serve(sent);
+            }
+            let sent = self.replica.tick(now);
+            self.serve(sent);
         }
         self.answers.remove(&call)
     }
@@ -151,8 +166,26 @@ fn config() -> LogletConfig {
     }
 }
 
+/// What a sealed loglet holds after its last entry.
+fn seal() -> StoreValue {
+    StoreValue::try_from(encode_entry(&EntryV::V1(Entry::Seal)).unwrap()).unwrap()
+}
+
 fn record_len(chain: &Chain) -> usize {
     encode_chain(chain).unwrap().len()
+}
+
+/// Where a snapshot attempt writes, under a prefix of `prefix` bytes.
+fn location(prefix: usize) -> SnapshotLocation {
+    SnapshotLocation {
+        bucket: BucketName::try_from("pulicat-snapshots".to_string()).unwrap(),
+        prefix: KeyPrefix::try_from("p".repeat(prefix)).unwrap(),
+    }
+}
+
+/// When every snapshot attempt of these tests was recorded.
+fn since() -> WallTime {
+    WallTime::new(1_796_378_400_000)
 }
 
 /// The chain of a table with an empty log and no snapshot, whose record is `bytes` bytes long.
@@ -161,14 +194,9 @@ fn chain_of(bytes: usize) -> Chain {
     // The first `longer` items take one byte more than the others.
     let with = |longer: u64| {
         let attempt = |i: u64| {
-            let prefix = "p".repeat(91 + usize::from(i < longer));
-            let at = SnapshotLocation {
-                bucket: BucketName::try_from("pulicat-snapshots".to_string()).unwrap(),
-                prefix: KeyPrefix::try_from(prefix).unwrap(),
-            };
+            let at = location(91 + usize::from(i < longer));
             let id = SnapshotId::new(1_000 + i);
-            let since = WallTime::new(1_796_378_400_000);
-            Garbage::new(GarbageItem::Snapshot { id, at }, since, false)
+            Garbage::new(GarbageItem::Snapshot { id, at }, since(), false)
         };
         let tail = OpenSegment::new(LogletId::new(1), config(), LogPos::new(0));
         let garbage = (0..3_400).map(attempt).collect();
@@ -231,8 +259,7 @@ fn an_extend_is_refused_from_one_byte_over_the_longest_record_it_could_write() {
 fn a_tail_that_is_already_sealed_gets_a_successor_after_a_trim() {
     let mut world = World::new(&chain_of(StoreValue::MAX_LEN));
     let key = StoreKey::for_slot(LogletId::new(1), LogPos::new(0));
-    let seal = encode_entry(&EntryV::V1(Entry::Seal)).unwrap();
-    let value = StoreValue::try_from(seal).unwrap();
+    let value = seal();
     world.store.handle(StoreRequest::PutIfAbsent { key, value });
     let write = world.send(put(1));
     assert_eq!(world.extend(), ExtendResult::ChainFull);
@@ -241,5 +268,33 @@ fn a_tail_that_is_already_sealed_gets_a_successor_after_a_trim() {
     world.trim();
     let extended = world.extend();
     assert!(is_extended(extended), "{extended:?}");
+    world.expect_commit(write);
+}
+
+/// The record passes the check before the seal. Another server's Snapshot then records its attempt
+/// while this Extend seals the tail, and the next chain no longer fits.
+#[test]
+fn an_extend_whose_record_fills_up_during_the_seal_leaves_the_tail_sealed_until_a_trim() {
+    let attempt = |chain: &Chain| chain.with_attempt(since(), location(91)).unwrap().0;
+    let roomy = chain_of(StoreValue::MAX_LEN - 200);
+    let added = record_len(&attempt(&roomy)) - record_len(&roomy);
+    let fits = chain_of(StoreValue::MAX_LEN - added);
+    let full = attempt(&fits);
+    assert_eq!(record_len(&full), StoreValue::MAX_LEN);
+
+    let mut world = World::new(&fits);
+    world.on_seal = Some(full.clone());
+    assert_eq!(world.extend(), ExtendResult::ChainFull);
+    let stored = world.stored();
+    assert!(*stored.chain() == full, "the Extend changed the chain");
+    let write = world.send(put(1));
+    let answer = world.answer(write, 10);
+    assert_eq!(answer, None, "the tail is not sealed");
+
+    world.trim();
+    let extended = world.extend();
+    assert!(is_extended(extended), "{extended:?}");
+    world.expect_commit(write);
+    let write = world.send(put(2));
     world.expect_commit(write);
 }

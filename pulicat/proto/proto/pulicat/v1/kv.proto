@@ -63,7 +63,9 @@ service Kv {
 service Admin {
   // Adds a loglet to the end of the table's chain, after the loglet `after`.
   // Errors: INVALID_ARGUMENT, UNAVAILABLE, and FAILED_PRECONDITION when the storage of the new
-  // loglet cannot be read, or when the chain record is full and Trim must free space first.
+  // loglet cannot be read, or when the chain record is full and Trim must free space first. A full
+  // record does not stop writes unless the tail is already sealed: by an earlier call, or because
+  // the record grew during this one. Writes then wait until a Trim and one more Extend.
   rpc Extend(ExtendRequest) returns (ExtendResponse);
   // Seals the tail, captures the state at a position Q at or after the seal point, writes it as
   // one S3 object by multipart upload and publishes it in the chain. At most one runs per

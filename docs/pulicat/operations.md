@@ -210,18 +210,18 @@ Alarm: any failure.
 ### 11. The chain record is full
 
 What happens: the chain record holds at most 399 KiB. Each `Extend` and each `Snapshot` adds to it,
-and only `Trim` frees space. When the next chain may not fit, `Extend` is refused before it changes
-anything, and so is a `Snapshot`, which starts with an `Extend`.
+and only `Trim` frees space. When the next chain may not fit, `Extend` is refused, and so is a
+`Snapshot`, which starts with an `Extend`. Usually that is before the seal, and nothing changes.
 
 What callers see: the admin caller gets `FAILED_PRECONDITION`, "the chain record is full". A
 `Snapshot` that has room for its `Extend` but not for its own attempt gets `INTERNAL`, `TooLarge`.
-Clients see nothing, and writes go on.
+Clients see nothing, and writes go on, unless the tail is already sealed.
 
 What to do: call `Trim`, then the refused call again. `Trim` removes only what is past its grace
-period (24 h by default). If writes have stopped as well, the tail is already sealed: a server from
-before this check sealed it, or the record filled up during the `Extend`. `Trim` and then `Extend`
-start the writes again. If the record is full of sealed loglets that no snapshot has retired, `Trim`
-has nothing to remove. Such a table can still be written but not extended or snapshotted.
+period (24 h by default). If writes have stopped as well, the tail is already sealed: an earlier
+call sealed it, or the record filled up during this one. Writes wait until a `Trim` and one more
+`Extend`. If the record is full of sealed loglets that no snapshot has retired, `Trim` has nothing
+to remove. Such a table can still be written but not extended or snapshotted.
 
 Metric: requests of method `extend` or `snapshot` with result `failed_precondition`. An `Extend` to
 storage that cannot be read has the same result, and so has a `Snapshot` on a server without a
