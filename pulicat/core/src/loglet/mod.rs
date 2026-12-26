@@ -826,6 +826,68 @@ mod tests {
         }
     }
 
+    /// The store calls that `l` sends in `ticks` ticks without a reply.
+    fn unanswered_for(l: &mut CasLoglet, ticks: u32) -> Vec<(ReqId, StoreRequest)> {
+        (0..ticks)
+            .flat_map(|n| l.tick(Instant::new(n.into())))
+            .filter_map(|(msg, _)| match msg {
+                LogletMsg::ToStore { id, req } => Some((id, req)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_late_reply_to_the_first_copy_of_a_listing_is_used() {
+        for req in [
+            LogletRequest::Append(entry(1, u64::MAX)),
+            LogletRequest::Seal,
+            LogletRequest::CheckTail,
+        ] {
+            let mut l = CasLoglet::new(layout(), ReplicaId::new(1));
+            let call = LogletMsg::Call {
+                call: CallId::new(1),
+                req: req.clone(),
+            };
+            let out = l.receive(call, Instant::new(0));
+            let [(LogletMsg::ToStore { id, req: first }, Dest::Store)] = out.as_slice() else {
+                unreachable!("{out:?}");
+            };
+            let copies = unanswered_for(&mut l, REASK_TICKS * 3);
+            assert_eq!(copies.len(), 3, "{req:?}: {copies:?}");
+            assert!(copies.iter().all(|(_, copy)| copy == first), "{copies:?}");
+            let resp = StoreResponse::ListFrom(Ok(crate::Page::new(Vec::new(), true)));
+            let out = l.receive(LogletMsg::FromStore { id: *id, resp }, Instant::new(0));
+            // The append and the seal write next; the tail check is answered.
+            assert_eq!(out.len(), 1, "{req:?}: {out:?}");
+        }
+    }
+
+    /// The entry is stored, but every reply is late. Only a read-back may settle the write, and
+    /// the reply to its first copy does.
+    #[test]
+    fn a_late_reply_to_the_first_read_back_settles_the_write() {
+        let (mut l, write, key) = at_first_write(LogletRequest::Append(entry(1, u64::MAX)));
+        let copies = unanswered_for(&mut l, REASK_TICKS * 2);
+        let get = StoreRequest::Get { key: key.clone() };
+        assert!(copies.iter().all(|(_, req)| *req == get), "{copies:?}");
+        let [(read, _), _] = copies.as_slice() else {
+            unreachable!("{copies:?}");
+        };
+        let resp = StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists));
+        let out = l.receive(LogletMsg::FromStore { id: write, resp }, Instant::new(0));
+        assert!(out.is_empty(), "{out:?}");
+        let version = crate::StoreVersion::try_from(vec![1]).unwrap();
+        let own = Stored::new(key, entry(1, u64::MAX).bytes().clone(), version);
+        let resp = StoreResponse::Get(Ok(Some(own)));
+        let out = l.receive(LogletMsg::FromStore { id: *read, resp }, Instant::new(0));
+        let done = LogletMsg::Done {
+            call: CallId::new(1),
+            result: LogletResult::Append(AppendResult::Appended(LogPos::new(100))),
+        };
+        assert_eq!(out, vec![(done, Dest::Caller)]);
+    }
+
     /// What another replica has stored at the loglet's first position, 100.
     fn taken() -> Stored {
         let version = crate::StoreVersion::try_from(vec![1]).unwrap();

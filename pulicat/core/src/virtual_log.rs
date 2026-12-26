@@ -1184,6 +1184,24 @@ mod tests {
         assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS + 1))).is_empty());
     }
 
+    /// The chain is read at 0 s and asked for again at 20 s. The reply to the first copy may be
+    /// older than the second, so the chain counts as read at 0 s: it is read again at 30 s.
+    #[test]
+    fn a_late_reply_to_the_first_copy_of_a_chain_read_is_as_old_as_that_copy() {
+        let mut vl = VirtualLog::new(ReplicaId::new(1));
+        let out = call(&mut vl, 1, VirtualRequest::Append(an_entry()), 0);
+        let first = chain_reads(&out).first().copied().unwrap();
+        let mut copies = 0;
+        for n in 1..=u64::from(REASK_TICKS) {
+            copies += chain_reads(&vl.tick(at(n * SEC))).len();
+        }
+        assert_eq!(copies, 1);
+        let out = vl.receive(chain_reply(first, &v8()), at(21 * SEC));
+        assert!(!loglet_requests(&out).is_empty(), "{out:?}");
+        assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
+        assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
+    }
+
     #[test]
     fn an_empty_read_inside_a_sealed_segment_is_not_caught_up() {
         let mut vl = primed(&v8());
