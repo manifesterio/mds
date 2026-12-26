@@ -398,7 +398,9 @@ impl Cluster {
                         self.rerun_already += u64::from(plan.sends > 1);
                     }
                     ExtendResult::Diverged { .. } if self.race == Race::Different => {}
-                    ExtendResult::Diverged { .. } | ExtendResult::Exhausted => {
+                    ExtendResult::Diverged { .. }
+                    | ExtendResult::Exhausted
+                    | ExtendResult::ChainFull => {
                         self.bad_extend = Some(r);
                     }
                 }

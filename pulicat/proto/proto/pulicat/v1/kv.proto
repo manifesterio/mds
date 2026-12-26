@@ -62,10 +62,17 @@ service Kv {
 // Operator calls. Serve this on a port that ordinary clients cannot reach.
 service Admin {
   // Adds a loglet to the end of the table's chain, after the loglet `after`.
+  // Errors: INVALID_ARGUMENT, UNAVAILABLE, and FAILED_PRECONDITION when the storage of the new
+  // loglet cannot be read, or when the chain record is full and Trim must free space first. A full
+  // record does not stop writes unless the tail is already sealed: by an earlier call, or because
+  // the record grew during this one. Writes then wait until a Trim and one more Extend.
   rpc Extend(ExtendRequest) returns (ExtendResponse);
   // Seals the tail, captures the state at a position Q at or after the seal point, writes it as
-  // one S3 object by multipart upload and publishes it in the chain. At most one runs per
-  // process. Errors: UNAVAILABLE, ABORTED.
+  // one S3 object by multipart upload and publishes it in the chain. If nothing was committed
+  // and the chain was not extended since the published snapshot, changes nothing and answers
+  // with that snapshot, so `snapshot_id` is the same as before. If only the chain was extended,
+  // answers ABORTED. At most one runs per process. Errors: UNAVAILABLE, ABORTED,
+  // FAILED_PRECONDITION.
   rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
   // Deletes the garbage whose grace period has passed: whole loglets and old snapshot objects.
   // Errors: PERMISSION_DENIED, UNAVAILABLE.

@@ -194,7 +194,10 @@ Alarm: lost races over 5% of appends.
 ### 10. A snapshot or a trim fails
 
 What happens: the admin calls `Snapshot` and `Trim` fail (storage, a race on the chain record, a
-missing permission). Old loglets and snapshots then stay, and scenario 7 follows.
+missing permission). Old loglets and snapshots then stay, and scenario 7 follows. A snapshot of a
+table with no commit since the last one is not a failure: it uploads nothing and answers with the
+last snapshot, result `ok`. If the table's chain was extended since then, the snapshot fails with
+`ABORTED` until there is a new commit, and the loglet that the extend sealed stays until then.
 
 What callers see: the admin caller gets the error; clients see nothing.
 
@@ -206,6 +209,32 @@ increase(pulicat_requests_total{method=~"snapshot|trim",result!="ok"}[1h])
 ```
 
 Alarm: any failure.
+
+### 11. The chain record is full
+
+What happens: the chain record holds at most 399 KiB. Each `Extend` and each `Snapshot` adds to it,
+and only `Trim` frees space. When the next chain may not fit, `Extend` is refused, and so is a
+`Snapshot`, which starts with an `Extend`. Usually that is before the seal, and nothing changes.
+
+What callers see: the admin caller gets `FAILED_PRECONDITION`, "the chain record is full". A
+`Snapshot` that has room for its `Extend` but not for its own attempt gets `INTERNAL`, `TooLarge`.
+Clients see nothing, and writes go on, unless the tail is already sealed.
+
+What to do: call `Trim`, then the refused call again. `Trim` removes only what is past its grace
+period (24 h by default). If writes have stopped as well, the tail is already sealed: an earlier
+call sealed it, or the record filled up during this one. Writes wait until a `Trim` and one more
+`Extend`. If the record is full of sealed loglets that no snapshot has retired, `Trim` has nothing
+to remove. Such a table can still be written but not extended or snapshotted.
+
+Metric: requests of method `extend` or `snapshot` with result `failed_precondition`. An `Extend` to
+storage that cannot be read has the same result, and so has a `Snapshot` on a server without a
+snapshot bucket. No metric shows the size of the record.
+
+```
+increase(pulicat_requests_total{method=~"extend|snapshot",result="failed_precondition"}[1h])
+```
+
+Alarm: any.
 
 ## Other questions the metrics answer
 

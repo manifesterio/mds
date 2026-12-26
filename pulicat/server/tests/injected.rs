@@ -4,16 +4,23 @@
 mod common;
 
 use common::mem::{
-    GRACE_MS, Mem, config, env_of, gated, injected, numbered, overload, put, start, submit,
+    GRACE_MS, Mem, Served, config, env_of, gated, injected, numbered, overload, put, start, submit,
 };
-use pulicat_core::{CasStore, Chain, KvState, ReplicaId, StoredChain, VirtualTableId};
+use pulicat_core::{
+    BucketName, CasStore, Chain, KeyPrefix, KvState, PutIfVersionOutcome, ReplicaId,
+    SnapshotLocation, StoreValue, StoredChain, VirtualTableId, WallTime, chain_key, encode_chain,
+};
+use pulicat_proto::in_process;
 use pulicat_server::MAX_REQUESTS_IN_PROGRESS;
+use pulicat_server::config::Config;
 use pulicat_server::driver::Driver;
-use pulicat_server::env::{DynStore, ReplicaIds, WallClock};
+use pulicat_server::env::{DynStore, Injected, ReplicaIds, WallClock};
 use pulicat_server::pb;
+use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
+use pulicat_server::pb::read_consistency::Level;
 use pulicat_server::pb::submit_response::Outcome;
-use pulicat_server::run::MAX_REQUESTS_PER_CONNECTION;
+use pulicat_server::run::{Connections, MAX_REQUESTS_PER_CONNECTION, Running, serve_with};
 use pulicat_server::stores::{AnyStore, BackendClient, StoreFactory, Stores};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,7 +30,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 async fn chain_of(meta: &Mem) -> Chain {
-    let stored = meta.get(pulicat_core::chain_key()).await.unwrap().unwrap();
+    let stored = meta.get(chain_key()).await.unwrap().unwrap();
     StoredChain::from_stored(&stored).unwrap().chain().clone()
 }
 
@@ -72,6 +79,68 @@ async fn an_extend_to_a_backend_the_injected_stores_do_not_serve_is_invalid() {
     assert_eq!(status.code(), Code::InvalidArgument, "{status}");
 }
 
+/// Adds snapshot attempts to the stored chain until its record has less than 10 bytes left. That
+/// is too little for one more attempt or one more sealed loglet.
+async fn fill_chain_record(meta: &Mem) {
+    let stored = meta.get(chain_key()).await.unwrap().unwrap();
+    let mut chain = StoredChain::from_stored(&stored).unwrap().chain().clone();
+    // Long prefixes fill most of the record quickly, and empty ones fill what is left.
+    for prefix in ["p".repeat(512), String::new()] {
+        let at = SnapshotLocation {
+            bucket: BucketName::try_from("old".to_owned()).unwrap(),
+            prefix: KeyPrefix::try_from(prefix).unwrap(),
+        };
+        loop {
+            let (next, _) = chain.with_attempt(WallTime::new(0), at.clone()).unwrap();
+            if encode_chain(&next).unwrap().len() > StoreValue::MAX_LEN {
+                break;
+            }
+            chain = next;
+        }
+    }
+    let value = StoreValue::try_from(encode_chain(&chain).unwrap()).unwrap();
+    let version = stored.version().clone();
+    let written = meta.put_if_version(chain_key(), value, version).await;
+    assert!(matches!(written, Ok(PutIfVersionOutcome::Written(_))));
+}
+
+#[tokio::test]
+async fn a_full_chain_record_refuses_an_extend_until_a_trim_makes_room() {
+    let mut s = start(config("injected"), |i| {
+        env_of(
+            i,
+            WallClock::from_fn(|| 1_000_000),
+            ReplicaIds::from_fn(|| ReplicaId::new(1)),
+        )
+    })
+    .await;
+    submit(&mut s.kv, numbered(0)).await;
+    fill_chain_record(&s.meta).await;
+    let full = chain_of(&s.meta).await;
+    let extend = pb::ExtendRequest {
+        after: 1,
+        new: Some(pb::LogletConfig {
+            backend: Some(pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet {
+                table: "loglet".to_owned(),
+            })),
+        }),
+    };
+    let refused = s.admin.extend(extend.clone()).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    let refused = s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    assert!(chain_of(&s.meta).await == full, "the chain changed");
+    submit(&mut s.kv, numbered(1)).await;
+
+    s.admin.trim(pb::TrimRequest {}).await.unwrap();
+    let extended = s.admin.extend(extend).await.unwrap().into_inner().result;
+    assert!(
+        matches!(extended, Some(pb::extend_response::Result::Extended(_))),
+        "{extended:?}"
+    );
+    submit(&mut s.kv, numbered(2)).await;
+}
+
 #[tokio::test]
 async fn the_snapshot_and_trim_grace_use_the_injected_clock() {
     let now = Arc::new(AtomicU64::new(1_000_000));
@@ -96,6 +165,149 @@ async fn the_snapshot_and_trim_grace_use_the_injected_clock() {
     now.store(1_000_000 + GRACE_MS, Ordering::SeqCst);
     let due = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
     assert!(!due.deleted.is_empty(), "{due:?}");
+}
+
+async fn snapshot(admin: &mut AdminClient<Channel>) -> pb::SnapshotResponse {
+    let done = admin.snapshot(pb::SnapshotRequest {}).await;
+    done.unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn a_snapshot_with_nothing_new_answers_the_published_one_and_changes_nothing() {
+    let mut s = start(config("injected"), |i| {
+        env_of(i, WallClock::system(), ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, numbered(1)).await;
+    let first = snapshot(&mut s.admin).await;
+    let chain = chain_of(&s.meta).await;
+
+    for _ in 0..3 {
+        assert_eq!(snapshot(&mut s.admin).await, first);
+    }
+    assert_eq!(chain_of(&s.meta).await, chain);
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 1);
+
+    // One new commit is enough for the next snapshot to be a new one.
+    submit(&mut s.kv, numbered(2)).await;
+    let next = snapshot(&mut s.admin).await;
+    assert!(next.covers > first.covers, "{next:?} after {first:?}");
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 2);
+    s.running.stop().await;
+}
+
+/// Moves the log to another table, as an operator does. Returns the id of the loglet this seals.
+async fn move_log(s: &mut Served) -> u64 {
+    let after = chain_of(&s.meta).await.tail().loglet().get();
+    let table = "elsewhere".to_owned();
+    let dynamo = pb::loglet_config::Backend::Dynamo(pb::DynamoLoglet { table });
+    let new = Some(pb::LogletConfig {
+        backend: Some(dynamo),
+    });
+    let done = s.admin.extend(pb::ExtendRequest { after, new }).await;
+    let result = done.unwrap().into_inner().result;
+    let extended = matches!(result, Some(pb::extend_response::Result::Extended(_)));
+    assert!(extended, "{result:?}");
+    after
+}
+
+/// The commit is in the loglet that the extend sealed. The new tail is empty, which must not be
+/// taken for a table with nothing new.
+#[tokio::test]
+async fn a_snapshot_after_an_extend_covers_the_commit_before_the_extend() {
+    let mut s = start(config("injected"), |i| {
+        env_of(i, WallClock::system(), ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, numbered(1)).await;
+    let first = snapshot(&mut s.admin).await;
+    submit(&mut s.kv, numbered(2)).await;
+    move_log(&mut s).await;
+
+    let next = snapshot(&mut s.admin).await;
+    assert!(next.covers > first.covers, "{next:?} after {first:?}");
+    assert_ne!(next.snapshot_id, first.snapshot_id);
+    assert_eq!(s.snapshots.objects.lock().unwrap().len(), 2);
+    s.running.stop().await;
+}
+
+/// Only a new snapshot lets `Trim` delete the loglet that the extend sealed. While nothing is
+/// committed there is no new snapshot, and the caller must be told.
+#[tokio::test]
+async fn a_snapshot_after_an_extend_of_a_quiet_table_is_refused_until_the_next_commit() {
+    let mut s = start(config("injected"), |i| {
+        env_of(i, WallClock::from_fn(|| 1_000_000), ReplicaIds::random())
+    })
+    .await;
+    submit(&mut s.kv, numbered(1)).await;
+    snapshot(&mut s.admin).await;
+    let moved = move_log(&mut s).await;
+
+    let refused = s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap_err();
+    assert_eq!(refused.code(), Code::Aborted, "{refused}");
+
+    submit(&mut s.kv, numbered(2)).await;
+    snapshot(&mut s.admin).await;
+    let trim = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
+    let old = pb::GarbageItem {
+        item: Some(pb::garbage_item::Item::Loglet(moved)),
+    };
+    let waits = trim.waiting.iter().any(|w| w.item.as_ref() == Some(&old));
+    assert!(waits, "loglet {moved} is not waiting: {trim:?}");
+    s.running.stop().await;
+}
+
+/// A server configured by `config` on the stores of `injected`, which other servers may share.
+async fn server_on(
+    injected: &Injected,
+    config: Config,
+) -> (Running, KvClient<Channel>, AdminClient<Channel>) {
+    let (client, kv_channel) = in_process::pair();
+    let (admin, admin_channel) = in_process::pair();
+    let env = env_of(injected.clone(), WallClock::system(), ReplicaIds::random());
+    let running = serve_with(env, Connections { client, admin }, config)
+        .await
+        .unwrap();
+    let kv = KvClient::new(kv_channel);
+    (running, kv, AdminClient::new(admin_channel))
+}
+
+async fn has_key(kv: &mut KvClient<Channel>, key: &str, level: Level) -> bool {
+    let request = pb::GetRequest {
+        key: key.as_bytes().to_vec(),
+        consistency: Some(pb::ReadConsistency { level: Some(level) }),
+    };
+    let got = kv.get(request).await.unwrap().into_inner();
+    got.state.unwrap().found.is_some()
+}
+
+/// Server B looks for the entries of other servers only every 3 s. So when it is asked for a
+/// snapshot, its own state ends exactly where the published snapshot does, although server A has
+/// committed one more transaction.
+#[tokio::test]
+async fn a_server_that_is_behind_snapshots_what_another_server_committed() {
+    let (injected, meta, _snapshots) = injected();
+    let (a, mut a_kv, mut a_admin) = server_on(&injected, config("injected")).await;
+    submit(&mut a_kv, numbered(1)).await;
+    let first = snapshot(&mut a_admin).await;
+
+    let mut slow = config("injected");
+    slow.tick = Duration::from_secs(3);
+    let (b, mut b_kv, mut b_admin) = server_on(&injected, slow).await;
+    let linearizable = Level::Linearizable(pb::Linearizable {});
+    assert!(has_key(&mut b_kv, "k1", linearizable).await);
+    submit(&mut a_kv, numbered(2)).await;
+    let behind = !has_key(&mut b_kv, "k2", Level::Stale(pb::Stale {})).await;
+    assert!(behind, "server B already applied the new entry");
+
+    let second = snapshot(&mut b_admin).await;
+    assert!(second.covers > first.covers, "{second:?} after {first:?}");
+    let chain = chain_of(&meta).await;
+    let published = chain.snapshot().unwrap();
+    assert_eq!(published.id().get(), second.snapshot_id);
+    assert_eq!(published.covers().get(), second.covers);
+    a.stop().await;
+    b.stop().await;
 }
 
 #[tokio::test]

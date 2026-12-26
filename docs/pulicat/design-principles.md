@@ -679,18 +679,30 @@ These are worked through in the design review that follows. Answers will be reco
 - A loglet on a backend the process does not run, or with a table name or prefix it cannot use, answers `INVALID_ARGUMENT`.
 - A loglet whose storage cannot be read answers `FAILED_PRECONDITION`. The check reads one slot no loglet uses (loglet 0, position 0); a read error does not tell a missing table or bucket from an outage, so one code covers both.
 - Before this, either case sealed the tail and left an unreachable one, and no later `Extend` could seal it, so the log was stuck for good.
+- Amended on 2026-12-26: `Extend` also checks that the next chain record fits in one stored value (D53). If it may not fit, the answer is `FAILED_PRECONDITION`, and the table can still be written. `Trim` frees the space.
+  - Reason: the size was checked after the seal. The table then had a sealed tail and no new one, and no write completed until a `Trim` and another `Extend` (issue #37).
+  - The end of the tail is not known before the seal. The record holds it twice, as the end of the sealed loglet and as the start of the new one. A position takes 1 to 10 bytes, so the check counts 10 bytes for each. For a short log that is up to 18 bytes more than the record will take.
+  - Not covered: the record grows between the check and the chain write, because a snapshot records its attempt at that moment. The size is checked again before the write, and the answer is the same, but the tail is sealed. Writes wait until a `Trim` makes room and another `Extend` adds the tail.
+  - An `Extend` of a tail that another server has already sealed gets the same check and the same answer. It cannot open the tail again.
 
 **D67. Snapshots and trim follow the Delos and Corfu pattern, at loglet granularity, plus a time-based grace period (like Delta Lake VACUUM).**
 - In v1, operators call the Admin `Snapshot` and `Trim` RPCs by hand.
 - There are no automatic triggers and no background jobs.
 
 **D68. Snapshot flow.**
+- Check that there is something to do. Read the chain. If it has a published snapshot and lists no sealed loglet, read the slot of the first position the snapshot does not cover. When the slot is empty, answer with the published snapshot and change nothing. In every other case, also when the read fails, go on.
 - Seal the tail with `Extend` (same config). P is the seal position.
 - The replica answers `Capture` with an O(1) copy of its state, once it has applied P. Q is its applied position, and Q ≥ P.
 - The attempt is recorded in the chain's garbage list. Its id is that chain version.
 - Upload the object.
 - A version-checked chain replace publishes the manifest. It retires the previous snapshot into garbage, and it drops every sealed loglet that ends at or before Q into garbage.
 - At most one snapshot runs per process. Snapshots from different processes are not prevented. The first to publish wins, and the others answer `ABORTED` and stay as garbage.
+- Amended on 2026-12-26: the first step is new. Without it, a snapshot of a quiet table did all the work and was then refused (issue #36).
+  - The check reads the stores and not the replica's applied position, because the replica may not have applied another server's commits yet.
+  - One empty slot is enough. A loglet's slots fill in order and the seal takes the next free one, so no later entry exists and the tail is not sealed.
+  - The chain must list no sealed loglet, for two reasons. The tail then holds every position the snapshot does not cover, because a chain's first loglet never starts past its snapshot. And there is no loglet that a snapshot should retire.
+  - An `Extend` of a quiet table leaves a sealed loglet listed, and `Trim` cannot delete it before a snapshot retires it. An `ok` would hide that. The snapshot goes on, and it answers `ABORTED` until there is a new commit.
+  - A tail check through the replica was rejected. When an `Extend` stopped between the seal and the chain write, the tail check waits for a chain that only another `Extend` writes, and the snapshot would never get to its own `Extend`.
 
 **D69. Snapshots live only in S3, whatever backend holds the log.**
 - One object per snapshot, at `<prefix>/vt:<virtual table>/snap:<id>`.

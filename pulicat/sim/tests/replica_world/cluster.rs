@@ -553,7 +553,9 @@ impl Cluster {
                         }
                         return;
                     }
-                    ExtendResult::Diverged { .. } | ExtendResult::Exhausted => {
+                    ExtendResult::Diverged { .. }
+                    | ExtendResult::Exhausted
+                    | ExtendResult::ChainFull => {
                         self.bad_extend = Some(result);
                     }
                 }

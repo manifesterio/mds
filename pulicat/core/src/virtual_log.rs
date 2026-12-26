@@ -68,6 +68,9 @@ pub enum ExtendResult {
     Diverged { version: ChainVersion },
     /// A chain version or loglet id would not fit in 64 bits.
     Exhausted,
+    /// The next chain does not fit in one stored value, and a trim must make room first. This
+    /// call sealed nothing, unless the record grew after the check that precedes the seal.
+    ChainFull,
 }
 
 /// The answer to one request.
@@ -193,12 +196,11 @@ struct Routed {
 
 #[derive(Debug)]
 enum ExtendStep {
-    /// Reading the chain to see whether `after` is still the tail.
-    Loading,
+    /// Reading the chain, to seal `after` while `end` is `None`, and to write the next chain
+    /// once `after` is sealed at `end`.
+    Reading { end: Option<LogPos> },
     /// Waiting for the seal of `after`.
     Sealing,
-    /// `after` is sealed at `end`; reading the chain to build and write the next one.
-    Reading { end: LogPos },
     /// The chain write for `end` is in flight.
     Writing {
         end: LogPos,
@@ -603,7 +605,7 @@ impl VirtualLog {
         if !matches!(ex.step, ExtendStep::Sealing) {
             return;
         }
-        ex.step = ExtendStep::Reading { end };
+        ex.step = ExtendStep::Reading { end: Some(end) };
         self.read_chain(out);
     }
 
@@ -662,7 +664,7 @@ impl VirtualLog {
                         call,
                         after,
                         new,
-                        step: ExtendStep::Loading,
+                        step: ExtendStep::Reading { end: None },
                     });
                     self.read_chain(out);
                 }
@@ -695,36 +697,33 @@ impl VirtualLog {
         let Some(mut ex) = self.extend.take() else {
             return;
         };
+        let ExtendStep::Reading { end } = ex.step else {
+            self.extend = Some(ex);
+            return;
+        };
         let chain = found.chain();
         let version = chain.version();
         #[cfg(feature = "planted-bugs")]
-        if let (Some(next), ExtendStep::Reading { end }) = (
-            self.stale
-                .take()
-                .filter(|s| s.version() >= chain.version() && s != chain),
-            &ex.step,
-        ) {
-            let end = *end;
-            if let Ok(bytes) = encode_chain(&next)
-                && let Ok(value) = StoreValue::try_from(bytes)
-            {
-                let key = chain_key();
-                let expected = found.version().clone();
-                let req = StoreRequest::PutIfVersion {
-                    key,
-                    value,
-                    expected,
-                };
-                let ask = self.ask_meta(req, out);
-                ex.step = ExtendStep::Writing { end, next, ask };
-                self.extend = Some(ex);
-                return;
-            }
-        }
-        let result = if !matches!(ex.step, ExtendStep::Loading | ExtendStep::Reading { .. }) {
+        if let Some(next) = self.stale.take()
+            && next.version() >= version
+            && next != *chain
+            && let Some(end) = end
+            && let Ok(bytes) = encode_chain(&next)
+            && let Ok(value) = StoreValue::try_from(bytes)
+        {
+            let key = chain_key();
+            let expected = found.version().clone();
+            let req = StoreRequest::PutIfVersion {
+                key,
+                value,
+                expected,
+            };
+            let ask = self.ask_meta(req, out);
+            ex.step = ExtendStep::Writing { end, next, ask };
             self.extend = Some(ex);
             return;
-        } else if chain.holds_extension(ex.after, &ex.new) {
+        }
+        let result = if chain.holds_extension(ex.after, &ex.new) {
             Some(ExtendResult::AlreadyExtended { version })
         } else if chain.tail().loglet() != ex.after {
             Some(ExtendResult::Diverged { version })
@@ -734,14 +733,15 @@ impl VirtualLog {
         if let Some(result) = result {
             return Self::done(ex.call, VirtualResult::Extend(result), out);
         }
-        if let ExtendStep::Reading { end } = ex.step {
-            let built = chain.extended(ex.new.clone(), end).ok();
-            let req = built
-                .as_ref()
-                .and_then(|next| found.replace_request(next).ok());
-            let (Some(next), Some(req)) = (built, req) else {
-                return Self::done(ex.call, VirtualResult::Extend(ExtendResult::Exhausted), out);
-            };
+        // The end is not known before the seal. The largest position has the longest encoding, so
+        // a chain that fits with it fits with every end.
+        let Ok(next) = chain.extended(ex.new.clone(), end.unwrap_or(LogPos::new(u64::MAX))) else {
+            return Self::done(ex.call, VirtualResult::Extend(ExtendResult::Exhausted), out);
+        };
+        let Ok(req) = found.replace_request(&next) else {
+            return Self::done(ex.call, VirtualResult::Extend(ExtendResult::ChainFull), out);
+        };
+        if let Some(end) = end {
             bump(&mut self.stats.chain_writes);
             let ask = self.ask_meta(req, out);
             ex.step = ExtendStep::Writing { end, next, ask };
@@ -774,7 +774,7 @@ impl VirtualLog {
             }
             #[cfg(not(feature = "planted-bugs"))]
             let _ = next;
-            ex.step = ExtendStep::Reading { end };
+            ex.step = ExtendStep::Reading { end: Some(end) };
             bump(&mut self.stats.decided);
             self.read_chain(out);
         }
