@@ -94,9 +94,21 @@ What happens: store calls take long, fail or time out (`PULICAT_REQUEST_TIMEOUT_
 The server retries; a write that may have landed is read back.
 
 A call with no answer after 20 ticks (1 s) is sent again, and again every 20 ticks. The first good
-answer to any copy counts, so commits are as slow as the store but do not stop. With the default
-timeout, about 5 copies of a call can be running at once. `pulicat_store_calls_total` counts each.
-A shorter `PULICAT_TICK_MILLIS` means more copies.
+answer to any copy counts, so commits are as slow as the store but do not stop. An error causes no
+repeat while another copy is running. When every copy has failed, the call is sent again on the next
+tick. So while answers or errors take 1 s or longer, a call is sent once a second, and with the
+default timeout at most 5 copies of it run at once. The copies stop at the first good answer; while
+the store answers only errors, they go on. Errors that take less than 1 s do not overlap: one copy
+runs at a time. `pulicat_store_calls_total` counts every copy. A shorter `PULICAT_TICK_MILLIS`
+means more copies.
+
+Keep `PULICAT_REQUEST_TIMEOUT_MILLIS` well below 60 s, the age limit of the chain record
+(scenario 4). A log call sent just before that limit may be answered one timeout later, which is at
+a chain age of about 65 s with the default. A trim on another server deletes a loglet after the
+trim grace (`PULICAT_TRIM_GRACE_SECS`, 24 h by default), which may be as short as 120 s. With that
+grace and a timeout above 60 s, a server that cannot read the chain record could find its own entry
+in a loglet that was already deleted, and confirm a commit that is not in the log. The server does
+not check for this.
 
 What callers see: slow commits, then `UNAVAILABLE`. A submit is given up after 30 s and an
 up-to-date read after 10 s, which a store that takes several seconds per call can exceed.

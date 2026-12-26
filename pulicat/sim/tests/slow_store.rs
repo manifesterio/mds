@@ -1,6 +1,6 @@
 //! A store that is slow, but answers every request, makes commits slow. It does not stop them.
 //!
-//! Each test drives one real `Replica`, with its production constants, over the repository's
+//! Each test drives real `Replica`s, with their production constants, over the repository's
 //! in-memory store. The test itself holds each request back for a fixed time.
 use pulicat_core::{
     CallId, Chain, Instant, Key, LogletConfig, Op, Outbox, ReadConsistency, Replica, ReplicaDest,
@@ -8,7 +8,9 @@ use pulicat_core::{
     TxnOutcome, Value, VirtualLog, VirtualMsg, chain_create_request,
 };
 use pulicat_sim::{MemStore, StoreFaults};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 /// The clock counts nanoseconds.
 const MS: u64 = 1_000_000;
@@ -28,7 +30,7 @@ enum Acts {
 
 /// One server of a new table, whose store answers every request after `latency`.
 struct World {
-    store: MemStore,
+    store: Rc<RefCell<MemStore>>,
     latency: u64,
     acts: Acts,
     /// The number of the one request that gets no answer. The server's first request is number 1.
@@ -52,7 +54,7 @@ impl World {
         let mut store = MemStore::new(1, StoreFaults::default());
         store.handle(chain_create_request(&chain).unwrap());
         Self {
-            store,
+            store: Rc::new(RefCell::new(store)),
             latency: latency_ms * MS,
             acts,
             lost: None,
@@ -70,12 +72,12 @@ impl World {
         match msg {
             VirtualMsg::ToMeta { id, req } => VirtualMsg::FromMeta {
                 id,
-                resp: self.store.handle(req),
+                resp: self.store.borrow_mut().handle(req),
             },
             VirtualMsg::ToLoglet { loglet, id, req } => VirtualMsg::FromLoglet {
                 loglet,
                 id,
-                resp: self.store.handle(req),
+                resp: self.store.borrow_mut().handle(req),
             },
             answer => answer,
         }
@@ -139,25 +141,38 @@ impl World {
         self.route(out);
     }
 
-    /// Submits one Put to the server that has just started and runs it for a minute. The Put must
-    /// be answered once, as committed, and the log must hold one entry. Returns when it was
-    /// answered.
-    fn commit_one_put(&mut self) -> u64 {
+    /// A client submits one Put, as transaction `id`.
+    fn submit_put(&mut self, id: u8) {
         let op = Op::Put {
             key: key(),
             value: Value::try_from(b"v".to_vec()).unwrap(),
             cond: None,
         };
-        let txn = Txn::new(TxnId::new([1; 16]), vec![op]).unwrap();
+        let txn = Txn::new(TxnId::new([id; 16]), vec![op]).unwrap();
         self.call(ReplicaRequest::Submit(txn));
-        self.run(60_000);
+    }
+
+    /// When the server answered its one submit, which must be committed.
+    fn committed_at(&mut self) -> u64 {
         let answers = std::mem::take(&mut self.answers);
         let [(at, ReplicaResult::Txn(TxnOutcome::Committed { .. }))] = answers.as_slice() else {
             panic!("not committed once in a minute: {answers:?}");
         };
-        let slots = self.store.entries().filter(|s| s.key().slot().is_some());
-        assert_eq!(slots.count(), 1, "entries in the log");
         *at
+    }
+
+    fn log_entries(&self) -> usize {
+        let store = self.store.borrow();
+        store.entries().filter(|s| s.key().slot().is_some()).count()
+    }
+
+    /// Submits one Put to a server of an empty table and runs it for a minute. The Put must be
+    /// answered once, as committed, and the log must hold one entry. Returns when it was answered.
+    fn commit_one_put(&mut self) -> u64 {
+        self.submit_put(1);
+        self.run(60_000);
+        assert_eq!(self.log_entries(), 1, "entries in the log");
+        self.committed_at()
     }
 }
 
@@ -224,5 +239,49 @@ fn a_put_commits_within_two_seconds_when_a_request_is_lost() {
             let at = world.commit_one_put() / MS;
             assert!(at < 2_000, "request {lost}, {acts:?}: committed at {at} ms");
         }
+    }
+}
+
+/// Every request fails, and each error takes `latency_ms`. In a minute the server asks for the
+/// chain record, the one thing it needs first, no more often than when no answer comes. Once the
+/// store recovers, a Put commits.
+#[test]
+fn a_store_that_fails_slowly_is_asked_once_a_second() {
+    for latency_ms in [1_000, 2_000, 5_000] {
+        for acts in [Acts::AtOnce, Acts::Late] {
+            let mut world = World::new(latency_ms, acts);
+            world.store.borrow_mut().set_faults(StoreFaults {
+                read_throttled_ppm: 1_000_000,
+                ..StoreFaults::default()
+            });
+            world.run(60_000);
+            let sent = world.sent;
+            assert!(sent <= 61, "{latency_ms} ms, {acts:?}: {sent} requests");
+            world.store.borrow_mut().set_faults(StoreFaults::default());
+            world.commit_one_put();
+        }
+    }
+}
+
+/// Two servers race for the log over a store so slow that every call is asked again. Each of the
+/// two Puts commits, and the log holds each once.
+#[test]
+fn two_servers_over_a_slow_store_commit_each_put_once() {
+    for acts in [Acts::AtOnce, Acts::Late] {
+        let mut one = World::new(1_500, acts);
+        let mut two = World {
+            store: Rc::clone(&one.store),
+            replica: Replica::new(VirtualLog::new(ReplicaId::new(2))),
+            ..World::new(1_500, acts)
+        };
+        one.submit_put(1);
+        two.submit_put(2);
+        for _ in 0..60_000 * MS / TICK {
+            one.run(TICK / MS);
+            two.run(TICK / MS);
+        }
+        one.committed_at();
+        two.committed_at();
+        assert_eq!(one.log_entries(), 2, "{acts:?}: entries in the log");
     }
 }

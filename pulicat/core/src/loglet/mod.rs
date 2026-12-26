@@ -231,34 +231,47 @@ fn bump(n: &mut u64) {
 #[derive(Debug)]
 pub(crate) struct Pending {
     pub(crate) id: ReqId,
-    pub(crate) waited: u32,
-    /// The reply was an error: ask again on the next tick without counting a missing reply.
-    pub(crate) errored: bool,
+    /// Ticks since the newest copy was sent.
+    waited: u32,
+    /// The copies sent that have not failed. A lost copy stays counted, so this can be too high,
+    /// and then only the wait of `REASK_TICKS` repeats the call.
+    open: u32,
 }
 
 impl Pending {
-    /// A stand-in until the first call is sent; its id never matches a real one.
-    fn unsent(replica: ReplicaId) -> Self {
+    /// A call whose first copy is about to be sent.
+    pub(crate) fn new(id: ReqId) -> Self {
         Self {
-            id: ReqId::new(replica, u64::MAX),
+            id,
             waited: 0,
-            errored: false,
+            open: 1,
         }
     }
 
-    /// Counts one tick; true when the call should be asked again, and its wait then starts over.
-    /// `reasked` counts the calls that had no reply.
+    /// A stand-in until the first call is sent; its id never matches a real one.
+    fn unsent(replica: ReplicaId) -> Self {
+        Self::new(ReqId::new(replica, u64::MAX))
+    }
+
+    /// The reply to one copy was an error. Another copy may still bring the answer, so the call
+    /// is asked again on the next tick only when none is open.
+    pub(crate) fn failed(&mut self) {
+        self.open = self.open.saturating_sub(1);
+    }
+
+    /// Counts one tick; true when the call should be asked again, because every copy failed or
+    /// the newest was sent `REASK_TICKS` ago. The caller then sends one more copy, or a new call.
+    /// `reasked` counts the repeats made while a copy had no reply.
     pub(crate) fn due(&mut self, reasked: &mut u64) -> bool {
         self.waited = self.waited.saturating_add(1);
-        let silent = self.waited >= REASK_TICKS;
-        if silent && !self.errored {
+        if self.open > 0 {
+            if self.waited < REASK_TICKS {
+                return false;
+            }
             bump(reasked);
         }
-        let due = silent || self.errored;
-        if due {
-            (self.waited, self.errored) = (0, false);
-        }
-        due
+        (self.waited, self.open) = (0, self.open.saturating_add(1));
+        true
     }
 }
 
@@ -350,11 +363,7 @@ impl CasLoglet {
     fn new_call(&mut self) -> Pending {
         let id = self.next_req();
         self.next_req = self.next_req.saturating_add(1);
-        Pending {
-            id,
-            waited: 0,
-            errored: false,
-        }
+        Pending::new(id)
     }
 
     fn reply(call: CallId, result: LogletResult, out: &mut Outbox<LogletMsg, Dest>) {
@@ -563,7 +572,7 @@ impl CasLoglet {
                 } else if outcome.is_err() {
                     // A failed write is read back on the next tick, so a store that throttles
                     // or fails is not asked again at once.
-                    c.pending.errored = true;
+                    c.pending.failed();
                     self.park(c);
                 } else {
                     // Any outcome other than `Written` is settled by reading the slot back.
@@ -613,11 +622,10 @@ impl CasLoglet {
                 self.resume(c, Step::Put, out);
             }
             (_, resp) => {
-                // A failed read is asked again on the next tick; anything else is not for this step.
-                c.pending.errored |= matches!(
-                    resp,
-                    StoreResponse::ListFrom(Err(_)) | StoreResponse::Get(Err(_))
-                );
+                // Anything but a failed read is not for this step.
+                if let StoreResponse::ListFrom(Err(_)) | StoreResponse::Get(Err(_)) = resp {
+                    c.pending.failed();
+                }
                 self.park(c);
             }
         }
@@ -630,7 +638,9 @@ impl CasLoglet {
         out: &mut Outbox<LogletMsg, Dest>,
     ) {
         let StoreResponse::ListFrom(Ok(page)) = resp else {
-            r.pending.errored = matches!(resp, StoreResponse::ListFrom(Err(_)));
+            if let StoreResponse::ListFrom(Err(_)) = resp {
+                r.pending.failed();
+            }
             self.reader = Some(r);
             return;
         };
@@ -869,6 +879,53 @@ mod tests {
             let out = l.receive(LogletMsg::FromStore { id: *id, resp }, Instant::new(0));
             // The append and the seal write next; the tail check is answered.
             assert_eq!(out.len(), 1, "{req:?}: {out:?}");
+        }
+    }
+
+    /// Every copy of a listing fails, each `delay` ticks after it was sent. In a minute the store
+    /// gets no more copies than when the errors never came, and the call goes on once a copy
+    /// succeeds.
+    #[test]
+    fn a_listing_that_fails_slowly_is_sent_once_per_wait() {
+        let listing = |id, page| {
+            let resp = StoreResponse::ListFrom(page);
+            LogletMsg::FromStore { id, resp }
+        };
+        for req in [
+            LogletRequest::Append(entry(1, u64::MAX)),
+            LogletRequest::Seal,
+            LogletRequest::CheckTail,
+        ] {
+            for delay in [REASK_TICKS, REASK_TICKS * 2, REASK_TICKS * 5] {
+                let mut l = CasLoglet::new(layout(), ReplicaId::new(1));
+                let call = LogletMsg::Call {
+                    call: CallId::new(1),
+                    req: req.clone(),
+                };
+                let out = l.receive(call, Instant::new(0));
+                let [(LogletMsg::ToStore { id, .. }, Dest::Store)] = out.as_slice() else {
+                    unreachable!("{out:?}");
+                };
+                // Each copy, with the tick in which its error arrives.
+                let mut copies = vec![(delay, *id)];
+                for tick in 1..=REASK_TICKS * 60 {
+                    let sent = unanswered_for(&mut l, 1);
+                    copies.extend(sent.into_iter().map(|(id, _)| (tick + delay, id)));
+                    for (_, id) in copies.iter().filter(|(due, _)| *due == tick) {
+                        let error = listing(*id, Err(crate::ReadError::Throttled));
+                        let out = l.receive(error, Instant::new(0));
+                        assert!(out.is_empty(), "{req:?}, {delay} ticks: {out:?}");
+                    }
+                }
+                // The first copy and one after each wait.
+                let count = copies.len();
+                assert!(count <= 61, "{req:?}, {delay} ticks: {count} copies");
+                let (_, last) = copies.pop().unwrap();
+                let page = crate::Page::new(Vec::new(), true);
+                let out = l.receive(listing(last, Ok(page)), Instant::new(0));
+                // The append and the seal write next; the tail check is answered.
+                assert_eq!(out.len(), 1, "{req:?}, {delay} ticks: {out:?}");
+            }
         }
     }
 

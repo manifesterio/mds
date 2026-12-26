@@ -340,11 +340,7 @@ impl VirtualLog {
             self.write_at = self.now;
         }
         out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
-        Pending {
-            id,
-            waited: 0,
-            errored: false,
-        }
+        Pending::new(id)
     }
 
     /// Starts a fresh read of the chain record; a reply to an earlier one is then ignored.
@@ -795,7 +791,7 @@ impl VirtualLog {
             };
             let Some(found) = found else {
                 if let Some(p) = self.chain_read.as_mut() {
-                    p.errored = true;
+                    p.failed();
                 }
                 return;
             };
