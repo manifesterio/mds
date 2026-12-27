@@ -410,6 +410,11 @@ impl Replica {
             VirtualResult::PastBound => self.requeue(),
             VirtualResult::Read(read) => self.on_read(read, now, out),
             VirtualResult::Tail(tail) => self.on_tail(tail, now, out),
+            // The entries below the seal are committed, so applying them goes on meanwhile.
+            VirtualResult::TailSealed => {
+                self.read_refused();
+                self.drive(true, now, out);
+            }
             VirtualResult::Extend(result) => {
                 if let Some((_, client)) = self.extend.take() {
                     done(client, ReplicaResult::Extend(result), out);
@@ -459,13 +464,11 @@ impl Replica {
         }
     }
 
-    /// The reading role's call was refused: free the role, and let reads that were waiting
-    /// on that tail check ask for a new one.
+    /// The reading role's call was refused, or its tail check found no end: free the role, and
+    /// let reads that were waiting on that tail check ask for a new one.
     fn read_refused(&mut self) {
-        if self.role == ReadRole::CheckingTail {
-            for h in self.held.iter_mut().filter(|h| h.gate == Gate::Checking) {
-                h.gate = Gate::Tail;
-            }
+        for h in self.held.iter_mut().filter(|h| h.gate == Gate::Checking) {
+            h.gate = Gate::Tail;
         }
         self.role = ReadRole::Idle;
     }
