@@ -5,9 +5,13 @@
 //! the process does not run, or with a table name or prefix it cannot use, is refused with
 //! `INVALID_ARGUMENT`; one whose storage cannot be read (a missing table or bucket, or an
 //! unreachable backend) is refused with `FAILED_PRECONDITION`. In both cases nothing is written,
-//! so the log stays as it was and a later `Extend` can name other storage.
+//! so the log stays as it was and a later `Extend` can name other storage. The replica refuses an
+//! `Extend` that does not fit in the chain record with `FAILED_PRECONDITION`, before the seal
+//! unless the record grew during the call. While the tail is sealed, by this call or an earlier
+//! one, writes wait until a `Trim` and one more `Extend`.
 use crate::BoxError;
 use crate::config::Config;
+use crate::convert::extend_result;
 use crate::driver::Handle;
 use crate::env::{DynSnapshotStore, Encoder, Env, WallClock};
 use crate::pb;
@@ -102,9 +106,7 @@ impl PulicatAdmin {
             after: chain.tail().loglet(),
             new: chain.tail().config().clone(),
         };
-        if !matches!(driver.call(extend).await?, ReplicaResult::Extend(_)) {
-            return Err(Status::unavailable("the log cannot be extended now"));
-        }
+        extend_result(driver.call(extend).await?)?;
         let at_least = read_chain(meta).await?.tail().start();
         let ReplicaResult::Captured(kv) = driver.call(ReplicaRequest::Capture { at_least }).await?
         else {
