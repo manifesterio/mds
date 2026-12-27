@@ -322,7 +322,11 @@ fn walk_e_a_static_member_restarts_within_its_session_timeout() {
     m.now = 10_040;
     assert_eq!(
         m.written(1, Outcome::Committed),
-        [stop_write_timer(1), answer(20, joined(7, "c1", "c2b", &[]))]
+        [
+            stop_write_timer(1),
+            start_session("c2b"),
+            answer(20, joined(7, "c1", "c2b", &[])),
+        ]
     );
     m.now = 10_060;
     assert_eq!(

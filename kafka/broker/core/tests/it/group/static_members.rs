@@ -5,8 +5,8 @@
 )]
 use crate::common::machine::*;
 use mds_kafka_broker_core::group::{
-    Action, Answer, Caller, Config, Join, Joined, JoinedMember, MemberRecord, Outcome, Request,
-    State, Timer, Write,
+    Action, Answer, Caller, Config, Event, Join, Joined, JoinedMember, MemberRecord, Outcome,
+    Request, State, Timer, Write, WriteId,
 };
 use mds_kafka_broker_core::ids::MemberId;
 use mds_kafka_protocol::ErrorCode;
@@ -70,7 +70,11 @@ fn a_static_member_that_restarts_in_a_stable_group_is_written_in_place_and_answe
     assert_eq!(m.state(), State::Stable);
     assert_eq!(
         m.written(1, Outcome::Committed),
-        [stop_write_timer(1), answer(20, joined(7, "c1", "c2b", &[]))]
+        [
+            stop_write_timer(1),
+            start_session("c2b"),
+            answer(20, joined(7, "c1", "c2b", &[])),
+        ]
     );
 }
 
@@ -108,6 +112,7 @@ fn a_restarted_static_leader_is_told_the_members_and_to_skip_the_assignment_at_v
         actions,
         [
             stop_write_timer(1),
+            start_session("c1b"),
             answer(
                 20,
                 Answer::Join(Ok(Joined {
@@ -131,7 +136,11 @@ fn a_restarted_static_leader_before_version_9_is_answered_as_a_follower_of_the_o
     let actions = m.written(1, Outcome::Committed);
     assert_eq!(
         actions,
-        [stop_write_timer(1), answer(20, joined(7, "c1", "c1b", &[]))]
+        [
+            stop_write_timer(1),
+            start_session("c1b"),
+            answer(20, joined(7, "c1", "c1b", &[])),
+        ]
     );
 }
 
@@ -323,7 +332,10 @@ fn a_write_for_a_restarted_member_that_times_out_answers_rebalance_in_progress_a
     m.send(20, restart("c2b", "i2", 9));
     assert_eq!(
         m.fire(Timer::Write(mds_kafka_broker_core::group::WriteId(1))),
-        [answer(20, refused(ErrorCode::RebalanceInProgress, ""))]
+        [
+            start_session("c2b"),
+            answer(20, refused(ErrorCode::RebalanceInProgress, "")),
+        ]
     );
     assert_eq!(m.written(1, Outcome::Committed), []);
     assert_eq!(
@@ -333,6 +345,42 @@ fn a_write_for_a_restarted_member_that_times_out_answers_rebalance_in_progress_a
             answer(21, Answer::Heartbeat(ErrorCode::None))
         ]
     );
+}
+
+/// `c2` restarts as `c2b` in a group whose writes may take longer than a session: the session of
+/// `c2b` ends while its join waits for the write, then `end` ends the wait. Panics unless `c2b`,
+/// silent from then on, is removed and the group rebalances.
+#[track_caller]
+fn assert_removed_when_silent_after(end: Event) {
+    let config = Config {
+        write_timeout_ms: 2 * SESSION,
+        ..Config::default()
+    };
+    let mut m = Machine::stable_with(config, statics(3));
+    m.send(20, restart("c2b", "i2", 9));
+    let mut actions = m.fire(session("c2b"));
+    actions.extend(m.event(end));
+    // Only a timer that was started can fire.
+    if actions.contains(&start_session("c2b")) {
+        m.fire(session("c2b"));
+    }
+    let members = m.group.describe().members.into_iter();
+    let held: Vec<MemberId> = members.map(|member| member.id).collect();
+    assert_eq!(
+        (m.state(), held),
+        (State::PreparingRebalance, vec![id("c1"), id("c3")]),
+        "c2b was silent for a session after its join was answered, and the group still holds it"
+    );
+}
+
+#[test]
+fn a_silent_member_is_removed_when_its_session_ended_before_its_write_landed() {
+    assert_removed_when_silent_after(Event::Written(WriteId(1), Outcome::Committed));
+}
+
+#[test]
+fn a_silent_member_is_removed_when_its_session_ended_before_its_write_timed_out() {
+    assert_removed_when_silent_after(Event::Fired(Timer::Write(WriteId(1))));
 }
 
 #[test]

@@ -112,6 +112,8 @@ impl Group {
                     None
                 };
                 if let Some((asker, _)) = parked {
+                    // The session timer may have fired while the join waited, and done nothing.
+                    self.start_session(new);
                     self.refuse(asker, ErrorCode::RebalanceInProgress, String::new());
                 }
             }
