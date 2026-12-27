@@ -84,6 +84,10 @@ pub enum VirtualResult {
     Read(VirtualRead),
     /// The first virtual position with no entry.
     Tail(LogPos),
+    /// The loglet that was checked is sealed. A newer chain may already name another tail with
+    /// entries in it, so the end of the log is not known. The chain is being read again; check
+    /// the tail again later.
+    TailSealed,
     Extend(ExtendResult),
     /// The call's role was already busy; this one was not started.
     Busy,
@@ -142,7 +146,7 @@ pub struct VirtualStats {
     pub moved: u64,
     /// Chain reads started because a call was waiting for a newer chain.
     pub polls: u64,
-    /// Chain reads sent again because no reply came or the reply was an error.
+    /// Chain reads and chain writes that had no reply in time.
     pub reasked: u64,
     /// Chain writes sent.
     pub chain_writes: u64,
@@ -244,7 +248,8 @@ pub struct VirtualLog {
     replica: ReplicaId,
     next_req: u64,
     cached: Option<StoredChain>,
-    /// When the read that obtained `cached` was sent, or the write if it is our own extend.
+    /// When the first copy of the read that obtained `cached` was sent, or the write if it is our
+    /// own extend.
     cached_at: Instant,
     now: Instant,
     chain_read_at: Instant,
@@ -341,11 +346,7 @@ impl VirtualLog {
             self.write_at = self.now;
         }
         out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
-        Pending {
-            id,
-            waited: 0,
-            errored: false,
-        }
+        Pending::new(id)
     }
 
     /// Starts a fresh read of the chain record; a reply to an earlier one is then ignored.
@@ -526,14 +527,9 @@ impl VirtualLog {
         }
     }
 
-    /// The loglet `sealed` is closed: its call waits for a chain whose tail is another loglet.
-    fn wait_for_chain(
-        &mut self,
-        append: bool,
-        sealed: LogletId,
-        out: &mut Outbox<VirtualMsg, VirtualDest>,
-    ) {
-        if let Some(r) = self.role(append) {
+    /// The loglet `sealed` is closed: the append waits for a chain whose tail is another loglet.
+    fn wait_for_chain(&mut self, sealed: LogletId, out: &mut Outbox<VirtualMsg, VirtualDest>) {
+        if let Some(r) = self.append.as_mut() {
             r.step = Step::Waiting {
                 sealed: Some(sealed),
             };
@@ -551,7 +547,7 @@ impl VirtualLog {
             LogletResult::Append(AppendResult::Appended(pos)) => {
                 self.reply_role(true, VirtualResult::Appended(pos), out);
             }
-            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(true, id, out),
+            LogletResult::Append(AppendResult::Sealed { .. }) => self.wait_for_chain(id, out),
             LogletResult::Append(AppendResult::PastBound) => {
                 self.reply_role(true, VirtualResult::PastBound, out);
             }
@@ -559,7 +555,8 @@ impl VirtualLog {
                 self.reply_role(false, VirtualResult::Tail(next), out);
             }
             LogletResult::Tail(Tail::Sealed { .. }) if self.read.is_some() => {
-                self.wait_for_chain(false, id, out);
+                self.reply_role(false, VirtualResult::TailSealed, out);
+                self.poll(out);
             }
             // No read is waiting, so this answers the extend's own tail check.
             LogletResult::Tail(Tail::Open { next: end } | Tail::Sealed { end }) => {
@@ -635,7 +632,7 @@ impl VirtualLog {
                     limit: *limit,
                 },
             };
-            if matches!(r.step, Step::Waiting { sealed: Some(_) }) && append {
+            if matches!(r.step, Step::Waiting { sealed: Some(_) }) {
                 bump(&mut self.stats.moved);
             }
             r.step = Step::Asking(seg.id);
@@ -794,7 +791,7 @@ impl VirtualLog {
             };
             let Some(found) = found else {
                 if let Some(p) = self.chain_read.as_mut() {
-                    p.errored = true;
+                    p.failed();
                 }
                 return;
             };
@@ -834,31 +831,27 @@ impl VirtualLog {
     }
 
     fn tick_chain(&mut self, out: &mut Outbox<VirtualMsg, VirtualDest>) {
-        let due = self.chain_read.as_mut().map(|p| (p.due(), p.errored));
-        match due {
-            Some((true, errored)) => {
-                if !errored {
-                    bump(&mut self.stats.reasked);
-                }
-                self.read_chain(out);
+        if let Some(p) = self.chain_read.as_mut() {
+            if p.due(&mut self.stats.reasked) {
+                // `chain_read_at` stays: the reply that counts may be the one to the first copy.
+                let (id, req) = (p.id, chain_get_request());
+                out.push((VirtualMsg::ToMeta { id, req }, VirtualDest::Meta));
             }
-            Some(_) => {}
-            None => {
-                let waiting = [&self.append, &self.read]
-                    .into_iter()
-                    .flatten()
-                    .any(|r| matches!(r.step, Step::Waiting { .. }));
-                let age = self.now.get().saturating_sub(self.cached_at.get());
-                if waiting || (self.cached.is_some() && age >= self.refresh_age) {
-                    self.poll(out);
-                }
+        } else {
+            let waiting = [&self.append, &self.read]
+                .into_iter()
+                .flatten()
+                .any(|r| matches!(r.step, Step::Waiting { .. }));
+            let age = self.now.get().saturating_sub(self.cached_at.get());
+            if waiting || (self.cached.is_some() && age >= self.refresh_age) {
+                self.poll(out);
             }
         }
         if let Some(Extend {
             step: ExtendStep::Writing { ask, .. },
             ..
         }) = self.extend.as_mut()
-            && ask.due()
+            && ask.due(&mut self.stats.reasked)
         {
             self.extend_decide(out);
         }
@@ -1159,6 +1152,31 @@ mod tests {
         }
     }
 
+    /// Loglet 3 is sealed at 90, and the chain does not name the next loglet yet. The end of the
+    /// log is not known, but loglet 2 can still be read.
+    #[test]
+    fn a_tail_check_that_finds_a_seal_leaves_the_log_readable() {
+        let mut vl = primed(&v7());
+        let out = call(&mut vl, 1, VirtualRequest::CheckTail, SEC);
+        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(loglet, LogletId::new(3));
+        let key = crate::StoreKey::for_slot(loglet, LogPos::new(90));
+        let seal = Stored::new(key, crate::seal_marker(), token());
+        let resp = StoreResponse::ListFrom(Ok(Page::new(vec![seal], true)));
+        let out = vl.receive(VirtualMsg::FromLoglet { loglet, id, resp }, at(SEC));
+        let told = answers(&out);
+        assert!(
+            !told
+                .iter()
+                .any(|(_, r)| matches!(r, VirtualResult::Tail(_))),
+            "{told:?}"
+        );
+        assert_eq!(chain_reads(&out).len(), 1);
+        let out = call(&mut vl, 2, read_next(40), SEC);
+        let asked: Vec<_> = loglet_requests(&out).iter().map(|(l, _)| *l).collect();
+        assert_eq!((asked, answers(&out)), (vec![LogletId::new(2)], vec![]));
+    }
+
     #[test]
     fn a_read_of_a_dropped_loglet_is_answered_trimmed() {
         let mut vl = primed(&v7());
@@ -1182,6 +1200,24 @@ mod tests {
         assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
         assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
         assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS + 1))).is_empty());
+    }
+
+    /// The chain is read at 0 s and asked for again at 20 s. The reply to the first copy may be
+    /// older than the second, so the chain counts as read at 0 s: it is read again at 30 s.
+    #[test]
+    fn a_late_reply_to_the_first_copy_of_a_chain_read_is_as_old_as_that_copy() {
+        let mut vl = VirtualLog::new(ReplicaId::new(1));
+        let out = call(&mut vl, 1, VirtualRequest::Append(an_entry()), 0);
+        let first = chain_reads(&out).first().copied().unwrap();
+        let mut copies = 0;
+        for n in 1..=u64::from(REASK_TICKS) {
+            copies += chain_reads(&vl.tick(at(n * SEC))).len();
+        }
+        assert_eq!(copies, 1);
+        let out = vl.receive(chain_reply(first, &v8()), at(21 * SEC));
+        assert!(!loglet_requests(&out).is_empty(), "{out:?}");
+        assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
+        assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
     }
 
     #[test]

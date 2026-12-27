@@ -361,6 +361,9 @@ impl Cluster {
                 self.ledger
                     .tail_told(ObserverId(u32::try_from(i).unwrap_or(0)), t);
             }
+            (Role::Observer { outstanding, .. }, VirtualResult::TailSealed) => {
+                *outstanding = false;
+            }
             (
                 Role::Observer {
                     cursor,

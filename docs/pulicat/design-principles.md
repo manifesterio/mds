@@ -492,6 +492,7 @@ These are worked through in the design review that follows. Answers will be reco
 - The caller builds the `BatchId`, and the loglet re-puts the same bytes when it retries.
 - `Tail` is `Open { next } | Sealed { end }`.
 - The test machinery (ledger, store snapshot and invariant checks) lives in `sim`, not `core`.
+- Amended on 2026-12-26 by D93: a call that is asked again keeps its `ReqId`.
 
 **D39. The loglet's input is bounded by types.**
 - `Append` takes an `EncodedEntry`, which the batcher builds with a size check: `EncodedEntry::new(entry) -> Result<_, TooLarge>`. An oversized entry can't reach the loglet.
@@ -522,6 +523,7 @@ These are worked through in the design review that follows. Answers will be reco
 - Internal state types are private.
 - `core` must stay at or under 2,100 lines once E4 is complete.
 - Amended on 2026-12-26 by D92: `Append` answers `PastBound` when every position below the entry's bound is taken, also after the entry has moved to the new tail.
+- Amended on 2026-12-26 (issue #27): `CheckTail` answers `TailSealed` when the tail turns out to be sealed. It used to wait for the new chain, as `Append` does. That kept `ReadNext` from running, because the two share one role (see D44).
 
 **D43. The replica (E5) has three checkpoints, and `core` stays at or under 2,900 lines after E5.**
 - C5-0: types only.
@@ -537,6 +539,10 @@ These are worked through in the design review that follows. Answers will be reco
 - A retry with the same `txn_id` while the transaction is pending moves the reply to the new caller. The earlier caller is not answered by this replica.
 - The 2,900-line cap for `core` stays a target for E5. It is not enforced in CI.
 - Amended on 2026-12-26 by D92: "within it" is about when an attempt reaches a replica. How long the replica then takes to store its entry does not matter.
+- Amended on 2026-12-26 (issue #27): a waiting read never stops the replica from applying the log.
+  - When an `Extend` stops between the seal and the chain write, nobody knows where the log ends until another `Extend` writes the chain. The replica goes on applying the entries below the seal, which are committed.
+  - A linearizable read waits in that state. It is still answered only from a tail check that was sent after the read arrived, and a check that finds a seal answers no read. The replica checks the tail again after each page it applies, also after its first read of the next loglet. If that does not come within the 10 s, the read is refused.
+  - Considered and rejected: answer the read at the seal position while the cached chain still ends with the sealed loglet. Another server may have written the next chain and committed an entry there, and the read would miss it. The answer would need a chain read that was sent after the read arrived.
 
 **D45. Settled at the end of E5.**
 - **Each call is answered once.** A duplicate that arrives while its call is still waiting is ignored and never answered. A copy that arrives after the answer counts as a new call, so the replica keeps no memory of answered call ids.
@@ -840,6 +846,17 @@ These are worked through in the design review that follows. Answers will be reco
 - A loglet whose store assigns the positions must make "below the bound, or not at all" part of its append.
 - Not covered: a client's request that the network delivers after its transaction has left the dedup window. The replica cannot tell it from a new one.
 - Considered and rejected: store the applied position in the entry, and have every replica skip an entry that lands too late. This needs a new entry version, which an older binary takes for the end of the log.
+
+**D93. A store call that is asked again keeps its id.**
+- A listing, a read-back or a chain read with no reply after 20 ticks (1 s by default) is sent again under the same `ReqId`. The first good reply to any copy counts.
+- Reason: each copy had a new id, and only the reply to the newest one counted. When every reply took 20 ticks or longer, each came after its call had been replaced. A slow store stopped every commit and every linearizable read (issue #38).
+- An error reply repeats the call, on the next tick, only when every copy has failed. If each error caused a repeat, a store that takes 1 s or longer to fail would get two to three times as many calls. A copy whose reply is lost never fails, so after a loss only the 20 ticks repeat the call.
+- Why this is safe: a reply to a copy that had been replaced was dropped before, and it is accepted now. It answers the same question as the newest copy, and it was asked after the step began. The protocol already had to allow for a network that duplicates and delays a request (D34, D37).
+- How old a reply can be: before, 20 ticks. Now only the store's request timeout limits it (`PULICAT_REQUEST_TIMEOUT_MILLIS`, 5 s by default, no maximum). A log call is sent only while the cached chain is younger than 60 s (D73), so its reply counts up to a chain age of about 65 s, where it was about 61 s. The trim grace is at least 120 s (D82). A timeout above 60 s with that grace would break D82, so `operations.md` tells the operator to stay well below.
+- A new question gets a new id: the next page, the next slot, the read-back of a write, and the same write sent again after an empty read-back. A late reply to an earlier question is dropped.
+- A write is still never sent again while its outcome is unknown (D37). A write with no reply after 20 ticks is read back, so a slow append costs one more read.
+- The age of the cached chain counts from the first copy of the read, because the reply may be the one to that copy. When the chain could not be read for more than 60 s, the first reply is therefore too old to use, and the server reads the chain once more.
+- Considered and rejected: ask again only after the request timeout. The operator sets that timeout, so the core would have to be told it. One lost answer would stop a server's commits for more than 5 s instead of 1 s, because a server has one append in flight.
 
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.
