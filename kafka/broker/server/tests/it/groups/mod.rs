@@ -5,7 +5,7 @@
 
 pub mod offsets;
 pub mod retention;
-use crate::common::{Conn, EPOCH_MS, Serving, Step, broker};
+use crate::common::{Conn, Serving, Step, broker};
 use crate::groups::offsets::{commit_at, commit_request, serving_with_topics, subscribed_join};
 use bytes::Bytes;
 use mds_kafka_broker_core::cluster::LiveBrokers;
@@ -173,7 +173,7 @@ fn fence_node(serving: &Serving, num: u64) -> i32 {
 
 /// A group name that brokers 0 and 1 together make `node` the owner of.
 pub fn owned_by(node: i32) -> String {
-    let live = LiveBrokers::at(vec![broker(0, None), broker(1, None)], EPOCH_MS);
+    let live = LiveBrokers::new(vec![broker(0, None), broker(1, None)]);
     (0..1_000)
         .map(|i| format!("group-{i}"))
         .find(|name| live.group_owner(name).unwrap().node_id.0 == node)

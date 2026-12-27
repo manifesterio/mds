@@ -1,7 +1,6 @@
 //! The answers built on the broker registry: `DescribeCluster`, the broker list of `Metadata`,
 //! and `FindCoordinator`.
-use crate::common::{Conn, EPOCH_MS, Fake, broker, cluster};
-use mds_kafka_broker_core::cluster::Broker;
+use crate::common::{Conn, Fake, broker, cluster};
 use mds_kafka_broker_core::cluster::LiveBrokers;
 use mds_kafka_broker_storage::values::{BrokerValue, ClusterValue};
 use mds_kafka_protocol::metadata_request::MetadataRequestTopic;
@@ -116,7 +115,7 @@ async fn every_version_of_the_three_apis_round_trips() {
         let expected = if version == 0 { 3 } else { 0 };
         assert_eq!(codes, [expected], "v{version}");
     }
-    let five = LiveBrokers::at(vec![broker(0, None), broker(5, None)], EPOCH_MS);
+    let five = LiveBrokers::new(vec![broker(0, None), broker(5, None)]);
     let owner = five.group_owner("g").unwrap().node_id.0;
     for version in 0..=6 {
         let found = coordinator(&mut conn, version, "g", 0).await;
@@ -299,7 +298,7 @@ async fn clients_are_not_sent_to_a_dead_broker_while_commits_are_slow() {
         "broker 7 is live and shares the clients"
     );
     serving.fake.slow_commits(Duration::from_millis(2_500));
-    // Broker 7's heartbeat is 9 s old at 9 s; the brokers are read again every 2 s.
+    // Broker 7's record has not changed for 9 s at 9 s; the brokers are read again every 2 s.
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(
         told(&mut conn).await,
@@ -313,14 +312,9 @@ async fn metadata_names_its_broker_from_the_brokers_it_lists() {
     let serving = cluster(Some("az1"), &[]).await;
     let mut conn = serving.connect().await;
     let _: MetadataResponse = conn.call("app", 12, metadata(Some(vec![]), false)).await;
-    // A broker of the client's zone registers (its heartbeat stamped ahead, so it stays live),
-    // and every pulicat read takes 400 ms: the broker reads the brokers again while this
-    // Metadata creates eight topics.
-    let joined = Broker {
-        heartbeat_ms: serving.fake.wall().now_ms() + 60_000,
-        ..broker(5, Some("az2"))
-    };
-    let record = BrokerValue::from_broker(&joined).encode_to_vec();
+    // A broker of the client's zone registers, and every pulicat read takes 400 ms: the broker
+    // reads the brokers again while this Metadata creates eight topics.
+    let record = BrokerValue::from_broker(&broker(5, Some("az2"))).encode_to_vec();
     serving.fake.put(b"b/5", &record);
     serving.fake.lag(Duration::from_millis(400));
     let topics = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|name| topic(Some(name), [0; 16]));
@@ -350,10 +344,7 @@ async fn the_group_owner_is_the_same_whichever_broker_is_asked() {
         .flatten()
         .map(|c| c.node_id)
         .collect();
-    let live = LiveBrokers::at(
-        vec![broker(5, None), broker(0, None), broker(3, None)],
-        EPOCH_MS,
-    );
+    let live = LiveBrokers::new(vec![broker(5, None), broker(0, None), broker(3, None)]);
     let expected: Vec<i32> = groups
         .iter()
         .map(|g| live.group_owner(g).unwrap().node_id.0)

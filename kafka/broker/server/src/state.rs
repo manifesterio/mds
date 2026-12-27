@@ -32,7 +32,7 @@ pub struct BrokerState {
 }
 
 impl BrokerState {
-    /// The state of the run `this`, with only itself live as of now on `wall`.
+    /// The state of the run `this`, with only itself live.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument for each thing a run shares"
@@ -62,7 +62,7 @@ impl BrokerState {
             live: Mutex::default(),
             wall,
         };
-        state.set_live(Vec::new(), state.wall.now_ms());
+        state.set_live(Vec::new());
         state
     }
 
@@ -138,16 +138,12 @@ impl BrokerState {
         }
     }
 
-    /// Sets the live brokers from `brokers` as read at `now_ms`, with this run's own broker in
-    /// place of whatever the read held for its node.
-    pub(crate) fn set_live(&self, mut brokers: Vec<Broker>, now_ms: u64) {
+    /// Sets the live brokers to `brokers`, with this run's own broker in place of whatever they
+    /// hold for its node.
+    pub(crate) fn set_live(&self, mut brokers: Vec<Broker>) {
         brokers.retain(|broker| broker.node_id != self.node_id());
-        let this = Broker {
-            heartbeat_ms: now_ms,
-            ..self.this.clone()
-        };
-        brokers.push(this);
-        let live = Arc::new(LiveBrokers::at(brokers, now_ms));
+        brokers.push(self.this.clone());
+        let live = Arc::new(LiveBrokers::new(brokers));
         *self.live.lock().unwrap_or_else(PoisonError::into_inner) = live;
     }
 }

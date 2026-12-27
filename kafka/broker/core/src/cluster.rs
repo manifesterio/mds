@@ -7,7 +7,8 @@ use std::time::Duration;
 /// How often a broker writes its heartbeat.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// A broker whose last heartbeat is this old is dead.
+/// A broker is dead once its record has not changed for this long, by the monotonic clock of the
+/// broker that reads it.
 pub const BROKER_DEAD_AFTER: Duration = Duration::from_secs(9);
 
 /// The cluster-wide settings, written once by the first broker to start.
@@ -38,16 +39,9 @@ pub struct Broker {
     pub host: String,
     pub port: u16,
     pub zone: Option<Zone>,
-    /// When the broker last wrote its heartbeat, by its own wall clock.
+    /// When the broker last wrote its heartbeat, by its own wall clock. Its peers do not judge by
+    /// it whether the broker is alive.
     pub heartbeat_ms: u64,
-}
-
-impl Broker {
-    /// Whether its heartbeat is [`BROKER_DEAD_AFTER`] old at `now_ms`. A heartbeat from the
-    /// future is fresh.
-    pub fn is_dead_at(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.heartbeat_ms) >= BROKER_DEAD_AFTER.as_secs() * 1_000
-    }
 }
 
 /// Who is asking: the client id of the request and the address it connected from.
@@ -88,10 +82,8 @@ pub struct LiveBrokers {
 }
 
 impl LiveBrokers {
-    /// Keeps the brokers whose heartbeat is younger than [`BROKER_DEAD_AFTER`] at `now_ms`, sorted
-    /// by node id. A heartbeat from the future counts as fresh.
-    pub fn at(mut brokers: Vec<Broker>, now_ms: u64) -> Self {
-        brokers.retain(|broker| !broker.is_dead_at(now_ms));
+    /// Sorts `brokers`, the ones that are alive, by node id.
+    pub fn new(mut brokers: Vec<Broker>) -> Self {
         brokers.sort_by_key(|broker| broker.node_id);
         Self { brokers }
     }

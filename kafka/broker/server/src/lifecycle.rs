@@ -26,6 +26,8 @@ use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
 use mds_kafka_broker_storage::registry::{Registration, Registry};
 use object_store::ObjectStore;
+use pulicat_proto::v1::Version;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -60,6 +62,11 @@ pub struct Process {
     gate: ReadGate,
     fetch_gate: ReadGate,
 }
+
+/// The broker records as this process has read them: each node's version, and when a read first
+/// returned it.
+#[derive(Debug, Default)]
+struct Sightings(BTreeMap<NodeId, (Version, Instant)>);
 
 /// Why a broker could not start.
 #[derive(Debug)]
@@ -146,12 +153,13 @@ impl Process {
     ///
     /// Each run registers as soon as pulicat answers (fencing the run before it), reads the live
     /// brokers, and serves with a state and a writer of its own. Every 2 s it heartbeats; beside
-    /// that, every 2 s it reads the live brokers again and hands those whose heartbeat is 9 s old
-    /// to be fenced, so that how fresh the live brokers are does not depend on how long a commit
-    /// takes. A run ends when its heartbeat or its writer finds that it was fenced, or when 9 s
-    /// have passed since the start of its last heartbeat that succeeded (its registration counts
-    /// as the first): then every connection is closed and the next run registers and serves on
-    /// the same `incoming`. Other errors are logged and tried again at the next beat.
+    /// that, every 2 s it reads the live brokers again and hands those whose record has not
+    /// changed for 9 s to be fenced, so that how fresh the live brokers are does not depend on how
+    /// long a commit takes. A run ends when its heartbeat or its writer finds that it was fenced,
+    /// or when 9 s have passed since the start of its last heartbeat that succeeded (its
+    /// registration counts as the first): then every connection is closed and the next run
+    /// registers and serves on the same `incoming`. Other errors are logged and tried again at the
+    /// next beat.
     ///
     /// When `stop` completes, or `incoming` ends, the run stops serving and deregisters, so that
     /// a restart does not wait.
@@ -172,6 +180,8 @@ impl Process {
         };
         let mut polling = Box::pin(polling);
         let mut replaces = None;
+        // Kept from run to run, so that a new run does not start to watch a dead peer afresh.
+        let mut seen = Sightings::default();
         loop {
             let mut registered = tokio::select! {
                 registered = self.register(replaces) => registered,
@@ -202,11 +212,11 @@ impl Process {
             );
             let grouping = Box::pin(grouping);
             let state = Arc::new(self.state(this, topics, writer, reader.clone(), groups));
-            let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state)).await;
+            let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state, &mut seen)).await;
             tracing::info!(run = run.0, "registered; serving");
             let ended = tokio::select! {
                 () = serve(&mut incoming, Arc::clone(&state), self.gate.clone()) => false,
-                () = self.keep_alive(&state, &mut registered) => true,
+                () = self.keep_alive(&state, &mut registered, &mut seen) => true,
                 () = writing => true,
                 () = grouping => true,
                 () = &mut polling => false,
@@ -269,11 +279,16 @@ impl Process {
 
     /// Heartbeats, reads the live brokers and fences the dead, each at its own pace, until `beat`
     /// returns: then the run must stop serving, and the reads and fences stop with it.
-    async fn keep_alive(&self, state: &BrokerState, registered: &mut Registered) {
+    async fn keep_alive(
+        &self,
+        state: &BrokerState,
+        registered: &mut Registered,
+        seen: &mut Sightings,
+    ) {
         let (found, dead) = watch::channel(Vec::new());
         let watching = async {
             tokio::join!(
-                self.read_live(state, &found),
+                self.read_live(state, seen, &found),
                 self.fence(dead, state.node_id())
             );
         };
@@ -308,13 +323,18 @@ impl Process {
         }
     }
 
-    /// Refreshes the live brokers at the heartbeat rate, and hands every other run whose
-    /// heartbeat is 9 s old to `found`. A read waits for no commit.
-    async fn read_live(&self, state: &BrokerState, found: &watch::Sender<Vec<Registered>>) {
+    /// Refreshes the live brokers at the heartbeat rate, and hands every other run whose record
+    /// has not changed for 9 s to `found`. A read waits for no commit.
+    async fn read_live(
+        &self,
+        state: &BrokerState,
+        seen: &mut Sightings,
+        found: &watch::Sender<Vec<Registered>>,
+    ) {
         let mut reads = every_beat();
         loop {
             reads.tick().await;
-            let dead = self.refresh(state).await;
+            let dead = self.refresh(state, seen).await;
             if !dead.is_empty() {
                 found.send_replace(dead);
             }
@@ -333,15 +353,15 @@ impl Process {
                     node,
                     run = id,
                     ?fenced,
-                    "fenced a run whose heartbeat is 9 s old"
+                    "fenced a run whose record did not change for 9 s"
                 );
             }
         }
     }
 
     /// Reads the broker records (stale) and sets the live brokers of `state`. Returns the other
-    /// runs whose heartbeat is 9 s old.
-    async fn refresh(&self, state: &BrokerState) -> Vec<Registered> {
+    /// runs whose record has not changed for 9 s.
+    async fn refresh(&self, state: &BrokerState, seen: &mut Sightings) -> Vec<Registered> {
         let listed = match self.registry.brokers().await {
             Ok(listed) => listed,
             Err(error) => {
@@ -349,12 +369,39 @@ impl Process {
                 return Vec::new();
             }
         };
-        let now_ms = self.env.wall.now_ms();
-        state.set_live(listed.iter().map(|r| r.broker.clone()).collect(), now_ms);
+        let (live, mut dead) = seen.judge(listed);
+        state.set_live(live);
         state.groups().live_changed(&state.live());
-        let this = state.node_id();
-        let dead = |r: &Registered| r.broker.node_id != this && r.broker.is_dead_at(now_ms);
-        listed.into_iter().filter(dead).collect()
+        dead.retain(|run| run.broker.node_id != state.node_id());
+        dead
+    }
+}
+
+impl Sightings {
+    /// Splits the broker records just read into the live brokers and the dead runs: those whose
+    /// record has not changed for 9 s of this process's monotonic clock. A broker whose wall clock
+    /// is wrong is therefore live for as long as it heartbeats.
+    ///
+    /// The 9 s run from the end of the first read that returned the version to the start of this
+    /// one, so a run is never found dead before it has stopped serving by its own 9 s.
+    fn judge(&mut self, listed: Vec<Registered>) -> (Vec<Broker>, Vec<Registered>) {
+        let now = Instant::now();
+        let before = std::mem::take(&mut self.0);
+        let (mut live, mut dead) = (Vec::new(), Vec::new());
+        for run in listed {
+            let node = run.broker.node_id;
+            let since = before
+                .get(&node)
+                .filter(|(version, _)| *version == run.version)
+                .map_or(now, |(_, first)| *first);
+            self.0.insert(node, (run.version, since));
+            if run.sent.duration_since(since) >= BROKER_DEAD_AFTER {
+                dead.push(run);
+            } else {
+                live.push(run.broker);
+            }
+        }
+        (live, dead)
     }
 }
 

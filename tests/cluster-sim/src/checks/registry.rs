@@ -15,14 +15,14 @@ pub const STEP_SLACK_MS: u64 = 4;
 ///
 /// In the table, after every commit, each node has at most one run that is registered and not
 /// fenced, and no broker record naming a run is written after the run's fence. A fence by
-/// another broker is sent only once the run's last heartbeat is 9 s old by that broker's clock,
-/// that is no earlier than 9 s minus the clock spread after it in simulated time.
+/// another broker is sent only once that broker has seen the record unchanged for 9 s, that is no
+/// earlier than 9 s after the run's last heartbeat, whatever the two wall clocks say.
 ///
 /// A run stops serving 9 s after the start of its last heartbeat that succeeded (its
 /// registration counts as the first); a committed heartbeat started no earlier, so no answer or
 /// write of the run comes later than 9 s after the start of its last committed heartbeat, within
-/// [`STEP_SLACK_MS`]. Together with the fence rule this bounds how long a run fenced by another
-/// broker may answer after the fence: at most the clock spread.
+/// [`STEP_SLACK_MS`]. Together with the fence rule this means that a run fenced by another broker
+/// answers nothing after the fence.
 pub fn one_unfenced_run_per_node(history: &History) -> Vec<Violation> {
     let mut found = table_rules(history);
     let offsets: BTreeMap<RunId, i64> = history
@@ -43,7 +43,7 @@ pub fn one_unfenced_run_per_node(history: &History) -> Vec<Violation> {
             && let Some(commit) = history.commits.get(fence)
             && is_fence_by_other(&commit.writes, *run, life.node)
             && let Some(last) = heartbeat(fence)
-            && commit.sent_ms + history.clock_spread_ms + STEP_SLACK_MS < last + DEAD_AFTER_MS
+            && commit.sent_ms + STEP_SLACK_MS < last + DEAD_AFTER_MS
         {
             found.push(Violation::new(
                 ONE_RUN,

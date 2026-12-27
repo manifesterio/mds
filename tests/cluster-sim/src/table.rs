@@ -217,10 +217,10 @@ pub fn run_lives(commits: &[Commit]) -> BTreeMap<RunId, RunLife> {
 ///
 /// A node is live while one of its runs is: from the commit that put its broker record to the
 /// moment the run stopped. A run stopped when its broker record was removed or given to another
-/// run, or at the start of its last committed heartbeat, whichever came first: from then the
-/// other brokers find its heartbeat 9 s old within 9 s, give or take the clock spread. A change
-/// may take effect from `from_ms`; it happened by `at_ms`. A stop is never counted before the
-/// join of its run: a run whose only heartbeat is its registration took it before the
+/// run, or at the start of its last committed heartbeat, whichever came first: no other broker
+/// finds its record unchanged for 9 s until 9 s after that; the clock spread is allowed on top. A
+/// change may take effect from `from_ms`; it happened by `at_ms`. A stop is never counted before
+/// the join of its run: a run whose only heartbeat is its registration took it before the
 /// registration was seen, so its stop happens by the join's `at_ms` instead.
 pub fn membership(
     commits: &[Commit],

@@ -273,8 +273,8 @@ heartbeat interval.
 | T4 | Partition counts only grow. |
 | T5 | A deleted topic stays deleted: after DeleteTopics answers NONE, no broker serves its ID; a recreate gets a new number and ID. |
 | B1 | At most one unfenced run per node ID; a fenced run's heartbeats abort and it stops answering. |
-| B2 | Once the live brokers have not changed for 11 s, every broker names the same group owner, and Metadata answers each client a live broker of its own zone for every partition (changed by E19), or of any zone when the client names none (K58). |
-| B3 | A broker that has been dead for 11 s is named in no answer, however long commits take, unless the broker answering could not read pulicat meanwhile. |
+| B2 | Once the live brokers have not changed for 12 s, every broker names the same group owner, and Metadata answers each client a live broker of its own zone for every partition (changed by E19), or of any zone when the client names none (K58). |
+| B3 | A broker that has been dead for 12 s is named in no answer, however long commits take, unless the broker answering could not read pulicat meanwhile or started in that time. |
 
 Each invariant is shown by a planted bug that its checker catches.
 
@@ -298,22 +298,23 @@ entry sent after it ended.
 - T5: from a delete's commit nothing points at the number, the id never returns, and no call
   that starts after a NONE delete sees the id.
 - B1: at most one registered, unfenced run per node after every commit; no heartbeat of a fenced
-  run commits; a fence by another broker is sent no earlier than 9 s minus the clock spread after
-  the run's last heartbeat; and no run answers or writes later than 9 s after the start of its
-  last committed heartbeat (plus two 2 ms simulation steps). Together these bound how long a run
-  fenced by another broker answers after the fence: by the clock spread at most (K23, K56).
+  run commits; a fence by another broker is sent no earlier than 9 s after the run's last
+  heartbeat; and no run answers or writes later than 9 s after the start of its last committed
+  heartbeat (each within two 2 ms simulation steps). Together these mean that a run fenced by
+  another broker answers nothing after the fence (K23, K56).
 - B2: every Metadata answer names one broker for every partition and as controller, in its own
   broker list; for a client that names a zone, of that zone when the list holds one, else the
-  broker asked; for a client that names none, of any zone. A call is settled when it starts 11 s,
+  broker asked; for a client that names none, of any zone. A call is settled when it starts 12 s,
   plus the clock spread and one second for the read of the broker records, after the heal and
   after the latest moment of the last membership change (a registration, a removal, or the start
   of a run's last heartbeat), and ends before the next change can take effect; settled answers
   agree on each group's owner and each client's broker, whichever broker was asked, and name
   live brokers.
 - B3: during faults as well as after them, no Metadata, DescribeCluster or FindCoordinator answer
-  that starts 11 s, plus the clock spread and one second, after a node left the live set names it,
-  unless the node may have joined again before the answer ended, or a call of the answering
-  broker to pulicat met a fault of the link or of a replica in that time.
+  that starts 12 s, plus the clock spread and one second, after a node's last heartbeat committed
+  names that node, unless it may have joined again before the answer ended, or in that time the
+  answering broker registered or a call of it to pulicat met a fault of the link or of a replica.
+  A fault up to 5 s earlier counts too, since a read that was lost waits that long.
 
 **Kill or pivot signals:**
 - The `kafka` system passes 3,600 lines (was 3,380, 130% of 2,600; moved with the budget at C14d).

@@ -3,8 +3,6 @@ use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-const NOW_MS: u64 = 1_764_979_260_000;
-
 fn broker(node: i32, zone: Option<&str>) -> Broker {
     Broker {
         node_id: NodeId(node),
@@ -12,14 +10,14 @@ fn broker(node: i32, zone: Option<&str>) -> Broker {
         host: format!("10.0.0.{node}"),
         port: 9092,
         zone: zone.map(Zone::from),
-        heartbeat_ms: NOW_MS,
+        heartbeat_ms: 0,
     }
 }
 
-/// Live brokers `(node, zone)`, all with a fresh heartbeat.
+/// Live brokers `(node, zone)`.
 fn live(brokers: &[(i32, Option<&str>)]) -> LiveBrokers {
     let all = brokers.iter().map(|&(node, zone)| broker(node, zone));
-    LiveBrokers::at(all.collect(), NOW_MS)
+    LiveBrokers::new(all.collect())
 }
 
 fn nodes(live: &LiveBrokers) -> Vec<i32> {
@@ -51,28 +49,10 @@ fn owners(live: &LiveBrokers, groups: usize) -> Vec<i32> {
 }
 
 #[test]
-fn the_dead_are_dropped_and_the_rest_sorted_by_node() {
-    let at = |node, heartbeat_ms| Broker {
-        heartbeat_ms,
-        ..broker(node, None)
-    };
-    let brokers = vec![
-        at(5, NOW_MS - 8_999),
-        at(1, NOW_MS - 9_000),
-        at(3, NOW_MS + 60_000),
-        at(2, NOW_MS),
-        at(4, 0),
-    ];
-    let live = LiveBrokers::at(brokers, NOW_MS);
-    assert_eq!(
-        nodes(&live),
-        [2, 3, 5],
-        "9 s old is dead, the future is fresh"
-    );
-    assert_eq!(
-        live.get(NodeId(3)).map(|b| b.heartbeat_ms),
-        Some(NOW_MS + 60_000)
-    );
+fn the_live_brokers_are_sorted_by_node_and_found_by_it() {
+    let live = live(&[(5, None), (3, Some("az1")), (2, None)]);
+    assert_eq!(nodes(&live), [2, 3, 5]);
+    assert_eq!(live.get(NodeId(3)), Some(&broker(3, Some("az1"))));
     assert!(live.get(NodeId(1)).is_none());
 }
 

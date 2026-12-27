@@ -44,7 +44,7 @@ pub fn owner_of(group: &str, nodes: &[NodeId]) -> NodeId {
         zone: None,
         heartbeat_ms: 0,
     });
-    let live = LiveBrokers::at(brokers.collect(), 0);
+    let live = LiveBrokers::new(brokers.collect());
     live.group_owner(group).map_or(NodeId(1), |b| b.node_id)
 }
 

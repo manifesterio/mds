@@ -174,6 +174,10 @@ impl Proxy {
             }
             if bugs.fresh_heartbeats {
                 broker.heartbeat_ms = EPOCH_MS + now_ms();
+                item.version = Some(pb::Version {
+                    pos: now_ms(),
+                    idx: 0,
+                });
             }
             item.value = broker.encode_to_vec();
         }
