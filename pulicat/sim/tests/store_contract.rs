@@ -6,7 +6,8 @@ use pulicat_contract::{
 use pulicat_core::{
     CasStore, ListLimit, LogPos, LogletId, LogletLayout, Page, PutIfAbsentOutcome,
     PutIfVersionOutcome, ReadError, StoreKey, StoreRequest, StoreResponse, StoreValue,
-    StoreVersion, Stored, TrimError, TrimStore, VirtualTableId, WriteError, chain_key,
+    StoreVersion, Stored, Timed, TrimError, TrimStore, VirtualTableId, WallTime, WriteError,
+    chain_key,
 };
 use pulicat_sim::{MemStore, StoreFaults};
 use std::collections::BTreeMap;
@@ -17,6 +18,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 const ALWAYS: u32 = 1_000_000;
+
+/// The store's clock, which stands still.
+const STORE_TIME: WallTime = WallTime::new(1_796_378_400_000);
 
 /// A handle on a `MemStore` that applies its own fault rates to every call. Handles can share one
 /// store, as two clients of one table do.
@@ -30,10 +34,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn call(&self, request: StoreRequest) -> StoreResponse {
+    fn call(&self, request: StoreRequest) -> Timed<StoreResponse> {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         store.set_faults(self.faults);
-        store.handle(request)
+        store.handle_at(request, STORE_TIME)
     }
 }
 
@@ -41,7 +45,8 @@ impl Shared {
     /// `result` with the chain item, if there is one, added after its items.
     fn with_chain(&self, result: Result<Page, ReadError>) -> Result<Page, ReadError> {
         let page = result?;
-        let StoreResponse::Get(chain) = self.call(StoreRequest::Get { key: chain_key() }) else {
+        let answer = self.call(StoreRequest::Get { key: chain_key() });
+        let StoreResponse::Get(chain) = answer.value else {
             panic!("the store did not answer a Get with a Get answer");
         };
         let exhausted = page.exhausted();
@@ -60,9 +65,10 @@ impl CasStore for Shared {
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> impl Future<Output = Result<PutIfAbsentOutcome, WriteError>> + Send {
-        match self.call(StoreRequest::PutIfAbsent { key, value }) {
-            StoreResponse::PutIfAbsent(result) => ready(result),
+    ) -> impl Future<Output = Timed<Result<PutIfAbsentOutcome, WriteError>>> + Send {
+        let Timed { value, at } = self.call(StoreRequest::PutIfAbsent { key, value });
+        match value {
+            StoreResponse::PutIfAbsent(value) => ready(Timed { value, at }),
             other => mismatch("PutIfAbsent", &other),
         }
     }
@@ -72,23 +78,31 @@ impl CasStore for Shared {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send {
+    ) -> impl Future<Output = Timed<Result<PutIfVersionOutcome, WriteError>>> + Send {
         if self.accept_slot_replace && key != chain_key() {
-            return ready(Ok(PutIfVersionOutcome::Written(expected)));
+            return ready(Timed {
+                value: Ok(PutIfVersionOutcome::Written(expected)),
+                at: Some(STORE_TIME),
+            });
         }
-        match self.call(StoreRequest::PutIfVersion {
+        let Timed { value, at } = self.call(StoreRequest::PutIfVersion {
             key,
             value,
             expected,
-        }) {
-            StoreResponse::PutIfVersion(result) => ready(result),
+        });
+        match value {
+            StoreResponse::PutIfVersion(value) => ready(Timed { value, at }),
             other => mismatch("PutIfVersion", &other),
         }
     }
 
-    fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send {
-        match self.call(StoreRequest::Get { key }) {
-            StoreResponse::Get(result) => ready(result),
+    fn get(
+        &self,
+        key: StoreKey,
+    ) -> impl Future<Output = Timed<Result<Option<Stored>, ReadError>>> + Send {
+        let Timed { value, at } = self.call(StoreRequest::Get { key });
+        match value {
+            StoreResponse::Get(value) => ready(Timed { value, at }),
             other => mismatch("Get", &other),
         }
     }
@@ -97,14 +111,15 @@ impl CasStore for Shared {
         &self,
         from: StoreKey,
         limit: ListLimit,
-    ) -> impl Future<Output = Result<Page, ReadError>> + Send {
+    ) -> impl Future<Output = Timed<Result<Page, ReadError>>> + Send {
         let leak = self.leak_chain && from != chain_key();
-        match self.call(StoreRequest::ListFrom { from, limit }) {
-            StoreResponse::ListFrom(result) => ready(if leak {
-                self.with_chain(result)
-            } else {
-                result
+        let Timed { value, at } = self.call(StoreRequest::ListFrom { from, limit });
+        match value {
+            StoreResponse::ListFrom(value) if leak => ready(Timed {
+                value: self.with_chain(value),
+                at,
             }),
+            StoreResponse::ListFrom(value) => ready(Timed { value, at }),
             other => mismatch("ListFrom", &other),
         }
     }

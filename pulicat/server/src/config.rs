@@ -23,7 +23,7 @@
 //! | `PULICAT_TRIM_GRACE_SECS`  | seconds garbage waits before it is deleted; at least 120  | `86400`  |
 //! | `PULICAT_SNAPSHOT_BYTES_PER_SEC` | most bytes per second a snapshot writes to S3 | `16777216` |
 //! | `PULICAT_TICK_MILLIS`       | milliseconds between ticks                       | `50`             |
-//! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for any backend | `5000` |
+//! | `PULICAT_REQUEST_TIMEOUT_MILLIS` | longest one backend request may take, for any backend; at most a quarter of what `PULICAT_TRIM_GRACE_SECS` leaves above 60 s | `5000` |
 //! | `PULICAT_STATIC_ACCESS_KEY` | fixed AWS access key, for local use; needs the secret too; read only for `dynamo` and `s3` | unset (standard chain) |
 //! | `PULICAT_STATIC_SECRET_KEY` | fixed AWS secret key, for local use; needs the access key too; read only for `dynamo` and `s3` | unset |
 //!
@@ -37,7 +37,7 @@
 use pulicat_adapters::{
     DynamoEndpoint, PostgresEndpoint, PostgresTls, S3Endpoint, StaticCredentials,
 };
-use pulicat_core::{BucketName, KeyPrefix, TableName, VirtualTableId};
+use pulicat_core::{BucketName, CHAIN_MAX_AGE_NANOS, KeyPrefix, TableName, VirtualTableId};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -71,13 +71,22 @@ pub struct Config {
     pub snapshot_bytes_per_sec: u64,
 }
 
-/// The shortest grace period for garbage, in seconds. A server cut off from the stores keeps
-/// serving from its cached chain, which may be up to `CHAIN_MAX_AGE_NANOS` (60 s) old. Trim
-/// deletes a loglet together with its seal, so a shorter grace could let that stale server write
-/// into a deleted loglet and acknowledge a commit that is not in the log. 120 s is twice that age.
+/// The shortest grace period for garbage, in seconds. A server uses a loglet's answer up to
+/// `CHAIN_MAX_AGE_NANOS` (60 s) after the store gave it the chain that lists the loglet. Trim
+/// deletes a loglet together with its seal, so a shorter grace could let a server write into a
+/// deleted loglet and acknowledge a commit that is not in the log. What the grace leaves above
+/// 60 s is shared by how far the stores' clocks may differ and by [`max_request_timeout`].
 const MIN_TRIM_GRACE_SECS: u64 = 120;
 const DEFAULT_TRIM_GRACE_SECS: u64 = 86_400;
 const DEFAULT_SNAPSHOT_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
+
+/// The longest store request timeout that is safe with `trim_grace`. The time on an answer can
+/// differ from when the store did the work by as much as the request took. That can happen twice,
+/// for the chain read and for the log request, so together they use up at most half of what the
+/// grace leaves above the age limit of the chain; the other half is for the clocks.
+fn max_request_timeout(trim_grace: Duration) -> Duration {
+    trim_grace.saturating_sub(Duration::from_nanos(CHAIN_MAX_AGE_NANOS)) / 4
+}
 
 /// Where the two services listen when they serve on TCP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,9 +170,11 @@ fn default_snapshot_prefix() -> KeyPrefix {
     KeyPrefix::try_from("pulicat".to_owned()).unwrap_or_else(|_| unreachable!("a valid prefix"))
 }
 
-/// The snapshot bucket, key prefix, trim grace period and write rate limit.
+/// The snapshot bucket, key prefix, trim grace period and write rate limit. Fails if
+/// `request_timeout` is too long for the grace.
 fn snapshot_settings(
     get: &impl Fn(&str) -> Option<String>,
+    request_timeout: Duration,
 ) -> Result<(Option<BucketName>, KeyPrefix, Duration, u64), ConfigError> {
     let text = |name: &'static str, default: &str| get(name).unwrap_or_else(|| default.to_owned());
     let snapshot_bucket = get("PULICAT_SNAPSHOT_BUCKET")
@@ -183,6 +194,17 @@ fn snapshot_settings(
             format!("must be at least {MIN_TRIM_GRACE_SECS}"),
         ));
     }
+    let grace = Duration::from_secs(grace_secs);
+    let longest = max_request_timeout(grace);
+    if request_timeout > longest {
+        return Err(error(
+            "PULICAT_REQUEST_TIMEOUT_MILLIS",
+            format!(
+                "must be at most {}, a quarter of what PULICAT_TRIM_GRACE_SECS leaves above 60 s",
+                longest.as_millis()
+            ),
+        ));
+    }
     let bytes_per_sec: u64 = text(
         "PULICAT_SNAPSHOT_BYTES_PER_SEC",
         &DEFAULT_SNAPSHOT_BYTES_PER_SEC.to_string(),
@@ -195,12 +217,7 @@ fn snapshot_settings(
             "must be at least 1",
         ));
     }
-    Ok((
-        snapshot_bucket,
-        snapshot_prefix,
-        Duration::from_secs(grace_secs),
-        bytes_per_sec,
-    ))
+    Ok((snapshot_bucket, snapshot_prefix, grace, bytes_per_sec))
 }
 
 impl Config {
@@ -312,7 +329,7 @@ impl Config {
             return Err(error("PULICAT_TICK_MILLIS", "must be at least 1"));
         }
         let (snapshot_bucket, snapshot_prefix, trim_grace, snapshot_bytes_per_sec) =
-            snapshot_settings(&get)?;
+            snapshot_settings(&get, request_timeout)?;
         let mut snapshot_endpoint = default_snapshot_endpoint(&backend);
         if let Some(url) = get("PULICAT_SNAPSHOT_S3_ENDPOINT") {
             snapshot_endpoint.endpoint_url = Some(url);
@@ -433,6 +450,29 @@ mod tests {
         let err =
             Config::from_lookup(lookup(&[("PULICAT_SNAPSHOT_BYTES_PER_SEC", "0")])).unwrap_err();
         assert_eq!(err.variable, "PULICAT_SNAPSHOT_BYTES_PER_SEC");
+    }
+
+    #[test]
+    fn a_request_timeout_over_a_quarter_of_the_spare_trim_grace_is_refused() {
+        let timeout = |millis, grace| {
+            Config::from_lookup(lookup(&[
+                ("PULICAT_REQUEST_TIMEOUT_MILLIS", millis),
+                ("PULICAT_TRIM_GRACE_SECS", grace),
+            ]))
+            .map(|c| c.request_timeout())
+        };
+        for (longest, over, grace) in [("15000", "15001", "120"), ("30000", "30001", "180")] {
+            let longest_ms: u64 = longest.parse().unwrap();
+            assert_eq!(
+                timeout(longest, grace),
+                Ok(Duration::from_millis(longest_ms))
+            );
+            let err = timeout(over, grace).unwrap_err();
+            assert_eq!(err.variable, "PULICAT_REQUEST_TIMEOUT_MILLIS");
+            assert!(err.problem.contains("PULICAT_TRIM_GRACE_SECS"), "{err}");
+            assert!(err.problem.contains(longest), "{err}");
+        }
+        assert_eq!(timeout("5000", "120"), Ok(Duration::from_secs(5)));
     }
 
     #[test]

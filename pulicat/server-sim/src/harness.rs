@@ -1,5 +1,5 @@
 //! A simulated deployment: servers and clients as `turmoil` hosts, the shared stores, a seeded
-//! wall clock and replica ids, a history of what the clients did and a hash of a whole run.
+//! store clock and replica ids, a history of what the clients did and a hash of a whole run.
 use crate::history::{AbortInfo, AbortKind, Outcome, Sent};
 use crate::net::{Closing, incoming};
 use crate::stores::{Link, LinkControl, LinkNames};
@@ -31,7 +31,7 @@ pub fn trim_grace(seed: u64) -> Duration {
     Duration::from_secs(30 + sub_seed(seed ^ 0x9ace) % 91)
 }
 
-/// What the simulated wall clock reads when the simulation starts, in Unix milliseconds.
+/// What the clocks of the simulated stores read when the simulation starts, in Unix milliseconds.
 pub const EPOCH_MS: u64 = 1_700_000_000_000;
 /// How long a simulation may run, in simulated time.
 const SIM_DURATION: Duration = Duration::from_secs(3600);
@@ -85,7 +85,7 @@ pub struct Bugs {
     pub snapshot_delete_newest_ppm: u32,
     /// A delete of a run of loglet slots also deletes the whole next loglet.
     pub loglet_delete_overrun_ppm: u32,
-    /// One server's wall clock jumps far ahead while the others keep true time.
+    /// The clock of the meta store jumps far ahead while the loglet store's keeps true time.
     pub lone_clock_jump: bool,
     /// In one seed in 32, a client records each committed append's first counter one too high.
     pub append_counter_off_by_one: bool,
@@ -376,10 +376,6 @@ pub fn now_ms() -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn elapsed_ms() -> u64 {
-    now_ms()
-}
-
 /// Whether a client tries the call again: the server is unavailable, the connection has too many
 /// requests in progress, or the connection broke (tonic reports a connection that closed under a
 /// call as `UNKNOWN` or `CANCELLED`). Sending a request again is safe: a submit keeps its
@@ -433,7 +429,7 @@ pub enum Action {
     Restart(usize),
     /// Stops server `.0` and starts it again at once.
     Bounce(usize),
-    /// Moves every server's wall clock forward.
+    /// Moves the clock of every store forward.
     Skew(u64),
     /// Sets what goes wrong on server `.0`'s links to the stores.
     Faults(usize, crate::stores::LinkFaults),
@@ -448,8 +444,8 @@ pub enum Action {
     Operator(usize, AdminCall),
     /// Crashes server `.0` the next time it reaches `.1`, and restarts it a little later.
     Arm(usize, crate::hooks::CrashPoint),
-    /// Moves the wall clock of server `.0` alone forward.
-    SkewServer(usize, u64),
+    /// Moves the clock of the meta store alone forward.
+    SkewMeta(u64),
     /// Ends every fault: repairs and releases the network, restarts what is down, quiets the
     /// links. Clients waiting for the heal go on.
     Heal,
@@ -807,7 +803,7 @@ impl<'a> Harness<'a> {
             }
             Action::Skew(ms) => {
                 counters.bump("clock.skew_bumps");
-                self.world.skew().fetch_add(ms, Ordering::SeqCst);
+                self.world.meta_clock().jump(ms);
             }
             Action::Faults(s, faults) => self.world.links(s as u64).control.set_faults(faults),
             Action::CutOff(s, on) => self.world.links(s as u64).control.set_partitioned(on),
@@ -829,15 +825,9 @@ impl<'a> Harness<'a> {
                 self.world.admin_wake().notify_one();
             }
             Action::Arm(s, point) => self.world.hooks().arm(s, point),
-            Action::SkewServer(s, ms) => {
+            Action::SkewMeta(ms) => {
                 counters.bump("clock.lone_jumps");
-                *self
-                    .world
-                    .lone_skew()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(s as u64)
-                    .or_default() += ms;
+                self.world.meta_clock().jump_alone(ms);
             }
         }
     }

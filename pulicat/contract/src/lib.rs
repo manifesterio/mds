@@ -5,7 +5,8 @@
 //! key (ordered, bounded, cut at the first gap, never leaving the loglet, with short pages), large and empty
 //! values, the chain key, isolation between virtual tables, and the errors a missing table or a
 //! lost answer must produce. They use only the keys the core really writes: slot keys and the
-//! chain key.
+//! chain key. Every definite answer, a refusal or an empty one included, must carry the store's
+//! time.
 //!
 //! Log slots are write-once: the contract creates them with `put_if_absent`. The version-checked
 //! replace, `put_if_version`, succeeds only on the chain key, of which a virtual table has one,

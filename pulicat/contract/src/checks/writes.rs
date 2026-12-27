@@ -59,6 +59,7 @@ pub(super) async fn slot_replace_refused<S: CasStore>(store: &S) -> Outcome {
     match store
         .put_if_version(key.clone(), second, version.clone())
         .await
+        .value
     {
         Err(WriteError::Unavailable) => {}
         other => {

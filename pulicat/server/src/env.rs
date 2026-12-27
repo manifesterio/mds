@@ -1,16 +1,14 @@
-//! What a server takes from its surroundings: the wall clock, the source of replica ids, how
-//! snapshot parts are encoded and, optionally, ready-made stores instead of backend clients.
+//! What a server takes from its surroundings: the source of replica ids, how snapshot parts are
+//! encoded and, optionally, ready-made stores instead of backend clients.
 //! [`Env::real`] is what production uses; a test or a simulation supplies its own.
 use pulicat_core::{
     CasStore, LogletConfig, ReadError, ReplicaId, SnapshotId, SnapshotLocation, SnapshotStore,
-    SnapshotUpload, StoreKey, StoreRequest, StoreResponse, TrimError, TrimStore, WallTime,
-    WriteError,
+    SnapshotUpload, StoreKey, StoreRequest, StoreResponse, Timed, TrimError, TrimStore, WriteError,
 };
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A boxed future, so a store can be called through a trait object.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -18,7 +16,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The server's view of the outside world.
 #[derive(Clone, Debug)]
 pub struct Env {
-    pub wall: WallClock,
     pub ids: ReplicaIds,
     pub encoder: Encoder,
     /// Stores to run on. `None` connects to the backend the configuration names.
@@ -26,37 +23,13 @@ pub struct Env {
 }
 
 impl Env {
-    /// The system clock, operating-system randomness, an encoder thread and a real backend.
+    /// Operating-system randomness, an encoder thread and a real backend.
     pub fn real() -> Self {
         Self {
-            wall: WallClock::system(),
             ids: ReplicaIds::random(),
             encoder: Encoder::Thread,
             backend: None,
         }
-    }
-}
-
-/// The wall clock, in milliseconds since the Unix epoch.
-#[derive(Clone)]
-pub struct WallClock(Arc<dyn Fn() -> u64 + Send + Sync>);
-
-impl WallClock {
-    pub fn system() -> Self {
-        Self::from_fn(|| {
-            let since = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-    }
-
-    pub fn from_fn(f: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
-    }
-
-    pub fn now(&self) -> WallTime {
-        WallTime::new((self.0)())
     }
 }
 
@@ -100,12 +73,12 @@ pub enum Encoder {
 
 /// A store whose calls can be made through a trait object.
 pub trait DynStore: Send + Sync {
-    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse>;
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>>;
     fn delete_run(&self, from: StoreKey, to: StoreKey) -> BoxFuture<'_, Result<(), TrimError>>;
 }
 
 impl<T: CasStore + TrimStore + 'static> DynStore for T {
-    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse> {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>> {
         Box::pin(pulicat_adapters::execute(self, req))
     }
 
@@ -205,4 +178,4 @@ macro_rules! opaque_debug {
         }
     )*};
 }
-opaque_debug! { WallClock, ReplicaIds, Injected, dyn DynStore, dyn DynSnapshotStore }
+opaque_debug! { ReplicaIds, Injected, dyn DynStore, dyn DynSnapshotStore }

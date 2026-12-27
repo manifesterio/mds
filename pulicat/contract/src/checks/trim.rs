@@ -1,5 +1,7 @@
 //! Deleting the keys of a trimmed loglet: exactly the named run goes, nothing else does.
-use crate::kit::{Ctx, Outcome, blob, created, expect_absent, expect_item, show, slot, value};
+use crate::kit::{
+    Ctx, Outcome, answer, blob, created, expect_absent, expect_item, show, slot, value,
+};
 use pulicat_core::{CasStore, ListLimit, StoreKey, TrimError, TrimStore, chain_key};
 
 /// The first key of a loglet the checks never fill, to tell a refusal from a missing key.
@@ -69,10 +71,8 @@ async fn refused<S: TrimStore>(store: &S, from: &StoreKey, to: &StoreKey) -> Out
 /// The listing from `from` is empty.
 async fn nothing_listed<S: CasStore>(store: &S, from: &StoreKey) -> Outcome {
     let limit = ListLimit::new(std::num::NonZeroU32::MIN.saturating_add(9));
-    let page = store
-        .list_from(from.clone(), limit)
-        .await
-        .map_err(|e| format!("list_from {} returned {e:?}", show(from)))?;
+    let reply = store.list_from(from.clone(), limit).await;
+    let page = answer(&format!("list_from {}", show(from)), reply)?;
     if page.items().is_empty() {
         Ok(())
     } else {

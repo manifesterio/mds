@@ -155,6 +155,7 @@ async fn a_role_without_the_delete_privilege_is_denied() {
         store
             .put_if_absent(slot(1, pos), value(b"kept"))
             .await
+            .value
             .unwrap();
     }
     let (db, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
@@ -180,12 +181,11 @@ async fn a_role_without_the_delete_privilege_is_denied() {
     let denied = narrow.delete_run(slot(1, 0), slot(1, 4)).await;
     assert_eq!(denied, Err(TrimError::Denied));
     // Serving still works with those two privileges.
-    assert!(matches!(
-        narrow.put_if_absent(slot(1, 5), value(b"new")).await,
-        Ok(PutIfAbsentOutcome::Written(_))
-    ));
+    let served = narrow.put_if_absent(slot(1, 5), value(b"new")).await;
+    assert!(matches!(served.value, Ok(PutIfAbsentOutcome::Written(_))));
     for pos in 0..=5 {
-        assert!(store.get(slot(1, pos)).await.unwrap().is_some(), "{pos}");
+        let got = store.get(slot(1, pos)).await.value.unwrap();
+        assert!(got.is_some(), "{pos}");
     }
     for statement in [
         format!("DROP OWNED BY \"{role}\""),
@@ -205,7 +205,7 @@ async fn connections_commit_synchronously() {
     // A store built through `connect_postgres` works end to end.
     let k = slot(1, 1);
     assert!(matches!(
-        store.put_if_absent(k, value(b"a")).await,
+        store.put_if_absent(k, value(b"a")).await.value,
         Ok(PutIfAbsentOutcome::Written(_))
     ));
     let (db, connection) = pg_config(&url)
@@ -226,15 +226,13 @@ async fn a_slot_replace_is_refused() {
         return;
     };
     let k = slot(1, 1);
-    let PutIfAbsentOutcome::Written(v) = store.put_if_absent(k.clone(), value(b"a")).await.unwrap()
-    else {
+    let created = store.put_if_absent(k.clone(), value(b"a")).await;
+    let PutIfAbsentOutcome::Written(v) = created.value.unwrap() else {
         panic!("create");
     };
-    assert_eq!(
-        store.put_if_version(k.clone(), value(b"b"), v).await,
-        Err(WriteError::Unavailable)
-    );
-    let got = store.get(k).await.unwrap().unwrap();
+    let refused = store.put_if_version(k.clone(), value(b"b"), v).await;
+    assert_eq!(refused.value, Err(WriteError::Unavailable));
+    let got = store.get(k).await.value.unwrap().unwrap();
     assert_eq!(got.value().as_bytes(), b"a");
 }
 
@@ -280,8 +278,8 @@ async fn execute_runs_each_request_kind() {
         key: chain.clone(),
         value: value(b"a"),
     };
-    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(v))) = execute(&store, put).await
-    else {
+    let put = execute(&store, put).await.value;
+    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(v))) = put else {
         panic!("put");
     };
     let swap = StoreRequest::PutIfVersion {
@@ -290,12 +288,11 @@ async fn execute_runs_each_request_kind() {
         expected: v,
     };
     assert!(matches!(
-        execute(&store, swap).await,
+        execute(&store, swap).await.value,
         StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))
     ));
-    let StoreResponse::Get(Ok(Some(got))) =
-        execute(&store, StoreRequest::Get { key: chain.clone() }).await
-    else {
+    let get = StoreRequest::Get { key: chain.clone() };
+    let StoreResponse::Get(Ok(Some(got))) = execute(&store, get).await.value else {
         panic!("get");
     };
     assert_eq!(got.value().as_bytes(), b"b");
@@ -303,7 +300,7 @@ async fn execute_runs_each_request_kind() {
         from: chain,
         limit: limit(3),
     };
-    let StoreResponse::ListFrom(Ok(page)) = execute(&store, list).await else {
+    let StoreResponse::ListFrom(Ok(page)) = execute(&store, list).await.value else {
         panic!("list")
     };
     assert_eq!(page.items().len(), 1);

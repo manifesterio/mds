@@ -1,12 +1,12 @@
 //! Snapshot and trim jobs.
 use super::client::{Kind, Work};
 use super::cluster::{Addr, Cluster, Msg, What};
-use super::plan::{GRACE_MS, PART_BYTES, SnapStep, TIMEOUT, snapshot_location, wall};
+use super::plan::{GRACE_MS, PART_BYTES, SnapStep, TIMEOUT, snapshot_location};
 use pulicat_core::{
     CallId, ExtendResult, GarbageItem, Instant, KvState, LogPos, LogletConfig, LogletId,
     LogletLayout, Outbox, Publish, PutIfVersionOutcome, ReplicaRequest, ReplicaResult, SnapshotId,
     SnapshotManifest, SnapshotUpload, SnapshotWriter, StoreKey, StoreRequest, StoreResponse,
-    StoredChain, TRIM_BATCH, WriteError, chain_get_request,
+    StoredChain, TRIM_BATCH, Timed, WallTime, WriteError, chain_get_request,
 };
 use pulicat_sim::{SnapRequest, SnapResponse};
 
@@ -37,7 +37,7 @@ pub(crate) enum AdminReq {
 
 #[derive(Clone, Debug)]
 pub(crate) enum AdminRes {
-    Meta(StoreResponse),
+    Meta(Timed<StoreResponse>),
     Trim(Result<(), WriteError>),
     Snap(SnapResponse),
 }
@@ -45,7 +45,7 @@ pub(crate) enum AdminRes {
 /// The steps of deleting garbage, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrimStep {
-    /// Mark the due items as being deleted.
+    /// Start the wait of the items that have none, and mark the due ones as being deleted.
     Mark,
     /// Delete their keys or objects.
     Delete,
@@ -91,6 +91,8 @@ pub(crate) enum ReadFor {
     SealedEnd,
     Attempt,
     Publish,
+    /// Start the wait of the garbage that the publish made.
+    Stamp,
 }
 
 /// Why the snapshot job replaces the chain.
@@ -98,6 +100,7 @@ pub(crate) enum ReadFor {
 pub(crate) enum WriteFor {
     Attempt,
     Publish,
+    Stamp,
 }
 
 /// What the snapshot job waits for.
@@ -163,6 +166,8 @@ impl SnapJob {
 #[derive(Clone, Debug)]
 pub(crate) enum TrimWant {
     Read,
+    /// Replace the chain by one in which every item's wait has started.
+    Stamp(StoreRequest),
     /// Replace the chain: to mark, or to forget.
     Write(TrimStep, StoreRequest),
     Delete,
@@ -417,29 +422,47 @@ pub(crate) fn snap_got_store(this: &mut Cluster, c: usize, tag: u64, res: AdminR
     job.out = None;
     let want = job.want.clone();
     match (want, res) {
-        (SnapWant::ReadChain(why), AdminRes::Meta(StoreResponse::Get(Ok(Some(stored))))) => {
+        (
+            SnapWant::ReadChain(why),
+            AdminRes::Meta(Timed {
+                value: StoreResponse::Get(Ok(Some(stored))),
+                at: Some(at),
+            }),
+        ) => {
             if let Ok(sc) = StoredChain::from_stored(&stored) {
-                snap_chain(this, c, now, why, &sc);
+                snap_chain(this, c, now, why, &sc, at);
                 return;
             }
         }
         (
             SnapWant::Write(why, _),
-            AdminRes::Meta(StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))),
+            AdminRes::Meta(Timed {
+                value: StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_))),
+                ..
+            }),
         ) => match why {
             WriteFor::Attempt => {
                 snap_begin_upload(this, c, now);
                 return;
             }
-            WriteFor::Publish => {
+            WriteFor::Publish => job.want = SnapWant::ReadChain(ReadFor::Stamp),
+            WriteFor::Stamp => {
+                this.counts_mut().stamped += 1;
                 snap_end(this, c, SnapEnd::Published);
                 return;
             }
         },
-        (SnapWant::Write(why, _), AdminRes::Meta(StoreResponse::PutIfVersion(_))) => {
+        (
+            SnapWant::Write(why, _),
+            AdminRes::Meta(Timed {
+                value: StoreResponse::PutIfVersion(_),
+                ..
+            }),
+        ) => {
             job.want = SnapWant::ReadChain(match why {
                 WriteFor::Attempt => ReadFor::Attempt,
                 WriteFor::Publish => ReadFor::Publish,
+                WriteFor::Stamp => ReadFor::Stamp,
             });
         }
         (SnapWant::Begin, AdminRes::Snap(SnapResponse::Begin(Ok(up)))) => {
@@ -484,13 +507,14 @@ pub(crate) fn snap_got_store(this: &mut Cluster, c: usize, tag: u64, res: AdminR
     snap_kick(this, c, now);
 }
 
-/// The snapshot job read the chain for `why`.
+/// The snapshot job read the chain for `why`, at time `at` of the store's clock.
 pub(crate) fn snap_chain(
     this: &mut Cluster,
     c: usize,
     now: Instant,
     why: ReadFor,
     sc: &StoredChain,
+    at: WallTime,
 ) {
     let chain = sc.chain();
     let Some(job) = this.client_mut(c).snap_mut() else {
@@ -517,7 +541,7 @@ pub(crate) fn snap_chain(
                 snap_begin_upload(this, c, now);
                 return;
             }
-            if let Ok((next, id)) = chain.with_attempt(wall(now), snapshot_location())
+            if let Ok((next, id)) = chain.with_attempt(snapshot_location())
                 && let Ok(req) = sc.replace_request(&next)
             {
                 job.id = Some(id);
@@ -528,11 +552,8 @@ pub(crate) fn snap_chain(
             let Some(m) = job.manifest.clone() else {
                 return;
             };
-            match chain.published(&m, wall(now)) {
-                Publish::Done => {
-                    snap_end(this, c, SnapEnd::Published);
-                    return;
-                }
+            match chain.published(&m) {
+                Publish::Done => job.want = SnapWant::ReadChain(ReadFor::Stamp),
                 Publish::Next(next) => {
                     if let Ok(req) = sc.replace_request(&next) {
                         job.want = SnapWant::Write(WriteFor::Publish, AdminReq::Meta(req));
@@ -547,6 +568,13 @@ pub(crate) fn snap_chain(
                     return;
                 }
             }
+        }
+        ReadFor::Stamp => {
+            let Some(Ok(req)) = chain.stamped(at).map(|next| sc.replace_request(&next)) else {
+                snap_end(this, c, SnapEnd::Published);
+                return;
+            };
+            job.want = SnapWant::Write(WriteFor::Stamp, AdminReq::Meta(req));
         }
     }
     snap_kick(this, c, now);
@@ -588,11 +616,13 @@ pub(crate) fn snap_begin_upload(this: &mut Cluster, c: usize, now: Instant) {
 ///    attempt is there.
 /// 4. Upload the object: begin, one put per part of a `SnapshotWriter` over the captured
 ///    state, then complete. After an unclear answer to the completion, read the object back.
-/// 5. Replace the chain, version-checked, with `published`, and loop: `Done` ends the
-///    snapshot; `Abandoned` or `Superseded` give it up and the attempt stays garbage.
+/// 5. Replace the chain, version-checked, with `published`, and loop until it is `Done`;
+///    `Abandoned` or `Superseded` give the snapshot up and the attempt stays garbage.
+/// 6. Read the chain and replace it, version-checked, with `stamped`, at the store's time on that
+///    read. This starts the wait of the new garbage.
 ///
-/// Wall time is the sim clock in milliseconds. Every step lives in the client's `snap`, so a
-/// crash loses it and the plan starts the snapshot again.
+/// Every step lives in the client's `snap`, so a crash loses it and the plan starts the snapshot
+/// again.
 pub(crate) fn snapshot_tick(
     this: &mut Cluster,
     c: usize,
@@ -627,7 +657,7 @@ pub(crate) fn trim_drive(this: &mut Cluster, c: usize, now: Instant, out: &mut O
     }
     let req = match &job.want {
         TrimWant::Read | TrimWant::ReadForget => AdminReq::Meta(chain_get_request()),
-        TrimWant::Write(_, req) => AdminReq::Meta(req.clone()),
+        TrimWant::Stamp(req) | TrimWant::Write(_, req) => AdminReq::Meta(req.clone()),
         TrimWant::Delete => match job.items.get(job.item) {
             Some(GarbageItem::Loglet(seg)) => {
                 let layout = LogletLayout::new(seg.loglet(), seg.start());
@@ -700,13 +730,25 @@ pub(crate) fn trim_got(this: &mut Cluster, c: usize, tag: u64, res: AdminRes, no
     job.out = None;
     let want = job.want.clone();
     match (want, res) {
-        (TrimWant::Read, AdminRes::Meta(StoreResponse::Get(Ok(found)))) => {
+        (
+            TrimWant::Read,
+            AdminRes::Meta(Timed {
+                value: StoreResponse::Get(Ok(found)),
+                at: Some(at),
+            }),
+        ) => {
             let Some(sc) = found.and_then(|s| StoredChain::from_stored(&s).ok()) else {
                 return trim_kick(this, c, now);
             };
+            if let Some(next) = sc.chain().stamped(at)
+                && let Ok(req) = sc.replace_request(&next)
+            {
+                job.want = TrimWant::Stamp(req);
+                return trim_kick(this, c, now);
+            }
             let items: Vec<GarbageItem> = sc
                 .chain()
-                .due(wall(now), grace)
+                .due(at, grace)
                 .iter()
                 .map(|g| g.item().clone())
                 .collect();
@@ -730,8 +772,22 @@ pub(crate) fn trim_got(this: &mut Cluster, c: usize, tag: u64, res: AdminRes, no
             }
         }
         (
+            TrimWant::Stamp(_),
+            AdminRes::Meta(Timed {
+                value: StoreResponse::PutIfVersion(answer),
+                ..
+            }),
+        ) => {
+            job.want = TrimWant::Read;
+            let written = matches!(answer, Ok(PutIfVersionOutcome::Written(_)));
+            this.counts_mut().stamped += u64::from(written);
+        }
+        (
             TrimWant::Write(step, _),
-            AdminRes::Meta(StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))),
+            AdminRes::Meta(Timed {
+                value: StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_))),
+                ..
+            }),
         ) => match step {
             TrimStep::Mark => {
                 job.want = TrimWant::Delete;
@@ -740,7 +796,13 @@ pub(crate) fn trim_got(this: &mut Cluster, c: usize, tag: u64, res: AdminRes, no
             }
             _ => return trim_end(this, c, now),
         },
-        (TrimWant::Write(step, _), AdminRes::Meta(StoreResponse::PutIfVersion(_))) => {
+        (
+            TrimWant::Write(step, _),
+            AdminRes::Meta(Timed {
+                value: StoreResponse::PutIfVersion(_),
+                ..
+            }),
+        ) => {
             job.want = if step == TrimStep::Mark {
                 TrimWant::Read
             } else {
@@ -762,7 +824,13 @@ pub(crate) fn trim_got(this: &mut Cluster, c: usize, tag: u64, res: AdminRes, no
             trim_next(this, c, None, now);
             return;
         }
-        (TrimWant::ReadForget, AdminRes::Meta(StoreResponse::Get(Ok(found)))) => {
+        (
+            TrimWant::ReadForget,
+            AdminRes::Meta(Timed {
+                value: StoreResponse::Get(Ok(found)),
+                ..
+            }),
+        ) => {
             let Some(sc) = found.and_then(|s| StoredChain::from_stored(&s).ok()) else {
                 return trim_kick(this, c, now);
             };
@@ -799,7 +867,9 @@ pub(crate) fn trim_next(this: &mut Cluster, c: usize, lower: Option<u64>, now: I
 }
 
 /// The trim job, run by the janitor:
-/// 1. Read the chain and take `due(now, GRACE_MS)`.
+/// 1. Read the chain. If the wait of an item has not started, replace the chain, version-checked,
+///    with `stamped` and read it again. Then take `due(at, GRACE_MS)`. The time is the store's on
+///    that read, both times.
 /// 2. Replace the chain, version-checked, with `marked(due items)`.
 /// 3. Delete each item: a loglet's keys `start..=end` (the seal marker included) in the store
 ///    of its configuration, highest first, in runs of at most 50 keys; or the snapshot

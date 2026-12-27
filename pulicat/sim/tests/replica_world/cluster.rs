@@ -3,22 +3,26 @@ use super::admin::TRIM_STEPS;
 use super::admin::{AdminBug, AdminReq, AdminRes};
 use super::client::{CLIENT_SHIFT, Client, Kind, Work};
 use super::plan::{
-    CHAIN_MAX_AGE, GRACE_MS, Horizon, Plan, SHORT_PAGE_PPM, SNAP_STEPS, SnapSpec, snapshot_faults,
-    store_faults, wall,
+    CHAIN_MAX_AGE, GRACE_MS, Horizon, Plan, SHORT_PAGE_PPM, SNAP_STEPS, STORE_CLOCKS_APART_MS,
+    SnapSpec, snapshot_faults, store_faults,
 };
 use pulicat_core::{
     Bug, CallId, Chain, ExtendResult, GarbageItem, Instant, Key, KvState, LogPos, LogletConfig,
-    LogletId, Outbox, PutIfAbsentOutcome, ReadConsistency, Refusal, Replica, ReplicaBug,
-    ReplicaDest, ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, Scan, SnapshotId,
-    SnapshotLocation, SnapshotReader, StateMachine, StoreKey, StoreRequest, StoreResponse,
-    StoredChain, TableName, TrimError, TxnId, TxnOutcome, VirtualBug, VirtualDest, VirtualLog,
-    VirtualMsg, WriteError, chain_create_request, chain_key,
+    LogletId, Outbox, ReadConsistency, Refusal, Replica, ReplicaBug, ReplicaDest, ReplicaId,
+    ReplicaMsg, ReplicaRequest, ReplicaResult, Scan, SnapshotId, SnapshotLocation, SnapshotReader,
+    StateMachine, StoreKey, StoreRequest, StoredChain, TableName, TrimError, TxnId, TxnOutcome,
+    VirtualBug, VirtualDest, VirtualLog, VirtualMsg, WallTime, WriteError, chain_create_request,
+    chain_key,
 };
 use pulicat_sim::{
     MemSnapshotStore, MemStore, ReadTold, ReplicaLedger, ReplicaView, Rng, ScanPage, SnapRequest,
     SnapshotFaults, StoreFaults, TxnTold, VirtualStores, World, sub_seed,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A replica that had nothing to do for longer than this was stalled: it ticks every few
+/// milliseconds, and a crash takes at most 80 ms.
+const STALLED: u64 = 200_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Planted {
@@ -130,6 +134,10 @@ pub(crate) struct Counts {
     pub(crate) busy_retries: u64,
     /// Listings that went on to another page because the page was not exhausted.
     pub(crate) paged_on: u64,
+    /// Loglet replies not used because the store gave them too long after the cached chain.
+    pub(crate) late: u64,
+    /// Chain writes that started the wait of garbage.
+    pub(crate) stamped: u64,
     pub(crate) snapshots_published: u64,
     /// Snapshots given up because the chain no longer listed the attempt.
     pub(crate) snapshots_abandoned: u64,
@@ -156,9 +164,25 @@ pub(crate) struct Load {
     pub(crate) state: KvState,
 }
 
+/// The clock of a replica's server, compared with simulated time.
+#[derive(Clone, Copy, Default)]
+struct ServerClock {
+    /// When the replica last did something.
+    last: u64,
+    /// How far the clock is behind.
+    behind: u64,
+}
+
 pub(crate) struct Cluster {
     replicas: Vec<Replica>,
     incarnations: Vec<u32>,
+    clocks: Vec<ServerClock>,
+    /// In this run a replica's clock stands still while the replica is stalled, as in a machine
+    /// that is suspended.
+    clocks_stop: bool,
+    /// How far each store's clock is ahead of simulated time, in milliseconds: the chain store's,
+    /// then those of the loglet stores in the order of `configs`.
+    store_ahead: [u64; 3],
     clients: Vec<Client>,
     plan: Plan,
     stores: VirtualStores,
@@ -173,11 +197,15 @@ pub(crate) struct Cluster {
     /// Every state a replica started from because of a snapshot.
     loads: Vec<Load>,
     /// Snapshot objects a deletion was already checked for: a repeat is a retry or a duplicate.
-    deleted: std::collections::BTreeSet<SnapshotId>,
+    deleted: BTreeSet<SnapshotId>,
     /// The first deletion that broke a rule, described.
     unsafe_delete: Option<String>,
-    /// The first write that landed in a loglet the chain had already dropped, described.
+    /// The first write that landed in a loglet the chain had already dropped, described. Only a
+    /// replica whose clock stopped may send one.
     unsafe_write: Option<String>,
+    /// Where such writes landed in a run in which clocks stop. The store accepts them, and the
+    /// replica must not use the answer.
+    strays: BTreeSet<StoreKey>,
     admin_bug: Option<AdminBug>,
     /// Counters go near the top of `u64` and take huge steps in this run.
     wild: bool,
@@ -233,9 +261,13 @@ impl Cluster {
         clients.extend((0..readers).map(|_| Client::new(Kind::Reader)));
         clients.push(Client::new(Kind::Admin));
         clients.push(Client::new(Kind::Janitor));
+        let mut clock_rng = Rng::new(sub_seed(seed ^ 0xc10c));
         let mut cluster = Self {
             replicas: Vec::new(),
             incarnations: vec![0; usize::from(replicas)],
+            clocks: vec![ServerClock::default(); usize::from(replicas)],
+            clocks_stop: clock_rng.chance(500_000),
+            store_ahead: std::array::from_fn(|_| clock_rng.below(STORE_CLOCKS_APART_MS)),
             clients,
             plan: Plan::new(at, snaps),
             stores,
@@ -245,9 +277,10 @@ impl Cluster {
             janitor_next: 0,
             stalls: Vec::new(),
             loads: Vec::new(),
-            deleted: std::collections::BTreeSet::new(),
+            deleted: BTreeSet::new(),
             unsafe_delete: None,
             unsafe_write: None,
+            strays: BTreeSet::new(),
             admin_bug: match bug {
                 Planted::Admin(b) => Some(b),
                 _ => None,
@@ -330,6 +363,26 @@ impl Cluster {
             reader.push(part).ok()?;
         }
         reader.finish().ok()
+    }
+
+    /// What the clock of the store at `dest` shows.
+    pub(crate) fn store_time(&self, dest: &VirtualDest, now: Instant) -> WallTime {
+        let holds = |c: &LogletConfig| matches!(dest, VirtualDest::Loglet(d) if d == c);
+        let loglets = self.configs.iter().position(holds);
+        let ahead = self.store_ahead[loglets.map_or(0, |i| i + 1)];
+        WallTime::new(now.get() / 1_000_000 + ahead)
+    }
+
+    /// What the clock of replica `i`'s server shows. A stall is seen by its length, when the
+    /// replica goes on.
+    fn server_time(&mut self, i: usize, now: Instant) -> Instant {
+        let clock = &mut self.clocks[i];
+        let idle = now.get() - clock.last;
+        if self.clocks_stop && idle > STALLED {
+            clock.behind += idle;
+        }
+        clock.last = now.get();
+        Instant::new(now.get() - clock.behind)
     }
 
     /// The chain record in the chain store now.
@@ -578,21 +631,19 @@ impl Cluster {
         }
     }
 
-    /// Notes a write that landed in a loglet the chain had already dropped: that loglet's keys
-    /// were deleted, or are being, and nothing may write there again.
-    fn note_write(&mut self, loglet: LogletId, chain: &Chain, reply: &VirtualMsg, now: Instant) {
-        let written = matches!(
-            reply,
-            VirtualMsg::FromLoglet {
-                resp: StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_))),
-                ..
-            }
-        );
-        let first = chain
-            .segments()
-            .next()
-            .map(pulicat_core::SegmentRef::loglet);
-        if written && first.is_some_and(|f| loglet < f) && self.unsafe_write.is_none() {
+    /// Notes a write to `key` if it landed in a loglet the chain had already dropped: that loglet's
+    /// keys were deleted, or are being. A replica whose clock is right does not write there.
+    fn note_write(&mut self, key: StoreKey, now: Instant) {
+        let loglet = key.slot().map(|(loglet, _)| loglet);
+        let chain = self.chain_now();
+        let first = chain.as_ref().and_then(|c| c.segments().next());
+        let first = first.map(pulicat_core::SegmentRef::loglet);
+        if loglet >= first {
+            return;
+        }
+        if self.clocks_stop {
+            self.strays.insert(key);
+        } else if self.unsafe_write.is_none() {
             self.unsafe_write = Some(format!(
                 "a write landed in loglet {loglet:?} at {now:?}, below the chain's first loglet {first:?}"
             ));
@@ -603,10 +654,13 @@ impl Cluster {
     /// the chain as it is at that moment before it is applied.
     fn admin_call(&mut self, req: AdminReq, now: Instant) -> AdminRes {
         match req {
-            AdminReq::Meta(req) => match self.stores.store_for(&VirtualDest::Meta) {
-                Some(store) => AdminRes::Meta(store.handle(req)),
-                None => AdminRes::Trim(Err(WriteError::Unavailable)),
-            },
+            AdminReq::Meta(req) => {
+                let at = self.store_time(&VirtualDest::Meta, now);
+                match self.stores.store_for(&VirtualDest::Meta) {
+                    Some(store) => AdminRes::Meta(store.handle_at(req, at)),
+                    None => AdminRes::Trim(Err(WriteError::Unavailable)),
+                }
+            }
             AdminReq::Trim { config, from, to } => {
                 self.check_trim(&config, &from, &to, now);
                 let result = match self.stores.store_for(&VirtualDest::Loglet(config)) {
@@ -639,17 +693,22 @@ impl Cluster {
 
     /// The rules for deleting keys of a loglet, for every key a run would remove: the chain does
     /// not list the key, the chain holds the loglet as garbage that was marked as being deleted
-    /// before, and the garbage is at least `GRACE_MS` old.
+    /// before, and the garbage is at least `GRACE_MS` old. A write that landed there after the
+    /// deletion may be deleted at any time.
     fn check_trim(&mut self, config: &LogletConfig, from: &StoreKey, to: &StoreKey, now: Instant) {
         let Some(chain) = self.chain_now() else {
             return;
         };
+        let store_now = self.store_time(&VirtualDest::Meta, now);
         let keys = self
             .stores
             .loglet_store(config)
             .map(|s| s.keys_between(from, to))
             .unwrap_or_default();
         for key in keys {
+            if self.strays.contains(&key) {
+                continue;
+            }
             let Some((loglet, pos)) = key.slot() else {
                 continue;
             };
@@ -667,7 +726,7 @@ impl Cluster {
             let why = match item {
                 None => Some("is not garbage"),
                 Some(g) if !g.deleting() => Some("was not marked as being deleted"),
-                Some(g) if g.since().get() + GRACE_MS > wall(now).get() => {
+                Some(g) if g.since().get() + GRACE_MS > store_now.get() => {
                     Some("is inside the grace")
                 }
                 Some(_) => None,
@@ -696,6 +755,7 @@ impl Cluster {
             self.unsafe_delete(format!("deleted the published snapshot {id:?}"));
             return;
         }
+        let store_now = self.store_time(&VirtualDest::Meta, now);
         let item = chain
             .garbage()
             .iter()
@@ -703,7 +763,7 @@ impl Cluster {
         let why = match item {
             None => Some("is not garbage"),
             Some(g) if !g.deleting() => Some("was not marked as being deleted"),
-            Some(g) if g.since().get() + GRACE_MS > wall(now).get() => Some("is inside the grace"),
+            Some(g) if g.since().get() + GRACE_MS > store_now.get() => Some("is inside the grace"),
             Some(_) => None,
         };
         if let Some(why) = why {
@@ -858,6 +918,7 @@ impl Cluster {
             self.counts.ignored_calls += r.ignored_calls();
             self.counts.busy_retries += r.busy_retries();
             self.counts.paged_on += r.log().stats().paged_on;
+            self.counts.late += r.log().stats().late;
         }
     }
     pub(crate) fn short_pages(&self) -> u64 {
@@ -945,6 +1006,7 @@ impl World for Cluster {
                 self.counts.ignored_calls += old.ignored_calls();
                 self.counts.busy_retries += old.busy_retries();
                 self.counts.paged_on += old.log().stats().paged_on;
+                self.counts.late += old.log().stats().late;
                 let fresh = self.spawn(i);
                 self.replicas[usize::from(i)] = fresh;
             }
@@ -973,8 +1035,9 @@ impl World for Cluster {
         match (to, msg) {
             (Addr::Replica(i), Msg::Call { call, req }) => {
                 let submit = matches!(req, ReplicaRequest::Submit(_));
+                let clock = self.server_time(usize::from(i), now);
                 let out =
-                    self.replicas[usize::from(i)].receive(ReplicaMsg::Call { call, req }, now);
+                    self.replicas[usize::from(i)].receive(ReplicaMsg::Call { call, req }, clock);
                 let sent = self.route(usize::from(i), out, Some(call));
                 self.reload_if_lost(usize::from(i));
                 let answered = sent
@@ -987,7 +1050,8 @@ impl World for Cluster {
                 sent
             }
             (Addr::Replica(i), Msg::FromStore(m)) => {
-                let out = self.replicas[usize::from(i)].receive(ReplicaMsg::Log(m), now);
+                let clock = self.server_time(usize::from(i), now);
+                let out = self.replicas[usize::from(i)].receive(ReplicaMsg::Log(m), clock);
                 let sent = self.route(usize::from(i), out, None);
                 self.reload_if_lost(usize::from(i));
                 sent
@@ -1008,32 +1072,33 @@ impl World for Cluster {
                 if now.get() >= self.horizon.quiet() {
                     self.set_faults(false);
                 }
-                let landed = match &msg {
-                    VirtualMsg::ToLoglet {
-                        loglet,
-                        req: StoreRequest::PutIfAbsent { .. },
-                        ..
-                    } => Some(*loglet),
-                    _ => None,
-                };
-                let chain = landed.and(self.chain_now());
+                let at = self.store_time(&dest, now);
                 let Some(store) = self.stores.store_for(&dest) else {
                     return Vec::new();
+                };
+                // The slot that this request may fill. An answer that is lost does not count, so
+                // the store is asked before and after.
+                let empty = match &msg {
+                    VirtualMsg::ToLoglet {
+                        req: StoreRequest::PutIfAbsent { key, .. },
+                        ..
+                    } if store.peek(key).is_none() => Some(key.clone()),
+                    _ => None,
                 };
                 let reply = match msg {
                     VirtualMsg::ToMeta { id, req } => VirtualMsg::FromMeta {
                         id,
-                        resp: store.handle(req),
+                        resp: store.handle_at(req, at),
                     },
                     VirtualMsg::ToLoglet { loglet, id, req } => VirtualMsg::FromLoglet {
                         loglet,
                         id,
-                        resp: store.handle(req),
+                        resp: store.handle_at(req, at),
                     },
                     _ => return Vec::new(),
                 };
-                if let (Some(loglet), Some(chain)) = (landed, chain) {
-                    self.note_write(loglet, &chain, &reply, now);
+                if let Some(key) = empty.filter(|key| store.peek(key).is_some()) {
+                    self.note_write(key, now);
                 }
                 vec![(Msg::FromStore(reply), Addr::Replica(from))]
             }
@@ -1055,7 +1120,8 @@ impl World for Cluster {
     fn tick(&mut self, to: Addr, now: Instant) -> Outbox<Msg, Addr> {
         match to {
             Addr::Replica(i) => {
-                let out = self.replicas[usize::from(i)].tick(now);
+                let clock = self.server_time(usize::from(i), now);
+                let out = self.replicas[usize::from(i)].tick(clock);
                 let sent = self.route(usize::from(i), out, None);
                 self.reload_if_lost(usize::from(i));
                 sent

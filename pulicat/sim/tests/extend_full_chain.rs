@@ -58,6 +58,7 @@ impl World {
     /// next tick: a replica reads a sealed tail with no successor again as soon as it has the
     /// reply, so with replies at once this would never return.
     fn serve(&mut self, sent: Outbox<ReplicaMsg, ReplicaDest>) {
+        let at = WallTime::new(self.now / 1_000_000);
         for (msg, _) in sent {
             let reply = match msg {
                 ReplicaMsg::Done { call, result } => {
@@ -66,14 +67,14 @@ impl World {
                 }
                 ReplicaMsg::Log(VirtualMsg::ToMeta { id, req }) => VirtualMsg::FromMeta {
                     id,
-                    resp: self.store.handle(req),
+                    resp: self.store.handle_at(req, at),
                 },
                 ReplicaMsg::Log(VirtualMsg::ToLoglet { loglet, id, req }) => {
                     let seals = matches!(
                         &req,
                         StoreRequest::PutIfAbsent { value, .. } if *value == seal()
                     );
-                    let resp = self.store.handle(req);
+                    let resp = self.store.handle_at(req, at);
                     if seals && let Some(next) = self.on_seal.take() {
                         self.replace(&next);
                     }
@@ -275,7 +276,7 @@ fn a_tail_that_is_already_sealed_gets_a_successor_after_a_trim() {
 /// while this Extend seals the tail, and the next chain no longer fits.
 #[test]
 fn an_extend_whose_record_fills_up_during_the_seal_leaves_the_tail_sealed_until_a_trim() {
-    let attempt = |chain: &Chain| chain.with_attempt(since(), location(91)).unwrap().0;
+    let attempt = |chain: &Chain| chain.with_attempt(location(91)).unwrap().0;
     let roomy = chain_of(StoreValue::MAX_LEN - 200);
     let added = record_len(&attempt(&roomy)) - record_len(&roomy);
     let fits = chain_of(StoreValue::MAX_LEN - added);

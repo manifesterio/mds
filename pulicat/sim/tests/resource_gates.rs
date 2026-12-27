@@ -8,7 +8,7 @@ use pulicat_core::{
     OpenSegment, Outbox, ReadConsistency, Replica, ReplicaDest, ReplicaId, ReplicaMsg,
     ReplicaRequest, ReplicaResult, SnapshotId, SnapshotLocation, SnapshotManifest, SnapshotReader,
     SnapshotWriter, StateMachine, StoreRequest, StoreResponse, TableName, Txn, TxnId, Value,
-    VirtualDest, VirtualLog, VirtualMsg, chain_create_request,
+    VirtualDest, VirtualLog, VirtualMsg, WallTime, chain_create_request,
 };
 use pulicat_sim::{MemStore, StoreFaults, VirtualStores};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
@@ -188,7 +188,7 @@ impl Rig {
             match (dest, msg) {
                 (ReplicaDest::Caller, ReplicaMsg::Done { result, .. }) => self.answers.push(result),
                 (ReplicaDest::Log(dest), ReplicaMsg::Log(msg)) => {
-                    let reply = self.store(&dest, msg);
+                    let reply = self.store(&dest, msg, now);
                     work.extend(self.replica.receive(ReplicaMsg::Log(reply), now));
                 }
                 _ => {}
@@ -196,12 +196,13 @@ impl Rig {
         }
     }
 
-    fn store(&mut self, dest: &VirtualDest, msg: VirtualMsg) -> VirtualMsg {
+    fn store(&mut self, dest: &VirtualDest, msg: VirtualMsg, now: Instant) -> VirtualMsg {
+        let at = WallTime::new(now.get() / 1_000_000);
         let store = self.stores.store_for(dest).unwrap();
         match msg {
             VirtualMsg::ToMeta { id, req } => VirtualMsg::FromMeta {
                 id,
-                resp: store.handle(req),
+                resp: store.handle_at(req, at),
             },
             VirtualMsg::ToLoglet { loglet, id, req } => {
                 let slot = match &req {
@@ -210,8 +211,8 @@ impl Rig {
                     StoreRequest::PutIfVersion { .. } => None,
                 };
                 self.asked.extend(slot.map(|(_, pos)| pos));
-                let resp = store.handle(req);
-                let stored = match &resp {
+                let resp = store.handle_at(req, at);
+                let stored = match &resp.value {
                     StoreResponse::ListFrom(Ok(page)) => page.items().to_vec(),
                     StoreResponse::Get(Ok(Some(item))) => vec![item.clone()],
                     _ => Vec::new(),

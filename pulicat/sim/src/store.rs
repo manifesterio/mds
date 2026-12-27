@@ -2,7 +2,8 @@
 use crate::{Rng, sub_seed};
 use pulicat_core::{
     Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey, StoreRequest,
-    StoreResponse, StoreValue, StoreVersion, Stored, TrimError, WriteError, chain_key,
+    StoreResponse, StoreValue, StoreVersion, Stored, Timed, TrimError, WallTime, WriteError,
+    chain_key,
 };
 use std::collections::BTreeMap;
 
@@ -123,6 +124,22 @@ impl MemStore {
             StoreRequest::ListFrom { from, limit } => {
                 StoreResponse::ListFrom(self.read().map(|()| self.list(&from, limit.get().get())))
             }
+        }
+    }
+
+    /// [`Self::handle`] at time `at` of the store's clock, which a definite answer carries.
+    pub fn handle_at(&mut self, req: StoreRequest, at: WallTime) -> Timed<StoreResponse> {
+        let value = self.handle(req);
+        let failed = matches!(
+            value,
+            StoreResponse::PutIfAbsent(Err(_))
+                | StoreResponse::PutIfVersion(Err(_))
+                | StoreResponse::Get(Err(_))
+                | StoreResponse::ListFrom(Err(_))
+        );
+        Timed {
+            value,
+            at: (!failed).then_some(at),
         }
     }
 

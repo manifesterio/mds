@@ -551,13 +551,11 @@ pub fn run(seed: u64, bugs: Bugs) -> Run {
 pub fn run_with(seed: u64, bugs: Bugs, depth: Depth) -> Run {
     let mut setup = Setup::random_with(seed, depth);
     if bugs.lone_clock_jump {
-        // One server's clock runs an hour ahead; before the others' clocks jump, it asks for a
-        // trim, which finds every item of the earlier snapshots ripe.
+        // The clock of the meta store jumps an hour ahead of the true time once the earlier
+        // snapshots have started the grace of their items, and a trim then finds every item ripe.
         let server = usize::try_from(sub_seed(seed ^ 0x10ae) % SERVERS.len() as u64).unwrap_or(0);
         let hour = 3_600_000;
-        setup
-            .plan
-            .push(timed(300, Action::SkewServer(server, hour)));
+        setup.plan.push(timed(3_300, Action::SkewMeta(hour)));
         setup
             .plan
             .push(timed(3_400, Action::Admin(server, AdminCall::Trim)));
@@ -616,8 +614,8 @@ fn admin_plan(rng: &mut Rng, grace_ms: u64, heal_ms: u64) -> Vec<Timed> {
         ));
         plan.push(timed(snap2 + 520, Action::Bounce(loader)));
     }
-    // The clocks jump past the grace period once the loglets the snapshots dropped are old
-    // enough to delete.
+    // The clocks of the stores jump past the grace period once the loglets the snapshots dropped
+    // are old enough to delete.
     plan.push(timed(
         LATE_MS - 500,
         Action::Skew(grace_ms + rng.range(1_000, 20_000)),

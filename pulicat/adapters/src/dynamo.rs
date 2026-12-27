@@ -17,9 +17,9 @@
 //! - `put_if_absent`: `PutItem` with `attribute_not_exists(pk)`; a slot item is written with
 //!   `pk`, `sk` and `val` only, the chain item also with `ver = 1`.
 //! - `put_if_version` on the chain key: `PutItem` with condition `ver = :expected` and `ver =
-//!   :expected + 1`. A token that is not 8 bytes cannot match any item and answers
-//!   `VersionMismatch`. On a slot key it is logged and answers `Unavailable` without a request,
-//!   since slots are write-once.
+//!   :expected + 1`. A token that is not 8 bytes is sent as counter 0, which no item has, so it
+//!   answers `VersionMismatch`. On a slot key it is logged and answers `Unavailable` without a
+//!   request, since slots are write-once.
 //! - `get`: `GetItem` with `ConsistentRead`.
 //! - `delete_run` (trim): `BatchWriteItem` with `DeleteRequest`s of the exact keys of the run,
 //!   at most 25 per request and at most 50 positions between pauses, highest first. Deleting a
@@ -33,11 +33,15 @@
 //!   the run goes on. Only the run of consecutive positions starting exactly at `from` is kept:
 //!   a page cut at a gap is exhausted, and an empty page means `from` itself is missing.
 //!
+//! The time of an answer is the `Date` header of the service's response, or of the last one when
+//! the SDK sent the request again (see `date.rs`).
+//!
 //! # Permissions
 //!
 //! Serving needs `dynamodb:PutItem`, `dynamodb:GetItem` and `dynamodb:Query` on the table.
 //! Trim also needs `dynamodb:BatchWriteItem` and `dynamodb:DeleteItem`. A refusal answers
 //! `TrimError::Denied`.
+use crate::date::{AnswerTime, untimed};
 use crate::errors::{Failure, classify, read_error, trim_error, write_error};
 use crate::trim::Run;
 use crate::version::{counter_of, version_of};
@@ -51,7 +55,8 @@ use aws_sdk_dynamodb::types::{
 };
 use pulicat_core::{
     CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
-    StoreValue, StoreVersion, Stored, TableName, TrimError, VirtualTableId, WriteError, chain_key,
+    StoreValue, StoreVersion, Stored, TableName, Timed, TrimError, VirtualTableId, WriteError,
+    chain_key,
 };
 
 /// An item as returned by the service.
@@ -159,9 +164,11 @@ impl DynamoStore {
 
     /// One `PutItem` at version `expected + 1`, or 1 when `expected` is `None`, which also
     /// requires the item to be absent. Only the chain item stores that counter in `ver`; a slot
-    /// item holds `pk`, `sk` and `val` alone. `Ok(None)` means the condition did not hold.
+    /// item holds `pk`, `sk` and `val` alone. `Ok(None)` means the condition did not hold. The
+    /// time of the answer goes to `time`.
     async fn put(
         &self,
+        time: &AnswerTime,
         key: &StoreKey,
         value: &StoreValue,
         expected: Option<u64>,
@@ -170,9 +177,7 @@ impl DynamoStore {
             tracing::warn!(key = ?key, "dynamodb write with a key of unknown shape");
             WriteError::Unavailable
         })?;
-        let Some(next) = expected.map_or(Some(1), |e| e.checked_add(1)) else {
-            return Ok(None);
-        };
+        let next = expected.map_or(1, |e| e.saturating_add(1));
         let request = self
             .client
             .put_item()
@@ -191,6 +196,7 @@ impl DynamoStore {
                 .condition_expression("ver = :expected")
                 .expression_attribute_values(":expected", n(e)),
         };
+        let request = request.customize().interceptor(time.clone());
         match request.send().await {
             Ok(_) => Ok(Some(version_of(next))),
             Err(e) => match classify(&e) {
@@ -255,11 +261,13 @@ impl CasStore for DynamoStore {
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> Result<PutIfAbsentOutcome, WriteError> {
-        Ok(match self.put(&key, &value, None).await? {
+    ) -> Timed<Result<PutIfAbsentOutcome, WriteError>> {
+        let time = AnswerTime::default();
+        let put = self.put(&time, &key, &value, None).await;
+        time.stamp(put.map(|written| match written {
             Some(version) => PutIfAbsentOutcome::Written(version),
             None => PutIfAbsentOutcome::AlreadyExists,
-        })
+        }))
     }
 
     async fn put_if_version(
@@ -267,86 +275,101 @@ impl CasStore for DynamoStore {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> Result<PutIfVersionOutcome, WriteError> {
+    ) -> Timed<Result<PutIfVersionOutcome, WriteError>> {
         if key != chain_key() {
             tracing::warn!("dynamodb replace of a log slot refused: log slots are write-once");
-            return Err(WriteError::Unavailable);
+            return untimed(Err(WriteError::Unavailable));
         }
-        let Some(expected) = counter_of(&expected) else {
-            return Ok(PutIfVersionOutcome::VersionMismatch);
-        };
-        Ok(match self.put(&key, &value, Some(expected)).await? {
+        // A token that is no counter still goes to the service, so the refusal carries its time.
+        let expected = counter_of(&expected).unwrap_or(0);
+        let time = AnswerTime::default();
+        let put = self.put(&time, &key, &value, Some(expected)).await;
+        time.stamp(put.map(|written| match written {
             Some(version) => PutIfVersionOutcome::Written(version),
             None => PutIfVersionOutcome::VersionMismatch,
-        })
+        }))
     }
 
-    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
-        let address = self.address(&key).map_err(|_| {
-            tracing::warn!(key = ?key, "dynamodb read with a key of unknown shape");
-            ReadError::Unavailable
-        })?;
-        let output = self
-            .client
-            .get_item()
-            .table_name(self.table.as_str())
-            .key("pk", s(address.pk()))
-            .key("sk", s(address.sk()))
-            .consistent_read(true)
-            .send()
-            .await
-            .map_err(|e| read_error(classify(&e)))?;
-        output
-            .item()
-            .map(|item| {
-                Self::stored(item).map_err(|_| {
-                    tracing::warn!(key = ?key, "dynamodb item is malformed");
-                    ReadError::Unavailable
-                })
-            })
-            .transpose()
-    }
-
-    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Result<Page, ReadError> {
-        let address = self.address(&from).map_err(|_| {
-            tracing::warn!(from = ?from, "dynamodb listing from a key of unknown shape");
-            ReadError::Unavailable
-        })?;
-        let output = self
-            .client
-            .query()
-            .table_name(self.table.as_str())
-            .key_condition_expression("pk = :pk AND sk >= :from")
-            .expression_attribute_values(":pk", s(address.pk()))
-            .expression_attribute_values(":from", s(address.sk()))
-            .consistent_read(true)
-            .scan_index_forward(true)
-            .limit(i32::try_from(limit.get().get()).unwrap_or(i32::MAX))
-            .send()
-            .await
-            .map_err(|e| read_error(classify(&e)))?;
-        // Only the run of consecutive positions starting at `from` counts; an item after a gap, or
-        // items that do not start at `from`, are left out and end the listing.
-        let sks = output.items().iter().map(|item| match item.get("sk") {
-            Some(AttributeValue::S(sk)) => sk.as_str(),
-            _ => "",
-        });
-        let run = address.run_len(sks);
-        let items = output
-            .items()
-            .iter()
-            .take(run)
-            .map(Self::stored)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| {
-                tracing::warn!(from = ?from, "dynamodb listing holds a malformed item");
+    async fn get(&self, key: StoreKey) -> Timed<Result<Option<Stored>, ReadError>> {
+        let time = AnswerTime::default();
+        let found: Result<Option<Stored>, ReadError> = async {
+            let address = self.address(&key).map_err(|_| {
+                tracing::warn!(key = ?key, "dynamodb read with a key of unknown shape");
                 ReadError::Unavailable
             })?;
-        let cut_at_gap = run < output.items().len();
-        Ok(Page::new(
-            items,
-            cut_at_gap || output.last_evaluated_key().is_none(),
-        ))
+            let output = self
+                .client
+                .get_item()
+                .table_name(self.table.as_str())
+                .key("pk", s(address.pk()))
+                .key("sk", s(address.sk()))
+                .consistent_read(true)
+                .customize()
+                .interceptor(time.clone())
+                .send()
+                .await
+                .map_err(|e| read_error(classify(&e)))?;
+            output
+                .item()
+                .map(|item| {
+                    Self::stored(item).map_err(|_| {
+                        tracing::warn!(key = ?key, "dynamodb item is malformed");
+                        ReadError::Unavailable
+                    })
+                })
+                .transpose()
+        }
+        .await;
+        time.stamp(found)
+    }
+
+    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Timed<Result<Page, ReadError>> {
+        let time = AnswerTime::default();
+        let page: Result<Page, ReadError> = async {
+            let address = self.address(&from).map_err(|_| {
+                tracing::warn!(from = ?from, "dynamodb listing from a key of unknown shape");
+                ReadError::Unavailable
+            })?;
+            let output = self
+                .client
+                .query()
+                .table_name(self.table.as_str())
+                .key_condition_expression("pk = :pk AND sk >= :from")
+                .expression_attribute_values(":pk", s(address.pk()))
+                .expression_attribute_values(":from", s(address.sk()))
+                .consistent_read(true)
+                .scan_index_forward(true)
+                .limit(i32::try_from(limit.get().get()).unwrap_or(i32::MAX))
+                .customize()
+                .interceptor(time.clone())
+                .send()
+                .await
+                .map_err(|e| read_error(classify(&e)))?;
+            // Only the run of consecutive positions starting at `from` counts; an item after a
+            // gap, or items that do not start at `from`, are left out and end the listing.
+            let sks = output.items().iter().map(|item| match item.get("sk") {
+                Some(AttributeValue::S(sk)) => sk.as_str(),
+                _ => "",
+            });
+            let run = address.run_len(sks);
+            let items = output
+                .items()
+                .iter()
+                .take(run)
+                .map(Self::stored)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| {
+                    tracing::warn!(from = ?from, "dynamodb listing holds a malformed item");
+                    ReadError::Unavailable
+                })?;
+            let cut_at_gap = run < output.items().len();
+            Ok(Page::new(
+                items,
+                cut_at_gap || output.last_evaluated_key().is_none(),
+            ))
+        }
+        .await;
+        time.stamp(page)
     }
 }
 

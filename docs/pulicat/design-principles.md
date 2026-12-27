@@ -730,7 +730,8 @@ These are worked through in the design review that follows. Answers will be reco
 - A missing or bad object makes the loader re-read the chain and retry 5 times. After that it refuses to start, and it names the snapshot.
 
 **D72. Trim.**
-- The chain keeps a garbage list. Each item records the time it became garbage.
+- The chain keeps a garbage list. Each item records when its wait for the grace period started.
+- Amended on 2026-12-27 by D94: the wait starts at a time of the meta store, in a chain replace of its own after the item left the chain. Snapshot makes this replace after its publish, and Trim makes it first for the items that have no time yet.
 - Trim marks the due items (chain replace), deletes them whole, then forgets them (chain replace). A crash in the middle of the delete leaves the marks, and the next Trim finishes the job.
 - Grace period: default 24 h. From the environment, at least 120 s (D82). Any value from code, for tests.
 - Deletes run highest key first, in batches of 50 positions:
@@ -743,6 +744,7 @@ These are worked through in the design review that follows. Answers will be reco
 **D73. A gap is never the end of the log.**
 - A loglet request is sent only while the cached chain is younger than 60 s and still lists that loglet. The chain is re-read at 30 s.
 - A call on a loglet the chain no longer lists, or a read below the chain's first loglet, is answered `Trimmed`. The replica then refuses calls until the server reloads it from the snapshot.
+- Amended on 2026-12-27 by D94: the reply counts only if the store gave it less than 60 s after the meta store gave the cached chain.
 - An empty read inside a sealed loglet re-reads the chain. It does not report the reader as caught up.
 - Reason: trimming deletes a loglet's seal marker, and that marker is what otherwise protects stale caches.
 
@@ -759,7 +761,8 @@ These are worked through in the design review that follows. Answers will be reco
 - Reason: turmoil runs the real tonic, hyper and h2 over a simulated TCP stack, and it is a plain dependency of one crate. madsim replaces tonic's transport, and needs `--cfg madsim`, patched forks (including getrandom) and a second full target directory.
 
 **D77. The server takes an `Env`.**
-- `Env` holds a wall clock, a replica-id source, the snapshot encoder mode and an optional injected backend: a meta store, a loglet-store lookup that may refuse a backend, and an optional snapshot store.
+- `Env` holds a replica-id source, the snapshot encoder mode and an optional injected backend: a meta store, a loglet-store lookup that may refuse a backend, and an optional snapshot store.
+- Amended on 2026-12-27 by D94: `Env` no longer holds a wall clock. The server needs none.
 - `serve` is `serve_with(Env::real(), ..)`.
 - Injected stores are object-safe `DynStore` and `DynSnapshotStore` traits, with blanket impls over the core store traits.
 - Reason: the simulation controls time, randomness and storage without the server depending on the simulation crates.
@@ -783,6 +786,7 @@ These are worked through in the design review that follows. Answers will be reco
 **D82. The trim grace must be longer than the chain cache age.**
 - A server cut off from the stores keeps serving from its cached chain, which may be up to 60 s old. Trim deletes a loglet together with its seal. If the grace is shorter than the cache age, a stale server can write into a deleted loglet and acknowledge a commit that is not in the log. The whole-server simulation reproduces this with a grace under 60 s.
 - The minimum grace is 120 s (`MIN_TRIM_GRACE_SECS`), twice the 60 s cache age; it was 1 h. The simulation trims only after the cache age has passed.
+- Amended on 2026-12-27 by D94: a grace longer than the cache age was not enough, because the two were measured by different servers' clocks. Both are now measured by the stores' clocks.
 
 **D83. The large whole-server sweep is `make sim-pulicat`.**
 - `make check` runs 64 seeds. `make sim-pulicat` runs 1,000 seeds in release and prints the coverage table (about 7 min). It is a separate target from `make sim-pulicat-sm` (about 17 min).
@@ -853,10 +857,26 @@ These are worked through in the design review that follows. Answers will be reco
 - An error reply repeats the call, on the next tick, only when every copy has failed. If each error caused a repeat, a store that takes 1 s or longer to fail would get two to three times as many calls. A copy whose reply is lost never fails, so after a loss only the 20 ticks repeat the call.
 - Why this is safe: a reply to a copy that had been replaced was dropped before, and it is accepted now. It answers the same question as the newest copy, and it was asked after the step began. The protocol already had to allow for a network that duplicates and delays a request (D34, D37).
 - How old a reply can be: before, 20 ticks. Now only the store's request timeout limits it (`PULICAT_REQUEST_TIMEOUT_MILLIS`, 5 s by default, no maximum). A log call is sent only while the cached chain is younger than 60 s (D73), so its reply counts up to a chain age of about 65 s, where it was about 61 s. The trim grace is at least 120 s (D82). A timeout above 60 s with that grace would break D82, so `operations.md` tells the operator to stay well below.
+- Amended on 2026-12-27 by D94: a reply that the store gave too late does not count, however long it was on its way. The server also refuses to start with a timeout of more than a quarter of what the grace leaves above 60 s.
 - A new question gets a new id: the next page, the next slot, the read-back of a write, and the same write sent again after an empty read-back. A late reply to an earlier question is dropped.
 - A write is still never sent again while its outcome is unknown (D37). A write with no reply after 20 ticks is read back, so a slow append costs one more read.
 - The age of the cached chain counts from the first copy of the read, because the reply may be the one to that copy. When the chain could not be read for more than 60 s, the first reply is therefore too old to use, and the server reads the chain once more.
 - Considered and rejected: ask again only after the request timeout. The operator sets that timeout, so the core would have to be told it. One lost answer would stop a server's commits for more than 5 s instead of 1 s, because a server has one append in flight.
+
+**D94. The stores' clocks, and no server's clock, decide when a loglet reply is too old and when garbage may be deleted.**
+- Every definite store reply carries the store's time.
+- A loglet reply counts only if its time is less than 60 s after the time on the reply that brought the cached chain. This holds for every kind of reply: a write, an entry, an empty page, a seal, and another server's entry in the slot. A later reply, or one with no time, is taken as an error: a write is read back (D37), a read is repeated, and the chain is read again.
+- Garbage starts with no time. A later chain replace gives it the meta store's time on a chain read that shows the item, so the wait never starts before the item left the chain. Trim compares that with the time on another chain read.
+- Reason: each server measured the age of its chain with its own clock, and Trim measured the grace with the clock of the server it ran on. A paused server, a clock that was ahead, or a reply that took very long could each confirm a commit that is not in the log (issues #29, #30 and #50).
+- A server still sends a loglet request only while its chain is younger than 60 s on its own clock (D73). This saves useless requests. The safety does not depend on it.
+- It assumes:
+  - The clocks of all stores used together agree within (grace − 60 s) / 2, less one request timeout. That is 25 s at the minimum grace of 120 s and the default timeout of 5 s. The timeout counts because the time on a reply can differ by that much from when the store did the work, once for the chain read and once for the loglet request. This is why the timeout has a limit (D93). The clock of one store must not step back by more than that either, for example in a database failover.
+  - Put-if-absent is atomic, and a chain read is current.
+  - Loglet ids are never reused.
+- A proof in Lean of a model of this rule shows that, under these assumptions, every confirmed commit is in the log at the position the client was told. The model is not the code. The simulation tests the code with stopped and slow server clocks, and with stores whose clocks differ.
+- Garbage that a server from before this change recorded keeps the time that server wrote.
+- Not covered: a write can still land in a deleted loglet. It is never confirmed or read as part of the log, and it stays in the store.
+- Considered and rejected: read the chain again after every loglet reply. It needs no clock, but it adds a read of the meta store to every commit, and an outage of that store would stop commits at once instead of after 60 s.
 
 **D21. Security: no auth code in v1.**
 - The system runs inside a private network or service mesh, and mTLS is terminated by infrastructure.

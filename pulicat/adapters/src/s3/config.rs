@@ -1,6 +1,7 @@
 //! How to reach S3 (or a compatible server). One client serves one bucket; each store using
 //! that bucket names its own key prefix and virtual table.
 use crate::StaticCredentials;
+use crate::date::AnswerTime;
 use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
@@ -165,7 +166,8 @@ mod tests {
 
 /// Adds `If-None-Match: *` to every request that completes a multipart upload, so completing
 /// never replaces an object that exists. The log never writes in parts, so only snapshot
-/// objects are affected.
+/// objects are affected. It also gives the `Date` of every answer to the [`AnswerTime`] that the
+/// request carries, if any.
 #[derive(Debug)]
 struct NoOverwrite<C> {
     inner: C,
@@ -198,6 +200,12 @@ impl HttpService for CompleteOnlyIfNew {
                 http::HeaderValue::from_static("*"),
             );
         }
-        self.inner.execute(request).await
+        let time = request.extensions().get::<AnswerTime>().cloned();
+        let response = self.inner.execute(request).await?;
+        if let Some(time) = time {
+            let date = response.headers().get(http::header::DATE);
+            time.note(date.and_then(|date| date.to_str().ok()));
+        }
+        Ok(response)
     }
 }

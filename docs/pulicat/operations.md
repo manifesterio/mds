@@ -102,13 +102,10 @@ the store answers only errors, they go on. Errors that take less than 1 s do not
 runs at a time. `pulicat_store_calls_total` counts every copy. A shorter `PULICAT_TICK_MILLIS`
 means more copies.
 
-Keep `PULICAT_REQUEST_TIMEOUT_MILLIS` well below 60 s, the age limit of the chain record
-(scenario 4). A log call sent just before that limit may be answered one timeout later, which is at
-a chain age of about 65 s with the default. A trim on another server deletes a loglet after the
-trim grace (`PULICAT_TRIM_GRACE_SECS`, 24 h by default), which may be as short as 120 s. With that
-grace and a timeout above 60 s, a server that cannot read the chain record could find its own entry
-in a loglet that was already deleted, and confirm a commit that is not in the log. The server does
-not check for this.
+A server refuses to start when `PULICAT_REQUEST_TIMEOUT_MILLIS` is more than a quarter of what the
+trim grace (`PULICAT_TRIM_GRACE_SECS`, 24 h by default) leaves above 60 s: 15 s at the shortest
+grace, 120 s. The time on an answer can differ from when the store did the work by up to the
+timeout, and this uses up part of the margin for the stores' clocks (scenario 10).
 
 What callers see: slow commits, then `UNAVAILABLE`. A submit is given up after 30 s and an
 up-to-date read after 10 s, which a store that takes several seconds per call can exceed.
@@ -129,6 +126,14 @@ Alarm: commit p99 over 1 s for 5 minutes. The store results `unavailable`, `inde
 What happens: a server writes to the log and serves up-to-date reads only while its copy of the
 chain record is younger than 60 s. It reads the record again after 30 s; if that keeps failing,
 writes and linearizable reads stop at 60 s.
+
+Every answer of a store carries the store's time. The server uses an answer about the log only if
+its time is less than 60 s after the time on the answer that brought the chain record. Otherwise the
+loglet may have been deleted, so the server drops the answer, reads the chain record again and
+repeats the call. A server that was paused, or whose own clock is wrong, therefore never confirms a
+commit from a deleted loglet. `pulicat_log_replies_late_total` counts the answers dropped. A count
+that keeps rising means that the store clocks are a minute or more apart, or that answers carry no
+time.
 
 What callers see: submits and up-to-date reads answer `UNAVAILABLE`; stale reads go on.
 
@@ -217,6 +222,22 @@ table with no commit since the last one is not a failure: it uploads nothing and
 last snapshot, result `ok`. If the table's chain was extended since then, the snapshot fails with
 `ABORTED` until there is a new commit, and the loglet that the extend sealed stays until then.
 
+`Trim` deletes a loglet or a snapshot once the trim grace has passed since the chain record stopped
+using it. Both ends of that wait are read from the clock of the meta store. The wait starts at the
+end of the `Snapshot` that retired the item. If that step fails, or the server stops before it, the
+wait starts at the next `Trim`, or at the next `Snapshot` that has something new to write.
+
+This is safe under one assumption: the clocks of all stores used together (the meta store and the
+store of every loglet) agree within half of what the grace leaves above 60 s, less one request
+timeout. That is 25 s at the shortest grace, 120 s, with the default timeout of 5 s, and almost 12 h
+at the default grace. No store's clock may step back by more than that either, for example when a
+database fails over to another machine. The clocks of the servers do not matter for trims or commits.
+If the store clocks break this rule, a server could confirm a commit that is not in the log.
+
+Upgrade from a version that used the servers' clocks: an item that an old server retired keeps the
+start that server wrote. An old server does not delete an item whose wait a new server has not
+started yet. While old servers run, their clocks still matter as before.
+
 What callers see: the admin caller gets the error; clients see nothing.
 
 Metric: requests of method `snapshot` or `trim` by result; their duration is in
@@ -288,6 +309,7 @@ Alarm: any.
 | `pulicat_chain_age_seconds` | gauge | `virtual_table` | age of the server's copy of the chain record |
 | `pulicat_entries_since_snapshot` | gauge | `virtual_table` | log entries applied after the published snapshot |
 | `pulicat_entries_past_bound_total` | counter | `virtual_table` | log entries not written because they would have landed past their dedup bound |
+| `pulicat_log_replies_late_total` | counter | `virtual_table` | answers about the log not used because the store gave them 60 s or more after the chain record, or without a time |
 | `pulicat_keys` | gauge | `virtual_table` | keys in the table |
 | `pulicat_process_resident_bytes` | gauge | none | the process's resident memory (Linux only) |
 | `kafka_request_bytes_held` | gauge | none | bytes of the requests a broker holds: read and not yet answered, or with batches not yet stored or refused |

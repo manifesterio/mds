@@ -1,6 +1,6 @@
 //! The storage contract: the only IO boundary. Requests and responses are plain data,
 //! so the simulator can inject faults on any call without knowing the backend.
-use crate::{LogPos, LogletId, decimal};
+use crate::{LogPos, LogletId, WallTime, decimal};
 use std::num::NonZeroU32;
 
 bounded_bytes!(
@@ -202,6 +202,28 @@ pub enum ReadError {
     Throttled,
 }
 
+/// A store's answer and the time on the store's own clock when it gave it. `at` is `None` when
+/// the answer names no time, as when no answer came and `value` is an error made here.
+///
+/// The time must come from the store, never from this process, whose clock can be wrong and
+/// whose reading is late after a pause. When one answer takes several backend calls, it is the
+/// latest time among those that decide `value`. The adapter must not add to it: a chain read whose
+/// time is later than the read itself makes the chain look younger than it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timed<T> {
+    pub value: T,
+    pub at: Option<WallTime>,
+}
+
+impl<T> Timed<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Timed<U> {
+        Timed {
+            value: f(self.value),
+            at: self.at,
+        }
+    }
+}
+
 /// A backend reply, one variant per request kind (used by the simulator's message layer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreResponse {
@@ -211,13 +233,28 @@ pub enum StoreResponse {
     ListFrom(Result<Page, ReadError>),
 }
 
-/// What every backend adapter implements; the four methods mirror [`StoreRequest`].
+impl StoreResponse {
+    /// The error that says nothing is known, in place of an answer that must not be used; `None`
+    /// if this already is an error.
+    pub(crate) fn unusable(&self) -> Option<Self> {
+        match self {
+            Self::PutIfAbsent(Ok(_)) => Some(Self::PutIfAbsent(Err(WriteError::Indeterminate))),
+            Self::PutIfVersion(Ok(_)) => Some(Self::PutIfVersion(Err(WriteError::Indeterminate))),
+            Self::Get(Ok(_)) => Some(Self::Get(Err(ReadError::Unavailable))),
+            Self::ListFrom(Ok(_)) => Some(Self::ListFrom(Err(ReadError::Unavailable))),
+            _ => None,
+        }
+    }
+}
+
+/// What every backend adapter implements; the four methods mirror [`StoreRequest`]. Every
+/// definite answer carries the store's time.
 pub trait CasStore: Send + Sync {
     fn put_if_absent(
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> impl Future<Output = Result<PutIfAbsentOutcome, WriteError>> + Send;
+    ) -> impl Future<Output = Timed<Result<PutIfAbsentOutcome, WriteError>>> + Send;
     /// Replaces the value of `key` when its current version is `expected`. Only the chain key is
     /// ever replaced; a log slot is written once, so a replace on a slot key answers
     /// `Unavailable` and changes nothing.
@@ -226,8 +263,11 @@ pub trait CasStore: Send + Sync {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> impl Future<Output = Result<PutIfVersionOutcome, WriteError>> + Send;
-    fn get(&self, key: StoreKey) -> impl Future<Output = Result<Option<Stored>, ReadError>> + Send;
+    ) -> impl Future<Output = Timed<Result<PutIfVersionOutcome, WriteError>>> + Send;
+    fn get(
+        &self,
+        key: StoreKey,
+    ) -> impl Future<Output = Timed<Result<Option<Stored>, ReadError>>> + Send;
     /// One bounded round of backend work (one query, or one fixed batch of reads made together)
     /// that returns one [`Page`]: the run of items at consecutive positions of the group of
     /// `from` (see [`StoreKey::group`]), starting exactly at `from`, ascending, at most `limit`.
@@ -241,7 +281,7 @@ pub trait CasStore: Send + Sync {
         &self,
         from: StoreKey,
         limit: ListLimit,
-    ) -> impl Future<Output = Result<Page, ReadError>> + Send;
+    ) -> impl Future<Output = Timed<Result<Page, ReadError>>> + Send;
 }
 
 #[cfg(test)]

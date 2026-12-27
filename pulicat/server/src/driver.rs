@@ -56,7 +56,7 @@ use crate::stores::{AnyStore, Stores, backend_unavailable};
 use crate::telemetry::{DriverMetrics, StoreCall, Telemetry};
 use pulicat_core::{
     CHAIN_MAX_AGE_NANOS, CallId, Instant, KvState, Outbox, Replica, ReplicaDest, ReplicaId,
-    ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest, StoreResponse,
+    ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, StoreRequest, StoreResponse, Timed,
     VirtualDest, VirtualLog, VirtualMsg,
 };
 use std::collections::BTreeMap;
@@ -387,7 +387,7 @@ impl Driver {
         name: &'static str,
         store: Option<Arc<AnyStore>>,
         req: StoreRequest,
-        reply: impl FnOnce(StoreResponse) -> VirtualMsg + Send + 'static,
+        reply: impl FnOnce(Timed<StoreResponse>) -> VirtualMsg + Send + 'static,
     ) {
         let Some(events) = self.events_tx.upgrade() else {
             return;
@@ -401,7 +401,7 @@ impl Driver {
                     Some(store) => store.execute(req).await,
                     None => backend_unavailable(&req),
                 };
-                call.end(&resp, timeout);
+                call.end(&resp.value, timeout);
                 let _ = events
                     .send(Event::Store(ReplicaMsg::Log(reply(resp)), call))
                     .await;

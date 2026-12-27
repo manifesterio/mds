@@ -10,7 +10,7 @@ use pulicat_core::{
     CallId, Chain, ExtendResult, Instant, Key, LogPos, LogletConfig, LogletId, Op, Outbox,
     READ_WAIT_NANOS, ReadConsistency, Refusal, Replica, ReplicaDest, ReplicaId, ReplicaMsg,
     ReplicaRequest, ReplicaResult, ReqId, StateMachine, StoreKey, StoreRequest, TableName, Txn,
-    TxnId, TxnOutcome, Value, Version, VirtualLog, VirtualMsg, chain_create_request,
+    TxnId, TxnOutcome, Value, Version, VirtualLog, VirtualMsg, WallTime, chain_create_request,
 };
 use pulicat_sim::{MemStore, StoreFaults};
 use std::collections::{BTreeMap, VecDeque};
@@ -90,16 +90,17 @@ impl Server {
     /// The store serves this server's oldest request, and the reply reaches the replica.
     /// Returns false if there is no request.
     fn serve_one(&mut self, store: &mut MemStore, now: u64) -> bool {
+        let at = WallTime::new(now / 1_000_000);
         let reply = match self.wire.pop_front() {
             None => return false,
             Some(Pending::Meta(id, req)) => VirtualMsg::FromMeta {
                 id,
-                resp: store.handle(req),
+                resp: store.handle_at(req, at),
             },
             Some(Pending::Loglet(loglet, id, req)) => VirtualMsg::FromLoglet {
                 loglet,
                 id,
-                resp: store.handle(req),
+                resp: store.handle_at(req, at),
             },
         };
         let sent = self

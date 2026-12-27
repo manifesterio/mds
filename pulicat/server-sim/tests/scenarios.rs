@@ -26,7 +26,7 @@ fn setup(plan: Vec<Timed>) -> Setup {
     }
 }
 
-/// A jump of every wall clock that carries the garbage of earlier snapshots past its grace.
+/// A jump of the stores' clocks that carries the garbage of earlier snapshots past its grace.
 fn past_grace(seed: u64) -> Action {
     let grace = u64::try_from(trim_grace(seed).as_millis()).unwrap();
     Action::Skew(grace + 1_000)
@@ -110,22 +110,33 @@ fn a_server_cut_off_while_the_others_trim_reloads_from_the_snapshot() {
 }
 
 #[test]
-fn a_trim_inside_the_age_of_a_cached_chain_lets_a_stale_server_write_into_a_deleted_loglet() {
-    // A server that was cut off keeps using the chain it read, for up to a minute. The grace
-    // period is what keeps trim from deleting a loglet (and its seal marker) in that time; here
-    // the clocks jump past it two seconds after the snapshot, and the stale server's first write
-    // lands in the emptied loglet. The grace period of a real server is two minutes at least.
-    let seed = 0;
-    let plan = vec![
-        at(200, Action::CutOff(2, true)),
-        at(1_800, SNAPSHOT),
-        at(2_000, past_grace(seed)),
-        at(2_200, trim(1)),
-        at(3_000, Action::CutOff(2, false)),
-    ];
-    let run = execute(seed, Bugs::default(), setup(plan));
-    let found: Vec<_> = check_all(&run).into_iter().map(|v| v.checker).collect();
-    assert!(found.contains(&"reference"), "{found:?}");
+fn a_stale_server_believes_its_write_into_a_deleted_loglet_only_if_the_grace_is_too_short() {
+    // A server that was cut off keeps using the chain it read, for up to a minute by its own
+    // clock. Here the stores' clocks jump past the grace just after the snapshot, trim deletes a
+    // loglet with its seal marker, and the stale server writes into the emptied loglet. After a
+    // grace of a minute or more, the store's answer comes too long after the chain to be used. A
+    // shorter grace, which a real server refuses, lets the server believe the write.
+    let (mut strays, mut believed) = (0, 0);
+    for seed in 0..24 {
+        let plan = vec![
+            at(200, Action::CutOff(2, true)),
+            at(1_800, SNAPSHOT),
+            at(2_300, past_grace(seed)),
+            at(2_500, trim(1)),
+            at(3_000, Action::CutOff(2, false)),
+        ];
+        let run = execute(seed, Bugs::default(), setup(plan));
+        if trim_grace(seed).as_secs() >= 60 {
+            correct(seed, &run);
+            if count(&run, "trims.loglets_deleted") >= 1 {
+                strays += slots_of(&run, 1);
+            }
+        } else if check_all(&run).iter().any(|v| v.checker == "reference") {
+            believed += 1;
+        }
+    }
+    assert!(strays >= 1, "no stale server wrote into a deleted loglet");
+    assert!(believed >= 1, "a short grace did no harm");
 }
 
 #[test]

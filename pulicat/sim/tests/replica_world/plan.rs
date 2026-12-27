@@ -1,13 +1,14 @@
 //! Horizon, fault config, snapshot plan, and extend plan.
-use pulicat_core::{
-    BucketName, Instant, KeyPrefix, LogletConfig, LogletId, SnapshotLocation, WallTime,
-};
+use pulicat_core::{BucketName, Instant, KeyPrefix, LogletConfig, LogletId, SnapshotLocation};
 use pulicat_sim::{Rng, SimConfig, SnapshotFaults, StoreFaults, sub_seed};
 
 /// How old a replica's cached chain may be before its log stops sending loglet requests.
 pub(crate) const CHAIN_MAX_AGE: u64 = 400_000_000;
 /// How long a piece of garbage waits before its deletion may start, in milliseconds.
 pub(crate) const GRACE_MS: u64 = 600;
+/// The clocks of two stores differ by less than this many milliseconds: the grace without the
+/// largest age of a cached chain.
+pub(crate) const STORE_CLOCKS_APART_MS: u64 = GRACE_MS - CHAIN_MAX_AGE / 1_000_000;
 /// The largest delay of one message: the base delay plus the longest extra delay a fault adds.
 pub(crate) const MAX_DELAY: u64 = 10_000_000;
 pub(crate) const EXTRA_DELAY: u64 = 100_000_000;
@@ -69,11 +70,6 @@ impl Horizon {
 /// Whether the admin and the janitor work in the run of `seed`: in a third of them.
 pub(crate) fn takes_snapshots(seed: u64) -> bool {
     sub_seed(seed ^ 0x7a11).is_multiple_of(3)
-}
-
-/// Wall time in milliseconds: the sim clock.
-pub(crate) fn wall(now: Instant) -> WallTime {
-    WallTime::new(now.get() / 1_000_000)
 }
 
 pub(crate) fn snapshot_location() -> SnapshotLocation {
@@ -288,7 +284,8 @@ pub(crate) fn snapshot_faults() -> SnapshotFaults {
 }
 
 /// Two snapshots, starting at increasing random times between 4% and 15% of the run. The first
-/// one, in four runs of ten, pauses after an early step for longer than the grace.
+/// one, in four runs of ten, pauses after an early step until the janitor may have started the wait
+/// of its attempt and the grace has passed.
 pub(crate) fn snapshot_plan(seed: u64, h: Horizon) -> Vec<SnapSpec> {
     if !takes_snapshots(seed) {
         return Vec::new();
@@ -304,8 +301,8 @@ pub(crate) fn snapshot_plan(seed: u64, h: Horizon) -> Vec<SnapSpec> {
         (
             step,
             rng.range(
-                GRACE_MS * 1_000_000 + 100_000_000,
-                GRACE_MS * 1_000_000 + 250_000_000,
+                GRACE_MS * 1_000_000 + 200_000_000,
+                GRACE_MS * 1_000_000 + 350_000_000,
             ),
         )
     });

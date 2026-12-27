@@ -144,8 +144,8 @@ async fn execute_runs_each_request_kind() {
         key: k.clone(),
         value: value(b"a"),
     };
-    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(v))) = execute(&store, put).await
-    else {
+    let put = execute(&store, put).await.value;
+    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(v))) = put else {
         panic!("put");
     };
     let swap = StoreRequest::PutIfVersion {
@@ -154,12 +154,11 @@ async fn execute_runs_each_request_kind() {
         expected: v,
     };
     assert!(matches!(
-        execute(&store, swap).await,
+        execute(&store, swap).await.value,
         StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))
     ));
-    let StoreResponse::Get(Ok(Some(got))) =
-        execute(&store, StoreRequest::Get { key: k.clone() }).await
-    else {
+    let get = StoreRequest::Get { key: k.clone() };
+    let StoreResponse::Get(Ok(Some(got))) = execute(&store, get).await.value else {
         panic!("get");
     };
     assert_eq!(got.value().as_bytes(), b"b");
@@ -167,7 +166,7 @@ async fn execute_runs_each_request_kind() {
         from: k,
         limit: limit(3),
     };
-    let StoreResponse::ListFrom(Ok(page)) = execute(&store, list).await else {
+    let StoreResponse::ListFrom(Ok(page)) = execute(&store, list).await.value else {
         panic!("list")
     };
     assert_eq!(page.items().len(), 1);
@@ -197,24 +196,20 @@ async fn slots_carry_no_version_attribute_and_the_chain_does() {
         return;
     };
     let slot = StoreKey::try_from(b"00000000000000000001/00000000000000000000".to_vec()).unwrap();
-    assert!(matches!(
-        store.put_if_absent(slot.clone(), value(b"s")).await,
-        Ok(PutIfAbsentOutcome::Written(_))
-    ));
+    let written = store.put_if_absent(slot.clone(), value(b"s")).await;
+    assert!(matches!(written.value, Ok(PutIfAbsentOutcome::Written(_))));
     assert_eq!(attribute_names(&store, &slot).await, ["pk", "sk", "val"]);
 
-    let Ok(PutIfAbsentOutcome::Written(v)) = store.put_if_absent(chain_key(), value(b"c")).await
-    else {
+    let created = store.put_if_absent(chain_key(), value(b"c")).await;
+    let Ok(PutIfAbsentOutcome::Written(v)) = created.value else {
         panic!("chain create");
     };
     assert_eq!(
         attribute_names(&store, &chain_key()).await,
         ["pk", "sk", "val", "ver"]
     );
-    assert!(matches!(
-        store.put_if_version(chain_key(), value(b"d"), v).await,
-        Ok(PutIfVersionOutcome::Written(_))
-    ));
+    let swap = store.put_if_version(chain_key(), value(b"d"), v).await;
+    assert!(matches!(swap.value, Ok(PutIfVersionOutcome::Written(_))));
     assert_eq!(
         attribute_names(&store, &chain_key()).await,
         ["pk", "sk", "val", "ver"]

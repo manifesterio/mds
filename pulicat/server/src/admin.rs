@@ -13,9 +13,12 @@ use crate::BoxError;
 use crate::config::Config;
 use crate::convert::extend_result;
 use crate::driver::Handle;
-use crate::env::{DynSnapshotStore, Encoder, Env, WallClock};
+use crate::env::{DynSnapshotStore, Encoder, Env};
 use crate::pb;
-use crate::snapshots::{Shared, Step, read_chain, retry, update_chain, upload_parts, write_again};
+use crate::snapshots::{
+    Shared, Step, read_chain, retry, stamp_garbage, store_time, update_chain, upload_parts,
+    write_again,
+};
 use crate::stores::{AnyStore, StoreFactory};
 use crate::telemetry::Telemetry;
 use pulicat_adapters::{S3SnapshotStore, connect_s3};
@@ -98,7 +101,8 @@ impl PulicatAdmin {
             && let Ok(store) = self.factory.build(chain.tail().config())
         {
             let key = StoreKey::for_slot(chain.tail().loglet(), m.covers());
-            if store.execute(StoreRequest::Get { key }).await == StoreResponse::Get(Ok(None)) {
+            let slot = store.execute(StoreRequest::Get { key }).await;
+            if slot.value == StoreResponse::Get(Ok(None)) {
                 return Ok(self.answer(m, &chain));
             }
         }
@@ -113,9 +117,9 @@ impl PulicatAdmin {
             return Err(Status::unavailable("the state cannot be captured now"));
         };
         let covers = kv.applied();
-        let (_, id) = update_chain(meta, |c| {
-            c.with_attempt(admin.wall.now(), admin.location.clone())
-                .map(|(next, id)| Step::Write(next, id))
+        let (_, id) = update_chain(meta, |c, _| {
+            c.with_attempt(admin.location.clone())
+                .map(|(next, id)| Step::Claim(next, id))
                 .map_err(|e| Status::internal(format!("the attempt cannot be recorded: {e:?}")))
         })
         .await?;
@@ -133,7 +137,7 @@ impl PulicatAdmin {
             .finish();
         let manifest = SnapshotManifest::new(id, covers, at.clone(), bytes, count, checksum);
 
-        let (chain, ()) = update_chain(meta, |c| match c.published(&manifest, admin.wall.now()) {
+        let (chain, ()) = update_chain(meta, |c, _| match c.published(&manifest) {
             Publish::Next(next) => Ok(Step::Write(next, ())),
             Publish::Done => Ok(Step::Keep(())),
             Publish::Abandoned | Publish::Superseded => {
@@ -141,6 +145,11 @@ impl PulicatAdmin {
             }
         })
         .await?;
+        // The snapshot stands whether or not this works: the next trim stamps what is left.
+        let chain = stamp_garbage(meta).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "the grace of the new garbage starts only at the next trim");
+            chain
+        });
         Ok(self.answer(&manifest, &chain))
     }
 
@@ -158,16 +167,17 @@ impl PulicatAdmin {
         }
     }
 
-    /// `Admin.Trim`: marks the garbage past its grace period as being deleted, deletes it from
-    /// storage, then removes it from the chain.
+    /// `Admin.Trim`: starts the grace period of garbage that has none yet, marks the garbage past
+    /// it as being deleted, deletes that from storage, then removes it from the chain. Every time
+    /// is the meta store's.
     pub async fn trim(&self) -> Result<pb::TrimResponse, Status> {
         let admin = self.snapshot_admin()?;
         let (meta, factory) = (&*self.meta, &self.factory);
         let grace_ms = u64::try_from(admin.grace.as_millis()).unwrap_or(u64::MAX);
-        let now = admin.wall.now();
-        let (_, items) = update_chain(meta, |c| {
+        stamp_garbage(meta).await?;
+        let (_, items) = update_chain(meta, |c, at| {
             let due: Vec<GarbageItem> = c
-                .due(now, grace_ms)
+                .due(store_time(at)?, grace_ms)
                 .iter()
                 .map(|g| g.item().clone())
                 .collect();
@@ -180,7 +190,7 @@ impl PulicatAdmin {
         for item in &items {
             delete_item(admin, factory, item).await?;
         }
-        let (chain, ()) = update_chain(meta, |c| {
+        let (chain, ()) = update_chain(meta, |c, _| {
             Ok(c.forgotten(&items)
                 .map_or(Step::Keep(()), |next| Step::Write(next, ())))
         })
@@ -238,7 +248,6 @@ impl SnapshotGate {
 #[derive(Debug)]
 pub struct SnapshotAdmin {
     pub store: Arc<dyn DynSnapshotStore>,
-    pub wall: WallClock,
     pub encoder: Encoder,
     pub location: SnapshotLocation,
     pub bytes_per_sec: u64,
@@ -304,7 +313,6 @@ pub fn admin_from(config: &Config, env: &Env) -> Result<Option<Arc<SnapshotAdmin
     };
     Ok(Some(Arc::new(SnapshotAdmin {
         store,
-        wall: env.wall.clone(),
         encoder: env.encoder,
         location: SnapshotLocation {
             bucket: bucket.clone(),
