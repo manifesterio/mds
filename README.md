@@ -11,12 +11,6 @@ MDS is an open source, diskless Kafka alternative written in Rust. It speaks the
 keeps your data in S3-compatible object storage. Keep the Kafka clients you already use and point
 them at MDS.
 
-> [!WARNING]
-> MDS is pre-release. Don't trust it with data you can't lose.
-> Two open bugs can acknowledge a write that is then lost
-> ([#29](https://github.com/manifesterio/mds/issues/29),
-> [#30](https://github.com/manifesterio/mds/issues/30)).
-
 ## Why MDS
 
 - **Stateless brokers.** Any broker serves any partition. Add or remove one, and no data moves.
