@@ -22,4 +22,11 @@ jobs:
           clean: false # would delete target/ and with it the warm build
       - run: git clean -ffd
       - run: mise install
+      - run: tools/test-stores.sh start
       - run: mise exec -- make check-all
+        env: # without these, the tests that need a store skip themselves and pass
+          DYNAMO_ENDPOINT: http://localhost:8000
+          POSTGRES_URL: postgres://postgres:pulicat@localhost:5432/postgres
+          S3_ENDPOINT: http://localhost:8333
+      - if: always()
+        run: tools/test-stores.sh stop
