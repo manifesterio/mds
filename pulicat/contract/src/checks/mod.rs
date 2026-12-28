@@ -14,7 +14,10 @@ use snapshots::{
     deleted_snapshot_reads_none, deleting_a_missing_snapshot_is_fine, missing_snapshot_reads_none,
     snapshot_is_never_overwritten, snapshot_round_trips_by_ranges,
 };
-use tables::{lost_answer_indeterminate, missing_storage_unavailable, virtual_tables_isolated};
+use tables::{
+    answers_carry_the_store_time, lost_answer_indeterminate, missing_storage_unavailable,
+    virtual_tables_isolated,
+};
 use trim::{
     trim_crosses_batches, trim_deletes_exactly_the_range, trim_is_idempotent,
     trim_leaves_other_virtual_tables, trim_range_with_missing_keys_succeeds,
@@ -76,6 +79,7 @@ pub(crate) async fn store<S: CasStore>(
         listing_keeps_to_its_loglet(cx, main),
         listing_stops_at_a_gap(cx, main),
         virtual_tables_isolated(cx, main),
+        answers_carry_the_store_time(cx),
         missing_storage_unavailable(&stores.missing),
         lost_answer_indeterminate(cx, main),
         large_entries_page_through(cx, main),

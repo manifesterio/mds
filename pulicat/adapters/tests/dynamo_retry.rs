@@ -1,12 +1,14 @@
 //! Which failed `DynamoDB` requests the SDK sends again by itself: throttled ones only, after a
-//! pause. The tests run against a small scripted HTTP server and need no `DynamoDB`.
+//! pause. And which answer's `Date` becomes the time of a call. The tests run against a small
+//! scripted HTTP server and need no `DynamoDB`.
 use aws_config::retry::RetryMode;
 use aws_sdk_dynamodb::config::{AsyncSleep, Sleep, StalledStreamProtectionConfig};
 use pulicat_adapters::{DynamoClient, DynamoEndpoint, DynamoStore, StaticCredentials, connect};
 use pulicat_core::{
-    CasStore, PutIfAbsentOutcome, StoreKey, StoreValue, TableName, VirtualTableId, WriteError,
-    chain_key,
+    CasStore, PutIfAbsentOutcome, StoreKey, StoreValue, TableName, Timed, VirtualTableId, WallTime,
+    WriteError, chain_key,
 };
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,10 +23,17 @@ enum Answer {
     Error(u16, &'static str),
     /// `200` with an empty object, what a successful `PutItem` returns.
     Ok,
+    /// Like `Ok`, without a `Date`.
+    Undated,
     /// Closes the connection without answering.
     Close,
     /// Keeps the connection open and never answers.
     Silence,
+}
+
+/// The time that the server's answer to request `n`, counted from 0, names in its `Date`.
+fn date_of(n: u64) -> WallTime {
+    WallTime::new(1_767_571_200_000 + n * 1_000)
 }
 
 /// Starts a server that gives the n-th request it receives the n-th answer, and the last answer
@@ -66,17 +75,23 @@ async fn serve(mut socket: TcpStream, answers: Vec<Answer>, received: Arc<Atomic
         }
         buf.drain(..head_end + body_len);
         let n = received.fetch_add(1, Ordering::SeqCst);
-        let (status, body) = match answers[n.min(answers.len() - 1)] {
+        let answer = answers[n.min(answers.len() - 1)];
+        let date = if matches!(answer, Answer::Undated) {
+            String::new()
+        } else {
+            format!("date: Mon, 05 Jan 2026 00:00:{n:02} GMT\r\n")
+        };
+        let (status, body) = match answer {
             Answer::Error(status, code) => (
                 status,
                 format!(r#"{{"__type":"com.amazonaws.dynamodb.v20120810#{code}","message":"x"}}"#),
             ),
-            Answer::Ok => (200, "{}".to_owned()),
+            Answer::Ok | Answer::Undated => (200, "{}".to_owned()),
             Answer::Close => return,
             Answer::Silence => std::future::pending().await,
         };
         let response = format!(
-            "HTTP/1.1 {status} X\r\ncontent-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\n\r\n{body}",
+            "HTTP/1.1 {status} X\r\n{date}content-type: application/x-amz-json-1.0\r\ncontent-length: {}\r\n\r\n{body}",
             body.len()
         );
         if socket.write_all(response.as_bytes()).await.is_err() {
@@ -174,9 +189,11 @@ async fn a_throttled_write_is_sent_again_after_a_pause() {
         let store = store(DynamoClient::from_conf(config.build()));
         let written = store.put_if_absent(key(), value()).await;
         assert!(
-            matches!(written, Ok(PutIfAbsentOutcome::Written(_))),
+            matches!(written.value, Ok(PutIfAbsentOutcome::Written(_))),
             "{code}: {written:?}"
         );
+        // The time is that of the last answer, not of a throttled one.
+        assert_eq!(written.at, Some(date_of(2)), "{code}");
         assert_eq!(received.load(Ordering::SeqCst), 3, "{code}");
         // With full jitter, the pause before attempt n + 1 is drawn from 0 to 2^(n - 1) s.
         let pauses = pauses.0.lock().unwrap().clone();
@@ -214,7 +231,7 @@ fn each_throttled_attempt_is_counted_once() {
                 "{text}"
             );
             let written = store.put_if_absent(key(), value()).await;
-            assert!(matches!(written, Ok(PutIfAbsentOutcome::Written(_))));
+            assert!(matches!(written.value, Ok(PutIfAbsentOutcome::Written(_))));
             assert_eq!(received.load(Ordering::SeqCst), 3);
         });
     });
@@ -231,7 +248,7 @@ fn each_throttled_attempt_is_counted_once() {
 async fn put_once(
     first: Answer,
     timeout: Duration,
-) -> (Result<PutIfAbsentOutcome, WriteError>, usize) {
+) -> (Timed<Result<PutIfAbsentOutcome, WriteError>>, usize) {
     let (addr, received) = server(vec![first, Answer::Ok]).await;
     let outcome = store(client(addr, timeout).await)
         .put_if_absent(key(), value())
@@ -245,7 +262,7 @@ async fn a_server_error_is_not_sent_again() {
         let first = Answer::Error(status, "InternalServerError");
         let (outcome, sent) = put_once(first, Duration::from_secs(1)).await;
         assert_eq!(
-            (outcome, sent),
+            (outcome.value, sent),
             (Err(WriteError::Indeterminate), 1),
             "{status}"
         );
@@ -255,18 +272,41 @@ async fn a_server_error_is_not_sent_again() {
 #[tokio::test]
 async fn a_dropped_connection_is_not_sent_again() {
     let (outcome, sent) = put_once(Answer::Close, Duration::from_secs(1)).await;
-    assert_eq!((outcome, sent), (Err(WriteError::Indeterminate), 1));
+    assert_eq!((outcome.value, sent), (Err(WriteError::Indeterminate), 1));
 }
 
 #[tokio::test]
 async fn a_timed_out_write_is_not_sent_again() {
     let (outcome, sent) = put_once(Answer::Silence, Duration::from_millis(300)).await;
-    assert_eq!((outcome, sent), (Err(WriteError::Indeterminate), 1));
+    assert_eq!((outcome.value, sent), (Err(WriteError::Indeterminate), 1));
 }
 
 #[tokio::test]
 async fn a_condition_failure_is_not_sent_again() {
     let first = Answer::Error(400, "ConditionalCheckFailedException");
     let (outcome, sent) = put_once(first, Duration::from_secs(1)).await;
-    assert_eq!((outcome, sent), (Ok(PutIfAbsentOutcome::AlreadyExists), 1));
+    let refused = Timed {
+        value: Ok(PutIfAbsentOutcome::AlreadyExists),
+        at: Some(date_of(0)),
+    };
+    assert_eq!((outcome, sent), (refused, 1));
+}
+
+#[tokio::test]
+async fn an_answer_without_a_date_has_no_time() {
+    let (outcome, _) = put_once(Answer::Undated, Duration::from_secs(1)).await;
+    assert!(outcome.value.is_ok(), "{outcome:?}");
+    assert_eq!(outcome.at, None);
+}
+
+/// Every answer names another time, and each call must get the time of its own answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_made_together_do_not_share_a_time() {
+    let (addr, _) = server(vec![Answer::Ok]).await;
+    let store = store(client(addr, Duration::from_secs(10)).await);
+    let gets = (0..40).map(|_| store.get(key()));
+    let answers = futures::future::join_all(gets).await;
+    let times: BTreeSet<_> = answers.iter().map(|answer| answer.at).collect();
+    let all: BTreeSet<_> = (0..40).map(|n| Some(date_of(n))).collect();
+    assert_eq!(times, all);
 }

@@ -45,17 +45,17 @@ async fn closed_port() -> SocketAddr {
 async fn refused_connection_is_unavailable() {
     let store = store(closed_port().await).await;
     assert_eq!(
-        store.put_if_absent(key(), value()).await,
+        store.put_if_absent(key(), value()).await.value,
         Err(WriteError::Unavailable)
     );
-    assert_eq!(store.get(key()).await, Err(ReadError::Unavailable));
+    assert_eq!(store.get(key()).await.value, Err(ReadError::Unavailable));
 }
 
 #[tokio::test]
 async fn unanswered_write_is_indeterminate() {
     let store = store(common::black_hole().await).await;
     assert_eq!(
-        store.put_if_absent(key(), value()).await,
+        store.put_if_absent(key(), value()).await.value,
         Err(WriteError::Indeterminate)
     );
 }

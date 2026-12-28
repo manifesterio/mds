@@ -42,13 +42,13 @@ const BUGS: &[(&str, &str)] = &[
     ),
     (
         "lone-clock-jump",
-        "one server's clock runs an hour ahead and it asks for a trim",
+        "the clock of the chain record's store jumps an hour ahead before a trim",
     ),
 ];
 
 const SCENARIOS: &[(&str, &str)] = &[(
     "stale-trim",
-    "a server cut off from the stores writes into a loglet that trim deleted (checks fail on purpose)",
+    "a server cut off from the stores writes into a loglet that trim deleted (checks fail if the grace is too short)",
 )];
 
 const SECTIONS: &[&str] = &["setup", "plan", "timeline", "checks", "coverage"];
@@ -145,8 +145,8 @@ fn action(a: Action) -> String {
         Action::Crash(s) => format!("crash s{s}"),
         Action::Restart(s) => format!("restart s{s}"),
         Action::Bounce(s) => format!("bounce s{s} (stop and start at once)"),
-        Action::Skew(ms) => format!("all clocks jump forward {}", secs(ms)),
-        Action::SkewServer(s, ms) => format!("clock of s{s} jumps forward {}", secs(ms)),
+        Action::Skew(ms) => format!("the stores' clocks jump forward {}", secs(ms)),
+        Action::SkewMeta(ms) => format!("the meta store's clock jumps forward {}", secs(ms)),
         Action::Faults(s, f) => format!("store links of s{s}: {}", link_faults(f)),
         Action::CutOff(s, true) => format!("cut s{s} off from the stores"),
         Action::CutOff(s, false) => format!("reconnect s{s} to the stores"),
@@ -429,7 +429,8 @@ fn number(text: Option<&String>, what: &str) -> Result<u64, String> {
 }
 
 /// The plan of the cached-chain scenario: a server cut off from the stores, a snapshot of the
-/// others, a clock jump past the grace period and a trim, then the server reconnects.
+/// others, a jump of the stores' clocks past the grace period and a trim, then the server
+/// reconnects.
 fn stale_trim(seed: u64) -> Setup {
     let grace = u64::try_from(pulicat_server_sim::trim_grace(seed).as_millis()).unwrap_or(0);
     let at = |at_ms, action| Timed { at_ms, action };
@@ -443,8 +444,8 @@ fn stale_trim(seed: u64) -> Setup {
         plan: vec![
             at(200, Action::CutOff(2, true)),
             at(1_800, Action::Admin(0, AdminCall::Snapshot)),
-            at(2_000, Action::Skew(grace + 1_000)),
-            at(2_200, Action::Admin(1, AdminCall::Trim)),
+            at(2_300, Action::Skew(grace + 1_000)),
+            at(2_500, Action::Admin(1, AdminCall::Trim)),
             at(3_000, Action::CutOff(2, false)),
         ],
     }
@@ -476,7 +477,7 @@ fn show(seed: u64, o: &Options) -> bool {
     };
     println!("# seed {seed}, {label}, bugs: {bugs}");
     if o.scenario.is_some() {
-        println!("# a demo of a known hazard: the checks are expected to fail");
+        println!("# the checks are expected to fail only if the grace is under a minute");
     }
     println!();
     let want = |s: &str| o.sections.iter().any(|x| x == s);
@@ -505,9 +506,7 @@ fn show(seed: u64, o: &Options) -> bool {
 fn lone_clock_plan(seed: u64, mut setup: Setup) -> Setup {
     let server = usize::try_from(pulicat_sim::sub_seed(seed ^ 0x10ae) % 3).unwrap_or(0);
     let at = |at_ms, action| Timed { at_ms, action };
-    setup
-        .plan
-        .push(at(300, Action::SkewServer(server, 3_600_000)));
+    setup.plan.push(at(3_300, Action::SkewMeta(3_600_000)));
     setup
         .plan
         .push(at(3_400, Action::Admin(server, AdminCall::Trim)));
@@ -593,7 +592,7 @@ fn go(args: &[String]) -> Result<bool, String> {
                 .parse()
                 .map_err(|_| format!("unknown command {seed}"))?;
             let ok = show(seed, &o);
-            // The stale-trim demo is expected to fail its checks.
+            // The stale-trim scenario fails its checks in some seeds, by design.
             Ok(ok || o.scenario.is_some())
         }
     }

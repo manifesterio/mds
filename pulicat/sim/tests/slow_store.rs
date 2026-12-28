@@ -5,7 +5,7 @@
 use pulicat_core::{
     CallId, Chain, Instant, Key, LogletConfig, Op, Outbox, ReadConsistency, Replica, ReplicaDest,
     ReplicaId, ReplicaMsg, ReplicaRequest, ReplicaResult, StateMachine, TableName, Txn, TxnId,
-    TxnOutcome, Value, VirtualLog, VirtualMsg, chain_create_request,
+    TxnOutcome, Value, VirtualLog, VirtualMsg, WallTime, chain_create_request,
 };
 use pulicat_sim::{MemStore, StoreFaults};
 use std::cell::RefCell;
@@ -69,15 +69,16 @@ impl World {
 
     /// The store's answer to a request. An answer is returned as it is.
     fn serve(&mut self, msg: VirtualMsg) -> VirtualMsg {
+        let at = WallTime::new(self.clock / MS);
         match msg {
             VirtualMsg::ToMeta { id, req } => VirtualMsg::FromMeta {
                 id,
-                resp: self.store.borrow_mut().handle(req),
+                resp: self.store.borrow_mut().handle_at(req, at),
             },
             VirtualMsg::ToLoglet { loglet, id, req } => VirtualMsg::FromLoglet {
                 loglet,
                 id,
-                resp: self.store.borrow_mut().handle(req),
+                resp: self.store.borrow_mut().handle_at(req, at),
             },
             answer => answer,
         }

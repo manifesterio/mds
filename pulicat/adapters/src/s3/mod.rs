@@ -33,6 +33,9 @@
 //! carries no entity tag, or a body larger than `StoreValue::MAX_LEN`, is logged and answers
 //! `Unavailable`.
 //!
+//! The time of an answer is the `Date` header of the server's response. A listing has the latest
+//! time among the responses that decide its page.
+//!
 //! # The version is the entity tag
 //!
 //! The `StoreVersion` is the entity tag as the server returned it, quotes included. Entity tags
@@ -96,6 +99,7 @@ mod errors;
 mod keys;
 mod snapshot;
 
+use crate::date::{AnswerTime, untimed};
 use crate::errors::{Failure, read_error, trim_error, write_error};
 use crate::trim::Run;
 use errors::{Call, classify};
@@ -106,7 +110,8 @@ use object_store::path::Path;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use pulicat_core::{
     BucketName, CasStore, KeyPrefix, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome,
-    ReadError, StoreKey, StoreValue, StoreVersion, Stored, TrimError, VirtualTableId, WriteError,
+    ReadError, StoreKey, StoreValue, StoreVersion, Stored, Timed, TrimError, VirtualTableId,
+    WriteError,
 };
 
 pub use config::{S3Client, S3ConfigError, S3Endpoint, connect_s3, connect_s3_through};
@@ -151,6 +156,19 @@ fn assemble(results: impl IntoIterator<Item = Fetched>) -> Result<Page, ReadErro
         }
     }
     Ok(Page::new(items, false))
+}
+
+/// The page that [`assemble`] builds from `results`, at the latest time among those that decide it:
+/// its items, and the miss that ended the run.
+fn timed_page(results: Vec<Timed<Fetched>>) -> Timed<Result<Page, ReadError>> {
+    let times: Vec<_> = results.iter().map(|r| r.at).collect();
+    let value = assemble(results.into_iter().map(|r| r.value));
+    let at = value.as_ref().ok().and_then(|page| {
+        let deciding = page.items().len() + usize::from(page.exhausted());
+        let times = times.into_iter().take(deciding);
+        times.reduce(|a, b| Some(a?.max(b?))).flatten()
+    });
+    Timed { value, at }
 }
 
 /// How many positions from `start` one listing reads together: at most `limit` and `WINDOW`, and
@@ -222,9 +240,11 @@ impl S3Store {
         Some((target, path))
     }
 
-    /// One conditional PUT. Returns the entity tag of the new object.
+    /// One conditional PUT. Returns the entity tag of the new object. The time of the answer goes
+    /// to `time`.
     async fn put(
         &self,
+        time: &AnswerTime,
         call: Call,
         path: &Path,
         value: &StoreValue,
@@ -232,6 +252,7 @@ impl S3Store {
     ) -> Result<StoreVersion, Failure> {
         let options = PutOptions {
             mode,
+            extensions: time.extensions(),
             ..PutOptions::default()
         };
         let payload = PutPayload::from(value.as_bytes().to_vec());
@@ -248,28 +269,32 @@ impl S3Store {
     }
 
     /// One GET. `None` when the object does not exist.
-    async fn fetch(&self, key: StoreKey, path: &Path) -> Fetched {
-        let result = match self
-            .client
-            .store()
-            .get_opts(path, GetOptions::default())
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => return fetched_error(&e),
+    async fn fetch(&self, key: StoreKey, path: &Path) -> Timed<Fetched> {
+        let time = AnswerTime::default();
+        let options = GetOptions {
+            extensions: time.extensions(),
+            ..GetOptions::default()
         };
-        let Some(version) = result.meta.e_tag.clone().and_then(version_of) else {
-            return Err(malformed("entity tag"));
-        };
-        if usize::try_from(result.meta.size).is_ok_and(|size| size > StoreValue::MAX_LEN) {
-            return Err(malformed("value size"));
+        let fetched: Fetched = async {
+            let result = match self.client.store().get_opts(path, options).await {
+                Ok(result) => result,
+                Err(e) => return fetched_error(&e),
+            };
+            let Some(version) = result.meta.e_tag.clone().and_then(version_of) else {
+                return Err(malformed("entity tag"));
+            };
+            if usize::try_from(result.meta.size).is_ok_and(|size| size > StoreValue::MAX_LEN) {
+                return Err(malformed("value size"));
+            }
+            let body = match result.bytes().await {
+                Ok(body) => body,
+                Err(e) => return fetched_error(&e),
+            };
+            let value = StoreValue::try_from(body.to_vec()).map_err(|_| malformed("value size"))?;
+            Ok(Some(Stored::new(key, value, version)))
         }
-        let body = match result.bytes().await {
-            Ok(body) => body,
-            Err(e) => return fetched_error(&e),
-        };
-        let value = StoreValue::try_from(body.to_vec()).map_err(|_| malformed("value size"))?;
-        Ok(Some(Stored::new(key, value, version)))
+        .await;
+        time.stamp(fetched)
     }
 }
 
@@ -286,15 +311,17 @@ impl CasStore for S3Store {
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> Result<PutIfAbsentOutcome, WriteError> {
+    ) -> Timed<Result<PutIfAbsentOutcome, WriteError>> {
         let Some((_, path)) = self.path_of(&key) else {
-            return Err(WriteError::Unavailable);
+            return untimed(Err(WriteError::Unavailable));
         };
-        match self.put(Call::Create, &path, &value, PutMode::Create).await {
+        let time = AnswerTime::default();
+        let put = self.put(&time, Call::Create, &path, &value, PutMode::Create);
+        time.stamp(match put.await {
             Ok(version) => Ok(PutIfAbsentOutcome::Written(version)),
             Err(Failure::ConditionFailed) => Ok(PutIfAbsentOutcome::AlreadyExists),
             Err(failure) => Err(write_error(failure)),
-        }
+        })
     }
 
     async fn put_if_version(
@@ -302,40 +329,42 @@ impl CasStore for S3Store {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> Result<PutIfVersionOutcome, WriteError> {
+    ) -> Timed<Result<PutIfVersionOutcome, WriteError>> {
         let Some((target, path)) = self.path_of(&key) else {
-            return Err(WriteError::Unavailable);
+            return untimed(Err(WriteError::Unavailable));
         };
         if target != Target::Chain {
             tracing::warn!("s3 replace of a log slot refused: log slots are write-once");
-            return Err(WriteError::Unavailable);
+            return untimed(Err(WriteError::Unavailable));
         }
         let mode = PutMode::Update(UpdateVersion {
             e_tag: Some(if_match(&expected)),
             version: None,
         });
-        match self.put(Call::Replace, &path, &value, mode).await {
+        let time = AnswerTime::default();
+        let put = self.put(&time, Call::Replace, &path, &value, mode);
+        time.stamp(match put.await {
             Ok(version) => Ok(PutIfVersionOutcome::Written(version)),
             Err(Failure::ConditionFailed) => Ok(PutIfVersionOutcome::VersionMismatch),
             Err(failure) => Err(write_error(failure)),
-        }
+        })
     }
 
-    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
+    async fn get(&self, key: StoreKey) -> Timed<Result<Option<Stored>, ReadError>> {
         let Some((_, path)) = self.path_of(&key) else {
-            return Err(ReadError::Unavailable);
+            return untimed(Err(ReadError::Unavailable));
         };
         self.fetch(key, &path).await
     }
 
-    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Result<Page, ReadError> {
+    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Timed<Result<Page, ReadError>> {
         let Some((target, path)) = self.path_of(&from) else {
-            return Err(ReadError::Unavailable);
+            return untimed(Err(ReadError::Unavailable));
         };
         let (loglet, start) = match target {
             Target::Chain => {
-                let item = self.fetch(from, &path).await?;
-                return Ok(Page::new(item.into_iter().collect(), true));
+                let fetched = self.fetch(from, &path).await;
+                return fetched.map(|item| Ok(Page::new(item?.into_iter().collect(), true)));
             }
             Target::Slot { loglet, position } => (loglet, position),
         };
@@ -345,7 +374,7 @@ impl CasStore for S3Store {
             let path = self.keys.slot(&loglet, start + offset);
             async move { self.fetch(key, &path).await }
         });
-        assemble(join_all(reads).await)
+        timed_page(join_all(reads).await)
     }
 }
 
@@ -379,6 +408,7 @@ impl pulicat_core::TrimStore for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulicat_core::WallTime;
 
     fn stored(position: u64, bytes: usize) -> Stored {
         Stored::new(
@@ -485,6 +515,25 @@ mod tests {
         let page = assemble([]).unwrap();
         assert!(page.items().is_empty());
         assert!(page.exhausted());
+    }
+
+    #[test]
+    fn a_page_has_the_latest_time_among_the_answers_that_decide_it() {
+        let at = |ms: u64| Some(WallTime::new(ms));
+        let time = |results: Vec<(Fetched, Option<WallTime>)>| {
+            let timed = |(value, at)| Timed { value, at };
+            timed_page(results.into_iter().map(timed).collect()).at
+        };
+        let late_miss = vec![(hit(1), at(30)), (hit(2), at(10)), (MISS, at(40))];
+        assert_eq!(time(late_miss), at(40));
+        // What came after the first miss decides nothing, so its time does not count.
+        let ignored = vec![(hit(1), at(30)), (MISS, at(20)), (MISS, at(90))];
+        assert_eq!(time(ignored), at(30));
+        assert_eq!(time(vec![(MISS, at(20)), (MISS, None)]), at(20));
+        let full = vec![(hit(1), at(30)), (hit(2), at(50))];
+        assert_eq!(time(full), at(50));
+        assert_eq!(time(vec![(hit(1), None), (MISS, at(20))]), None);
+        assert_eq!(time(vec![(Err(ReadError::Throttled), at(20))]), None);
     }
 
     #[test]

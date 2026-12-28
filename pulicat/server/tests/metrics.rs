@@ -12,12 +12,12 @@ use common::mem::{
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use pulicat_core::{
     Key, LogletConfig, PutIfAbsentOutcome, ReadConsistency, ReplicaId, ReplicaRequest, StoreKey,
-    StoreRequest, StoreResponse, TrimError, VirtualTableId, WriteError,
+    StoreRequest, StoreResponse, Timed, TrimError, VirtualTableId, WriteError,
 };
 use pulicat_proto::in_process;
 use pulicat_server::MAX_REQUESTS_IN_PROGRESS;
 use pulicat_server::driver::{CallError, Driver, EVENT_QUEUE};
-use pulicat_server::env::{BoxFuture, DynStore, ReplicaIds, WallClock};
+use pulicat_server::env::{BoxFuture, DynStore, ReplicaIds};
 use pulicat_server::pb;
 use pulicat_server::run::{Connections, MAX_REQUESTS_PER_CONNECTION, serve_with};
 use pulicat_server::stores::{AnyStore, BackendClient, StoreFactory, Stores};
@@ -76,10 +76,7 @@ async fn eventually(what: &str, done: impl Fn() -> bool) {
 async fn each_request_is_counted_with_its_result() {
     recorder();
     let vt = "m-results";
-    let mut s = start(config(vt), |i| {
-        env_of(i, WallClock::system(), ReplicaIds::random())
-    })
-    .await;
+    let mut s = start(config(vt), |i| env_of(i, ReplicaIds::random())).await;
     // Before any request, the failures of Snapshot and Trim read 0, and no other method has a
     // series.
     let failures = [
@@ -265,25 +262,30 @@ struct Faulty {
 }
 
 impl DynStore for Faulty {
-    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse> {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>> {
         Box::pin(async move {
             let StoreRequest::PutIfAbsent { value, .. } = &req else {
                 return self.inner.execute(req).await;
             };
             let bytes = u64::try_from(value.as_bytes().len()).unwrap();
-            match self.puts.fetch_add(1, Ordering::SeqCst) {
-                0 => StoreResponse::PutIfAbsent(Err(WriteError::Throttled)),
+            let error = match self.puts.fetch_add(1, Ordering::SeqCst) {
+                0 => WriteError::Throttled,
                 1 => {
                     tokio::time::sleep(config("timeout").request_timeout()).await;
-                    StoreResponse::PutIfAbsent(Err(WriteError::Indeterminate))
+                    WriteError::Indeterminate
                 }
                 _ => {
                     let resp = self.inner.execute(req).await;
-                    if let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_))) = &resp {
+                    let out = &resp.value;
+                    if let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_))) = out {
                         self.written.fetch_add(bytes, Ordering::SeqCst);
                     }
-                    resp
+                    return resp;
                 }
+            };
+            Timed {
+                value: StoreResponse::PutIfAbsent(Err(error)),
+                at: None,
             }
         })
     }
@@ -308,7 +310,7 @@ async fn store_calls_are_counted_by_result_with_the_bytes_written() {
         Arc::new(move |_: &LogletConfig| Some(Arc::clone(&faulty) as Arc<dyn DynStore>));
     let (client, kv_channel) = in_process::pair();
     let (admin, _admin_channel) = in_process::pair();
-    let env = env_of(injected, WallClock::system(), ReplicaIds::random());
+    let env = env_of(injected, ReplicaIds::random());
     let running = serve_with(env, Connections { client, admin }, config(vt))
         .await
         .unwrap();
@@ -340,6 +342,22 @@ async fn store_calls_are_counted_by_result_with_the_bytes_written() {
     running.stop().await;
 }
 
+/// The store's clock passes the age limit of the server's chain at once, as after a long pause.
+#[tokio::test]
+async fn a_log_reply_too_long_after_the_chain_is_counted_and_submits_go_on() {
+    recorder();
+    let vt = "m-late";
+    let mut s = start(config(vt), |i| env_of(i, ReplicaIds::random())).await;
+    submit(&mut s.kv, numbered(1)).await;
+    s.meta.clock.fetch_add(60_000, Ordering::SeqCst);
+    submit(&mut s.kv, numbered(2)).await;
+    eventually("a counted late reply", || {
+        total("pulicat_log_replies_late_total", &[("virtual_table", vt)]) >= 1.0
+    })
+    .await;
+    s.running.stop().await;
+}
+
 /// The value of the gauge `name` of `vt`, if it was ever set.
 fn gauge(name: &str, vt: &str) -> Option<f64> {
     series(name, &[("virtual_table", vt)]).first().copied()
@@ -349,10 +367,7 @@ fn gauge(name: &str, vt: &str) -> Option<f64> {
 async fn the_gauges_follow_the_server_on_its_ticks() {
     recorder();
     let vt = "m-gauges";
-    let mut s = start(config(vt), |i| {
-        env_of(i, WallClock::system(), ReplicaIds::random())
-    })
-    .await;
+    let mut s = start(config(vt), |i| env_of(i, ReplicaIds::random())).await;
     submit(&mut s.kv, put("k", b"v")).await;
     // A tick after the submit was answered: nothing is in progress or waiting.
     eventually("a tick with one key and nothing waiting", || {
@@ -390,13 +405,10 @@ async fn the_gauges_follow_the_server_on_its_ticks() {
 #[tokio::test]
 async fn serving_drops_to_zero_when_the_replica_must_reload() {
     recorder();
-    let now = Arc::new(AtomicU64::new(1_000_000));
-    let clock = Arc::clone(&now);
-    let wall = WallClock::from_fn(move || clock.load(Ordering::SeqCst));
-    let (injected, _meta, _snapshots) = injected();
+    let (injected, meta, _snapshots) = injected();
     let (client, kv_channel) = in_process::pair();
     let (admin, admin_channel) = in_process::pair();
-    let env = env_of(injected.clone(), wall, ReplicaIds::random());
+    let env = env_of(injected.clone(), ReplicaIds::random());
     let a = serve_with(env, Connections { client, admin }, config("m-reload-a"))
         .await
         .unwrap();
@@ -404,7 +416,7 @@ async fn serving_drops_to_zero_when_the_replica_must_reload() {
     let mut admin = pb::admin_client::AdminClient::new(admin_channel);
     submit(&mut kv, put("k", b"v")).await;
     admin.snapshot(pb::SnapshotRequest {}).await.unwrap();
-    now.store(1_000_000 + GRACE_MS, Ordering::SeqCst);
+    meta.clock.fetch_add(GRACE_MS, Ordering::SeqCst);
     let trimmed = admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
     assert!(!trimmed.deleted.is_empty(), "{trimmed:?}");
 

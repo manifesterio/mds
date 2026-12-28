@@ -1,39 +1,34 @@
-//! The stores, seed, clock skew and history that every host of one run shares.
-use super::{
-    Bugs, EPOCH_MS, Fnv, LOGLET_LINK, META_LINK, Queued, ServerLinks, Start, elapsed_ms, trim_grace,
-};
+//! The stores, their clocks, the seed and the history that every host of one run shares.
+use super::{Bugs, Fnv, LOGLET_LINK, META_LINK, Queued, ServerLinks, Start, trim_grace};
 use crate::counters::Counters;
 use crate::history::Event;
 use crate::hooks::{Hooks, Probe};
 use crate::invariants::ChainHistory;
 use crate::stores::{
-    Link, LinkControl, Referee, SimSnapshotStore, SimStore, SnapshotBugs, StoreBugs,
+    Link, LinkControl, Referee, SimSnapshotStore, SimStore, SnapshotBugs, StoreBugs, StoreClock,
 };
 use pulicat_adapters::DynamoEndpoint;
 use pulicat_core::{
     BucketName, LogletConfig, ReplicaId, SnapshotLocation, TableName, VirtualTableId,
 };
 use pulicat_server::config::{BackendConfig, Config};
-use pulicat_server::env::{
-    DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds, WallClock,
-};
+use pulicat_server::env::{DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds};
 use pulicat_sim::{Rng, sub_seed};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// What every host of one run shares: the stores, the seed, the clock skew and the history.
+/// What every host of one run shares: the stores, their clocks, the seed and the history.
 #[derive(Clone, Debug)]
 pub struct World {
     pub seed: u64,
     meta: SimStore,
     loglets: SimStore,
     snapshots: SimSnapshotStore,
-    /// Milliseconds added to every server's wall clock; a scenario can raise it.
-    skew: Arc<AtomicU64>,
-    /// Milliseconds added to one server's wall clock alone.
-    lone_skew: Arc<Mutex<BTreeMap<u64, u64>>>,
+    /// The clock of the meta store. The loglet store's moves with it, except when a scenario
+    /// moves this one alone.
+    meta_clock: StoreClock,
     counters: Counters,
     bugs: Bugs,
     hooks: Arc<Hooks>,
@@ -70,14 +65,9 @@ impl World {
         self.snapshots.clone()
     }
 
-    /// Milliseconds added to every server's wall clock.
-    pub fn skew(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.skew)
-    }
-
-    /// Milliseconds added to one server's wall clock alone.
-    pub fn lone_skew(&self) -> Arc<Mutex<BTreeMap<u64, u64>>> {
-        Arc::clone(&self.lone_skew)
+    /// The clock of the meta store.
+    pub fn meta_clock(&self) -> &StoreClock {
+        &self.meta_clock
     }
 
     /// Counts of what this run did.
@@ -114,15 +104,11 @@ impl World {
             corrupt_read_ppm: bugs.snapshot_corrupt_read_ppm,
             delete_newest_ppm: bugs.snapshot_delete_newest_ppm,
         };
-        let skew = Arc::new(AtomicU64::new(0));
-        let meta = SimStore::new(sub_seed(seed ^ 1));
-        let true_skew = Arc::clone(&skew);
+        let clock = StoreClock::default();
+        let meta_clock = clock.separate();
+        let meta = SimStore::new(sub_seed(seed ^ 1)).timed_by(meta_clock.clone());
         let grace_ms = u64::try_from(trim_grace(seed).as_millis()).unwrap_or(u64::MAX);
-        let referee = Referee::new(meta.clone(), grace_ms, move || {
-            elapsed_ms()
-                .saturating_add(EPOCH_MS)
-                .saturating_add(true_skew.load(Ordering::SeqCst))
-        });
+        let referee = Referee::new(meta.clone(), grace_ms, clock.clone());
         let snapshots = SimSnapshotStore::with_bugs(
             sub_seed(seed ^ 3),
             snapshot_bugs,
@@ -133,10 +119,10 @@ impl World {
             seed,
             meta,
             loglets: SimStore::with_bugs(sub_seed(seed ^ 2), loglet_bugs, counters.clone())
+                .timed_by(clock)
                 .watched(referee.clone()),
             snapshots,
-            skew,
-            lone_skew: Arc::default(),
+            meta_clock,
             hooks: Arc::new(Hooks::new(counters.clone())),
             counters,
             bugs,
@@ -248,25 +234,6 @@ impl World {
             .clone()
     }
 
-    /// The simulated wall clock of server `host`: a fixed start, the simulated time elapsed, the
-    /// skew every clock has and the skew of this clock alone.
-    pub fn wall_clock(&self, host: u64) -> WallClock {
-        let skew = Arc::clone(&self.skew);
-        let lone = Arc::clone(&self.lone_skew);
-        WallClock::from_fn(move || {
-            let lone = lone
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&host)
-                .copied()
-                .unwrap_or(0);
-            EPOCH_MS
-                .saturating_add(elapsed_ms())
-                .saturating_add(skew.load(Ordering::SeqCst))
-                .saturating_add(lone)
-        })
-    }
-
     /// The environment of one run of a server: replica ids drawn from the seed, the host index
     /// and the number of times the host started before.
     pub fn env(&self, host: u64, incarnation: u64) -> Env {
@@ -312,7 +279,6 @@ impl World {
             ),
         };
         Env {
-            wall: self.wall_clock(host),
             ids,
             encoder: Encoder::Task,
             backend: Some(injected),

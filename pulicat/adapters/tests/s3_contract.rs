@@ -279,15 +279,13 @@ async fn a_slot_replace_is_refused() {
         return;
     };
     let k = slot(1, 1);
-    let PutIfAbsentOutcome::Written(v) = store.put_if_absent(k.clone(), value(b"a")).await.unwrap()
-    else {
+    let created = store.put_if_absent(k.clone(), value(b"a")).await;
+    let PutIfAbsentOutcome::Written(v) = created.value.unwrap() else {
         panic!("create");
     };
-    assert_eq!(
-        store.put_if_version(k.clone(), value(b"b"), v).await,
-        Err(WriteError::Unavailable)
-    );
-    let got = store.get(k).await.unwrap().unwrap();
+    let refused = store.put_if_version(k.clone(), value(b"b"), v).await;
+    assert_eq!(refused.value, Err(WriteError::Unavailable));
+    let got = store.get(k).await.value.unwrap().unwrap();
     assert_eq!(got.value().as_bytes(), b"a");
     assert_no_violations(&violations);
 }
@@ -301,10 +299,12 @@ async fn objects_land_at_the_documented_keys() {
     store
         .put_if_absent(slot(1, 1), value(b"slot bytes"))
         .await
+        .value
         .unwrap();
     store
         .put_if_absent(key("chain"), value(b"chain bytes"))
         .await
+        .value
         .unwrap();
     // A plain client, not the store, reads the objects back at their documented keys.
     let plain = AmazonS3Builder::new()
@@ -343,11 +343,11 @@ async fn the_version_is_the_etag() {
         return;
     };
     let k = key("chain");
-    let PutIfAbsentOutcome::Written(v) = store.put_if_absent(k.clone(), value(b"a")).await.unwrap()
-    else {
+    let created = store.put_if_absent(k.clone(), value(b"a")).await;
+    let PutIfAbsentOutcome::Written(v) = created.value.unwrap() else {
         panic!("create");
     };
-    let got = store.get(k).await.unwrap().unwrap();
+    let got = store.get(k).await.value.unwrap().unwrap();
     assert_eq!(got.version(), &v);
     let text = std::str::from_utf8(v.as_bytes()).unwrap();
     assert!(text.starts_with('"') && text.ends_with('"'), "{text}");
@@ -364,8 +364,8 @@ async fn execute_runs_each_request_kind() {
         key: chain.clone(),
         value: value(b"a"),
     };
-    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(v))) = execute(&store, put).await
-    else {
+    let put = execute(&store, put).await.value;
+    let StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(v))) = put else {
         panic!("put");
     };
     let swap = StoreRequest::PutIfVersion {
@@ -374,12 +374,11 @@ async fn execute_runs_each_request_kind() {
         expected: v,
     };
     assert!(matches!(
-        execute(&store, swap).await,
+        execute(&store, swap).await.value,
         StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))
     ));
-    let StoreResponse::Get(Ok(Some(got))) =
-        execute(&store, StoreRequest::Get { key: chain.clone() }).await
-    else {
+    let get = StoreRequest::Get { key: chain.clone() };
+    let StoreResponse::Get(Ok(Some(got))) = execute(&store, get).await.value else {
         panic!("get");
     };
     assert_eq!(got.value().as_bytes(), b"b");
@@ -387,7 +386,7 @@ async fn execute_runs_each_request_kind() {
         from: chain,
         limit: limit(3),
     };
-    let StoreResponse::ListFrom(Ok(page)) = execute(&store, list).await else {
+    let StoreResponse::ListFrom(Ok(page)) = execute(&store, list).await.value else {
         panic!("list")
     };
     assert_eq!(page.items().len(), 1);

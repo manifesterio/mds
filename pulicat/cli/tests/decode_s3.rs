@@ -95,6 +95,7 @@ async fn decodes_what_the_s3_store_wrote() {
             let outcome = store
                 .put_if_absent(key, StoreValue::try_from(bytes).unwrap())
                 .await
+                .value
                 .unwrap();
             assert!(matches!(outcome, PutIfAbsentOutcome::Written(_)));
         }

@@ -4,13 +4,13 @@ use pulicat_adapters::DynamoEndpoint;
 use pulicat_core::{
     BucketName, CasStore, LogletConfig, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError,
     SnapshotId, SnapshotLocation, SnapshotStore, SnapshotUpload, StoreKey, StoreRequest,
-    StoreResponse, StoreValue, StoreVersion, Stored, TableName, TrimError, TrimStore, UploadToken,
-    VirtualTableId, WriteError,
+    StoreResponse, StoreValue, StoreVersion, Stored, TableName, Timed, TrimError, TrimStore,
+    UploadToken, VirtualTableId, WallTime, WriteError,
 };
 use pulicat_proto::in_process;
 use pulicat_server::config::{BackendConfig, Config};
 use pulicat_server::env::{
-    BoxFuture, DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds, WallClock,
+    BoxFuture, DynSnapshotStore, DynStore, Encoder, Env, Injected, ReplicaIds,
 };
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
@@ -18,6 +18,7 @@ use pulicat_server::pb::kv_client::KvClient;
 use pulicat_server::pb::submit_response::Outcome;
 use pulicat_server::run::{Connections, Running, serve_with};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
@@ -28,10 +29,31 @@ use tonic::transport::Channel;
 /// The trim grace of [`config`], in milliseconds.
 pub const GRACE_MS: u64 = 5_000;
 
+/// What the clock of a new [`Mem`] reads, in Unix milliseconds.
+pub const START_MS: u64 = 1_700_000_000_000;
+
 /// An in-memory store with the storage contract's semantics, enough for one server.
-#[derive(Default)]
 pub struct Mem {
     data: Mutex<(BTreeMap<StoreKey, Stored>, u64)>,
+    /// The store's clock, in Unix milliseconds. It stands still until a test moves it.
+    pub clock: Arc<AtomicU64>,
+}
+
+impl Default for Mem {
+    fn default() -> Self {
+        Self {
+            data: Mutex::default(),
+            clock: Arc::new(AtomicU64::new(START_MS)),
+        }
+    }
+}
+
+impl Mem {
+    /// `value` with the time on the store's clock.
+    fn timed<T>(&self, value: T) -> Timed<T> {
+        let at = Some(WallTime::new(self.clock.load(Ordering::SeqCst)));
+        Timed { value, at }
+    }
 }
 
 impl CasStore for Mem {
@@ -39,16 +61,16 @@ impl CasStore for Mem {
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> Result<PutIfAbsentOutcome, WriteError> {
+    ) -> Timed<Result<PutIfAbsentOutcome, WriteError>> {
         let mut guard = self.data.lock().unwrap();
         let (data, next) = &mut *guard;
         if data.contains_key(&key) {
-            return Ok(PutIfAbsentOutcome::AlreadyExists);
+            return self.timed(Ok(PutIfAbsentOutcome::AlreadyExists));
         }
         *next += 1;
         let version = StoreVersion::try_from(next.to_be_bytes().to_vec()).unwrap();
         data.insert(key.clone(), Stored::new(key, value, version.clone()));
-        Ok(PutIfAbsentOutcome::Written(version))
+        self.timed(Ok(PutIfAbsentOutcome::Written(version)))
     }
 
     async fn put_if_version(
@@ -56,29 +78,30 @@ impl CasStore for Mem {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> Result<PutIfVersionOutcome, WriteError> {
+    ) -> Timed<Result<PutIfVersionOutcome, WriteError>> {
         let mut guard = self.data.lock().unwrap();
         let (data, next) = &mut *guard;
-        match data.get(&key) {
+        let outcome = match data.get(&key) {
             Some(stored) if *stored.version() == expected => {
                 *next += 1;
                 let version = StoreVersion::try_from(next.to_be_bytes().to_vec()).unwrap();
                 data.insert(key.clone(), Stored::new(key, value, version.clone()));
-                Ok(PutIfVersionOutcome::Written(version))
+                PutIfVersionOutcome::Written(version)
             }
-            _ => Ok(PutIfVersionOutcome::VersionMismatch),
-        }
+            _ => PutIfVersionOutcome::VersionMismatch,
+        };
+        self.timed(Ok(outcome))
     }
 
-    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
-        Ok(self.data.lock().unwrap().0.get(&key).cloned())
+    async fn get(&self, key: StoreKey) -> Timed<Result<Option<Stored>, ReadError>> {
+        self.timed(Ok(self.data.lock().unwrap().0.get(&key).cloned()))
     }
 
     async fn list_from(
         &self,
         from: StoreKey,
         limit: pulicat_core::ListLimit,
-    ) -> Result<Page, ReadError> {
+    ) -> Timed<Result<Page, ReadError>> {
         let guard = self.data.lock().unwrap();
         let mut items = Vec::new();
         let mut want = Some(from);
@@ -90,7 +113,7 @@ impl CasStore for Mem {
             items.push(item.clone());
         }
         let exhausted = want.is_none_or(|k| !guard.0.contains_key(&k));
-        Ok(Page::new(items, exhausted))
+        self.timed(Ok(Page::new(items, exhausted)))
     }
 }
 
@@ -186,10 +209,14 @@ pub fn config(virtual_table: &str) -> Config {
     config
 }
 
-/// Stores that serve only `DynamoDB` loglets: a loglet on any other backend is refused.
+/// Stores that serve only `DynamoDB` loglets: a loglet on any other backend is refused. The meta
+/// store and the loglet store share one clock.
 pub fn injected() -> (Injected, Arc<Mem>, Arc<MemSnapshots>) {
     let meta = Arc::new(Mem::default());
-    let loglets = Arc::new(Mem::default());
+    let loglets = Arc::new(Mem {
+        clock: Arc::clone(&meta.clock),
+        ..Mem::default()
+    });
     let snapshots = Arc::new(MemSnapshots::default());
     let served = Arc::clone(&loglets);
     let injected = Injected {
@@ -228,9 +255,8 @@ pub async fn start(config: Config, env: impl FnOnce(Injected) -> Env) -> Served 
     }
 }
 
-pub fn env_of(injected: Injected, wall: WallClock, ids: ReplicaIds) -> Env {
+pub fn env_of(injected: Injected, ids: ReplicaIds) -> Env {
     Env {
-        wall,
         ids,
         encoder: Encoder::Task,
         backend: Some(injected),
@@ -273,7 +299,7 @@ pub struct Held {
 }
 
 impl DynStore for Held {
-    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse> {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>> {
         let write = matches!(
             req,
             StoreRequest::PutIfAbsent { .. } | StoreRequest::PutIfVersion { .. }
@@ -330,7 +356,7 @@ pub async fn gated(connections: usize, config: Config) -> Gated {
     }
     let client = incoming.map(|(_, conn)| conn);
     let (admin, admin_channel) = in_process::pair();
-    let env = env_of(injected, WallClock::system(), ReplicaIds::random());
+    let env = env_of(injected, ReplicaIds::random());
     let running = serve_with(env, Connections { client, admin }, config)
         .await
         .unwrap();

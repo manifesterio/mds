@@ -2,9 +2,9 @@
 use super::check::Invariants;
 use super::cluster::{Cluster, Counts, Planted};
 use super::plan::{
-    GRACE_MS, Horizon, STALE_SLACK_MS, config, extend_plan, snapshot_plan, takes_snapshots, wall,
+    GRACE_MS, Horizon, STALE_SLACK_MS, config, extend_plan, snapshot_plan, takes_snapshots,
 };
-use pulicat_core::{GarbageItem, LogPos};
+use pulicat_core::{GarbageItem, LogPos, VirtualDest};
 use pulicat_sim::{RefStats, RunReport, run};
 
 pub(crate) fn seed_count() -> u64 {
@@ -33,7 +33,7 @@ pub(crate) struct Outcome {
     pub(crate) extends_done: usize,
     pub(crate) snaps_planned: usize,
     pub(crate) snaps_done: usize,
-    /// Pieces of garbage still in the chain long after they were due.
+    /// Pieces of garbage still in the chain long after they were due, or whose wait never started.
     pub(crate) stale_garbage: usize,
     /// Snapshot objects in the store that the chain neither publishes nor lists as garbage.
     pub(crate) orphans: usize,
@@ -95,10 +95,11 @@ pub(crate) fn run_seed(seed: u64, bug: Planted) -> Outcome {
         snaps_planned,
         snaps_done: world.plan().snaps_done(),
         stale_garbage: checker.latest().map_or(0, |c| {
-            let end = wall(report.final_time).get();
-            let overdue =
-                |g: &&pulicat_core::Garbage| g.since().get() + GRACE_MS + STALE_SLACK_MS <= end;
-            c.chain().garbage().iter().filter(overdue).count()
+            let end = world.store_time(&VirtualDest::Meta, report.final_time);
+            let stale = |g: &&pulicat_core::Garbage| {
+                g.since().get() + GRACE_MS + STALE_SLACK_MS <= end.get() || g.since() > end
+            };
+            c.chain().garbage().iter().filter(stale).count()
         }),
         orphans: checker.latest().map_or(0, |c| {
             let chain = c.chain();

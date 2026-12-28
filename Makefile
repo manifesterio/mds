@@ -37,7 +37,7 @@ check:
 # print that they were skipped and pass. The PostgreSQL tests run only when POSTGRES_URL is set
 # (for example POSTGRES_URL=postgres://postgres:pulicat@localhost:5432/postgres), likewise. The
 # S3 tests run only when S3_ENDPOINT is set (for example S3_ENDPOINT=http://localhost:8333, SeaweedFS
-# with a bucket named pulicat), likewise.
+# with a bucket named pulicat), likewise. tools/test-stores.sh start runs all three at these addresses.
 # Separate build folder so this target does not force the fast check to rebuild.
 check-all:
 	CARGO_TARGET_DIR=target/all cargo fmt --all -- --check

@@ -213,7 +213,10 @@ fn planted_sweep(name: &str, bug: Planted) {
 /// Like `planted_sweep`, but stops scanning seeds once `enough` of them caught the bug, for
 /// the bugs that only the runs with snapshots can show.
 fn planted_sweep_until(name: &str, bug: Planted, enough: usize) {
-    let n = seed_count();
+    planted_sweep_over(name, bug, enough, seed_count());
+}
+
+fn planted_sweep_over(name: &str, bug: Planted, enough: usize, n: u64) {
     let mut hits = Vec::new();
     let mut scanned = 0;
     for seed in 0..n {
@@ -287,6 +290,14 @@ fn bypassed_chain_age_guard_is_caught() {
         Planted::Virtual(VirtualBug::NoChainGuard),
         20,
     );
+}
+
+/// Only a run with snapshots in which a replica's clock stops can show this one, and few of those
+/// do, so this looks at more seeds and stops at the first.
+#[test]
+fn using_late_replies_is_caught() {
+    let bug = Planted::Virtual(VirtualBug::UseLateReplies);
+    planted_sweep_over("use-late-replies", bug, 1, seed_count().max(2000));
 }
 
 #[test]
@@ -378,6 +389,8 @@ impl Reached {
                 replica_crash_mid_snapshot: c.replica_crash_mid_snapshot,
                 admin_crash_snap: c.admin_crash_snap,
                 janitor_crash_trim: c.janitor_crash_trim,
+                late: c.late,
+                stamped: c.stamped,
                 ..Counts::default()
             },
             stalls: o.report.faults.stalled,
@@ -397,6 +410,8 @@ impl Reached {
         a.loads_from_snapshot += b.loads_from_snapshot;
         a.lagging_reloads += b.lagging_reloads;
         a.replica_crash_mid_snapshot += b.replica_crash_mid_snapshot;
+        a.late += b.late;
+        a.stamped += b.stamped;
         for i in 0..SNAP_STEPS {
             a.admin_crash_snap[i] += b.admin_crash_snap[i];
         }
@@ -460,6 +475,8 @@ fn snapshot_and_trim_paths_are_all_reached() {
             "replica crashed mid-snapshot",
             counts.replica_crash_mid_snapshot,
         ),
+        ("late loglet reply not used", counts.late),
+        ("garbage's wait started", counts.stamped),
         ("stall longer than the grace", long_stall_seeds),
         ("trim of both kinds in one run", garbage_kinds),
     ] {

@@ -1,5 +1,5 @@
 //! Listings: the rules a page must follow, and a loop that reads a whole group page by page.
-use crate::kit::{Ctx, show};
+use crate::kit::{Ctx, answer, show};
 use pulicat_core::{CasStore, ListLimit, Page, StoreKey, StoreValue};
 use std::num::NonZeroU32;
 
@@ -106,10 +106,9 @@ pub(crate) async fn list<S: CasStore>(
 ) -> Result<(Page, usize), String> {
     let describe = || format!("list_from({}, limit {limit})", show(from));
     let nonzero = NonZeroU32::new(limit).ok_or("a listing needs a limit of at least 1")?;
-    let page = store
-        .list_from(from.clone(), ListLimit::new(nonzero))
-        .await
-        .map_err(|e| format!("{} returned {e:?}", describe()))?;
+    let most = ListLimit::new(nonzero);
+    let reply = store.list_from(from.clone(), most).await;
+    let page = answer(&describe(), reply)?;
     if !page.exhausted() && page.items().len() < usize::try_from(limit).unwrap_or(usize::MAX) {
         cx.count_short_page();
     }

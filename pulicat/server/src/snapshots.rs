@@ -6,7 +6,7 @@ use crate::stores::AnyStore;
 use pulicat_core::{
     Chain, KvState, PutIfVersionOutcome, ReadError, SNAPSHOT_PART_BYTES, SnapshotError, SnapshotId,
     SnapshotLocation, SnapshotManifest, SnapshotReader, SnapshotWriter, StoreResponse, StoredChain,
-    WriteError, chain_get_request, frame_len,
+    Timed, WallTime, WriteError, chain_get_request, frame_len,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -285,10 +285,12 @@ where
     Ok(load_current(store, read_chain, LOAD_ATTEMPTS, LOAD_BACKOFF).await?)
 }
 
-/// The chain record with the version it was read at.
-pub async fn read_stored(meta: &AnyStore) -> Result<StoredChain, Status> {
-    match meta.execute(chain_get_request()).await {
+/// The chain record with the version it was read at, and the store's time on that read.
+pub async fn read_stored(meta: &AnyStore) -> Result<Timed<StoredChain>, Status> {
+    let Timed { value, at } = meta.execute(chain_get_request()).await;
+    match value {
         StoreResponse::Get(Ok(Some(stored))) => StoredChain::from_stored(&stored)
+            .map(|value| Timed { value, at })
             .map_err(|e| Status::internal(format!("the chain record cannot be decoded: {e:?}"))),
         other => Err(Status::unavailable(format!(
             "the chain record cannot be read: {other:?}"
@@ -298,37 +300,41 @@ pub async fn read_stored(meta: &AnyStore) -> Result<StoredChain, Status> {
 
 /// The chain record.
 pub async fn read_chain(meta: &AnyStore) -> Result<Chain, Status> {
-    Ok(read_stored(meta).await?.chain().clone())
+    Ok(read_stored(meta).await?.value.chain().clone())
 }
 
 /// What one step of [`update_chain`] decides.
 pub(crate) enum Step<T> {
     /// Replace the chain with this one.
     Write(Chain, T),
+    /// As `Write`, but only one server may succeed with this chain. Another server can write
+    /// exactly the same one, so a write with an unknown outcome is never taken as ours.
+    Claim(Chain, T),
     /// The chain needs no change.
     Keep(T),
 }
 
-/// Reads the chain, lets `step` decide the next one, and writes it only if the record is still
-/// at the version read; when it is not, reads again and repeats. After an indeterminate write,
-/// the record is read back: if it holds exactly what was written, the write was ours. Returns
-/// the chain that stands afterwards.
+/// Reads the chain, lets `step` decide the next one from it and the store's time on that read, and
+/// writes it only if the record is still at the version read; when it is not, reads again and
+/// repeats. After an indeterminate `Write`, the record is read back: if it holds exactly what was
+/// written, the step is done. Returns the chain that stands afterwards.
 pub(crate) async fn update_chain<T>(
     meta: &AnyStore,
-    mut step: impl FnMut(&Chain) -> Result<Step<T>, Status>,
+    mut step: impl FnMut(&Chain, Option<WallTime>) -> Result<Step<T>, Status>,
 ) -> Result<(Chain, T), Status> {
     for _ in 0..CHAIN_TRIES {
-        let stored = read_stored(meta).await?;
-        let (next, out) = match step(stored.chain())? {
+        let Timed { value: stored, at } = read_stored(meta).await?;
+        let (next, out, claim) = match step(stored.chain(), at)? {
             Step::Keep(out) => return Ok((stored.chain().clone(), out)),
-            Step::Write(next, out) => (next, out),
+            Step::Write(next, out) => (next, out, false),
+            Step::Claim(next, out) => (next, out, true),
         };
         let request = stored
             .replace_request(&next)
             .map_err(|e| Status::internal(format!("the next chain cannot be written: {e:?}")))?;
-        let written = match meta.execute(request).await {
+        let written = match meta.execute(request).await.value {
             StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_))) => true,
-            StoreResponse::PutIfVersion(Err(WriteError::Indeterminate)) => {
+            StoreResponse::PutIfVersion(Err(WriteError::Indeterminate)) if !claim => {
                 read_chain(meta).await.is_ok_and(|c| c == next)
             }
             _ => false,
@@ -341,6 +347,23 @@ pub(crate) async fn update_chain<T>(
     Err(Status::unavailable(
         "the chain record kept changing or failing",
     ))
+}
+
+/// The store's time on an answer, or `UNAVAILABLE` when it carries none.
+pub(crate) fn store_time(at: Option<WallTime>) -> Result<WallTime, Status> {
+    at.ok_or_else(|| Status::unavailable("the store's answer carries no time"))
+}
+
+/// Starts the wait of the garbage that has none, and returns the chain that stands afterwards.
+/// The start is the store's time on the read that shows the garbage, so it is never before the
+/// garbage left the chain.
+pub(crate) async fn stamp_garbage(meta: &AnyStore) -> Result<Chain, Status> {
+    let (chain, ()) = update_chain(meta, |c, at| {
+        let next = c.stamped(store_time(at)?);
+        Ok(next.map_or(Step::Keep(()), |next| Step::Write(next, ())))
+    })
+    .await?;
+    Ok(chain)
 }
 
 /// Where a driver loads snapshots from when its replica falls behind the trimmed log.

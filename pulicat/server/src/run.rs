@@ -73,7 +73,7 @@ impl Connections<TcpIncoming, TcpIncoming> {
     }
 }
 
-/// Brings a server up on `connections` with the real clock, ids and backend. Returns once the
+/// Brings a server up on `connections` with real ids and the real backend. Returns once the
 /// driver runs and both services are started.
 ///
 /// Logs go through `tracing`; the host process installs the subscriber. Every event the server
@@ -95,8 +95,8 @@ where
     serve_with(Env::real(), connections, config).await
 }
 
-/// Like [`serve`], but takes the clock, the replica ids, the snapshot encoder and optionally the
-/// stores from `env`.
+/// Like [`serve`], but takes the replica ids, the snapshot encoder and optionally the stores from
+/// `env`.
 pub async fn serve_with<C, A, CIo, CErr, AIo, AErr>(
     env: Env,
     connections: Connections<C, A>,

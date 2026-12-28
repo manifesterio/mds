@@ -14,13 +14,12 @@
 //! A key that is neither a slot key nor the chain key is logged and answers `Unavailable`. The
 //! statements are in [`sql`].
 //!
-//! - `put_if_absent`: an insert that ignores a conflict. 1 row affected is `Written` with
+//! - `put_if_absent`: an insert that ignores a conflict. 1 row changed is `Written` with
 //!   version 1, 0 rows is `AlreadyExists`.
-//! - `put_if_version` on the chain: an update with `ver = expected`. 1 row affected is
+//! - `put_if_version` on the chain: an update with `ver = expected`. 1 row changed is
 //!   `Written(expected + 1)`, 0 rows is `VersionMismatch`. A token that is not 8 bytes, or
-//!   whose counter is `i64::MAX` or more, cannot match any row and answers `VersionMismatch`
-//!   without a round trip. On a slot key it is logged and answers `Unavailable`, since slots
-//!   are write-once.
+//!   whose counter is above `i64::MAX`, is sent as counter 0, which no row has. On a slot key it
+//!   is logged and answers `Unavailable`, since slots are write-once.
 //! - `get`: a select of one row by primary key.
 //! - `list_from` on a slot key: the page holds at most `n` rows, where `n` is the caller's
 //!   `limit` or 64, whichever is smaller. One select returns the rows of the start key's loglet
@@ -43,6 +42,9 @@
 //! Serving needs `SELECT` and `INSERT` on `<name>_log`, `SELECT`, `INSERT` and `UPDATE` on
 //! `<name>_meta`, and never `UPDATE` on the log. Trim also needs `DELETE` on `<name>_log` only.
 //!
+//! The time of an answer is `clock_timestamp()`, which every statement but the delete returns
+//! itself. For a write it is taken after the row changed and before the commit.
+//!
 //! Each statement runs alone in autocommit at the server's default isolation level (READ
 //! COMMITTED). A single-row `INSERT ... ON CONFLICT DO NOTHING` and an `UPDATE ... WHERE ver =
 //! $3` are atomic compare-and-set under it.
@@ -60,15 +62,18 @@ mod config;
 mod errors;
 mod sql;
 
+use crate::date::untimed;
 use crate::trim::Run;
 use crate::version::{counter_of, version_of};
 use crate::{ItemAddress, KeyShapeError};
 use errors::{DEADLINE, classify, classify_pool};
 use pulicat_core::{
     CasStore, ListLimit, Page, PutIfAbsentOutcome, PutIfVersionOutcome, ReadError, StoreKey,
-    StoreValue, StoreVersion, Stored, TableName, TrimError, VirtualTableId, WriteError,
+    StoreValue, StoreVersion, Stored, TableName, Timed, TrimError, VirtualTableId, WallTime,
+    WriteError,
 };
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
@@ -176,6 +181,20 @@ fn malformed(what: &str) -> ReadError {
     ReadError::Unavailable
 }
 
+/// The server's time as Unix milliseconds. The driver decodes whole microseconds, so nothing is
+/// rounded through a float.
+fn wall_time(clock: SystemTime) -> Option<WallTime> {
+    let since = clock.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok().map(WallTime::new)
+}
+
+/// Whether the insert or update that returned `rows` changed a row.
+fn changed(rows: Result<Vec<Row>, Failure>) -> Result<bool, WriteError> {
+    let rows = rows.map_err(write_error)?;
+    let count = rows.first().map(|row| row.get::<_, i64>("changed"));
+    Ok(count == Some(1))
+}
+
 impl PostgresStore {
     /// Builds the store and its statements. Fails if `table` is too long for the suffixed
     /// PostgreSQL identifiers.
@@ -215,23 +234,12 @@ impl PostgresStore {
         tracing::warn!(key = ?key, "postgres call with a key of unknown shape");
     }
 
-    /// Runs one statement that changes rows and returns how many it changed.
-    async fn execute(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64, Failure> {
-        let pool = self.client.pool();
-        let work = async {
-            let conn = pool.get().await.map_err(|e| classify_pool(&e))?;
-            let statement = conn.prepare_cached(sql).await.map_err(|e| classify(&e))?;
-            conn.execute(&statement, params)
-                .await
-                .map_err(|e| classify(&e))
-        };
-        tokio::time::timeout(self.client.request_timeout(), work)
-            .await
-            .unwrap_or(Err(DEADLINE))
-    }
-
-    /// Runs one select and returns its rows.
-    async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Failure> {
+    /// Runs one statement and returns its rows, at the server's time in their column `clock`.
+    async fn query(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Timed<Result<Vec<Row>, Failure>> {
         let pool = self.client.pool();
         let work = async {
             let conn = pool.get().await.map_err(|e| classify_pool(&e))?;
@@ -240,28 +248,35 @@ impl PostgresStore {
                 .await
                 .map_err(|e| classify(&e))
         };
-        tokio::time::timeout(self.client.request_timeout(), work)
+        let value = tokio::time::timeout(self.client.request_timeout(), work)
             .await
-            .unwrap_or(Err(DEADLINE))
+            .unwrap_or(Err(DEADLINE));
+        let row = value.as_ref().ok().and_then(|rows| rows.first());
+        let at = row.and_then(|row| wall_time(row.get("clock")));
+        Timed { value, at }
     }
 
     /// The chain record of this virtual table, if any.
-    async fn chain(&self, key: &StoreKey) -> Result<Option<Stored>, ReadError> {
+    async fn chain(&self, key: &StoreKey) -> Timed<Result<Option<Stored>, ReadError>> {
         let vt = self.virtual_table.as_str();
-        let rows = self
-            .query(&self.statements.select_chain, &[&vt])
-            .await
-            .map_err(read_error)?;
-        rows.first()
-            .map(|row| {
-                let value = decode_value(row.get("val")).map_err(|()| malformed("chain value"))?;
-                let counter = u64::try_from(row.get::<_, i64>("ver"))
-                    .ok()
-                    .filter(|c| *c > 0)
-                    .ok_or_else(|| malformed("chain version"))?;
-                Ok(Stored::new(key.clone(), value, version_of(counter)))
-            })
-            .transpose()
+        let found = self.query(&self.statements.select_chain, &[&vt]).await;
+        found.map(|rows| {
+            let rows = rows.map_err(read_error)?;
+            rows.first()
+                .and_then(|row| {
+                    let value: Option<Vec<u8>> = row.get("val");
+                    value.zip(row.get::<_, Option<i64>>("ver"))
+                })
+                .map(|(value, counter)| {
+                    let value = decode_value(value).map_err(|()| malformed("chain value"))?;
+                    let counter = u64::try_from(counter)
+                        .ok()
+                        .filter(|c| *c > 0)
+                        .ok_or_else(|| malformed("chain version"))?;
+                    Ok(Stored::new(key.clone(), value, version_of(counter)))
+                })
+                .transpose()
+        })
     }
 
     async fn list_slots(
@@ -269,33 +284,37 @@ impl PostgresStore {
         from: &StoreKey,
         address: &ItemAddress,
         limit: ListLimit,
-    ) -> Result<Page, ReadError> {
+    ) -> Timed<Result<Page, ReadError>> {
         let limit = limit.get().get();
         let fetch = rows_to_fetch(limit);
-        let rows = self
+        let listed = self
             .query(
                 &self.statements.list_slots,
                 &[&address.pk(), &address.sk(), &fetch],
             )
-            .await
-            .map_err(read_error)?;
-        let fetched: Vec<(&str, usize)> = rows
-            .iter()
-            .map(|row| (row.get("sk"), row.get::<_, &[u8]>("val").len()))
-            .collect();
-        let selection = select(address, &fetched, limit);
-        let items = rows
-            .iter()
-            .take(selection.items)
-            .map(|row| {
-                let key = ItemAddress::from_parts(address.pk(), row.get("sk"))
-                    .key()
-                    .ok_or_else(|| malformed(&format!("slot key in listing from {from:?}")))?;
-                let value = decode_value(row.get("val")).map_err(|()| malformed("slot value"))?;
-                Ok(Stored::new(key, value, version_of(1)))
-            })
-            .collect::<Result<Vec<_>, ReadError>>()?;
-        Ok(Page::new(items, selection.exhausted))
+            .await;
+        listed.map(|rows| -> Result<Page, ReadError> {
+            let rows = rows.map_err(read_error)?;
+            // When nothing is found, the one row has no `sk`.
+            let fetched: Vec<(&str, usize)> = rows
+                .iter()
+                .filter_map(|row| Some((row.get::<_, Option<&str>>("sk")?, row)))
+                .map(|(sk, row)| (sk, row.get::<_, &[u8]>("val").len()))
+                .collect();
+            let selection = select(address, &fetched, limit);
+            let items = rows
+                .iter()
+                .take(selection.items)
+                .map(|row| {
+                    let key = ItemAddress::from_parts(address.pk(), row.get("sk"))
+                        .key()
+                        .ok_or_else(|| malformed(&format!("slot key in listing from {from:?}")))?;
+                    let val = decode_value(row.get("val")).map_err(|()| malformed("slot value"))?;
+                    Ok(Stored::new(key, val, version_of(1)))
+                })
+                .collect::<Result<Vec<_>, ReadError>>()?;
+            Ok(Page::new(items, selection.exhausted))
+        })
     }
 }
 
@@ -326,28 +345,29 @@ impl CasStore for PostgresStore {
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> Result<PutIfAbsentOutcome, WriteError> {
+    ) -> Timed<Result<PutIfAbsentOutcome, WriteError>> {
         let Ok(target) = self.target(&key) else {
             Self::unknown_shape(&key);
-            return Err(WriteError::Unavailable);
+            return untimed(Err(WriteError::Unavailable));
         };
         let bytes = value.as_bytes();
-        let rows = match &target {
+        let written = match &target {
             Target::Chain => {
                 let vt = self.virtual_table.as_str();
-                self.execute(&self.statements.insert_chain, &[&vt, &bytes])
+                self.query(&self.statements.insert_chain, &[&vt, &bytes])
                     .await
             }
             Target::Slot(a) => {
-                self.execute(&self.statements.insert_slot, &[&a.pk(), &a.sk(), &bytes])
+                self.query(&self.statements.insert_slot, &[&a.pk(), &a.sk(), &bytes])
                     .await
             }
-        }
-        .map_err(write_error)?;
-        Ok(if rows == 1 {
-            PutIfAbsentOutcome::Written(version_of(1))
-        } else {
-            PutIfAbsentOutcome::AlreadyExists
+        };
+        written.map(|rows| {
+            Ok(if changed(rows)? {
+                PutIfAbsentOutcome::Written(version_of(1))
+            } else {
+                PutIfAbsentOutcome::AlreadyExists
+            })
         })
     }
 
@@ -356,73 +376,74 @@ impl CasStore for PostgresStore {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> Result<PutIfVersionOutcome, WriteError> {
+    ) -> Timed<Result<PutIfVersionOutcome, WriteError>> {
         match self.target(&key) {
             Ok(Target::Chain) => {}
             Ok(Target::Slot(_)) => {
                 tracing::warn!("postgres replace of a log slot refused: log slots are write-once");
-                return Err(WriteError::Unavailable);
+                return untimed(Err(WriteError::Unavailable));
             }
             Err(KeyShapeError) => {
                 Self::unknown_shape(&key);
-                return Err(WriteError::Unavailable);
+                return untimed(Err(WriteError::Unavailable));
             }
         }
-        let Some(counter) = counter_of(&expected).and_then(|c| i64::try_from(c).ok()) else {
-            return Ok(PutIfVersionOutcome::VersionMismatch);
-        };
-        if counter == i64::MAX {
-            return Ok(PutIfVersionOutcome::VersionMismatch);
-        }
+        // A token that is no counter still goes to the server, so the refusal carries its time.
+        let counter = counter_of(&expected).and_then(|c| i64::try_from(c).ok());
+        let counter = counter.unwrap_or(0);
         let vt = self.virtual_table.as_str();
-        let rows = self
-            .execute(
+        let written = self
+            .query(
                 &self.statements.update_chain,
                 &[&vt, &value.as_bytes(), &counter],
             )
-            .await
-            .map_err(write_error)?;
-        Ok(if rows == 1 {
-            PutIfVersionOutcome::Written(version_of(counter.unsigned_abs() + 1))
-        } else {
-            PutIfVersionOutcome::VersionMismatch
+            .await;
+        written.map(|rows| {
+            Ok(if changed(rows)? {
+                PutIfVersionOutcome::Written(version_of(counter.unsigned_abs() + 1))
+            } else {
+                PutIfVersionOutcome::VersionMismatch
+            })
         })
     }
 
-    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
+    async fn get(&self, key: StoreKey) -> Timed<Result<Option<Stored>, ReadError>> {
         let address = match self.target(&key) {
             Ok(Target::Chain) => return self.chain(&key).await,
             Ok(Target::Slot(a)) => a,
             Err(KeyShapeError) => {
                 Self::unknown_shape(&key);
-                return Err(ReadError::Unavailable);
+                return untimed(Err(ReadError::Unavailable));
             }
         };
-        let rows = self
+        let found = self
             .query(
                 &self.statements.select_slot,
                 &[&address.pk(), &address.sk()],
             )
-            .await
-            .map_err(read_error)?;
-        rows.first()
-            .map(|row| {
-                let value = decode_value(row.get("val")).map_err(|()| malformed("slot value"))?;
-                Ok(Stored::new(key.clone(), value, version_of(1)))
-            })
-            .transpose()
+            .await;
+        found.map(|rows| {
+            let rows = rows.map_err(read_error)?;
+            rows.first()
+                .and_then(|row| row.get::<_, Option<Vec<u8>>>("val"))
+                .map(|value| {
+                    let value = decode_value(value).map_err(|()| malformed("slot value"))?;
+                    Ok(Stored::new(key.clone(), value, version_of(1)))
+                })
+                .transpose()
+        })
     }
 
-    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Result<Page, ReadError> {
+    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Timed<Result<Page, ReadError>> {
         match self.target(&from) {
-            Ok(Target::Chain) => Ok(Page::new(
-                self.chain(&from).await?.into_iter().collect(),
-                true,
-            )),
+            Ok(Target::Chain) => {
+                let found = self.chain(&from).await;
+                found.map(|item| Ok(Page::new(item?.into_iter().collect(), true)))
+            }
             Ok(Target::Slot(address)) => self.list_slots(&from, &address, limit).await,
             Err(KeyShapeError) => {
                 Self::unknown_shape(&from);
-                Err(ReadError::Unavailable)
+                untimed(Err(ReadError::Unavailable))
             }
         }
     }
@@ -440,11 +461,12 @@ impl pulicat_core::TrimStore for PostgresStore {
             else {
                 return Err(TrimError::Refused);
             };
-            self.execute(
+            self.query(
                 &self.statements.delete_slots,
                 &[&first.pk(), &first.sk(), &last.sk()],
             )
             .await
+            .value
             .map_err(trim_error)?;
         }
         Ok(())
@@ -454,6 +476,15 @@ impl pulicat_core::TrimStore for PostgresStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_time_becomes_unix_milliseconds() {
+        use std::time::Duration;
+        let clock = UNIX_EPOCH + Duration::from_micros(1_767_571_207_123_999);
+        assert_eq!(wall_time(clock), Some(WallTime::new(1_767_571_207_123)));
+        assert_eq!(wall_time(UNIX_EPOCH), Some(WallTime::new(0)));
+        assert_eq!(wall_time(UNIX_EPOCH - Duration::from_micros(1)), None);
+    }
 
     #[test]
     fn exhausted_rule() {

@@ -4,7 +4,7 @@ use pulicat_core::{
     BatchId, CallId, Chain, Condition, DataEntry, EncodedEntry, ExtendResult, Instant, Key,
     ListLimit, LogPos, LogletConfig, LogletId, Op, Outbox, ReplicaId, StateMachine, StoredChain,
     TableName, Txn, TxnId, VirtualBug, VirtualDest, VirtualLog, VirtualMsg, VirtualRead,
-    VirtualRequest, VirtualResult, VirtualStats, chain_create_request, chain_key,
+    VirtualRequest, VirtualResult, VirtualStats, WallTime, chain_create_request, chain_key,
 };
 use pulicat_sim::{
     ChainHistory, Checker, Event, FaultCounts, MemStore, ObserverId, Rng, RunReport, SimConfig,
@@ -115,6 +115,7 @@ fn add(a: &mut VirtualStats, b: VirtualStats) {
     a.decided += b.decided;
     a.mismatched += b.mismatched;
     a.paged_on += b.paged_on;
+    a.late += b.late;
 }
 
 impl Cluster {
@@ -470,15 +471,16 @@ impl World for Cluster {
                 let Some(store) = self.stores.store_for(&dest) else {
                     return Vec::new();
                 };
+                let at = WallTime::new(now.get() / 1_000_000);
                 let reply = match msg {
                     VirtualMsg::ToMeta { id, req } => VirtualMsg::FromMeta {
                         id,
-                        resp: store.handle(req),
+                        resp: store.handle_at(req, at),
                     },
                     VirtualMsg::ToLoglet { loglet, id, req } => VirtualMsg::FromLoglet {
                         loglet,
                         id,
-                        resp: store.handle(req),
+                        resp: store.handle_at(req, at),
                     },
                     _ => return Vec::new(),
                 };

@@ -106,7 +106,12 @@ pub enum GarbageItem {
     },
 }
 
-/// A [`GarbageItem`] with the time it became garbage and whether its deletion has started.
+/// The `since` of garbage whose wait has not started, a time in the year 2109. A server that does
+/// not know this value never finds such an item ripe, and it takes no more room in the record than
+/// a real time.
+const NOT_STARTED: WallTime = WallTime::new(0x3ff_ffff_ffff);
+
+/// A [`GarbageItem`] with the time its wait started and whether its deletion has started.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Garbage {
     item: GarbageItem,
@@ -122,10 +127,14 @@ impl Garbage {
             deleting,
         }
     }
+    /// `item`, whose wait has not started.
+    fn fresh(item: GarbageItem) -> Self {
+        Self::new(item, NOT_STARTED, false)
+    }
     pub fn item(&self) -> &GarbageItem {
         &self.item
     }
-    /// When the item became garbage.
+    /// The store time from which the item waits; see [`Chain::stamped`].
     pub fn since(&self) -> WallTime {
         self.since
     }
@@ -399,25 +408,21 @@ impl Chain {
     }
 
     /// The chain one version later that records an attempt to write a snapshot under `at`,
-    /// with the id the attempt will use. The attempt is listed as garbage from `now`, so an
+    /// with the id the attempt will use. The attempt is listed as garbage, so an
     /// object left behind by a crashed attempt is found and deleted.
-    pub fn with_attempt(
-        &self,
-        now: WallTime,
-        at: SnapshotLocation,
-    ) -> Result<(Chain, SnapshotId), ChainError> {
+    pub fn with_attempt(&self, at: SnapshotLocation) -> Result<(Chain, SnapshotId), ChainError> {
         let version = self.version.next().ok_or(ChainError::Exhausted)?;
         let id = SnapshotId::new(version.get());
         let item = GarbageItem::Snapshot { id, at };
         let mut garbage = self.garbage.clone();
-        garbage.push(Garbage::new(item, now, false));
+        garbage.push(Garbage::fresh(item));
         let chain = self.with_garbage(garbage).ok_or(ChainError::Exhausted)?;
         Ok((chain, id))
     }
 
     /// What publishing the written snapshot `m` does to the chain. The loglets that end at or
-    /// below what `m` covers, and the snapshot it replaces, become garbage from `now`.
-    pub fn published(&self, m: &SnapshotManifest, now: WallTime) -> Publish {
+    /// below what `m` covers, and the snapshot it replaces, become garbage.
+    pub fn published(&self, m: &SnapshotManifest) -> Publish {
         let current = self.snapshot.as_deref();
         if current.is_some_and(|s| s.id == m.id) {
             return Publish::Done;
@@ -440,19 +445,37 @@ impl Chain {
             .into_iter()
             .chain(dropped.into_iter().map(GarbageItem::Loglet));
         let kept = self.garbage.iter().filter(|g| !is_attempt(g)).cloned();
-        let garbage = kept
-            .chain(lost.map(|i| Garbage::new(i, now, false)))
-            .collect();
+        let garbage = kept.chain(lost.map(Garbage::fresh)).collect();
         let next = self.version.next().and_then(|v| {
             Self::with_parts(v, sealed, self.tail.clone(), Some(m.clone()), garbage).ok()
         });
         next.map_or(Publish::Abandoned, Publish::Next)
     }
 
-    /// The garbage whose deletion may start: older than `grace_ms` at `now`, or already marked
-    /// as being deleted.
+    /// The chain one version later in which the wait of every item that had none starts at `at`;
+    /// `None` if there is nothing to change. `at` must be the store's time on an answer that
+    /// showed or wrote this chain. A time from before the items left the chain could end the wait
+    /// while a server still trusts a chain that lists them.
+    pub fn stamped(&self, at: WallTime) -> Option<Chain> {
+        let waits = |g: &Garbage| g.since == NOT_STARTED && !g.deleting;
+        let stamp = |g: &Garbage| {
+            let since = if waits(g) { at } else { g.since };
+            Garbage { since, ..g.clone() }
+        };
+        let garbage = self.garbage.iter().map(stamp).collect();
+        self.garbage
+            .iter()
+            .any(waits)
+            .then(|| self.with_garbage(garbage))?
+    }
+
+    /// The garbage whose deletion may start: waiting for `grace_ms` at store time `now`, or
+    /// already marked as being deleted. An item whose wait has not started is never due.
     pub fn due(&self, now: WallTime, grace_ms: u64) -> Vec<&Garbage> {
-        let ripe = |g: &&Garbage| g.deleting || g.since.get().saturating_add(grace_ms) <= now.get();
+        let ripe = |g: &&Garbage| {
+            let end = g.since.get().saturating_add(grace_ms);
+            g.deleting || (g.since != NOT_STARTED && end <= now.get())
+        };
         self.garbage.iter().filter(ripe).collect()
     }
 
@@ -678,7 +701,7 @@ mod tests {
         v7().extended(dcfg(), LogPos::new(120)).unwrap()
     }
     fn v9() -> Chain {
-        v8().with_attempt(T10, loc()).unwrap().0
+        v8().with_attempt(loc()).unwrap().0
     }
     fn next(p: Publish) -> Chain {
         match p {
@@ -687,7 +710,11 @@ mod tests {
         }
     }
     fn v10() -> Chain {
-        next(v9().published(&m9(), T1001))
+        next(v9().published(&m9()))
+    }
+    /// The wait of the three loglets starts at `T1001`.
+    fn v11() -> Chain {
+        v10().stamped(T1001).unwrap()
     }
     fn l123() -> Vec<GarbageItem> {
         vec![
@@ -696,11 +723,11 @@ mod tests {
             GarbageItem::Loglet(seg(3, 90, 120)),
         ]
     }
-    fn v11() -> Chain {
-        v10().marked(&l123()).unwrap()
-    }
     fn v12() -> Chain {
-        v11().forgotten(&l123()).unwrap()
+        v11().marked(&l123()).unwrap()
+    }
+    fn v13() -> Chain {
+        v12().forgotten(&l123()).unwrap()
     }
 
     #[test]
@@ -713,13 +740,13 @@ mod tests {
 
     #[test]
     fn a_snapshot_attempt_is_recorded_as_garbage_under_the_next_version() {
-        let (c, id) = v8().with_attempt(T10, loc()).unwrap();
+        let (c, id) = v8().with_attempt(loc()).unwrap();
         assert_eq!(id, SnapshotId::new(9));
         assert_eq!(c.version(), ChainVersion::new(9));
         assert_eq!(c.sealed(), v8().sealed());
         assert_eq!(c.tail(), v8().tail());
         assert_eq!(c.snapshot(), None);
-        assert_eq!(c.garbage(), &[attempt(9, T10)]);
+        assert_eq!(c.garbage(), &[attempt(9, NOT_STARTED)]);
     }
 
     #[test]
@@ -732,10 +759,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        assert_eq!(
-            c.with_attempt(T10, loc()).unwrap_err(),
-            ChainError::Exhausted
-        );
+        assert_eq!(c.with_attempt(loc()).unwrap_err(), ChainError::Exhausted);
     }
 
     #[test]
@@ -748,22 +772,21 @@ mod tests {
         assert_eq!(
             c.garbage(),
             &[
-                loglet_garbage(seg(1, 0, 40), T1001, false),
-                loglet_garbage(seg(2, 40, 90), T1001, false),
-                loglet_garbage(seg(3, 90, 120), T1001, false),
+                loglet_garbage(seg(1, 0, 40), NOT_STARTED, false),
+                loglet_garbage(seg(2, 40, 90), NOT_STARTED, false),
+                loglet_garbage(seg(3, 90, 120), NOT_STARTED, false),
             ]
         );
     }
 
     #[test]
     fn publishing_again_is_done() {
-        let later = WallTime::new(T1001.get() + 5_000);
-        assert_eq!(v10().published(&m9(), later), Publish::Done);
+        assert_eq!(v10().published(&m9()), Publish::Done);
     }
 
     #[test]
     fn publishing_without_an_attempt_is_abandoned() {
-        assert_eq!(v8().published(&m9(), T1001), Publish::Abandoned);
+        assert_eq!(v8().published(&m9()), Publish::Abandoned);
     }
 
     #[test]
@@ -778,28 +801,28 @@ mod tests {
             vec![gone],
         )
         .unwrap();
-        assert_eq!(c.published(&m9(), T1001), Publish::Abandoned);
+        assert_eq!(c.published(&m9()), Publish::Abandoned);
     }
 
     #[test]
     fn a_snapshot_covering_as_much_supersedes_the_new_one() {
-        let (c, id) = v10().with_attempt(T1001, loc()).unwrap();
+        let (c, id) = v10().with_attempt(loc()).unwrap();
         assert_eq!(id, SnapshotId::new(11));
         let same = manifest(11, 123);
-        assert_eq!(c.published(&same, T1001), Publish::Superseded);
+        assert_eq!(c.published(&same), Publish::Superseded);
         let less = manifest(11, 100);
-        assert_eq!(c.published(&less, T1001), Publish::Superseded);
+        assert_eq!(c.published(&less), Publish::Superseded);
     }
 
     #[test]
     fn a_segment_is_dropped_when_it_ends_at_or_below_the_covered_position() {
         let chain = || {
             let c = v8().extended(dcfg(), LogPos::new(130)).unwrap();
-            c.with_attempt(T10, loc()).unwrap()
+            c.with_attempt(loc()).unwrap()
         };
         let sealed_after = |covers: u64| {
             let (c, id) = chain();
-            next(c.published(&manifest(id.get(), covers), T1001))
+            next(c.published(&manifest(id.get(), covers)))
                 .sealed()
                 .iter()
                 .map(|s| s.loglet().get())
@@ -809,22 +832,55 @@ mod tests {
         assert_eq!(sealed_after(120), vec![4]);
         assert_eq!(sealed_after(123), vec![4]);
         let (c, id) = chain();
-        let published = next(c.published(&manifest(id.get(), 123), T1001));
+        let published = next(c.published(&manifest(id.get(), 123)));
         assert_eq!(published.sealed(), &[seg(4, 120, 130)]);
     }
 
     #[test]
     fn nothing_is_due_before_the_grace_period_ends() {
         let soon = WallTime::new(T10.get() + 30 * 60 * 1000);
-        assert!(v10().due(soon, GRACE).is_empty());
+        assert!(v11().due(soon, GRACE).is_empty());
         let almost = WallTime::new(T1001.get() + GRACE - 1);
-        assert!(v10().due(almost, GRACE).is_empty());
+        assert!(v11().due(almost, GRACE).is_empty());
+    }
+
+    #[test]
+    fn garbage_whose_wait_has_not_started_is_never_due() {
+        let c = v10();
+        for now in [T1001.get() + GRACE, NOT_STARTED.get(), u64::MAX] {
+            assert!(c.due(WallTime::new(now), 0).is_empty(), "at {now}");
+        }
+    }
+
+    #[test]
+    fn stamping_starts_only_the_waits_that_have_not_started() {
+        let later = WallTime::new(T1001.get() + 7_200_000);
+        let (c, id) = v11().with_attempt(loc()).unwrap();
+        let stamped = c.stamped(later).unwrap();
+        assert_eq!(Some(stamped.version()), c.version().next());
+        let mut want = v11().garbage().to_vec();
+        want.push(attempt(id.get(), later));
+        assert_eq!(stamped.garbage(), want);
+        assert_eq!(stamped.stamped(later), None);
+    }
+
+    #[test]
+    fn stamping_changes_nothing_when_no_item_waits_for_it() {
+        assert_eq!(v8().stamped(T10), None);
+        let deleting = v10().marked(&l123()).unwrap();
+        assert_eq!(deleting.stamped(T10), None);
+    }
+
+    #[test]
+    fn an_item_takes_no_more_room_before_its_wait_starts() {
+        let size = |c: &Chain| crate::encode_chain(c).unwrap().len();
+        assert!(size(&v10()) <= size(&v11()));
     }
 
     #[test]
     fn garbage_is_due_when_since_plus_grace_is_reached() {
         let at = WallTime::new(T1001.get() + GRACE);
-        let c = v10();
+        let c = v11();
         let due: Vec<&GarbageItem> = c.due(at, GRACE).into_iter().map(Garbage::item).collect();
         let want = l123();
         assert_eq!(due, want.iter().collect::<Vec<_>>());
@@ -832,25 +888,25 @@ mod tests {
 
     #[test]
     fn garbage_already_being_deleted_is_due_at_any_time() {
-        let c = v11();
+        let c = v12();
         assert_eq!(c.due(T10, GRACE).len(), 3);
     }
 
     #[test]
     fn marking_sets_deleting_and_marking_again_changes_nothing() {
-        let c = v11();
-        assert_eq!(c.version(), ChainVersion::new(11));
+        let c = v12();
+        assert_eq!(c.version(), ChainVersion::new(12));
         assert_eq!(c.garbage().len(), 3);
         assert!(c.garbage().iter().all(Garbage::deleting));
         assert!(c.garbage().iter().all(|g| g.since() == T1001));
         assert_eq!(c.marked(&l123()), None);
-        assert_eq!(v10().marked(&[]), None);
+        assert_eq!(v11().marked(&[]), None);
     }
 
     #[test]
     fn forgetting_removes_the_items_and_forgetting_again_changes_nothing() {
-        let c = v12();
-        assert_eq!(c.version(), ChainVersion::new(12));
+        let c = v13();
+        assert_eq!(c.version(), ChainVersion::new(13));
         assert!(c.garbage().is_empty());
         assert_eq!(c.snapshot(), Some(&m9()));
         assert_eq!(c.forgotten(&l123()), None);
@@ -858,20 +914,19 @@ mod tests {
 
     #[test]
     fn a_second_snapshot_makes_the_first_one_garbage_ahead_of_dropped_loglets() {
-        let c = v12().extended(dcfg(), LogPos::new(290)).unwrap();
+        let c = v13().extended(dcfg(), LogPos::new(290)).unwrap();
         assert_eq!(c.tail(), &open_at(5, 290));
         assert_eq!(c.sealed(), &[seg(4, 120, 290)]);
-        let later = WallTime::new(T1001.get() + 7_200_000);
-        let (c, id) = c.with_attempt(later, loc()).unwrap();
+        let (c, id) = c.with_attempt(loc()).unwrap();
         assert_eq!(id, SnapshotId::new(c.version().get()));
-        let published = next(c.published(&manifest(id.get(), 300), later));
+        let published = next(c.published(&manifest(id.get(), 300)));
         assert_eq!(published.snapshot(), Some(&manifest(id.get(), 300)));
         assert!(published.sealed().is_empty());
         assert_eq!(
             published.garbage(),
             &[
-                attempt(9, later),
-                loglet_garbage(seg(4, 120, 290), later, false),
+                attempt(9, NOT_STARTED),
+                loglet_garbage(seg(4, 120, 290), NOT_STARTED, false),
             ]
         );
     }

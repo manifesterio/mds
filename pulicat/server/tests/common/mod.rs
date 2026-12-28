@@ -102,7 +102,7 @@ pub async fn existing_s3_prefix(
         VirtualTableId::try_from(virtual_table.to_owned()).unwrap(),
     )
     .unwrap();
-    match store.get(chain_key()).await {
+    match store.get(chain_key()).await.value {
         Ok(None) => None,
         Ok(Some(_)) => Some(prefix.as_str().to_owned()),
         Err(e) => panic!("could not check whether S3 prefix {prefix:?} is in use: {e:?}"),

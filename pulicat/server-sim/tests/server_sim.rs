@@ -351,12 +351,12 @@ fn a_snapshot_delete_that_removes_the_published_snapshot_is_caught() {
 }
 
 #[test]
-fn a_wall_clock_that_jumps_ahead_on_one_server_makes_trim_early_and_is_caught() {
+fn a_meta_store_clock_that_jumps_ahead_makes_trim_early_and_is_caught() {
     let bugs = Bugs {
         lone_clock_jump: true,
         ..Bugs::default()
     };
-    caught_by("one fast clock", "trim_grace", bugs);
+    caught_by("one fast store clock", "trim_grace", bugs);
 }
 
 /// Prints the trace hash of seeds 0 and 1 when `PIN_HASH=1`. The split plan compares these

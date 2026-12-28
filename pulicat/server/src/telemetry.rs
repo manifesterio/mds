@@ -235,6 +235,9 @@ pub struct DriverMetrics {
     past_bound: Counter,
     /// The replica's count of refused entries that `past_bound` already holds.
     past_bound_seen: u64,
+    late_replies: Counter,
+    /// The log's count of late replies that `late_replies` already holds.
+    late_replies_seen: u64,
     keys: Gauge,
     resident: Gauge,
     log_bytes: Counter,
@@ -260,6 +263,9 @@ impl DriverMetrics {
             past_bound: counter!("pulicat_entries_past_bound_total",
                 "virtual_table" => table.clone()),
             past_bound_seen: 0,
+            late_replies: counter!("pulicat_log_replies_late_total",
+                "virtual_table" => table.clone()),
+            late_replies_seen: 0,
             keys: labelled("pulicat_keys"),
             resident: gauge!("pulicat_process_resident_bytes"),
             log_bytes: counter!("pulicat_log_bytes_written_total",
@@ -298,20 +304,24 @@ impl DriverMetrics {
         self.since_snapshot
             .set(float(replica.applied_since_snapshot()));
         self.keys.set(float(replica.key_count()));
-        self.count_past_bound(replica);
+        self.count_log(replica);
     }
 
     /// Takes the last counts of `old`, a replica about to be replaced by one that counts from 0.
     pub fn replaced(&mut self, old: &Replica) {
-        self.count_past_bound(old);
-        self.past_bound_seen = 0;
+        self.count_log(old);
+        (self.past_bound_seen, self.late_replies_seen) = (0, 0);
     }
 
-    fn count_past_bound(&mut self, replica: &Replica) {
+    fn count_log(&mut self, replica: &Replica) {
         let count = replica.past_bound();
         self.past_bound
             .increment(count.saturating_sub(self.past_bound_seen));
         self.past_bound_seen = count;
+        let count = replica.log().stats().late;
+        self.late_replies
+            .increment(count.saturating_sub(self.late_replies_seen));
+        self.late_replies_seen = count;
     }
 
     /// Sets the process's resident memory, read from `/proc/self/status` on Linux.

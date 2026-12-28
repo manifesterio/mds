@@ -10,6 +10,7 @@
 
 mod address;
 mod config;
+mod date;
 mod dynamo;
 pub mod errors;
 mod exec;

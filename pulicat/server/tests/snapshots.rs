@@ -224,7 +224,7 @@ async fn backend(t: &Tables) -> Backend {
 
 impl Backend {
     async fn chain(&self) -> Chain {
-        match self.meta.execute(chain_get_request()).await {
+        match self.meta.execute(chain_get_request()).await.value {
             StoreResponse::Get(Ok(Some(stored))) => {
                 StoredChain::from_stored(&stored).unwrap().chain().clone()
             }
@@ -234,7 +234,7 @@ impl Backend {
 
     async fn slot_exists(&self, loglet: u64, pos: u64) -> bool {
         let key = StoreKey::for_slot(LogletId::new(loglet), LogPos::new(pos));
-        match self.log.execute(StoreRequest::Get { key }).await {
+        match self.log.execute(StoreRequest::Get { key }).await.value {
             StoreResponse::Get(Ok(found)) => found.is_some(),
             other => panic!("a slot cannot be read: {other:?}"),
         }

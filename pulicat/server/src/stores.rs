@@ -7,7 +7,7 @@ use pulicat_adapters::{
 };
 use pulicat_core::{
     Chain, LogletConfig, PutIfAbsentOutcome, ReadError, StoreKey, StoreRequest, StoreResponse,
-    TrimError, TrimStore, WriteError, chain_create_request,
+    Timed, TrimError, TrimStore, WriteError, chain_create_request,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,8 +25,8 @@ pub enum AnyStore {
 }
 
 impl AnyStore {
-    /// Runs `req` and wraps the result as the matching response.
-    pub async fn execute(&self, req: StoreRequest) -> StoreResponse {
+    /// Runs `req` and wraps the result as the matching response, with the store's time.
+    pub async fn execute(&self, req: StoreRequest) -> Timed<StoreResponse> {
         match self {
             Self::Dynamo(store) => pulicat_adapters::execute(store, req).await,
             Self::Postgres(store) => pulicat_adapters::execute(store, req).await,
@@ -145,7 +145,7 @@ impl StoreFactory {
         let store = self.build(config).map_err(Status::invalid_argument)?;
         let key = StoreKey::try_from(PROBE_KEY.to_vec())
             .map_err(|e| Status::internal(format!("the probe key is not a store key: {e:?}")))?;
-        match store.execute(StoreRequest::Get { key }).await {
+        match store.execute(StoreRequest::Get { key }).await.value {
             StoreResponse::Get(Ok(_)) => Ok(()),
             _ => Err(Status::failed_precondition(format!(
                 "the storage of the new {} loglet cannot be read (a missing bucket or table, or an \
@@ -181,12 +181,17 @@ impl Stores {
 }
 
 /// Creates the chain record, holding `first_loglet` as its one loglet, if it does not exist.
-/// Run once before serving; when another process created it first, that record stands.
+/// Run once before serving; when another process created it first, that record stands. Fails on a
+/// store whose answers carry no time: a server there could never commit.
 pub async fn bootstrap(meta: &AnyStore, first_loglet: LogletConfig) -> Result<(), Status> {
     let genesis = Chain::genesis(first_loglet);
     let create = chain_create_request(&genesis)
         .map_err(|e| Status::internal(format!("cannot encode the first chain: {e}")))?;
-    match meta.execute(create).await {
+    let Timed { value, at } = meta.execute(create).await;
+    match value {
+        StoreResponse::PutIfAbsent(Ok(_)) if at.is_none() => Err(Status::failed_precondition(
+            "the answers of the meta store carry no time, so this server could never commit",
+        )),
         StoreResponse::PutIfAbsent(Ok(
             PutIfAbsentOutcome::Written(_) | PutIfAbsentOutcome::AlreadyExists,
         )) => Ok(()),
@@ -200,8 +205,8 @@ pub async fn bootstrap(meta: &AnyStore, first_loglet: LogletConfig) -> Result<()
 }
 
 /// The answer for a store call that cannot be made because no adapter exists for its backend.
-pub(crate) fn backend_unavailable(req: &StoreRequest) -> StoreResponse {
-    match req {
+pub(crate) fn backend_unavailable(req: &StoreRequest) -> Timed<StoreResponse> {
+    let value = match req {
         StoreRequest::PutIfAbsent { .. } => {
             StoreResponse::PutIfAbsent(Err(WriteError::Unavailable))
         }
@@ -210,5 +215,6 @@ pub(crate) fn backend_unavailable(req: &StoreRequest) -> StoreResponse {
         }
         StoreRequest::Get { .. } => StoreResponse::Get(Err(ReadError::Unavailable)),
         StoreRequest::ListFrom { .. } => StoreResponse::ListFrom(Err(ReadError::Unavailable)),
-    }
+    };
+    Timed { value, at: None }
 }

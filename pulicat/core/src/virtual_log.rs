@@ -13,8 +13,8 @@ use crate::{
     AppendResult, CallId, CasLoglet, Chain, ChainVersion, DataEntry, Dest, EncodedEntry, Instant,
     ListLimit, LogPos, LogletConfig, LogletId, LogletLayout, LogletMsg, LogletRequest,
     LogletResult, Outbox, PutIfVersionOutcome, ReadResult, ReplicaId, ReqId, SealResult,
-    SealedSegment, SegmentRef, StateMachine, StoreRequest, StoreResponse, StoredChain, Tail,
-    chain_get_request,
+    SealedSegment, SegmentRef, StateMachine, StoreRequest, StoreResponse, StoredChain, Tail, Timed,
+    WallTime, chain_get_request,
 };
 #[cfg(feature = "planted-bugs")]
 use crate::{StoreValue, chain_key, encode_chain};
@@ -96,7 +96,10 @@ pub enum VirtualResult {
     Trimmed,
 }
 
-/// A loglet store request is sent only while the cached chain was read less than this long ago.
+/// A loglet store request is sent only while the cached chain was read less than this long ago,
+/// and its reply is used only if the store gave it less than this long after the store gave that
+/// chain. A trim deletes a loglet only after a longer wait, so a reply that is used never comes
+/// from a loglet that was already deleted.
 pub const CHAIN_MAX_AGE_NANOS: u64 = 60_000_000_000;
 
 /// The chain is read again on a tick once the cached copy is older than this.
@@ -123,7 +126,10 @@ pub enum VirtualMsg {
     /// Out, to [`VirtualDest::Meta`].
     ToMeta { id: ReqId, req: StoreRequest },
     /// In, from the meta store.
-    FromMeta { id: ReqId, resp: StoreResponse },
+    FromMeta {
+        id: ReqId,
+        resp: Timed<StoreResponse>,
+    },
     /// Out, to [`VirtualDest::Loglet`]. The world keeps `loglet` and `id` with the request and
     /// copies both into the reply.
     ToLoglet {
@@ -135,7 +141,7 @@ pub enum VirtualMsg {
     FromLoglet {
         loglet: LogletId,
         id: ReqId,
-        resp: StoreResponse,
+        resp: Timed<StoreResponse>,
     },
 }
 
@@ -156,6 +162,9 @@ pub struct VirtualStats {
     pub mismatched: u64,
     /// Loglet listings that went on to another page because the page was not exhausted.
     pub paged_on: u64,
+    /// Loglet replies not used because the store gave them too long after the cached chain, or
+    /// gave no time.
+    pub late: u64,
 }
 
 /// A loglet segment of the chain, copied out so the chain can be used while it is borrowed.
@@ -234,8 +243,10 @@ pub enum VirtualBug {
     /// old read over it, using the fresh version, so the other admin's extension is lost.
     LostUpdate,
     /// Send loglet requests however old the cached chain is, and whether or not it lists the
-    /// loglet.
+    /// loglet, and use every reply.
     NoChainGuard,
+    /// Use a loglet's reply however long after the cached chain the store gave it.
+    UseLateReplies,
 }
 
 fn bump(n: &mut u64) {
@@ -251,6 +262,8 @@ pub struct VirtualLog {
     /// When the first copy of the read that obtained `cached` was sent, or the write if it is our
     /// own extend.
     cached_at: Instant,
+    /// The store's time on the reply that brought `cached`.
+    cached_time: WallTime,
     now: Instant,
     chain_read_at: Instant,
     write_at: Instant,
@@ -282,6 +295,7 @@ impl VirtualLog {
             next_req: 0,
             cached: None,
             cached_at: Instant::new(0),
+            cached_time: WallTime::new(0),
             now: Instant::new(0),
             chain_read_at: Instant::new(0),
             write_at: Instant::new(0),
@@ -355,16 +369,16 @@ impl VirtualLog {
         self.chain_read = Some(self.ask_meta(chain_get_request(), out));
     }
 
-    /// Keeps `found`, obtained by a request sent at `at`, if it is newer than the cached chain
-    /// or the same chain read more recently.
-    fn learn(&mut self, found: &StoredChain, at: Instant) {
+    /// Keeps `found`, obtained by a request sent at `at` and answered at the store's `time`, if it
+    /// is newer than the cached chain or the same chain read more recently.
+    fn learn(&mut self, found: &StoredChain, at: Instant, time: WallTime) {
         let newer = |c: &StoredChain| match found.chain().version().cmp(&c.chain().version()) {
-            core::cmp::Ordering::Equal => at > self.cached_at,
+            core::cmp::Ordering::Equal => (at, time) > (self.cached_at, self.cached_time),
             order => order.is_gt(),
         };
         if self.cached.as_ref().is_none_or(newer) {
             self.cached = Some(found.clone());
-            self.cached_at = at;
+            (self.cached_at, self.cached_time) = (at, time);
         }
     }
 
@@ -386,6 +400,36 @@ impl VirtualLog {
             age
         };
         age < self.max_age && self.lists(id)
+    }
+
+    /// The loglet reply, if the store gave it soon enough after the cached chain. Otherwise the
+    /// slots it speaks of may have been deleted, so an error takes its place: the loglet asks
+    /// again, reading a write back, and the chain is read again. Both times are the stores', so
+    /// neither a pause nor a wrong clock here can make a late reply look young.
+    fn checked(
+        &mut self,
+        reply: Timed<StoreResponse>,
+        out: &mut Outbox<VirtualMsg, VirtualDest>,
+    ) -> StoreResponse {
+        let end = self
+            .cached_time
+            .get()
+            .saturating_add(self.max_age / 1_000_000);
+        let young = reply.at.is_some_and(|at| at.get() < end);
+        #[cfg(feature = "planted-bugs")]
+        let young = young
+            || matches!(
+                self.bug,
+                Some(VirtualBug::NoChainGuard | VirtualBug::UseLateReplies)
+            );
+        match reply.value.unusable() {
+            Some(error) if !young => {
+                bump(&mut self.stats.late);
+                self.poll(out);
+                error
+            }
+            _ => reply.value,
+        }
     }
 
     /// Answers `Trimmed` to a call sent to a loglet that the cached chain no longer lists, and
@@ -694,9 +738,17 @@ impl VirtualLog {
         let Some(mut ex) = self.extend.take() else {
             return;
         };
-        let ExtendStep::Reading { end } = ex.step else {
-            self.extend = Some(ex);
-            return;
+        let end = match ex.step {
+            ExtendStep::Reading { end } => end,
+            // The loglet left the chain, so its requests are held back and no seal will come.
+            ExtendStep::Sealing if !self.lists(ex.after) => {
+                self.loglets.remove(&ex.after);
+                None
+            }
+            ExtendStep::Sealing | ExtendStep::Writing { .. } => {
+                self.extend = Some(ex);
+                return;
+            }
         };
         let chain = found.chain();
         let version = chain.version();
@@ -780,23 +832,23 @@ impl VirtualLog {
     fn on_meta(
         &mut self,
         id: ReqId,
-        resp: StoreResponse,
+        reply: Timed<StoreResponse>,
         now: Instant,
         out: &mut Outbox<VirtualMsg, VirtualDest>,
     ) {
         if self.chain_read.as_ref().is_some_and(|p| p.id == id) {
-            let found = match resp {
+            let found = match reply.value {
                 StoreResponse::Get(Ok(Some(stored))) => StoredChain::from_stored(&stored).ok(),
                 _ => None,
             };
-            let Some(found) = found else {
+            let Some((found, time)) = found.zip(reply.at) else {
                 if let Some(p) = self.chain_read.as_mut() {
                     p.failed();
                 }
                 return;
             };
             self.chain_read = None;
-            self.learn(&found, self.chain_read_at);
+            self.learn(&found, self.chain_read_at, time);
             self.drop_unlisted(out);
             self.extend_on_chain(&found, now, out);
             self.advance(now, out);
@@ -813,17 +865,19 @@ impl VirtualLog {
         if ask.id != id {
             return;
         }
-        if let StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(token))) = resp {
+        if let StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(token))) = reply.value {
             let version = next.version();
             let call = *call;
             let written = StoredChain::new(next.clone(), token);
-            self.learn(&written, self.write_at);
+            if let Some(time) = reply.at {
+                self.learn(&written, self.write_at, time);
+            }
             self.extend = None;
             let result = ExtendResult::Extended { version };
             Self::done(call, VirtualResult::Extend(result), out);
         } else {
             let refused = PutIfVersionOutcome::VersionMismatch;
-            if matches!(resp, StoreResponse::PutIfVersion(Ok(o)) if o == refused) {
+            if matches!(reply.value, StoreResponse::PutIfVersion(Ok(o)) if o == refused) {
                 bump(&mut self.stats.mismatched);
             }
             self.extend_decide(out);
@@ -869,6 +923,7 @@ impl StateMachine for VirtualLog {
             VirtualMsg::Call { call, req } => self.start_call(call, req, now, &mut out),
             VirtualMsg::FromMeta { id, resp } => self.on_meta(id, resp, now, &mut out),
             VirtualMsg::FromLoglet { loglet, id, resp } => {
+                let resp = self.checked(resp, &mut out);
                 if let Some((_, l)) = self.loglets.get_mut(&loglet) {
                     let inner = l.receive(LogletMsg::FromStore { id, resp }, now);
                     self.pump(loglet, inner, &mut out);
@@ -899,16 +954,21 @@ mod tests {
     use super::*;
     use crate::{
         BatchId, BucketName, DataEntry, Key, KeyPrefix, Op, OpenSegment, Page, Publish,
-        REASK_TICKS, SealedSegment, SnapshotChecksum, SnapshotId, SnapshotLocation,
-        SnapshotManifest, StoreValue, StoreVersion, Stored, TableName, Txn, TxnId, Value, WallTime,
-        chain_key, encode_chain,
+        PutIfAbsentOutcome, REASK_TICKS, SealedSegment, SnapshotChecksum, SnapshotId,
+        SnapshotLocation, SnapshotManifest, StoreKey, StoreValue, StoreVersion, Stored, TableName,
+        Txn, TxnId, Value, chain_key, encode_chain, seal_marker,
     };
     use std::num::NonZeroU32;
 
-    const SEC: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
+    const SEC: u64 = 1_000 * MS;
 
     fn at(n: u64) -> Instant {
         Instant::new(n)
+    }
+    /// What the stores' clocks show `n` nanoseconds after the start of a test.
+    fn store_time(n: u64) -> Option<WallTime> {
+        (n / MS).checked_add(1_796_378_400_000).map(WallTime::new)
     }
     fn dcfg() -> LogletConfig {
         LogletConfig::Dynamo {
@@ -958,10 +1018,8 @@ mod tests {
             88,
             SnapshotChecksum::new(0x9a3f_61c2_7d0e_5b14),
         );
-        let (attempt, _) = v8()
-            .with_attempt(WallTime::new(1_796_378_400_000), loc())
-            .unwrap();
-        match attempt.published(&manifest, WallTime::new(1_796_378_460_000)) {
+        let (attempt, _) = v8().with_attempt(loc()).unwrap();
+        match attempt.published(&manifest) {
             Publish::Next(c) => c,
             _ => unreachable!("expected a chain to write"),
         }
@@ -970,20 +1028,35 @@ mod tests {
     fn token() -> StoreVersion {
         StoreVersion::try_from(vec![1]).unwrap()
     }
-    fn chain_reply(id: ReqId, chain: &Chain) -> VirtualMsg {
-        let value = StoreValue::try_from(encode_chain(chain).unwrap()).unwrap();
-        let found = Stored::new(chain_key(), value, token());
-        VirtualMsg::FromMeta {
-            id,
-            resp: StoreResponse::Get(Ok(Some(found))),
-        }
+    /// The meta store's answer to a chain read, given at `given`.
+    fn chain_reply(id: ReqId, chain: &Chain, given: u64) -> VirtualMsg {
+        let bytes = StoreValue::try_from(encode_chain(chain).unwrap()).unwrap();
+        let found = Stored::new(chain_key(), bytes, token());
+        let resp = Timed {
+            value: StoreResponse::Get(Ok(Some(found))),
+            at: store_time(given),
+        };
+        VirtualMsg::FromMeta { id, resp }
     }
-    fn empty_page(loglet: LogletId, id: ReqId) -> VirtualMsg {
-        VirtualMsg::FromLoglet {
-            loglet,
-            id,
-            resp: StoreResponse::ListFrom(Ok(Page::new(vec![], true))),
-        }
+    /// A loglet store's answer, with the store's time on it.
+    fn loglet_reply(
+        (loglet, id): (LogletId, ReqId),
+        value: StoreResponse,
+        time: Option<WallTime>,
+    ) -> VirtualMsg {
+        let resp = Timed { value, at: time };
+        VirtualMsg::FromLoglet { loglet, id, resp }
+    }
+    fn page(items: Vec<Stored>) -> StoreResponse {
+        StoreResponse::ListFrom(Ok(Page::new(items, true)))
+    }
+    fn wrote(outcome: PutIfAbsentOutcome) -> StoreResponse {
+        StoreResponse::PutIfAbsent(Ok(outcome))
+    }
+    /// What loglet 3 holds at `pos`.
+    fn slot(pos: u64, value: StoreValue) -> Stored {
+        let key = StoreKey::for_slot(LogletId::new(3), LogPos::new(pos));
+        Stored::new(key, value, token())
     }
 
     type Out = Outbox<VirtualMsg, VirtualDest>;
@@ -1058,7 +1131,7 @@ mod tests {
         };
         let out = call(&mut vl, 100, extend, 0);
         let id = chain_reads(&out).first().copied().unwrap();
-        let out = vl.receive(chain_reply(id, chain), at(0));
+        let out = vl.receive(chain_reply(id, chain, 0), at(0));
         let diverged = ExtendResult::Diverged {
             version: chain.version(),
         };
@@ -1088,7 +1161,8 @@ mod tests {
         let reads = chain_reads(&out);
         assert_eq!(reads.len(), 1);
         let id = reads.first().copied().unwrap();
-        let mut sent = loglet_requests(&vl.receive(chain_reply(id, &v10()), at(61 * SEC)));
+        let out = vl.receive(chain_reply(id, &v10(), 61 * SEC), at(61 * SEC));
+        let mut sent = loglet_requests(&out);
         for _ in 0..REASK_TICKS {
             sent.extend(loglet_requests(&vl.tick(at(61 * SEC))));
         }
@@ -1112,7 +1186,7 @@ mod tests {
         }
         assert!(sent.is_empty());
         let latest = reads.last().copied().unwrap();
-        let out = vl.receive(chain_reply(latest, &v10()), at(61 * SEC));
+        let out = vl.receive(chain_reply(latest, &v10(), 61 * SEC), at(61 * SEC));
         assert_eq!(
             answers(&out),
             vec![(CallId::new(1), VirtualResult::Trimmed)]
@@ -1126,27 +1200,22 @@ mod tests {
     /// loglet starts at 91. The entry moves there only if its bound is higher.
     #[test]
     fn an_entry_moves_to_the_next_loglet_only_below_its_bound() {
-        let slot = |pos, value| {
-            let key = crate::StoreKey::for_slot(LogletId::new(3), LogPos::new(pos));
-            Stored::new(key, value, token())
-        };
         let next = v7().extended(dcfg(), LogPos::new(91)).unwrap();
         let refused = (vec![], vec![(CallId::new(1), VirtualResult::PastBound)]);
         let moved = (vec![LogletId::new(4)], vec![]);
         for (bound, expected) in [(91, refused), (92, moved)] {
             let mut vl = primed(&v7());
             let out = call(&mut vl, 1, VirtualRequest::Append(entry(1, bound)), SEC);
-            let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
-            assert_eq!(loglet, LogletId::new(3));
-            let items = vec![
+            let asked = loglet_requests(&out).first().copied().unwrap();
+            assert_eq!(asked.0, LogletId::new(3));
+            let items = page(vec![
                 slot(90, entry(2, u64::MAX).bytes().clone()),
-                slot(91, crate::seal_marker()),
-            ];
-            let resp = StoreResponse::ListFrom(Ok(Page::new(items, true)));
-            let out = vl.receive(VirtualMsg::FromLoglet { loglet, id, resp }, at(SEC));
+                slot(91, seal_marker()),
+            ]);
+            let out = vl.receive(loglet_reply(asked, items, store_time(SEC)), at(SEC));
             assert!(answers(&out).is_empty(), "bound {bound}: {out:?}");
             let id = chain_reads(&out).first().copied().unwrap();
-            let out = vl.receive(chain_reply(id, &next), at(SEC));
+            let out = vl.receive(chain_reply(id, &next, SEC), at(SEC));
             let asked: Vec<_> = loglet_requests(&out).iter().map(|(l, _)| *l).collect();
             assert_eq!((asked, answers(&out)), expected, "bound {bound}");
         }
@@ -1158,12 +1227,10 @@ mod tests {
     fn a_tail_check_that_finds_a_seal_leaves_the_log_readable() {
         let mut vl = primed(&v7());
         let out = call(&mut vl, 1, VirtualRequest::CheckTail, SEC);
-        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
-        assert_eq!(loglet, LogletId::new(3));
-        let key = crate::StoreKey::for_slot(loglet, LogPos::new(90));
-        let seal = Stored::new(key, crate::seal_marker(), token());
-        let resp = StoreResponse::ListFrom(Ok(Page::new(vec![seal], true)));
-        let out = vl.receive(VirtualMsg::FromLoglet { loglet, id, resp }, at(SEC));
+        let asked = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(asked.0, LogletId::new(3));
+        let seal = page(vec![slot(90, seal_marker())]);
+        let out = vl.receive(loglet_reply(asked, seal, store_time(SEC)), at(SEC));
         let told = answers(&out);
         assert!(
             !told
@@ -1187,7 +1254,7 @@ mod tests {
             reads.extend(chain_reads(&vl.tick(at(61 * SEC))));
         }
         let latest = reads.last().copied().unwrap();
-        let out = vl.receive(chain_reply(latest, &v10()), at(61 * SEC));
+        let out = vl.receive(chain_reply(latest, &v10(), 61 * SEC), at(61 * SEC));
         assert_eq!(
             answers(&out),
             vec![(CallId::new(1), VirtualResult::Read(VirtualRead::Trimmed))]
@@ -1214,7 +1281,7 @@ mod tests {
             copies += chain_reads(&vl.tick(at(n * SEC))).len();
         }
         assert_eq!(copies, 1);
-        let out = vl.receive(chain_reply(first, &v8()), at(21 * SEC));
+        let out = vl.receive(chain_reply(first, &v8(), 21 * SEC), at(21 * SEC));
         assert!(!loglet_requests(&out).is_empty(), "{out:?}");
         assert!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS - SEC))).is_empty());
         assert_eq!(chain_reads(&vl.tick(at(CHAIN_REFRESH_NANOS))).len(), 1);
@@ -1224,9 +1291,9 @@ mod tests {
     fn an_empty_read_inside_a_sealed_segment_is_not_caught_up() {
         let mut vl = primed(&v8());
         let out = call(&mut vl, 1, read_next(95), SEC);
-        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
-        assert_eq!(loglet, LogletId::new(3));
-        let out = vl.receive(empty_page(loglet, id), at(SEC));
+        let asked = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(asked.0, LogletId::new(3));
+        let out = vl.receive(loglet_reply(asked, page(vec![]), store_time(SEC)), at(SEC));
         assert_eq!(
             answers(&out),
             vec![(
@@ -1243,9 +1310,9 @@ mod tests {
     fn an_empty_read_at_the_open_tail_is_caught_up() {
         let mut vl = primed(&v8());
         let out = call(&mut vl, 1, read_next(125), SEC);
-        let (loglet, id) = loglet_requests(&out).first().copied().unwrap();
-        assert_eq!(loglet, LogletId::new(4));
-        let out = vl.receive(empty_page(loglet, id), at(SEC));
+        let asked = loglet_requests(&out).first().copied().unwrap();
+        assert_eq!(asked.0, LogletId::new(4));
+        let out = vl.receive(loglet_reply(asked, page(vec![]), store_time(SEC)), at(SEC));
         assert_eq!(
             answers(&out),
             vec![(
@@ -1253,5 +1320,108 @@ mod tests {
                 VirtualResult::Read(VirtualRead::Entries(vec![]))
             )]
         );
+    }
+
+    /// A log that has sent the first write of its entry to loglet 3, slot 90, and that write. The
+    /// store gave its chain at 0 s, and the server's clock has hardly moved since.
+    fn writing() -> (VirtualLog, (LogletId, ReqId)) {
+        let mut vl = primed(&v7());
+        let out = call(&mut vl, 1, VirtualRequest::Append(an_entry()), 0);
+        let listing = loglet_requests(&out).first().copied().unwrap();
+        let out = vl.receive(loglet_reply(listing, page(vec![]), store_time(0)), at(0));
+        let write = loglet_requests(&out).first().copied().unwrap();
+        (vl, write)
+    }
+
+    /// The one request in `out`, which must read slot 90 of loglet 3 back.
+    fn read_back(out: &Out) -> (LogletId, ReqId) {
+        let [(VirtualMsg::ToLoglet { loglet, id, req }, _)] = out.as_slice() else {
+            unreachable!("{out:?}");
+        };
+        let key = StoreKey::for_slot(LogletId::new(3), LogPos::new(90));
+        assert_eq!(*req, StoreRequest::Get { key });
+        (*loglet, *id)
+    }
+
+    #[test]
+    fn a_loglet_reply_counts_only_if_the_store_gave_it_inside_the_limit() {
+        let appended = (CallId::new(1), VirtualResult::Appended(LogPos::new(90)));
+        for (time, told) in [
+            (store_time(CHAIN_MAX_AGE_NANOS - MS), vec![appended]),
+            (store_time(CHAIN_MAX_AGE_NANOS), vec![]),
+            (None, vec![]),
+        ] {
+            let (mut vl, write) = writing();
+            let written = wrote(PutIfAbsentOutcome::Written(token()));
+            let out = vl.receive(loglet_reply(write, written, time), at(1));
+            let late = told.is_empty();
+            assert_eq!(answers(&out), told, "{time:?}");
+            assert_eq!(vl.stats().late, u64::from(late), "{time:?}");
+            assert_eq!(chain_reads(&out).len(), usize::from(late), "{time:?}");
+        }
+    }
+
+    #[test]
+    fn a_write_answered_too_late_is_read_back_and_counts_once_the_chain_is_read_again() {
+        let (mut vl, write) = writing();
+        let late = CHAIN_MAX_AGE_NANOS;
+        let written = wrote(PutIfAbsentOutcome::Written(token()));
+        let out = vl.receive(loglet_reply(write, written, store_time(late)), at(1));
+        let chain_read = chain_reads(&out).first().copied().unwrap();
+
+        // The answer to the read-back is too late as well, until the chain is newer.
+        let mine = StoreResponse::Get(Ok(Some(slot(90, an_entry().bytes().clone()))));
+        let read = read_back(&vl.tick(at(2)));
+        let out = vl.receive(loglet_reply(read, mine.clone(), store_time(late)), at(2));
+        assert!(answers(&out).is_empty(), "{out:?}");
+        let out = vl.receive(chain_reply(chain_read, &v7(), late), at(3));
+        assert!(answers(&out).is_empty(), "{out:?}");
+
+        let read = read_back(&vl.tick(at(4)));
+        let out = vl.receive(loglet_reply(read, mine, store_time(late + MS)), at(4));
+        assert_eq!(
+            answers(&out),
+            vec![(CallId::new(1), VirtualResult::Appended(LogPos::new(90)))]
+        );
+    }
+
+    /// The slots of a deleted loglet can hold a late entry or a late seal. Neither shows that this
+    /// entry is not in the log, so the entry must not move to another slot because of one.
+    #[test]
+    fn a_seal_or_another_entry_shown_too_late_does_not_move_the_append() {
+        let late = store_time(CHAIN_MAX_AGE_NANOS);
+        for held in [seal_marker(), entry(2, u64::MAX).bytes().clone()] {
+            let (mut vl, write) = writing();
+            let exists = wrote(PutIfAbsentOutcome::AlreadyExists);
+            let out = vl.receive(loglet_reply(write, exists, late), at(1));
+            assert!(loglet_requests(&out).is_empty(), "{out:?}");
+            for n in 2..5 {
+                let read = read_back(&vl.tick(at(n)));
+                let shown = StoreResponse::Get(Ok(Some(slot(90, held.clone()))));
+                let out = vl.receive(loglet_reply(read, shown, late), at(n));
+                assert!(out.is_empty(), "{out:?}");
+            }
+        }
+    }
+
+    /// The loglet leaves the chain while it is being sealed. Its requests are held back from then
+    /// on, so the extend is answered from the chain.
+    #[test]
+    fn an_extend_is_answered_when_its_loglet_leaves_the_chain() {
+        let mut vl = primed(&v7());
+        let extend = VirtualRequest::Extend {
+            after: LogletId::new(3),
+            new: dcfg(),
+        };
+        let out = call(&mut vl, 1, extend, SEC);
+        let id = chain_reads(&out).first().copied().unwrap();
+        let out = vl.receive(chain_reply(id, &v7(), SEC), at(SEC));
+        assert!(!loglet_requests(&out).is_empty(), "{out:?}");
+        let out = vl.tick(at(31 * SEC));
+        let id = chain_reads(&out).first().copied().unwrap();
+        let out = vl.receive(chain_reply(id, &v10(), 31 * SEC), at(31 * SEC));
+        let version = v10().version();
+        let extended = VirtualResult::Extend(ExtendResult::AlreadyExtended { version });
+        assert_eq!(answers(&out), vec![(CallId::new(1), extended)]);
     }
 }

@@ -1,6 +1,6 @@
 //! Reads that follow writes, and ordered, bounded, group-scoped listings.
 use super::{payload_value, wants};
-use crate::kit::{Ctx, Outcome, blob, created, expect_item, show, slot, value};
+use crate::kit::{Ctx, Outcome, blob, create, created, expect_item, show, slot, value};
 use crate::page::{Want, expect_page, list, page_through};
 use pulicat_core::{CasStore, MAX_ENTRY_BYTES, StoreValue, chain_key};
 
@@ -80,10 +80,7 @@ pub(super) async fn listing_keeps_to_its_loglet<S: CasStore>(
 ) -> Outcome {
     // The chain item lives in the same table as the slots; no listing of a loglet may return it.
     // It may already exist, which is fine.
-    store
-        .put_if_absent(chain_key(), value(b"a chain next to the slots")?)
-        .await
-        .map_err(|e| format!("put_if_absent chain returned {e:?}"))?;
+    create(store, &chain_key(), &value(b"a chain next to the slots")?).await?;
     let loglets = [1100, 1101, 1102];
     for loglet in loglets {
         for pos in 1..=3 {

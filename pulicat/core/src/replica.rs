@@ -1232,8 +1232,9 @@ mod tests {
         assert_eq!(r.waiting_reads(), 0);
     }
 
-    /// A replica with an in-memory store behind it. Requests the replica sends are served in
-    /// order unless the caller holds them back, so a test decides which reply arrives when.
+    /// A replica with an in-memory store behind it, whose clock stands still. Requests the replica
+    /// sends are served in order unless the caller holds them back, so a test decides which reply
+    /// arrives when.
     struct Rig {
         r: Replica,
         slots: BTreeMap<crate::StoreKey, crate::StoreValue>,
@@ -1346,14 +1347,19 @@ mod tests {
         }
 
         fn deliver(&mut self, msg: VirtualMsg) {
+            let timed = |value| crate::Timed {
+                value,
+                at: Some(crate::WallTime::new(0)),
+            };
             let reply = match msg {
                 VirtualMsg::ToMeta { id, .. } => {
                     self.sent.push(crate::chain_get_request());
                     let resp = crate::StoreResponse::Get(Ok(Some(self.chain.clone())));
+                    let resp = timed(resp);
                     VirtualMsg::FromMeta { id, resp }
                 }
                 VirtualMsg::ToLoglet { loglet, id, req } => {
-                    let resp = self.serve(&req);
+                    let resp = timed(self.serve(&req));
                     VirtualMsg::FromLoglet { loglet, id, resp }
                 }
                 _ => return,

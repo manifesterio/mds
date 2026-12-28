@@ -4,8 +4,9 @@ use crate::Observed;
 use crate::Stores;
 use pulicat_core::{
     CasStore, LogPos, LogletId, LogletLayout, PutIfAbsentOutcome, PutIfVersionOutcome, StoreKey,
-    StoreValue, StoreVersion, Stored, VirtualTableId,
+    StoreValue, StoreVersion, Stored, Timed, VirtualTableId,
 };
+use std::fmt::Debug;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// What every check returns: `Ok`, or a message saying what went wrong.
@@ -99,15 +100,22 @@ pub(crate) fn payload(loglet: u64, pos: u64) -> Vec<u8> {
     format!("loglet {loglet} position {pos}").into_bytes()
 }
 
+/// The definite answer in `reply`, which must carry the store's time. `call` names the call.
+pub(crate) fn answer<T, E: Debug>(call: &str, reply: Timed<Result<T, E>>) -> Result<T, String> {
+    let value = reply.value.map_err(|e| format!("{call} returned {e:?}"))?;
+    match reply.at {
+        Some(_) => Ok(value),
+        None => Err(format!("the answer to {call} carries no store time")),
+    }
+}
+
 pub(crate) async fn create<S: CasStore>(
     store: &S,
     key: &StoreKey,
     value: &StoreValue,
 ) -> Result<PutIfAbsentOutcome, String> {
-    store
-        .put_if_absent(key.clone(), value.clone())
-        .await
-        .map_err(|e| format!("put_if_absent {} returned {e:?}", show(key)))
+    let reply = store.put_if_absent(key.clone(), value.clone()).await;
+    answer(&format!("put_if_absent {}", show(key)), reply)
 }
 
 pub(crate) async fn replace<S: CasStore>(
@@ -116,20 +124,18 @@ pub(crate) async fn replace<S: CasStore>(
     value: &StoreValue,
     expected: &StoreVersion,
 ) -> Result<PutIfVersionOutcome, String> {
-    store
+    let reply = store
         .put_if_version(key.clone(), value.clone(), expected.clone())
-        .await
-        .map_err(|e| format!("put_if_version {} returned {e:?}", show(key)))
+        .await;
+    answer(&format!("put_if_version {}", show(key)), reply)
 }
 
 pub(crate) async fn fetch<S: CasStore>(
     store: &S,
     key: &StoreKey,
 ) -> Result<Option<Stored>, String> {
-    store
-        .get(key.clone())
-        .await
-        .map_err(|e| format!("get {} returned {e:?}", show(key)))
+    let reply = store.get(key.clone()).await;
+    answer(&format!("get {}", show(key)), reply)
 }
 
 /// A `put_if_absent` that must write; returns the new version.

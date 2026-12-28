@@ -3,7 +3,7 @@
 use pulicat_adapters::DynamoEndpoint;
 use pulicat_core::{
     LogletConfig, PutIfAbsentOutcome, ReadError, StoreKey, StoreRequest, StoreResponse,
-    StoreVersion, Stored, TableName, TrimError, VirtualTableId, WriteError,
+    StoreVersion, Stored, TableName, Timed, TrimError, VirtualTableId, WallTime, WriteError,
 };
 use pulicat_proto::in_process;
 use pulicat_server::config::{BackendConfig, Config};
@@ -22,9 +22,9 @@ use tonic::transport::Channel;
 struct Meta(Mutex<BTreeMap<StoreKey, Stored>>);
 
 impl DynStore for Meta {
-    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, StoreResponse> {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>> {
         let mut data = self.0.lock().unwrap();
-        let resp = match req {
+        let value = match req {
             StoreRequest::PutIfAbsent { key, .. } if data.contains_key(&key) => {
                 StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::AlreadyExists))
             }
@@ -39,7 +39,8 @@ impl DynStore for Meta {
             }
             StoreRequest::ListFrom { .. } => StoreResponse::ListFrom(Err(ReadError::Unavailable)),
         };
-        Box::pin(async move { resp })
+        let at = Some(WallTime::new(0));
+        Box::pin(async move { Timed { value, at } })
     }
 
     fn delete_run(&self, _: StoreKey, _: StoreKey) -> BoxFuture<'_, Result<(), TrimError>> {

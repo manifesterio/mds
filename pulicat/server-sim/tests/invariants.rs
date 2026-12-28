@@ -91,14 +91,12 @@ fn two_loglets() -> Chain {
 /// `two_loglets` after a snapshot covering 0..2 was written and published at time `SINCE`:
 /// loglet 1 and nothing else is garbage, the snapshot is the published one.
 fn after_snapshot(covered: &KvState) -> (Chain, SnapshotManifest) {
-    let (attempt, id) = two_loglets()
-        .with_attempt(WallTime::new(SINCE), location())
-        .unwrap();
+    let (attempt, id) = two_loglets().with_attempt(location()).unwrap();
     let (_, manifest) = object(covered.clone(), id);
-    let Publish::Next(next) = attempt.published(&manifest, WallTime::new(SINCE)) else {
+    let Publish::Next(next) = attempt.published(&manifest) else {
         panic!("the snapshot must publish");
     };
-    (next, manifest)
+    (next.stamped(WallTime::new(SINCE)).unwrap(), manifest)
 }
 
 fn loglet_one(chain: &Chain) -> GarbageItem {

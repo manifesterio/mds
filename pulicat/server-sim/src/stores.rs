@@ -2,21 +2,22 @@
 //! state lives outside the simulated hosts, so it survives a server crash or restart, as a real
 //! backend would.
 use crate::counters::Counters;
+use crate::harness::{EPOCH_MS, now_ms};
 use crate::history::Violation;
 use crate::hooks::{Probe, Reached};
 use crate::invariants::{Call, Item, check_delete, check_grace, check_snapshot_delete};
 use pulicat_core::{
     CasStore, Chain, ListLimit, LogPos, LogletId, Page, PutIfAbsentOutcome, PutIfVersionOutcome,
     ReadError, SnapshotId, SnapshotLocation, SnapshotStore, SnapshotUpload, StoreKey, StoreRequest,
-    StoreResponse, StoreValue, StoreVersion, Stored, TrimError, TrimStore, WriteError, chain_key,
-    decode_chain,
+    StoreResponse, StoreValue, StoreVersion, Stored, Timed, TrimError, TrimStore, WallTime,
+    WriteError, chain_key, decode_chain,
 };
 use pulicat_sim::{
     MemSnapshotStore, MemStore, Rng, SnapRequest, SnapResponse, SnapshotFaults, StoreFaults,
     sub_seed,
 };
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,6 +25,43 @@ fn locked<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The clock of a store, in Unix milliseconds: a fixed start, the simulated time elapsed, and how
+/// far a scenario moved it. The clones of a clock move together.
+#[derive(Clone, Debug, Default)]
+pub struct StoreClock {
+    skew: Arc<AtomicU64>,
+    /// How much further this clock alone was moved.
+    own_skew: Arc<AtomicU64>,
+}
+
+impl StoreClock {
+    /// A clock that moves with this one and can also be moved alone.
+    #[must_use]
+    pub fn separate(&self) -> Self {
+        Self {
+            skew: Arc::clone(&self.skew),
+            own_skew: Arc::default(),
+        }
+    }
+
+    pub fn now(&self) -> u64 {
+        EPOCH_MS
+            .saturating_add(now_ms())
+            .saturating_add(self.skew.load(Ordering::SeqCst))
+            .saturating_add(self.own_skew.load(Ordering::SeqCst))
+    }
+
+    /// Moves this clock and every clock that moves with it forward.
+    pub fn jump(&self, ms: u64) {
+        self.skew.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Moves this clock alone forward.
+    pub fn jump_alone(&self, ms: u64) {
+        self.own_skew.fetch_add(ms, Ordering::SeqCst);
+    }
 }
 
 /// How long a real adapter waits for a backend before it gives up on a call.
@@ -263,8 +301,8 @@ pub struct Referee {
     meta: SimStore,
     found: Arc<Mutex<Vec<Violation>>>,
     grace_ms: u64,
-    /// The true time in Unix milliseconds: what the wall clocks read when none of them is wrong.
-    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The true time: what the clocks of the stores read when none of them is wrong.
+    clock: StoreClock,
 }
 
 impl std::fmt::Debug for Referee {
@@ -274,16 +312,12 @@ impl std::fmt::Debug for Referee {
 }
 
 impl Referee {
-    pub fn new(
-        meta: SimStore,
-        grace_ms: u64,
-        now: impl Fn() -> u64 + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(meta: SimStore, grace_ms: u64, clock: StoreClock) -> Self {
         Self {
             meta,
             found: Arc::default(),
             grace_ms,
-            now: Arc::new(now),
+            clock,
         }
     }
 
@@ -310,7 +344,7 @@ impl Referee {
             .collect();
         loglets.dedup();
         for loglet in loglets {
-            let now = (self.now)();
+            let now = self.clock.now();
             self.flag(check_grace(
                 &chain,
                 Item::Loglet(loglet),
@@ -324,7 +358,7 @@ impl Referee {
     fn snapshot_delete(&self, id: SnapshotId) {
         let Some(chain) = self.chain() else { return };
         self.flag(check_snapshot_delete(&chain, id));
-        let now = (self.now)();
+        let now = self.clock.now();
         self.flag(check_grace(&chain, Item::Snapshot(id), now, self.grace_ms));
     }
 
@@ -357,9 +391,13 @@ struct Inner {
     rng: Rng,
     bugs: StoreBugs,
     counters: Counters,
+    clock: StoreClock,
     /// Every value that was written under each key and took effect, oldest first. Deletes do not
     /// touch it: it is what the log held, whatever trim removed since.
     journal: BTreeMap<StoreKey, Vec<Vec<u8>>>,
+    /// The slots trim deleted from a watched store. A late write into one of them is not in the
+    /// log, so it stays out of the journal.
+    trimmed: BTreeSet<StoreKey>,
     referee: Option<Referee>,
 }
 
@@ -368,7 +406,14 @@ impl Inner {
         key.slot().is_some()
     }
 
-    fn handle(&mut self, req: StoreRequest) -> StoreResponse {
+    /// Runs `req` and gives the answer the store's time at that moment.
+    fn handle(&mut self, req: StoreRequest) -> Timed<StoreResponse> {
+        let at = Some(WallTime::new(self.clock.now()));
+        let value = self.apply(req);
+        Timed { value, at }
+    }
+
+    fn apply(&mut self, req: StoreRequest) -> StoreResponse {
         let slot_write = match &req {
             StoreRequest::PutIfAbsent { key, .. } if Self::is_slot(key) => Some(key.clone()),
             _ => None,
@@ -393,7 +438,10 @@ impl Inner {
             StoreResponse::PutIfAbsent(Ok(PutIfAbsentOutcome::Written(_)))
                 | StoreResponse::PutIfVersion(Ok(PutIfVersionOutcome::Written(_)))
         );
-        if took_effect && let Some((key, value)) = written {
+        if took_effect
+            && let Some((key, value)) = written
+            && !self.trimmed.contains(&key)
+        {
             self.journal.entry(key).or_default().push(value);
         }
         match response {
@@ -439,6 +487,7 @@ impl Inner {
         };
         if let Some(referee) = &self.referee {
             let mut doomed = self.mem.keys_between(from, to);
+            self.trimmed.extend(doomed.iter().cloned());
             if let Some((low, high)) = &overrun {
                 doomed.extend(self.mem.keys_between(low, high));
             }
@@ -479,7 +528,9 @@ impl SimStore {
             rng: Rng::new(sub_seed(seed ^ 0xb06)),
             bugs,
             counters,
+            clock: StoreClock::default(),
             journal: BTreeMap::new(),
+            trimmed: BTreeSet::new(),
             referee: None,
         };
         Self {
@@ -487,6 +538,13 @@ impl SimStore {
             link: None,
             probe: None,
         }
+    }
+
+    /// The same store, with the time of its answers from `clock`.
+    #[must_use]
+    pub fn timed_by(self, clock: StoreClock) -> Self {
+        locked(&self.state).clock = clock;
+        self
     }
 
     /// The same store, with deletes checked by `referee`.
@@ -536,7 +594,7 @@ impl SimStore {
     }
 
     /// Every value written under `key` that took effect, oldest first, including those a
-    /// delete removed since.
+    /// delete removed since, but not one written into a slot after a delete.
     pub fn journal(&self, key: &StoreKey) -> Vec<Vec<u8>> {
         locked(&self.state)
             .journal
@@ -552,7 +610,7 @@ impl SimStore {
 
     /// Runs `req` on the store: through the link if there is one, which may delay it, fail it,
     /// apply it and lose the answer, or never apply it.
-    async fn call(&self, req: StoreRequest) -> Result<StoreResponse, Failure> {
+    async fn call(&self, req: StoreRequest) -> Result<Timed<StoreResponse>, Failure> {
         let write = matches!(
             req,
             StoreRequest::PutIfAbsent { .. } | StoreRequest::PutIfVersion { .. }
@@ -565,16 +623,27 @@ impl SimStore {
     }
 }
 
+/// A call that failed on the way: the store gave no answer, so there is no time either.
+fn failed<T, E>(error: E) -> Timed<Result<T, E>> {
+    Timed {
+        value: Err(error),
+        at: None,
+    }
+}
+
 impl CasStore for SimStore {
     async fn put_if_absent(
         &self,
         key: StoreKey,
         value: StoreValue,
-    ) -> Result<PutIfAbsentOutcome, WriteError> {
+    ) -> Timed<Result<PutIfAbsentOutcome, WriteError>> {
         match self.call(StoreRequest::PutIfAbsent { key, value }).await {
-            Ok(StoreResponse::PutIfAbsent(r)) => r,
+            Ok(Timed {
+                value: StoreResponse::PutIfAbsent(value),
+                at,
+            }) => Timed { value, at },
             Ok(other) => unreachable!("a put-if-absent was answered with {other:?}"),
-            Err(failure) => Err(failure.write()),
+            Err(failure) => failed(failure.write()),
         }
     }
 
@@ -583,32 +652,41 @@ impl CasStore for SimStore {
         key: StoreKey,
         value: StoreValue,
         expected: StoreVersion,
-    ) -> Result<PutIfVersionOutcome, WriteError> {
+    ) -> Timed<Result<PutIfVersionOutcome, WriteError>> {
         let req = StoreRequest::PutIfVersion {
             key,
             value,
             expected,
         };
         match self.call(req).await {
-            Ok(StoreResponse::PutIfVersion(r)) => r,
+            Ok(Timed {
+                value: StoreResponse::PutIfVersion(value),
+                at,
+            }) => Timed { value, at },
             Ok(other) => unreachable!("a put-if-version was answered with {other:?}"),
-            Err(failure) => Err(failure.write()),
+            Err(failure) => failed(failure.write()),
         }
     }
 
-    async fn get(&self, key: StoreKey) -> Result<Option<Stored>, ReadError> {
+    async fn get(&self, key: StoreKey) -> Timed<Result<Option<Stored>, ReadError>> {
         match self.call(StoreRequest::Get { key }).await {
-            Ok(StoreResponse::Get(r)) => r,
+            Ok(Timed {
+                value: StoreResponse::Get(value),
+                at,
+            }) => Timed { value, at },
             Ok(other) => unreachable!("a get was answered with {other:?}"),
-            Err(failure) => Err(failure.read()),
+            Err(failure) => failed(failure.read()),
         }
     }
 
-    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Result<Page, ReadError> {
+    async fn list_from(&self, from: StoreKey, limit: ListLimit) -> Timed<Result<Page, ReadError>> {
         match self.call(StoreRequest::ListFrom { from, limit }).await {
-            Ok(StoreResponse::ListFrom(r)) => r,
+            Ok(Timed {
+                value: StoreResponse::ListFrom(value),
+                at,
+            }) => Timed { value, at },
             Ok(other) => unreachable!("a list was answered with {other:?}"),
-            Err(failure) => Err(failure.read()),
+            Err(failure) => failed(failure.read()),
         }
     }
 }

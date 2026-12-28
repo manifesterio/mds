@@ -1,20 +1,22 @@
 //! A whole server on stores the test supplies: in-memory stores injected through `serve_with`,
-//! real gRPC over in-process connections, and a wall clock and replica ids the test controls.
+//! real gRPC over in-process connections, and a store clock and replica ids the test controls.
 //! Needs no backend.
 mod common;
 
 use common::mem::{
-    GRACE_MS, Mem, Served, config, env_of, gated, injected, numbered, overload, put, start, submit,
+    GRACE_MS, Mem, START_MS, Served, config, env_of, gated, injected, numbered, overload, put,
+    start, submit,
 };
 use pulicat_core::{
     BucketName, CasStore, Chain, KeyPrefix, KvState, PutIfVersionOutcome, ReplicaId,
-    SnapshotLocation, StoreValue, StoredChain, VirtualTableId, WallTime, chain_key, encode_chain,
+    SnapshotLocation, StoreKey, StoreRequest, StoreResponse, StoreValue, StoredChain, Timed,
+    TrimError, VirtualTableId, WriteError, chain_key, encode_chain,
 };
 use pulicat_proto::in_process;
 use pulicat_server::MAX_REQUESTS_IN_PROGRESS;
 use pulicat_server::config::Config;
 use pulicat_server::driver::Driver;
-use pulicat_server::env::{DynStore, Injected, ReplicaIds, WallClock};
+use pulicat_server::env::{BoxFuture, DynStore, Injected, ReplicaIds};
 use pulicat_server::pb;
 use pulicat_server::pb::admin_client::AdminClient;
 use pulicat_server::pb::kv_client::KvClient;
@@ -30,18 +32,14 @@ use tonic::transport::Channel;
 use tonic::{Code, Status};
 
 async fn chain_of(meta: &Mem) -> Chain {
-    let stored = meta.get(chain_key()).await.unwrap().unwrap();
+    let stored = meta.get(chain_key()).await.value.unwrap().unwrap();
     StoredChain::from_stored(&stored).unwrap().chain().clone()
 }
 
 #[tokio::test]
 async fn an_injected_server_serves_puts_gets_and_snapshots() {
     let mut s = start(config("injected"), |i| {
-        env_of(
-            i,
-            WallClock::from_fn(|| 1_000_000),
-            ReplicaIds::from_fn(|| ReplicaId::new(1)),
-        )
+        env_of(i, ReplicaIds::from_fn(|| ReplicaId::new(1)))
     })
     .await;
     submit(&mut s.kv, put("k", b"v")).await;
@@ -63,10 +61,7 @@ async fn an_injected_server_serves_puts_gets_and_snapshots() {
 
 #[tokio::test]
 async fn an_extend_to_a_backend_the_injected_stores_do_not_serve_is_invalid() {
-    let mut s = start(config("injected"), |i| {
-        env_of(i, WallClock::system(), ReplicaIds::random())
-    })
-    .await;
+    let mut s = start(config("injected"), |i| env_of(i, ReplicaIds::random())).await;
     let extend = pb::ExtendRequest {
         after: 1,
         new: Some(pb::LogletConfig {
@@ -82,7 +77,7 @@ async fn an_extend_to_a_backend_the_injected_stores_do_not_serve_is_invalid() {
 /// Adds snapshot attempts to the stored chain until its record has less than 10 bytes left. That
 /// is too little for one more attempt or one more sealed loglet.
 async fn fill_chain_record(meta: &Mem) {
-    let stored = meta.get(chain_key()).await.unwrap().unwrap();
+    let stored = meta.get(chain_key()).await.value.unwrap().unwrap();
     let mut chain = StoredChain::from_stored(&stored).unwrap().chain().clone();
     // Long prefixes fill most of the record quickly, and empty ones fill what is left.
     for prefix in ["p".repeat(512), String::new()] {
@@ -91,7 +86,7 @@ async fn fill_chain_record(meta: &Mem) {
             prefix: KeyPrefix::try_from(prefix).unwrap(),
         };
         loop {
-            let (next, _) = chain.with_attempt(WallTime::new(0), at.clone()).unwrap();
+            let (next, _) = chain.with_attempt(at.clone()).unwrap();
             if encode_chain(&next).unwrap().len() > StoreValue::MAX_LEN {
                 break;
             }
@@ -100,18 +95,14 @@ async fn fill_chain_record(meta: &Mem) {
     }
     let value = StoreValue::try_from(encode_chain(&chain).unwrap()).unwrap();
     let version = stored.version().clone();
-    let written = meta.put_if_version(chain_key(), value, version).await;
+    let Timed { value: written, .. } = meta.put_if_version(chain_key(), value, version).await;
     assert!(matches!(written, Ok(PutIfVersionOutcome::Written(_))));
 }
 
 #[tokio::test]
 async fn a_full_chain_record_refuses_an_extend_until_a_trim_makes_room() {
     let mut s = start(config("injected"), |i| {
-        env_of(
-            i,
-            WallClock::from_fn(|| 1_000_000),
-            ReplicaIds::from_fn(|| ReplicaId::new(1)),
-        )
+        env_of(i, ReplicaIds::from_fn(|| ReplicaId::new(1)))
     })
     .await;
     submit(&mut s.kv, numbered(0)).await;
@@ -132,6 +123,10 @@ async fn a_full_chain_record_refuses_an_extend_until_a_trim_makes_room() {
     assert!(chain_of(&s.meta).await == full, "the chain changed");
     submit(&mut s.kv, numbered(1)).await;
 
+    // The first trim starts the grace of the attempts, which must fit in the full record too.
+    let early = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
+    assert!(early.deleted.is_empty(), "{early:?}");
+    s.meta.clock.fetch_add(GRACE_MS, Ordering::SeqCst);
     s.admin.trim(pb::TrimRequest {}).await.unwrap();
     let extended = s.admin.extend(extend).await.unwrap().into_inner().result;
     assert!(
@@ -142,29 +137,51 @@ async fn a_full_chain_record_refuses_an_extend_until_a_trim_makes_room() {
 }
 
 #[tokio::test]
-async fn the_snapshot_and_trim_grace_use_the_injected_clock() {
-    let now = Arc::new(AtomicU64::new(1_000_000));
-    let clock = Arc::clone(&now);
-    let mut s = start(config("injected"), |i| {
-        let wall = WallClock::from_fn(move || clock.load(Ordering::SeqCst));
-        env_of(i, wall, ReplicaIds::random())
-    })
-    .await;
+async fn the_snapshot_and_trim_grace_use_the_clock_of_the_store() {
+    let mut s = start(config("injected"), |i| env_of(i, ReplicaIds::random())).await;
     submit(&mut s.kv, put("k", b"v")).await;
     s.admin.snapshot(pb::SnapshotRequest {}).await.unwrap();
 
     let chain = chain_of(&s.meta).await;
     assert!(!chain.garbage().is_empty());
-    assert!(chain.garbage().iter().all(|g| g.since().get() == 1_000_000));
+    assert!(chain.garbage().iter().all(|g| g.since().get() == START_MS));
 
-    now.store(1_000_000 + GRACE_MS - 1, Ordering::SeqCst);
+    s.meta.clock.fetch_add(GRACE_MS - 1, Ordering::SeqCst);
     let early = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
     assert!(early.deleted.is_empty(), "{early:?}");
     assert!(!early.waiting.is_empty());
 
-    now.store(1_000_000 + GRACE_MS, Ordering::SeqCst);
+    s.meta.clock.fetch_add(1, Ordering::SeqCst);
     let due = s.admin.trim(pb::TrimRequest {}).await.unwrap().into_inner();
     assert!(!due.deleted.is_empty(), "{due:?}");
+}
+
+/// A store whose answers carry no time.
+struct Untimed(Mem);
+
+impl DynStore for Untimed {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>> {
+        Box::pin(async move {
+            let value = self.0.execute(req).await.value;
+            Timed { value, at: None }
+        })
+    }
+
+    fn delete_run(&self, from: StoreKey, to: StoreKey) -> BoxFuture<'_, Result<(), TrimError>> {
+        DynStore::delete_run(&self.0, from, to)
+    }
+}
+
+#[tokio::test]
+async fn a_meta_store_that_gives_no_time_stops_the_start() {
+    let (mut injected, ..) = injected();
+    injected.meta = Arc::new(Untimed(Mem::default()));
+    let (client, _kv) = in_process::pair();
+    let (admin, _admin) = in_process::pair();
+    let env = env_of(injected, ReplicaIds::random());
+    let started = serve_with(env, Connections { client, admin }, config("injected")).await;
+    let error = started.unwrap_err().to_string();
+    assert!(error.contains("carry no time"), "{error}");
 }
 
 async fn snapshot(admin: &mut AdminClient<Channel>) -> pb::SnapshotResponse {
@@ -174,10 +191,7 @@ async fn snapshot(admin: &mut AdminClient<Channel>) -> pb::SnapshotResponse {
 
 #[tokio::test]
 async fn a_snapshot_with_nothing_new_answers_the_published_one_and_changes_nothing() {
-    let mut s = start(config("injected"), |i| {
-        env_of(i, WallClock::system(), ReplicaIds::random())
-    })
-    .await;
+    let mut s = start(config("injected"), |i| env_of(i, ReplicaIds::random())).await;
     submit(&mut s.kv, numbered(1)).await;
     let first = snapshot(&mut s.admin).await;
     let chain = chain_of(&s.meta).await;
@@ -194,6 +208,58 @@ async fn a_snapshot_with_nothing_new_answers_the_published_one_and_changes_nothi
     assert!(next.covers > first.covers, "{next:?} after {first:?}");
     assert_eq!(s.snapshots.objects.lock().unwrap().len(), 2);
     s.running.stop().await;
+}
+
+/// Applies the first write that records a snapshot attempt, but says that its outcome is unknown.
+struct UnclearAttempt {
+    inner: Arc<Mem>,
+    /// The id of that attempt; 0 before it.
+    id: AtomicU64,
+}
+
+impl DynStore for UnclearAttempt {
+    fn execute(&self, req: StoreRequest) -> BoxFuture<'_, Timed<StoreResponse>> {
+        Box::pin(async move {
+            let replaces = matches!(req, StoreRequest::PutIfVersion { .. });
+            let answer = self.inner.execute(req).await;
+            if !replaces || self.id.load(Ordering::SeqCst) != 0 {
+                return answer;
+            }
+            let chain = chain_of(&self.inner).await;
+            if chain.garbage().is_empty() {
+                return answer;
+            }
+            self.id.store(chain.version().get(), Ordering::SeqCst);
+            Timed {
+                value: StoreResponse::PutIfVersion(Err(WriteError::Indeterminate)),
+                at: None,
+            }
+        })
+    }
+
+    fn delete_run(&self, from: StoreKey, to: StoreKey) -> BoxFuture<'_, Result<(), TrimError>> {
+        DynStore::delete_run(&*self.inner, from, to)
+    }
+}
+
+/// Two servers that start a snapshot of the same chain write the same record. Neither may use the
+/// id in it unless the store said that its own write was the one that counted.
+#[tokio::test]
+async fn a_snapshot_never_uses_the_id_of_an_attempt_that_may_be_of_another_server() {
+    let (mut injected, inner, snapshots) = injected();
+    let id = AtomicU64::new(0);
+    let meta = Arc::new(UnclearAttempt { inner, id });
+    injected.meta = Arc::clone(&meta) as Arc<dyn DynStore>;
+    let (running, mut kv, mut admin) = server_on(&injected, config("injected")).await;
+    submit(&mut kv, numbered(1)).await;
+    let done = snapshot(&mut admin).await;
+
+    let unclear = meta.id.load(Ordering::SeqCst);
+    assert_ne!(unclear, 0, "no attempt was recorded");
+    assert_ne!(done.snapshot_id, unclear);
+    let objects = snapshots.objects.lock().unwrap().len();
+    assert_eq!(objects, 1);
+    running.stop().await;
 }
 
 /// Moves the log to another table, as an operator does. Returns the id of the loglet this seals.
@@ -215,10 +281,7 @@ async fn move_log(s: &mut Served) -> u64 {
 /// taken for a table with nothing new.
 #[tokio::test]
 async fn a_snapshot_after_an_extend_covers_the_commit_before_the_extend() {
-    let mut s = start(config("injected"), |i| {
-        env_of(i, WallClock::system(), ReplicaIds::random())
-    })
-    .await;
+    let mut s = start(config("injected"), |i| env_of(i, ReplicaIds::random())).await;
     submit(&mut s.kv, numbered(1)).await;
     let first = snapshot(&mut s.admin).await;
     submit(&mut s.kv, numbered(2)).await;
@@ -235,10 +298,7 @@ async fn a_snapshot_after_an_extend_covers_the_commit_before_the_extend() {
 /// committed there is no new snapshot, and the caller must be told.
 #[tokio::test]
 async fn a_snapshot_after_an_extend_of_a_quiet_table_is_refused_until_the_next_commit() {
-    let mut s = start(config("injected"), |i| {
-        env_of(i, WallClock::from_fn(|| 1_000_000), ReplicaIds::random())
-    })
-    .await;
+    let mut s = start(config("injected"), |i| env_of(i, ReplicaIds::random())).await;
     submit(&mut s.kv, numbered(1)).await;
     snapshot(&mut s.admin).await;
     let moved = move_log(&mut s).await;
@@ -264,7 +324,7 @@ async fn server_on(
 ) -> (Running, KvClient<Channel>, AdminClient<Channel>) {
     let (client, kv_channel) = in_process::pair();
     let (admin, admin_channel) = in_process::pair();
-    let env = env_of(injected.clone(), WallClock::system(), ReplicaIds::random());
+    let env = env_of(injected.clone(), ReplicaIds::random());
     let running = serve_with(env, Connections { client, admin }, config)
         .await
         .unwrap();
@@ -317,10 +377,7 @@ async fn replica_ids_come_from_the_injected_source() {
     let ids = ReplicaIds::from_fn(move || {
         ReplicaId::new(u128::from(counter.fetch_add(1, Ordering::SeqCst)) + 100)
     });
-    let _ = start(config("injected"), |i| {
-        env_of(i, WallClock::system(), ids.clone())
-    })
-    .await;
+    let _ = start(config("injected"), |i| env_of(i, ids.clone())).await;
     assert!(drawn.load(Ordering::SeqCst) >= 1, "the server drew no id");
 
     let (injected, meta, _) = injected();
