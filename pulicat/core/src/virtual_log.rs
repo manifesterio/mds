@@ -968,7 +968,7 @@ mod tests {
     }
     /// What the stores' clocks show `n` nanoseconds after the start of a test.
     fn store_time(n: u64) -> Option<WallTime> {
-        Some(WallTime::new(1_796_378_400_000 + n / MS))
+        (n / MS).checked_add(1_796_378_400_000).map(WallTime::new)
     }
     fn dcfg() -> LogletConfig {
         LogletConfig::Dynamo {
