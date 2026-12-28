@@ -305,3 +305,22 @@ impl Running {
         .await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn accepted_client_connections_have_tcp_nodelay_set() {
+        let any_port = "127.0.0.1:0".parse().unwrap();
+        let (mut connections, bound) = Connections::bind(&Listen {
+            client: any_port,
+            admin: any_port,
+        })
+        .unwrap();
+        let _client = std::net::TcpStream::connect(bound.client_addr).unwrap();
+        let accepted = connections.client.next().await.unwrap().unwrap();
+        assert!(accepted.nodelay().unwrap());
+    }
+}
