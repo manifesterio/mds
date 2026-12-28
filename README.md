@@ -94,16 +94,24 @@ groups, and topic and config administration.
 ## How it works
 
 ```mermaid
-flowchart LR
-    P[Producers] --> B
-    B --> C[Consumers]
+flowchart TB
+    subgraph A[Your Kafka clients]
+        P[Producers]
+        C[Consumers]
+    end
     subgraph M[manifester]
         B[Brokers<br/>stateless]
         K[Metadata store<br/>Pulicat]
     end
-    B <-->|records| S[(Object storage)]
+    subgraph T[Your storage]
+        S[(Object storage)]
+        D[(DynamoDB, PostgreSQL<br/>or S3)]
+    end
+    P -->|produce| B
+    C -->|fetch| B
+    B <--->|records| S
     B <-->|offsets, topics, groups| K
-    K <-->|replicated log| D[(DynamoDB, PostgreSQL<br/>or S3)]
+    K <-->|replicated log| D
 ```
 
 1. **Batch.** A broker gathers records from all its producers, across partitions, for up to 250 ms
