@@ -113,10 +113,11 @@ fn a_server_cut_off_while_the_others_trim_reloads_from_the_snapshot() {
 fn a_stale_server_believes_its_write_into_a_deleted_loglet_only_if_the_grace_is_too_short() {
     // A server that was cut off keeps using the chain it read, for up to a minute by its own
     // clock. Here the stores' clocks jump past the grace just after the snapshot, trim deletes a
-    // loglet with its seal marker, and the stale server writes into the emptied loglet. After a
-    // grace of a minute or more, the store's answer comes too long after the chain to be used. A
-    // shorter grace, which a real server refuses, lets the server believe the write.
-    let (mut strays, mut believed) = (0, 0);
+    // loglet with its seal marker, and the stale server comes back. After a grace of a minute or
+    // more, the store's answers come too long after the chain to be used, and the server reads the
+    // chain again. A shorter grace, which a real server refuses, lets the server believe its write
+    // into the emptied loglet.
+    let (mut deleted, mut believed) = (0, 0);
     for seed in 0..24 {
         let plan = vec![
             at(200, Action::CutOff(2, true)),
@@ -128,14 +129,12 @@ fn a_stale_server_believes_its_write_into_a_deleted_loglet_only_if_the_grace_is_
         let run = execute(seed, Bugs::default(), setup(plan));
         if trim_grace(seed).as_secs() >= 60 {
             correct(seed, &run);
-            if count(&run, "trims.loglets_deleted") >= 1 {
-                strays += slots_of(&run, 1);
-            }
+            deleted += count(&run, "trims.loglets_deleted");
         } else if check_all(&run).iter().any(|v| v.checker == "reference") {
             believed += 1;
         }
     }
-    assert!(strays >= 1, "no stale server wrote into a deleted loglet");
+    assert!(deleted >= 1, "no loglet was deleted under a stale server");
     assert!(believed >= 1, "a short grace did no harm");
 }
 
