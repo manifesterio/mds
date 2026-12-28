@@ -63,7 +63,9 @@ pub struct Bound {
 impl Connections<TcpIncoming, TcpIncoming> {
     /// Binds both TCP listeners; also returns the bound addresses (port 0 resolves here).
     pub fn bind(listen: &Listen) -> Result<(Self, Bound), BoxError> {
-        let client = TcpIncoming::bind(listen.client)?;
+        // Without this the kernel can hold the end of a reply until the client acknowledges the
+        // start of it, which takes a Linux client about 40 ms.
+        let client = TcpIncoming::bind(listen.client)?.with_nodelay(Some(true));
         let admin = TcpIncoming::bind(listen.admin)?;
         let bound = Bound {
             client_addr: client.local_addr()?,
@@ -303,5 +305,24 @@ impl Running {
         }
         .instrument(self.span)
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn accepted_client_connections_have_tcp_nodelay_set() {
+        let any_port = "127.0.0.1:0".parse().unwrap();
+        let (mut connections, bound) = Connections::bind(&Listen {
+            client: any_port,
+            admin: any_port,
+        })
+        .unwrap();
+        let _client = std::net::TcpStream::connect(bound.client_addr).unwrap();
+        let accepted = connections.client.next().await.unwrap().unwrap();
+        assert!(accepted.nodelay().unwrap());
     }
 }
