@@ -63,7 +63,9 @@ pub struct Bound {
 impl Connections<TcpIncoming, TcpIncoming> {
     /// Binds both TCP listeners; also returns the bound addresses (port 0 resolves here).
     pub fn bind(listen: &Listen) -> Result<(Self, Bound), BoxError> {
-        let client = TcpIncoming::bind(listen.client)?;
+        // Without this the kernel can hold the end of a reply until the client acknowledges the
+        // start of it, which takes a Linux client about 40 ms.
+        let client = TcpIncoming::bind(listen.client)?.with_nodelay(Some(true));
         let admin = TcpIncoming::bind(listen.admin)?;
         let bound = Bound {
             client_addr: client.local_addr()?,
