@@ -158,7 +158,7 @@ pub fn describe(key: &[u8], value: &[u8]) -> (&'static str, String) {
     }
 }
 
-fn message<M: Message + Default>(bytes: &[u8]) -> String {
+fn message<M: Message + Default + std::fmt::Debug>(bytes: &[u8]) -> String {
     match M::decode(bytes) {
         Ok(m) => format!("{m:?}"),
         Err(e) => format!("{} (not a {}: {e})", raw(bytes), short_name::<M>()),
