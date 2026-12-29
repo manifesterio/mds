@@ -2209,6 +2209,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mds-inspect"
+version = "0.2.0"
+dependencies = [
+ "mds-kafka-broker-core",
+ "mds-kafka-broker-storage",
+ "prost",
+ "pulicat-adapters",
+ "pulicat-core",
+ "pulicat-decode",
+ "pulicat-proto",
+ "serde_json",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "mds-kafka-broker-core"
 version = "0.2.0"
 dependencies = [

@@ -1,0 +1,27 @@
+[package]
+name = "mds-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "mds-inspect"
+path = "src/main.rs"
+
+[dependencies]
+mds-kafka-broker-storage = { path = "../../kafka/broker/storage" }
+pulicat-adapters = { path = "../../pulicat/adapters" }
+pulicat-core = { path = "../../pulicat/core" }
+pulicat-decode = { path = "../../pulicat/decode" }
+pulicat-proto = { path = "../../pulicat/proto" }
+prost = "0.14"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen"] }
+
+[dev-dependencies]
+mds-kafka-broker-core = { path = "../../kafka/broker/core" }
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ members = [
     "tests/cluster-sim",
     "tests/e2e",
     "tests/kafka-conformance",
+    "tools/inspect",
     "tools/stress",
 ]
 
