@@ -175,7 +175,7 @@ there is.
 | `remote.log.delete.on.disable` | `false` | Accepted, no effect | Stored and described. |
 | `remote.storage.enable` | `false` | Accepted, no effect | Stored and described. `true` answers INVALID_CONFIG, as 3.9.1 does with tiered storage off. |
 | `retention.bytes` | `-1` | Applied | Applied as Kafka 3.9.1 applies it. |
-| `retention.ms` | `604800000` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `retention.ms` | `604800000` | Applied | Counts from the time a broker commits the records (K66). Kafka 3.9.1 counts from the largest record timestamp of a segment. |
 | `segment.bytes` | `1073741824` | Accepted, no effect | Stored and described. |
 | `segment.index.bytes` | `10485760` | Accepted, no effect | Stored and described. |
 | `segment.jitter.ms` | `0` | Accepted, no effect | Stored and described. |

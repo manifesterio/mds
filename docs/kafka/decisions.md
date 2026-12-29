@@ -119,6 +119,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   off, because accepting it would suggest tiering is on. Decided on 2026-12-16.
 - Reason: clients set many configs by habit and fail if they are refused; applying only what the
   design can honour keeps the broker honest, and the document says which is which.
+- Amended on 2026-12-29 by K72: a topic whose `cleanup.policy` is `compact` alone gets no retention
+  and refuses DeleteRecords, before compaction is built.
 
 **K14. Topics are auto-created as in Kafka 3.9.1, except internal names.**
 - A Metadata request with `allow_auto_topic_creation` creates an unknown topic with `num.partitions`
@@ -206,6 +208,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   would ever clean it up. The cost is one op per topic per segment.
 - Amended on 2026-12-14 by K48: the check costs one op per topic, and the number of partitions in a
   file is no longer bounded by it.
+- Amended on 2026-12-29 by K70: the job starts on a `td/{num}` only once it is older than the GC
+  delay.
 
 **K23. Brokers heartbeat every 2 s and are dead after 9 s.**
 - Kafka 3.9.1's defaults (`broker.heartbeat.interval.ms` 2000, `broker.session.timeout.ms` 9000).
@@ -287,6 +291,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   recorded name, 10 minutes (the read grace) after the commit that replaced it; a reserved output
   that never committed is deleted after a 15-minute reservation TTL, and a multipart upload is
   aborted by its recorded upload id. The orphan sweep for fenced runs stays.
+- Amended on 2026-12-29 by K65 and K67: a level-0 file is found dead by the trim of the file
+  records, and the queue `gc/{run}/{due}/{seq}` and the run as its owner stay as written here.
 
 **K30. Every job and leader is placed by rendezvous hashing over the live brokers.**
 - A live run owns its own files. Everything else goes to the live broker with the highest
@@ -300,6 +306,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   (FindCoordinator). Retention moves to the planner. Decided on 2026-12-14: a group's coordinator
   may be in another zone. Group traffic (heartbeats, joins, offset commits) is small metadata and
   may cross zones; data never does.
+- Amended on 2026-12-29 by K67: the rendezvous of a fenced run's sweep also names the broker that
+  deletes the run's dead files. A live run still deletes its own.
 
 **K31. Retention runs every 5 minutes per partition and removes whole ranges.**
 - The partition's owner moves `s` past the longest prefix of whole ranges whose newest timestamp
@@ -312,6 +320,9 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-14 by K52: retention removes whole windows. The central planner moves each
   partition's log start past expired window records and queues the window's files and index object
   for GC. Slow lanes can hold data up to 1 hour past retention.
+- Amended on 2026-12-29 by K64, K66 and K69: until E19 writes windows, retention works on the slices
+  of the file records. Age counts from the commit time, not from the newest timestamp. The pass no
+  longer deletes producer state.
 
 **K32. A group lives in its owner's memory; each completed generation is written.**
 - The owner (K30) runs JoinGroup, SyncGroup, Heartbeat and LeaveGroup in memory, as Kafka 3.9.1's
@@ -503,6 +514,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   short.
 - Reason: the conventions forbid a parameter that only tests use. These are real operating knobs,
   and they let the simulation reach days of behaviour in seconds.
+- Amended on 2026-12-29 by K73 and K74: the retention interval drives every job of a broker except
+  the group jobs, the settings have names, and the producer history joins them.
 
 **K48. A level-0 file commits with one Append that moves every partition's counter.**
 - A broker flushes a file `wal/{run}/{seq}` every 250 ms or 8 MiB (K40), holding a slice of every
@@ -524,6 +537,7 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - K26's locators point at the ingest sequence of the file record instead of an entry.
 - Amended on 2026-12-17 by K59 and K60: `put_if` no longer holds producer state, only the claim of a
   producer not seen before, and a partition may have several slices in a file record.
+- Amended on 2026-12-29 by K66: the file record also holds the time of its commit.
 
 **K49. Recent data is read from the `i/` records, kept in memory.**
 - Brokers follow `i/` with a Scan from the last sequence they saw and keep the file records of data
@@ -543,6 +557,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   otherwise the file records are read again from the watermark. A slice's offsets come from K63.
 - Amended on 2026-12-21: the read of `pl/wm` comes with E19, which writes it. Until then a broker
   follows `i/` from the first record and keeps every record.
+- Amended on 2026-12-29 by K65: from E18 on, a broker follows `i/` from the first record that still
+  exists, and drops the records that were trimmed.
 
 **K50. Compaction copies each byte once: split into lane files, in windows.**
 - This replaces K28. It is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13)
@@ -593,6 +609,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   stays.
 - Reason: one planner sees the whole picture (rates, lanes, windows), which per-partition owners
   could not; the lease and the version checks keep it stateless.
+- Amended on 2026-12-29 by K67: the planner does not delete level-0 files. Each file's own run does,
+  from the queue `gc/{run}/{due}/{seq}`. The planner's queue is for lane files and index objects.
 
 **K52. A lane-window is sealed and indexed once; retention removes whole windows.**
 - A lane-window is sealed when its window has closed, all its level-0 data is split, and no merge
@@ -742,6 +760,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   that was already stored through another one.
 - Also found: the state could not have held its own file's ingest sequence, as K48 had it. That number
   is given when the commit applies, and a `put_if` value is stored exactly as sent.
+- Amended on 2026-12-29 by K67 and K74: the 5 minutes are the default of a setting, and the count
+  down from a run's `reserved` stops at the last number whose `w/` record was deleted.
 
 **K60. A file record lists slices, and sequences are checked just before the commit. Proposed on
 2026-12-17, confirmed on 2026-12-18.**
@@ -772,6 +792,7 @@ confirmed on 2026-12-18.**
   commit, the heartbeat and the registry do not.
 - Reason: 20 brokers with 48 slots and 3 calls of their own make 1,020, so neither limit is met, and
   a flood of Metadata requests cannot crowd out a commit or a heartbeat.
+- Amended on 2026-12-29 by K75: the calls of the background jobs wait for these slots too.
 
 **K63. A slice's base offset comes from `i` read together with the partition's counter. Decided on
 2026-12-21.**
@@ -785,3 +806,173 @@ confirmed on 2026-12-18.**
 - Reason: counting forward from the first record works only while a broker holds every record since
   the first, which ends when the planner's watermark trims them (K51). Returning the counters from
   a Scan would change D91.
+
+**K64. Retention and trim run on one broker, the one the planner's hash names. Decided on
+2026-12-29.**
+- In every pass (K73), the live broker with the highest hash("planner", node ID) moves the log
+  starts of all partitions and finds the files that are dead. K30 and K31 already read this way
+  after K51 and K52. The planner's other jobs come with E19.
+- Until E19 writes entries and windows, retention works on the slices of the file records that the
+  broker holds in memory. The broker reads `i` and each partition's `l` and `s`, Linearizable, and
+  puts a new start at the version it read. A version mismatch means that DeleteRecords moved the
+  start, and that partition waits for the next pass. The start never moves back and never passes the
+  end.
+- Rejected: one owner per partition, as the E18 text of plan.md had it.
+- Reason: a level-0 file holds slices of many partitions. It is dead only when every slice is below
+  its partition's log start or belongs to a deleted topic. One owner decides that from memory.
+  Owners per partition would need a second step by another broker.
+
+**K65. Trim removes the oldest file records, in order, up to the first live one. Decided on
+2026-12-29.**
+- The trim point is the smallest ingest sequence, over all partitions, of a partition's first live
+  slice. A slice of a deleted topic counts as dead. Every file record below the point is dead.
+- The owner goes from the oldest record up to the trim point, 50 files a `Submit`. For each file it
+  puts `gc/{run}/{due}/{seq}` (K67) and deletes `i/{seq}` if it exists. The delete is the claim, so
+  two owners during a membership change queue a file once.
+- A broker starts at the first file record that exists. When a record it reads is past the next
+  number, the records between were trimmed, and it drops what it holds below. In each pass it drops
+  trimmed records from memory. A read that finds no record for its offset reads the bounds again,
+  Linearizable. A fetch then answers OFFSET_OUT_OF_RANGE when the offset is below the start, and a
+  ListOffsets search goes on from the new start.
+- Cost: one partition with long or infinite retention keeps every later file in S3 until E19. A
+  topic that is only compacted (K72) does this from its first record.
+- Rejected: deleting the object of any dead file and marking its record dead, with the records still
+  trimmed in order. It would free S3 earlier, but E19 replaces the trim point, so the simpler rule
+  is enough until then.
+- Rejected: deleting any dead record. A broker finds a slice's offsets by counting back over the
+  records it holds (K63). A restarted broker would count across a hole and could serve wrong bytes,
+  so it would need a floor per partition.
+- Reason: in-order trim leaves no hole among the records, so K63's count stays right.
+
+**K66. `retention.ms` counts from the commit time. Decided on 2026-12-29.**
+- The file record gains `created_ms`, the committing broker's clock at the commit. Before this, only
+  `w/{run}/{seq}` held that time.
+- For a topic whose `cleanup.policy` holds `delete`, the new log start is the end of the longest run
+  of slices, from the oldest, that are older than `retention.ms`. Then `retention.bytes` applies:
+  the oldest slices go while the bytes left stay at or above the limit.
+- A file record with no time was written before this change. It counts as expired.
+- Rejected: the largest record timestamp of each slice, which is Kafka 3.9.1's rule. It adds about 6
+  bytes per slice to every file record.
+- Reason: one time per file is enough, and E19's windows are periods of commit time too (K50). It is
+  a listed difference in [compatibility.md](compatibility.md).
+
+**K67. The run that wrote a level-0 file deletes it from S3. Decided on 2026-12-29.**
+- A dead file waits in `gc/{run}/{due}/{seq}`, the queue of K29. `due` has 20 digits and is the time
+  of the trim plus the GC delay. The object is `wal/{run}/{seq}`.
+- A live run collects its own queue. It collects a file only when its own commit of that file has a
+  definite answer. The live broker with the highest hash of the run number collects the queue of a
+  fenced run.
+- To collect, the broker deletes the due objects by name, one object a call and 8 calls at once.
+  Then one `Submit` deletes their `gc/` and `w/` keys and moves `collected` in `r/{run}`: every `w/`
+  record of the run up to that number is gone. The rebuild of a producer's state (K59) stops there.
+- A run's queue stops at the first DELETE that fails, and the entry stays for the next pass. A crash
+  between the DELETE and the `Submit` repeats the DELETE later, and S3 accepts a DELETE of a missing
+  object.
+- A live run that uploaded a file it will not commit queues it before it commits the next file, due
+  after the orphan sweep delay.
+- Rejected: one owner for all files, with the queue `gc/{due}/{object}` that design.md shows for
+  E19. That owner needs a number in `r/{run}` that says which commits are settled, or it trusts that
+  no run sends a commit again 10 minutes later.
+- Rejected: S3's DELETE of many objects in one call.
+- Reason: `w/{run}/{seq}` is what stops a commit from applying twice (K59), and only the run knows
+  whether it can still send the commit again. Correctness never rests on a deadline (rule 5 of
+  [design.md](design.md)). E19 adds a second queue, for lane files and index objects.
+
+**K68. The cleanup of a fenced run keeps its fence for ever. Decided on 2026-12-29.**
+- The sweep runs once, the orphan sweep delay after `fenced_ms`. It deletes from S3 every number
+  from `collected` + 1 to `reserved` that has no `w/` record, and then writes `swept_ms` in
+  `r/{run}`.
+- When the run is swept and nothing is left under `w/{run}/` and `gc/{run}/`, the broker deletes the
+  `po/` records of the producers that the run still owns, then `r/{run}` and `pt/{run}`. It never
+  deletes `f/{run}`, which costs about 30 bytes per broker start.
+- Rejected: a `Check r/{run}` exists in every file commit, and then deleting both keys. It costs one
+  more op in every commit, and a file could hold 95 topics, not 96.
+- Reason: `f/{run}` is what refuses a commit of a fenced run. Without it a broker that wakes from a
+  long pause could commit again.
+
+**K69. A producer's `po/` record goes after 24 hours idle, or with its run. Decided on 2026-12-29.**
+- A live run deletes the record of a producer that has been idle for 24 hours, Kafka's
+  `producer.id.expiration.ms`. The records of a fenced run's producers go with the run (K68).
+- This replaces K31's deletion of producer state in the retention pass.
+- Reason: producer state has been in the memory of the producer's owner since K59. `po/{pid}` does
+  not say when the producer last sent a batch, so no other broker can tell that it is idle.
+
+**K70. A deleted topic's keys are cleared one GC delay after the delete. Decided on 2026-12-29.**
+- The job of K22 takes a `td/{num}` once it is older than the GC delay. The live broker with the
+  highest hash of the topic number deletes the keys under `d/{num}/`, 100 a `Submit`, and then
+  `td/{num}`.
+- The topic's bytes go with their files, because trim counts its slices as dead (K65).
+- Reason: a broker with an old topic cache would read a deleted counter as zero.
+
+**K71. A new log start holds at once on the broker that set it, and after about 1 s on the others.
+Decided on 2026-12-29.**
+- The broker that answers DeleteRecords puts the new start among the bounds it holds, so it refuses
+  a fetch below the start at once. Every other broker refuses it once the bounds it holds are 1 s
+  old and read again (K43). That read is Stale (K27), so a pulicat replica that is behind adds its
+  lag.
+- Produce answers the log start that the broker holds in memory, or 0 when it holds none.
+- Rejected: reading the start Linearizable in every fetch. K27 rejected Linearizable reads in Fetch
+  for their cost.
+
+**K72. A topic that is only compacted has no retention and refuses DeleteRecords. Decided on
+2026-12-29.**
+- When `cleanup.policy` does not hold `delete`, retention skips the topic, and DeleteRecords answers
+  POLICY_VIOLATION for its partitions.
+- Reason: Kafka 3.9.1 does the same.
+
+**K73. One interval drives the background jobs of a broker. Decided on 2026-12-29.**
+- Each run has one loop, which ends with the run. Every retention interval it does four steps in
+  order: retention and trim (K64), topic deletes (K70), the queues of dead files (K67), and the
+  sweep and cleanup of fenced runs (K68). A step acts only on what this broker owns. Group retention
+  keeps its own interval (K35).
+- Before each batch the loop waits until the produce gate and the fetch gate are open (K46). A batch
+  is one `Submit` or one group of 8 DELETEs.
+- The settings, with K47's defaults: `MDS_RETENTION_INTERVAL_MS` 300000, `MDS_GC_DELAY_MS` 600000,
+  `MDS_ORPHAN_SWEEP_DELAY_MS` 3600000 and `MDS_GROUP_RETENTION_INTERVAL_MS` 600000.
+- Rejected: an interval per job, which adds three settings.
+- Reason: with one interval an object goes 10 to 15 minutes after its file died: the GC delay, and
+  up to one interval more.
+
+**K74. The producer history is a setting, and the GC delay is never below it. Decided on
+2026-12-29.**
+- `MDS_PRODUCER_HISTORY_MS` is how far back K59 looks for the first file of a producer, 5 minutes by
+  default. A broker refuses to start when its GC delay is below it, because the rebuild reads the
+  footers of files that old, and their objects must still exist.
+- The simulation sets both to about 110 s and gains a quiet time at the end, so a seed takes about
+  2.3 times as long (estimated).
+- Rejected: keeping 5 minutes fixed, with seeds about 4 times as long (estimated).
+- Rejected: testing collection only in scenarios with fixed steps, and not in the seeds.
+- Reason: a seed lasts 80 to 105 simulated seconds, so with 5 minutes fixed no seed would reach the
+  deletion of an object.
+
+**K75. Background jobs wait for the 48 slots of client calls. Decided on 2026-12-29.**
+- A job makes one call to pulicat at a time, and each call waits for one of the 48 slots of K62.
+- Rejected: a slot of their own.
+- Reason: K62's sum for 20 brokers stays 1,020. One more call per broker makes 1,040, and pulicat
+  refuses more than 1,024.
+
+**K76. Two compatibility tests stay off the allow-lists, because of K37. Decided on 2026-12-29.**
+- The conformance case `api_versions::ranges_equal_the_apis_table` and the kafka-cli test
+  `broker_api_versions` expect Fetch from version 0. The broker lists Fetch from version 4 (K37), so
+  they cannot pass even when DeleteRecords is served.
+- `V1::Planned` is removed from the advertised table once DeleteRecords is served. The type then
+  cannot hold an API that is planned and not advertised.
+- Rejected: comparing with the table's advertised versions when the target is `manifester`.
+- Reason: a conformance case asserts what Kafka 3.9.1 does (K1), and Fetch from version 4 is a
+  listed difference.
+
+**K77. The compose file runs one broker, and the benchmark runs in a container beside it. Decided on
+2026-12-29.**
+- `deploy/compose.yaml` starts DynamoDB Local 3.3.2, SeaweedFS 4.56, a step that creates the four
+  DynamoDB tables, one pulicat role and one broker role.
+- OpenMessaging Benchmark runs in a container on the same network, built from a pinned commit, with
+  its Kafka driver and kafka-clients 3.9.1. The smoke run has 1 topic, 4 partitions, 1 KiB messages
+  at 2,000 a second, 1 producer and 1 consumer group, with 1 minute of warm-up and 3 minutes of run.
+- Rejected: three brokers, one per zone, in a second profile. A client that names no zone is sent to
+  one broker anyway (K58).
+- Rejected: running the benchmark on the host, which needs Java and Maven there.
+
+**K78. E18 raises the `kafka` line budget to 13,400. Decided on 2026-12-29.**
+- The system has 11,741 lines of 11,800. E18 is estimated at about 1,500 more: storage 570, core 170
+  and server 780. The kill signal stays at 14,950 lines.
+- Reason: plan.md gave E18 a budget of 11,500 and assumed a start from 10,400 lines.

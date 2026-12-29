@@ -156,7 +156,7 @@ here; cleanup deletes `r/{N}` and `f/{N}` once every segment of a fenced run is 
 |---|---|---|
 | `i` | the ingest sequence: the last file record number (an Append counter, gapless) | `i` → `00000000000000009001` |
 | `i/{seq}` | the file record (the Append's entry): file name, and the slices that count, each (topic, partition, byte start, byte length, record count); a partition may have several (K60) | `i/9001` → `wal/42/17`, `(17, 0, 0, 20480, 50) (17, 1, 20480, 12288, 30) …` |
-| `w/{run}/{seq}` | bytes, created_ms, dead_ms, after (the last ingest sequence known before the commit), refused (batches of the footer not stored): a level-0 file, for cleanup and for rebuilding producer state | `w/42/17` → 262144, 1764979261000, —, 9000, — |
+| `w/{run}/{seq}` | bytes, created_ms, dead_ms, refused (batches of the footer not stored): a level-0 file, for cleanup and for rebuilding producer state | `w/42/17` → 262144, 1764979261000, —, — |
 | `d/{t}/{p}/l` | the high watermark (an Append counter, moved by the file's `also`) | `d/17/3/l` → `00000000000000001250` |
 | `d/{t}/{p}/l/{end}` | an entry written by a split: lane file, byte_start, byte_len, count, max_ts_ms; or, after sealing, a window record: index object, position | `d/17/3/l/00000000000000001250` → `ln/f3/…/7`, 14680064, 14680064, 12000, 1764979261234 |
 | `d/{t}/{p}/s` | log_start_offset (missing means 0) | `d/17/3/s` → 1000 |
