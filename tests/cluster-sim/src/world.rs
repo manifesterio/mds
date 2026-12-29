@@ -483,12 +483,12 @@ pub fn group_config() -> group::Config {
 /// How far back the brokers read the files of a producer to rebuild it.
 pub const PRODUCER_HISTORY_MS: u64 = 110_000;
 
-/// The times every broker runs its background jobs by, cut to fit a run. An object is kept as long
-/// as a rebuild may read its footer, and a fenced run is swept once no put it sent can still come.
+/// The times every broker runs its background jobs by, cut to fit a run. Both delays are as long as
+/// a rebuild may read the footers of files: a broker does not start with a shorter one.
 pub const JOB_TIMES: JobTimes = JobTimes {
     interval_ms: 5_000,
     gc_delay_ms: PRODUCER_HISTORY_MS,
-    orphan_sweep_delay_ms: 30_000,
+    orphan_sweep_delay_ms: PRODUCER_HISTORY_MS,
 };
 
 /// How far a broker's wall clock may be from true time.

@@ -20,15 +20,15 @@ use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 
 /// A topic's name and the configs it is created with.
-type Topic<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+pub type Topic<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
 
 /// Sleeps until `seconds` after `started`. The passes are at 300 s, 600 s and so on.
-async fn at(started: Instant, seconds: u64) {
+pub async fn at(started: Instant, seconds: u64) {
     sleep_until(started + Duration::from_secs(seconds)).await;
 }
 
 /// Creates topics of one partition, numbered from 1, with these configs.
-async fn with_topics(conn: &mut Conn, topics: &[Topic<'_>]) {
+pub async fn with_topics(conn: &mut Conn, topics: &[Topic<'_>]) {
     let topics = topics
         .iter()
         .map(|&(name, configs)| with_configs(topic(name, 1, 1), configs));
@@ -37,7 +37,7 @@ async fn with_topics(conn: &mut Conn, topics: &[Topic<'_>]) {
 }
 
 /// Produces one batch of `count` records to each of `partitions` of `topic`.
-async fn produce(conn: &mut Conn, topic: &str, partitions: &[i32], count: i32) {
+pub async fn produce(conn: &mut Conn, topic: &str, partitions: &[i32], count: i32) {
     let answer = conn
         .call("app", 11, request(1, topic, partitions, count))
         .await;
@@ -66,7 +66,7 @@ fn start(serving: &Serving, num: u64) -> Option<u64> {
 }
 
 /// The numbers of the file records left.
-fn records(serving: &Serving) -> Vec<u64> {
+pub fn records(serving: &Serving) -> Vec<u64> {
     let keys = serving.fake.keys(b"i/");
     let number = |key: &Vec<u8>| decode_counter(&key[2..]).unwrap();
     keys.iter().map(number).collect()
@@ -74,7 +74,7 @@ fn records(serving: &Serving) -> Vec<u64> {
 
 /// The files of the first run queued to be deleted, by number, each with the seconds after `EPOCH_MS`
 /// at which it is due.
-fn queued(serving: &Serving) -> Vec<(u64, u64)> {
+pub fn queued(serving: &Serving) -> Vec<(u64, u64)> {
     let keys = serving.fake.keys(b"gc/1/");
     let row = |key: &Vec<u8>| {
         let dead = dead_file_at(key).unwrap();
@@ -86,7 +86,7 @@ fn queued(serving: &Serving) -> Vec<(u64, u64)> {
 }
 
 /// Deletes the records of partition `index` of `topic` before `offset`.
-async fn delete_before(conn: &mut Conn, topic: &str, index: i32, offset: i64) {
+pub async fn delete_before(conn: &mut Conn, topic: &str, index: i32, offset: i64) {
     let rows = delete_all(conn, 2, &[(topic, &[(index, offset)])]).await;
     assert_eq!(rows[0].2, 0, "{rows:?}");
 }
@@ -102,7 +102,7 @@ fn moves(serving: &Serving) -> Vec<usize> {
     counts.filter(|&count| count > 0).collect()
 }
 
-const MINUTE: (&str, Option<&str>) = ("retention.ms", Some("60000"));
+pub const MINUTE: (&str, Option<&str>) = ("retention.ms", Some("60000"));
 
 #[tokio::test(start_paused = true)]
 async fn each_pass_moves_the_starts_past_what_the_configs_of_the_topic_let_go() {
@@ -279,7 +279,7 @@ async fn a_step_that_fails_does_not_stop_the_next() {
     assert_eq!(left(&serving, 1), (0, false), "the clear at 900 s");
 }
 
-const FOR_EVER: (&str, Option<&str>) = ("retention.ms", Some("-1"));
+pub const FOR_EVER: (&str, Option<&str>) = ("retention.ms", Some("-1"));
 
 /// The files of `numbers`, each due `at` seconds after `EPOCH_MS`.
 fn due(numbers: RangeInclusive<u64>, at: u64) -> Vec<(u64, u64)> {
@@ -309,8 +309,7 @@ async fn a_pass_trims_what_retention_and_delete_records_freed_and_nothing_else()
     delete_before(&mut conn, "kept", 0, 2).await;
     at(started, 901).await;
     assert_eq!(records(&serving), [5]);
-    let all = [due(1..=2, 900), due(3..=4, 1500)].concat();
-    assert_eq!(queued(&serving), all);
+    assert_eq!(queued(&serving), due(3..=4, 1500), "1 and 2 were due");
     delete_before(&mut conn, "kept", 0, -1).await;
     at(started, 1201).await;
     assert_eq!(records(&serving), [0; 0], "nothing is live");

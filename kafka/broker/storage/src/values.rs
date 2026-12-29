@@ -120,8 +120,9 @@ pub struct RunValue {
     /// How many segment numbers the run may have used.
     #[prost(uint64, tag = "5")]
     pub reserved: u64,
-    /// The highest file number whose object and `w/` record are deleted; 0 when none are. The
-    /// files that the run committed before it are dead too.
+    /// The highest file number whose object and `w/` record are deleted; 0 when none are. Every
+    /// file before it that the run committed is older than the producer history, so a rebuild of
+    /// a producer reads none of them; the objects of some may be there still.
     #[prost(uint64, tag = "6")]
     pub collected: u64,
     /// When the objects that the run left in S3 without committing them were deleted; absent

@@ -376,3 +376,96 @@ async fn files_a_rebuild_found_old_are_read_again_when_a_later_rebuild_starts_be
         state(&[seq(7, 0, 0), seq(7, 1, 1)])
     );
 }
+
+impl Cluster {
+    /// Notes that `run` reserved file numbers up to `reserved` and that its files up to `collected`
+    /// were collected: their objects are gone. The `w/` records of `left` are still there, as when
+    /// the broker that deleted the objects ended before it deleted the records.
+    async fn collected(&self, run: RunId, reserved: u64, collected: u64, left: &[u64]) {
+        let files = Files::new(self.bucket.store(), "c1");
+        for seq in 1..=collected {
+            files.delete(FileName { run, seq }).await.unwrap();
+            if !left.contains(&seq) {
+                self.fake.delete(format!("w/{}/{seq}", run.0).as_bytes());
+            }
+        }
+        let record = RunValue {
+            reserved,
+            collected,
+            ..RunValue::default()
+        };
+        self.fake
+            .put(format!("r/{}", run.0).as_bytes(), &record.encode_to_vec());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_walk_over_the_files_of_a_run_stops_at_the_last_one_collected() {
+    let c = Cluster::new();
+    for n in 1..=3 {
+        let at_seq = i32::try_from(n).unwrap() - 1;
+        c.commit(A, n, &[(0, seq(7, at_seq, at_seq))], &[]).await;
+    }
+    c.collected(A, 5, 2, &[2]).await;
+    let states = c
+        .rebuild(&mut Footers::default(), &[A], &[7])
+        .await
+        .unwrap();
+    assert_eq!(states[&(ProducerId(7), at(0))], state(&[seq(7, 2, 2)]));
+    assert_eq!(c.footers_read(), ["c1/wal/3/3"]);
+    let read = c.fake.transact_reads().concat();
+    assert_eq!(read, [&b"w/3/5"[..], b"w/3/4", b"w/3/3"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn footers_read_before_their_files_were_collected_are_not_used_again() {
+    let c = Cluster::new();
+    c.reserved(A, 4);
+    c.commit(A, 1, &[(0, seq(7, 0, 0))], &[]).await;
+    let mut footers = Footers::default();
+    c.rebuild(&mut footers, &[A], &[7]).await.unwrap();
+    // File 2 is never read here. A state of file 1 alone would refuse what follows file 2.
+    c.commit(A, 2, &[(0, seq(7, 1, 1))], &[]).await;
+    c.commit(A, 3, &[(0, seq(8, 0, 0))], &[]).await;
+    c.collected(A, 4, 2, &[]).await;
+    let states = c.rebuild(&mut footers, &[A], &[7, 8]).await.unwrap();
+    assert_eq!(states.get(&(ProducerId(7), at(0))), None);
+    assert_eq!(states[&(ProducerId(8), at(0))], state(&[seq(8, 0, 0)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_walk_over_older_files_stops_at_the_last_one_collected_too() {
+    // As in `with_clocks_apart_...`: A's file 1 is recent by its own clock, and B's files, all
+    // committed after it, are older than 5 minutes.
+    let c = Cluster::with_clock_ahead(A, 400);
+    c.reserved(A, 1);
+    c.commit(A, 1, &[(0, seq(7, 0, 0))], &[]).await;
+    sleep(Duration::from_millis(100)).await;
+    for n in 1..=3 {
+        let at_seq = i32::try_from(n).unwrap();
+        c.commit(B, n, &[(0, seq(7, at_seq, at_seq))], &[]).await;
+    }
+    c.collected(B, 3, 1, &[1]).await;
+    sleep(Duration::from_millis(300_150)).await;
+    let states = c
+        .rebuild(&mut Footers::default(), &[A, B], &[7])
+        .await
+        .unwrap();
+    let left = [seq(7, 0, 0), seq(7, 2, 2), seq(7, 3, 3)];
+    assert_eq!(states[&(ProducerId(7), at(0))], state(&left));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_was_cleaned_up_has_no_files_left_to_rebuild_from() {
+    let c = Cluster::new();
+    c.reserved(A, 1);
+    c.reserved(B, 1);
+    c.commit(A, 1, &[(0, seq(7, 0, 0))], &[]).await;
+    let mut footers = Footers::default();
+    c.rebuild(&mut footers, &[A], &[7]).await.unwrap();
+    c.commit(B, 1, &[(0, seq(7, 5, 5))], &[]).await;
+    c.collected(A, 1, 1, &[]).await;
+    c.fake.delete(b"r/3");
+    let states = c.rebuild(&mut footers, &[A, B], &[7]).await.unwrap();
+    assert_eq!(states[&(ProducerId(7), at(0))], state(&[seq(7, 5, 5)]));
+}

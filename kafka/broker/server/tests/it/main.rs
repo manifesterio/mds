@@ -7,6 +7,7 @@
 
 pub mod api_versions;
 pub mod brokers;
+pub mod collect;
 pub mod common;
 pub mod configs;
 pub mod declared;

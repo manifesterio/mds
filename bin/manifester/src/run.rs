@@ -127,7 +127,8 @@ async fn start_broker(
 
 /// The bucket `name` at `s3`, reached as the pulicat role reaches its own: path-style requests,
 /// conditional puts, and no retries of the client's own, since the broker sends a put again
-/// itself. No request is made until the first put.
+/// itself. An object is deleted with a request of its own, by its name, never with the one that
+/// deletes many. No request is made until the first put.
 pub fn bucket(name: &str, s3: &S3Endpoint) -> Result<Arc<dyn ObjectStore>, BoxError> {
     let mut builder = match &s3.static_credentials {
         Some(fixed) => AmazonS3Builder::new()
@@ -139,6 +140,7 @@ pub fn bucket(name: &str, s3: &S3Endpoint) -> Result<Arc<dyn ObjectStore>, BoxEr
     .with_region(&s3.region)
     .with_virtual_hosted_style_request(false)
     .with_conditional_put(S3ConditionalPut::ETagMatch)
+    .with_disable_bulk_delete(true)
     .with_retry(RetryConfig {
         max_retries: 0,
         retry_timeout: s3.request_timeout,

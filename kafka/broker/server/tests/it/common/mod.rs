@@ -28,7 +28,7 @@ use tokio_stream::wrappers::ReceiverStream;
 #[path = "../../../../storage/tests/it/common/mod.rs"]
 mod store;
 
-pub use store::{Bucket, EPOCH_MS, Fake, Step, counting};
+pub use store::{Bucket, EPOCH_MS, Fake, Fault, Step, counting};
 
 /// How long a broker's `Kv` sends a write again while its outcome is unknown.
 const RETRY_FOR: Duration = Duration::from_secs(1);

@@ -11,6 +11,7 @@ use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_core::producer::Verdict;
 use mds_kafka_broker_storage::commits::{CommitError, Commits, FileCommit};
 use mds_kafka_broker_storage::files::{FileBody, FileError, Files, Slice};
+use mds_kafka_broker_storage::garbage::Garbage;
 use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::registry::{Registry, ReserveError};
 use mds_kafka_protocol::ErrorCode;
@@ -22,7 +23,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -65,6 +66,10 @@ pub struct Tools {
     pub commits: Commits,
     pub owners: Owners,
     pub registry: Registry,
+    /// Where the files are queued that the run put, or may have put, and will not commit.
+    pub garbage: Garbage,
+    /// How long the objects of those are kept.
+    pub orphan_sweep_delay: Duration,
     /// Told of every topic a commit finds deleted.
     pub topics: Arc<ProduceTopics>,
 }
@@ -78,10 +83,25 @@ struct Queued {
     held: Held,
 }
 
+/// Which files of a run may be collected. A run commits its files in the order of their numbers, so
+/// one number says it for all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// The highest file number whose commit is over: the run will not send a commit of it, or of
+    /// any before it, again. Until then a file must not be collected, even when its record was
+    /// trimmed: its `w/` record is what stops a commit sent again from applying.
+    pub through: u64,
+    /// The first file that may be in S3 with nothing that points at it: its commit ended with no
+    /// definite answer. Only the sweep finds it, once the run is fenced, and the sweep looks above
+    /// `collected` of the run record. So `collected` stays below this one.
+    pub in_doubt: Option<u64>,
+}
+
 /// The way in for produce handlers. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Writer {
     queue: mpsc::UnboundedSender<Queued>,
+    settled: watch::Receiver<Settled>,
 }
 
 impl Writer {
@@ -89,7 +109,8 @@ impl Writer {
     /// found fenced.
     pub fn new(tools: Tools) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (queue, batches) = mpsc::unbounded_channel();
-        (Self { queue }, write(tools, batches))
+        let (over, settled) = watch::channel(Settled::default());
+        (Self { queue, settled }, write(tools, batches, over))
     }
 
     /// Queues a batch for partition `at`, with the room `held` of its request in the read gate,
@@ -111,12 +132,9 @@ impl Writer {
         stored
     }
 
-    /// The highest file number whose commit is over: the run will not send a commit of it, or of
-    /// any before it, again. Files are committed in the order of their numbers, so one number says
-    /// it for all. Until then a file must not be collected, even when its record was trimmed: its
-    /// `w/` record is what stops a commit sent again from applying.
-    pub fn settled(&self) -> u64 {
-        unimplemented!("the number of the last file the committer is done with")
+    /// The files of the run that may be collected by now.
+    pub fn settled(&self) -> Settled {
+        *self.settled.borrow()
     }
 }
 
@@ -203,11 +221,15 @@ impl Filling {
 
 /// The filler and the committer, with at most `UNDER_WAY` files between them, the one being
 /// committed included. Ends when either ends.
-async fn write(tools: Tools, batches: mpsc::UnboundedReceiver<Queued>) {
+async fn write(
+    tools: Tools,
+    batches: mpsc::UnboundedReceiver<Queued>,
+    settled: watch::Sender<Settled>,
+) {
     let (closed, files) = mpsc::channel(UNDER_WAY - 1);
     tokio::select! {
         () = fill(&tools, batches, closed) => {}
-        () = commit_in_order(&tools, files) => {}
+        () = commit_in_order(&tools, files, settled) => {}
     }
 }
 
@@ -283,25 +305,63 @@ async fn reserve(tools: &Tools) -> Option<Range<u64>> {
     }
 }
 
+/// How the commit of a file ended.
+enum Ended {
+    Committed,
+    /// It never will be: S3 did not take the file, or none of its batches is to be stored.
+    NotCommitted,
+    /// It is not known which of the two.
+    InDoubt,
+    /// The run is fenced, and commits nothing more.
+    Fenced,
+}
+
 /// Takes the closed files in the order they were filled, waits for each one's put, commits it
-/// and answers its batches. Ends when the run is fenced.
-async fn commit_in_order(tools: &Tools, mut files: mpsc::Receiver<Closed>) {
+/// and answers its batches. A file that is not to be committed is queued to be deleted before the
+/// next one is committed. Ends when the run is fenced.
+async fn commit_in_order(
+    tools: &Tools,
+    mut files: mpsc::Receiver<Closed>,
+    settled: watch::Sender<Settled>,
+) {
     let mut producers = Producers::default();
+    let delay = tools.orphan_sweep_delay;
     while let Some(mut file) = files.recv().await {
+        let name = file.name;
         let put = (&mut file.put).await;
         let failure = match put {
             Ok(Ok(())) => None,
             Ok(Err(error)) => Some(format!("{error:?}")),
             Err(error) => Some(error.to_string()),
         };
-        if let Some(failure) = failure {
-            tracing::warn!(%failure, file = file.name.seq, "S3 did not take a file");
+        let ended = if let Some(failure) = failure {
+            tracing::warn!(%failure, file = name.seq, "S3 did not take a file");
             answer_all(&mut file.answers, Err(ErrorCode::KafkaStorageError));
-            continue;
-        }
-        if !settle(tools, &mut producers, file).await {
-            return;
-        }
+            // Its requests have their answers: their room does not wait for the queue.
+            drop(file);
+            Ended::NotCommitted
+        } else {
+            settle(tools, &mut producers, file).await
+        };
+        let in_doubt = match ended {
+            Ended::Committed => false,
+            Ended::NotCommitted => match tools.garbage.discard(name, delay).await {
+                Ok(true) => false,
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%error, file = name.seq, "could not queue a dead file");
+                    true
+                }
+            },
+            Ended::InDoubt => true,
+            Ended::Fenced => return,
+        };
+        settled.send_modify(|settled| {
+            settled.through = name.seq;
+            if in_doubt {
+                settled.in_doubt.get_or_insert(name.seq);
+            }
+        });
     }
 }
 
@@ -310,9 +370,8 @@ async fn commit_in_order(tools: &Tools, mut files: mpsc::Receiver<Closed>) {
 /// the batches came, and only those to store are committed. A refusal is answered only once the
 /// run is known to still own the producer: the commit's check of `pt/{run}` shows it, or a read
 /// of it when nothing is stored. When another run took a producer, or a topic is found deleted,
-/// the owners are read again and the rest of the file is committed again. `false` when the run
-/// is fenced.
-async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> bool {
+/// the owners are read again and the rest of the file is committed again.
+async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> Ended {
     let mut fixed: Vec<Option<ErrorCode>> = vec![None; file.places.len()];
     loop {
         producers
@@ -328,7 +387,7 @@ async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> b
                 continue;
             }
             answer_each(&mut file, &verdicts, &[]);
-            return true;
+            return Ended::NotCommitted;
         }
         let mut refused: Vec<u32> = (0..verdicts.len())
             .filter(|&i| verdicts[i] != Verdict::Store)
@@ -349,7 +408,7 @@ async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> b
                 let bases = bases(&file.places, &kept, &done.ends);
                 producers.stored(&file, &kept, &bases);
                 answer_each(&mut file, &verdicts, &bases);
-                return true;
+                return Ended::Committed;
             }
             Err(CommitError::Taken) => {
                 producers.taken_from(taken(tools).await);
@@ -365,20 +424,20 @@ async fn settle(tools: &Tools, producers: &mut Producers, mut file: Closed) -> b
             Err(CommitError::AlreadyCommitted) => {
                 producers.forget(&file);
                 answer_each(&mut file, &verdicts, &[]);
-                return true;
+                return Ended::Committed;
             }
             Err(error) => error,
         };
-        let (code, fenced) = match error {
-            CommitError::Fenced => (ErrorCode::NotLeaderOrFollower, true),
-            _ => (ErrorCode::UnknownServerError, false),
+        let (code, ended) = match error {
+            CommitError::Fenced => (ErrorCode::NotLeaderOrFollower, Ended::Fenced),
+            _ => (ErrorCode::UnknownServerError, Ended::InDoubt),
         };
         // Whether the commit applied is not certain: the next use of its producers rebuilds them
         // from the files.
         producers.forget(&file);
         tracing::warn!(?error, file = file.name.seq, "a file was not committed");
         answer_all(&mut file.answers, Err(code));
-        return !fenced;
+        return ended;
     }
 }
 

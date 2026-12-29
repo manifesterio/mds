@@ -19,7 +19,7 @@
 //! | `MDS_GROUP_RETENTION_INTERVAL_MS` | broker role: how often the committed offsets of the groups are looked at for those to delete, in milliseconds | `600000` |
 //! | `MDS_RETENTION_INTERVAL_MS` | broker role: the time between two passes of the broker's background jobs, in milliseconds: retention, and the cleanup of dead files, deleted topics and brokers that are gone | `300000` |
 //! | `MDS_GC_DELAY_MS`        | broker role: how long the object of a file is kept once no partition needs it, and the data of a topic once it is deleted, in milliseconds; not below `MDS_PRODUCER_HISTORY_MS` | `600000` |
-//! | `MDS_ORPHAN_SWEEP_DELAY_MS` | broker role: how long after a broker is gone the objects it never committed are deleted, in milliseconds | `3600000` |
+//! | `MDS_ORPHAN_SWEEP_DELAY_MS` | broker role: how long after a broker is gone, or gives a file up, the objects it never committed are deleted, in milliseconds; not below `MDS_PRODUCER_HISTORY_MS` | `3600000` |
 //! | `MDS_PRODUCER_HISTORY_MS` | broker role: how far back the files of an idempotent producer are read when another broker takes it over, in milliseconds; at least as long as producers retry | `300000` |
 //! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
 //! | `MDS_FETCH_MEMORY_BYTES` | broker role: the most bytes of fetched records the broker holds in answers not yet sent; past them a connection that has fetched reads no request until some are sent | an eighth of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
@@ -231,9 +231,14 @@ fn broker(
     ] {
         *setting = millis(get, variable, *setting)?;
     }
-    if broker.gc_delay < broker.producer_history {
-        let problem = "must not be below MDS_PRODUCER_HISTORY_MS";
-        return Err(error("MDS_GC_DELAY_MS", problem));
+    for (variable, delay) in [
+        ("MDS_GC_DELAY_MS", broker.gc_delay),
+        ("MDS_ORPHAN_SWEEP_DELAY_MS", broker.orphan_sweep_delay),
+    ] {
+        if delay < broker.producer_history {
+            let problem = "must not be below MDS_PRODUCER_HISTORY_MS";
+            return Err(error(variable, problem));
+        }
     }
     broker.request_memory_bytes = match parsed(get, "MDS_REQUEST_MEMORY_BYTES")? {
         Some(bytes) => bytes,
@@ -601,16 +606,23 @@ mod tests {
     }
 
     #[test]
-    fn a_gc_delay_below_the_producer_history_is_refused() {
-        for vars in [
-            &[("MDS_GC_DELAY_MS", "299999")][..],
-            &[("MDS_PRODUCER_HISTORY_MS", "600001")],
+    fn a_delay_below_the_producer_history_is_refused() {
+        let (gc, sweep) = ("MDS_GC_DELAY_MS", "MDS_ORPHAN_SWEEP_DELAY_MS");
+        let long = [("MDS_PRODUCER_HISTORY_MS", "600001")];
+        let longer = [(gc, "3600001"), ("MDS_PRODUCER_HISTORY_MS", "3600001")];
+        for (vars, short) in [
+            (&[(gc, "299999")][..], gc),
+            (&long, gc),
+            (&[(sweep, "299999")], sweep),
+            (&longer, sweep),
         ] {
             let err = with_pulicat(vars).unwrap_err();
-            assert_eq!(err.variable, "MDS_GC_DELAY_MS", "for {vars:?}: {err}");
+            assert_eq!(err.variable, short, "for {vars:?}: {err}");
         }
-        let equal = with_pulicat(&[("MDS_GC_DELAY_MS", "300000")]);
-        assert!(equal.is_ok(), "{equal:?}");
+        for delay in [gc, sweep] {
+            let equal = with_pulicat(&[(delay, "300000")]);
+            assert!(equal.is_ok(), "{equal:?}");
+        }
     }
 
     #[test]

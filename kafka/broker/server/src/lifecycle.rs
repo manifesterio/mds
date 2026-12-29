@@ -58,6 +58,7 @@ pub struct Process {
     logs: Logs,
     commits: Commits,
     owners: Owners,
+    garbage: Garbage,
     groups: GroupTable,
     /// The client whose calls wait for the [`CLIENT_CALLS`] slots.
     clients: Kv,
@@ -139,6 +140,7 @@ pub async fn start(
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients.clone())),
         logs: Logs::new(clients.clone()),
+        garbage: Garbage::new(cluster.clone()),
         owners: Owners::new(cluster, files.clone(), history),
         groups: GroupTable::new(groups),
         clients,
@@ -203,6 +205,8 @@ impl Process {
                 commits: self.commits.clone(),
                 owners: self.owners.clone(),
                 registry: self.registry.clone(),
+                garbage: self.garbage.clone(),
+                orphan_sweep_delay: self.config.orphan_sweep_delay,
                 topics: Arc::clone(&topics),
             });
             let writing = Box::pin(writing);

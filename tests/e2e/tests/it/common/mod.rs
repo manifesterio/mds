@@ -215,15 +215,7 @@ pub async fn pulicat_variables(
         }
         Backend::S3 => {
             let bucket = std::env::var("S3_BUCKET").unwrap_or_else(|_| "pulicat".to_owned());
-            let endpoint = S3Endpoint {
-                endpoint_url: Some(url.clone()),
-                region: "us-east-1".to_owned(),
-                request_timeout: Duration::from_secs(10),
-                static_credentials: Some(StaticCredentials {
-                    access_key: "dummy".to_owned(),
-                    secret_key: "dummysecret".to_owned(),
-                }),
-            };
+            let endpoint = s3(url.clone());
             let bucket_name = BucketName::try_from(bucket.clone()).unwrap();
             let prefixes = [
                 (&meta, "cluster"),
@@ -248,6 +240,19 @@ pub async fn pulicat_variables(
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
     )
+}
+
+/// The S3 server at `url`, reached as the tests reach it.
+pub fn s3(url: String) -> S3Endpoint {
+    S3Endpoint {
+        endpoint_url: Some(url),
+        region: "us-east-1".to_owned(),
+        request_timeout: Duration::from_secs(10),
+        static_credentials: Some(StaticCredentials {
+            access_key: "dummy".to_owned(),
+            secret_key: "dummysecret".to_owned(),
+        }),
+    }
 }
 
 /// The broker's bucket: `S3_BUCKET` (default `pulicat`) at `S3_ENDPOINT`, or, when that is not

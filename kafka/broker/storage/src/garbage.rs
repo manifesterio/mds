@@ -6,18 +6,25 @@
 //! stays until the object is gone, so that no commit of it sent again can apply. Every call that
 //! writes is one Submit, so that its caller can pause between two.
 use crate::keys::{self, DeadFile};
-use crate::kv::{Cond, Consistency, Kv, StoreError, Submitted, delete, put};
+use crate::kv::{Cond, Consistency, Kv, StoreError, Submitted, check, corrupt, delete, put};
 use crate::log::file_record;
+use crate::values::{FenceValue, RunValue};
 use mds_kafka_broker_core::cluster::LiveBrokers;
-use mds_kafka_broker_core::ids::{IngestSeq, RunId};
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId};
+use prost::Message as _;
+use pulicat_proto::v1::Op;
 use std::ops::Range;
+use std::time::Duration;
 
 /// The most files trimmed in one Submit: a put and a delete for each, of the 100 ops it holds.
 pub const TRIMMED_AT_ONCE: u32 = 50;
 
 /// The most files taken off a queue in one Submit: two deletes for each and a put of the run
 /// record, of the 100 ops it holds.
-pub const COLLECTED_AT_ONCE: usize = 49;
+pub const COLLECTED_AT_ONCE: u32 = 49;
+
+/// The most runs read in one call: the record and the fence of each, of the 100 keys it holds.
+const RUNS_AT_ONCE: usize = 50;
 
 /// A fenced run that is not cleaned up yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,28 +79,109 @@ impl Garbage {
         Ok(matches!(submitted, Submitted::Aborted { .. }) || last.seq.0 + 1 < point.0)
     }
 
-    /// Queues a file that its run put to S3 and will never commit.
-    pub async fn discard(&self, dead: DeadFile) -> Result<(), StoreError> {
-        unimplemented!("a put of gc/")
+    /// Queues a file that its run may have put to S3 and will never commit, due `delay` from now.
+    /// Returns only once pulicat has answered, however long that takes: the run commits no other
+    /// file before. `false`, and nothing is queued, when the run is fenced: its sweep finds the
+    /// file, and an entry written after its cleanup would stay for ever.
+    pub async fn discard(&self, file: FileName, delay: Duration) -> Result<bool, StoreError> {
+        let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        let due_ms = self.kv.now_ms().saturating_add(delay_ms);
+        let queued = keys::dead_file(DeadFile { file, due_ms });
+        let ops = vec![
+            put(queued, Vec::new(), Cond::Unconditional),
+            check(keys::fence(file.run), Cond::Absent),
+        ];
+        let answered = self.kv.submit_until_answered(ops).await?;
+        Ok(matches!(answered.outcome, Submitted::Committed { .. }))
     }
 
-    /// The files in the queue of `run` that are due at `now_ms`, the first due first. Files due
-    /// at the same time come in no useful order.
+    /// The files in the queue of `run` that are due at `now_ms`, the first due first, up to
+    /// [`COLLECTED_AT_ONCE`]. Files due at the same time come in no useful order. The caller calls
+    /// again once these are off the queue.
     pub async fn due(&self, run: RunId, now_ms: u64) -> Result<Vec<DeadFile>, StoreError> {
-        unimplemented!("a scan of the queue up to now")
+        let (queue, end) = (keys::dead_files(run), keys::dead_files_end(run, now_ms));
+        let newest = Consistency::Linearizable;
+        let first = self.kv.first(&queue, COLLECTED_AT_ONCE, newest).await?;
+        let due = first.iter().take_while(|entry| entry.key < end);
+        due.map(|entry| {
+            keys::dead_file_at(&entry.key)
+                .ok_or_else(|| corrupt(&entry.key, "not the key of a dead file"))
+        })
+        .collect()
     }
 
-    /// Takes files whose objects were deleted off the queue of their run, `run`, up to
-    /// [`COLLECTED_AT_ONCE`]: one Submit deletes their `gc/` and `w/` records and raises
-    /// `collected` in the run record, at the version read. Safe to repeat.
-    pub async fn collected(&self, run: RunId, files: &[DeadFile]) -> Result<(), StoreError> {
-        unimplemented!("the deletes of gc/ and w/ and the put of r/")
+    /// Takes files whose objects were deleted, a page that [`due`](Self::due) gave, off the queue of
+    /// `run`: one Submit deletes their `gc/` and `w/` records and raises `collected` in the run
+    /// record, at the version read, to the highest of them. `collected` stays below `in_doubt`, a
+    /// file that the run may have put and that nothing may point at: the sweep that finds it looks
+    /// only above `collected`. Safe to repeat.
+    pub async fn collected(
+        &self,
+        run: RunId,
+        files: &[DeadFile],
+        in_doubt: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let key = keys::run(run);
+        let records = files
+            .iter()
+            .flat_map(|&dead| [keys::dead_file(dead), keys::file(dead.file)]);
+        let deletes: Vec<Op> = records
+            .map(|key| delete(key, Cond::Unconditional))
+            .collect();
+        let highest = files.iter().map(|dead| dead.file.seq).max().unwrap_or(0);
+        let highest = in_doubt.map_or(highest, |seq| highest.min(seq.saturating_sub(1)));
+        // The run itself may reserve file numbers in its record meanwhile.
+        loop {
+            let mut ops = deletes.clone();
+            if let Some(entry) = self.kv.get(&key, Consistency::Linearizable).await? {
+                let record = RunValue::decode(entry.value.as_slice());
+                let mut record = record.map_err(|e| corrupt(&key, e))?;
+                if record.collected < highest {
+                    record.collected = highest;
+                    let at_version = Cond::Version(entry.version);
+                    ops.push(put(key.clone(), record.encode_to_vec(), at_version));
+                }
+            }
+            if matches!(self.kv.submit(ops).await?, Submitted::Committed { .. }) {
+                return Ok(());
+            }
+        }
     }
 
     /// The runs that are fenced and not cleaned up yet: those with a run record and a fence that
-    /// are not in `live`.
+    /// are not in `live`. The two of a run are read at one position of the log, so what it
+    /// reserved is final.
     pub async fn fenced_runs(&self, live: &LiveBrokers) -> Result<Vec<FencedRun>, StoreError> {
-        unimplemented!("a scan of r/ and a read of f/ for each run not live")
+        let newest = Consistency::Linearizable;
+        let entries = self.kv.scan_all(keys::RUNS_PREFIX, newest).await?;
+        let runs = entries.iter().filter_map(|entry| keys::run_id(&entry.key));
+        let runs: Vec<RunId> = runs
+            .filter(|&run| live.iter().all(|broker| broker.run != run))
+            .collect();
+        let mut fenced = Vec::new();
+        for page in runs.chunks(RUNS_AT_ONCE) {
+            let wanted = page
+                .iter()
+                .flat_map(|&run| [keys::run(run), keys::fence(run)]);
+            let wanted: Vec<_> = wanted.collect();
+            let found = self.kv.transact_get(&wanted, newest).await?;
+            for (&run, found) in page.iter().zip(found.chunks(2)) {
+                let [Some(entry), Some(fence)] = found else {
+                    continue;
+                };
+                let record = RunValue::decode(entry.value.as_slice());
+                let record = record.map_err(|e| corrupt(&entry.key, e))?;
+                let value = FenceValue::decode(fence.value.as_slice());
+                fenced.push(FencedRun {
+                    run,
+                    fenced_ms: value.map_err(|e| corrupt(&fence.key, e))?.fenced_ms,
+                    reserved: record.reserved,
+                    collected: record.collected,
+                    swept: record.swept_ms.is_some(),
+                });
+            }
+        }
+        Ok(fenced)
     }
 
     /// The numbers among `numbers`, at most 100, that have no `w/` record: for a fenced run, the

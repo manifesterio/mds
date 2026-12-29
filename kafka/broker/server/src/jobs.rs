@@ -5,13 +5,12 @@
 //! reads from the tables what is left to do. So a pass that fails is made up for by the next, and a
 //! broker that takes over a job goes on where the last one stopped. Which broker does what is asked
 //! of the live brokers at each step; two that both think a job is theirs for a while do no harm.
-#![expect(
-    dead_code,
-    reason = "the steps that delete files and clean up runs are not built yet"
-)]
+#![expect(dead_code, reason = "the cleanup of fenced runs is not built yet")]
 use crate::gate::ReadGate;
 use crate::state::BrokerState;
 use crate::watermarks::Watermarks;
+use crate::writer::Settled;
+use futures::{StreamExt as _, stream};
 use mds_kafka_broker_core::ids::{RunId, TopicPartition};
 use mds_kafka_broker_core::retention::{Retention, trim_point};
 use mds_kafka_broker_storage::files::Files;
@@ -60,8 +59,9 @@ impl Jobs {
     }
 
     /// One pass, its steps in this order: retention and the trim, if this broker is the planner;
-    /// the trimmed file records it holds in memory; and the deleted topics it owns. A step that
-    /// fails is logged and left to the next pass, and the next step is made.
+    /// the trimmed file records it holds in memory; the deleted topics it owns; and the dead files
+    /// of its own run and of the fenced runs it owns. A step that fails is logged and left to the
+    /// next pass, and the next step is made.
     async fn pass(&self) {
         let live = self.state.live();
         let planner = live.planner().map(|broker| broker.node_id);
@@ -75,6 +75,9 @@ impl Jobs {
         }
         if let Err(error) = self.clear_topics().await {
             tracing::warn!(%error, "could not clear the deleted topics");
+        }
+        if let Err(error) = self.collect_due().await {
+            tracing::warn!(%error, "could not delete the dead files");
         }
     }
 
@@ -156,12 +159,57 @@ impl Jobs {
         Ok(())
     }
 
-    /// Deletes the objects of the files of `run` that are due, [`DELETES_AT_ONCE`] at once, and
-    /// takes them off its queue. Stops at the first delete that fails: that file and those after it
-    /// wait for the next pass. This run's own files wait until their commits are over
-    /// ([`Writer::settled`](crate::writer::Writer::settled)); a fenced run can commit nothing.
-    async fn collect(&self, run: RunId) -> Result<(), StoreError> {
-        unimplemented!("the due files of a queue")
+    /// Collects the dead files of this run, and those of the fenced runs this broker owns. A fenced
+    /// run can commit nothing, so all its files are settled. Until it is swept its `collected` stays
+    /// where it is: any number above may be a file that it put and that nothing points at.
+    async fn collect_due(&self) -> Result<(), StoreError> {
+        let settled = self.state.writer().settled();
+        self.collect(self.state.this().run, settled).await?;
+        for fenced in self.garbage.fenced_runs(&self.state.live()).await? {
+            let live = self.state.live();
+            let owner = live.run_owner(fenced.run).map(|broker| broker.node_id);
+            if owner == Some(self.state.node_id()) {
+                let settled = Settled {
+                    through: u64::MAX,
+                    in_doubt: (!fenced.swept).then_some(fenced.collected + 1),
+                };
+                self.collect(fenced.run, settled).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the objects of the files of `run` that are due and `settled`, [`DELETES_AT_ONCE`] at
+    /// once, and then takes them off its queue. Stops at the first delete that fails: that file and
+    /// those after it wait for the next pass.
+    async fn collect(&self, run: RunId, settled: Settled) -> Result<(), StoreError> {
+        loop {
+            let mut due = self.garbage.due(run, self.now_ms()).await?;
+            due.retain(|dead| dead.file.seq <= settled.through);
+            if due.is_empty() {
+                return Ok(());
+            }
+            let mut answers = stream::iter(due.clone())
+                .map(|dead| self.files.delete(dead.file))
+                .buffered(DELETES_AT_ONCE);
+            let mut deleted = 0;
+            let failure = loop {
+                match answers.next().await {
+                    Some(Ok(())) => deleted += 1,
+                    Some(Err(error)) => break Some(error),
+                    None => break None,
+                }
+            };
+            drop(answers);
+            if deleted > 0 {
+                let done = &due[..deleted];
+                self.garbage.collected(run, done, settled.in_doubt).await?;
+            }
+            if let Some(error) = failure {
+                tracing::warn!(?error, run = run.0, "S3 did not delete a file");
+                return Ok(());
+            }
+        }
     }
 
     /// Cleans up after a fenced run. Once, the orphan sweep delay after its fence, the objects it

@@ -68,6 +68,8 @@ struct RunFiles {
     /// The newest file found older than the producer history, by number, and its position: every
     /// file at or below it is older too.
     floor: Option<(u64, Position)>,
+    /// The number up to which the files may be gone from S3: none of them is needed any more.
+    collected: u64,
     used: Instant,
 }
 
@@ -95,11 +97,11 @@ impl Footers {
     /// was not stored. Places are not known.
     ///
     /// Each run's `reserved` is read, then its `w/` records from there down, a hundred at a time,
-    /// until a file older than the producer history or number 1; a number without one was never
-    /// committed, and is read again next time. A run whose older files a producer still needs is
-    /// then read on down until a file committed before that producer's first. Then the footer of
-    /// each file not seen yet, 32 at once, each kept as it arrives: a rebuild that fails at one
-    /// footer does not read the others again.
+    /// until a file older than the producer history or the last one collected; a number without one
+    /// was never committed, and is read again next time. A run whose older files a producer still
+    /// needs is then read on down until a file committed before that producer's first, or the last
+    /// one collected. Then the footer of each file not seen yet, 32 at once, each kept as it
+    /// arrives: a rebuild that fails at one footer does not read the others again.
     pub async fn rebuild<P: Copy>(
         &mut self,
         owners: &Owners,
@@ -112,6 +114,7 @@ impl Footers {
             let seen = self.runs.entry(run).or_insert_with(|| RunFiles {
                 files: BTreeMap::new(),
                 floor: None,
+                collected: 0,
                 used: now,
             });
             seen.used = now;
@@ -168,9 +171,9 @@ impl Footers {
 }
 
 impl RunFiles {
-    /// The number above which files are kept: that of the floor, or 0.
+    /// The number above which files are kept: that of the floor or of the last one collected.
     fn above(&self) -> u64 {
-        self.floor.map_or(0, |(seq, _)| seq)
+        self.floor.map_or(0, |(seq, _)| seq).max(self.collected)
     }
 
     /// The position of the first file kept above the floor: all of those were committed within
@@ -181,7 +184,8 @@ impl RunFiles {
     }
 
     /// Reads the files of `run` committed since `since_ms` that were not seen yet, from its
-    /// `reserved` down to the floor, and raises the floor to the newest older file found.
+    /// `reserved` down to the floor or the last one collected, and raises the floor to the newest
+    /// older file found.
     async fn read_recent(
         &mut self,
         owners: &Owners,
@@ -190,9 +194,13 @@ impl RunFiles {
     ) -> Result<(), RebuildError> {
         let key = keys::run(run);
         let Some(entry) = owners.kv.get(&key, Consistency::Linearizable).await? else {
+            // The run was cleaned up: all its files are gone.
+            self.files.clear();
+            self.floor = None;
             return Ok(());
         };
         let record = RunValue::decode(entry.value.as_slice()).map_err(|e| corrupt(&key, e))?;
+        self.collected = record.collected;
         let older = |created_ms: u64, _: Position| created_ms < since_ms;
         let (stop, found) = self
             .look_up(owners, run, record.reserved, self.above(), older)
@@ -201,7 +209,8 @@ impl RunFiles {
         self.read_footers(owners, found).await
     }
 
-    /// Reads the files of `run` at or below the floor committed at or after `cut`, not seen yet.
+    /// Reads the files of `run` at or below the floor and not collected that were committed at or
+    /// after `cut`, not seen yet.
     async fn read_older(
         &mut self,
         owners: &Owners,
@@ -215,7 +224,8 @@ impl RunFiles {
             return Ok(());
         }
         let before = |_: u64, at: Position| at < cut;
-        let (_, found) = self.look_up(owners, run, seq, 0, before).await?;
+        let above = self.collected;
+        let (_, found) = self.look_up(owners, run, seq, above, before).await?;
         self.read_footers(owners, found).await
     }
 

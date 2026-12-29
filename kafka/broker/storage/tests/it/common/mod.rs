@@ -1,9 +1,9 @@
 //! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions,
 //! Appends and its limits of 100 keys per transactional read, 100 ops per submit and 1 MiB per page
 //! of a scan, a submit applied at most once per transaction id while the fake remembers it, scripted
-//! failures, answers that arrive late, slow commits, writes of one key that never land, a switch
+//! failures, answers that arrive late, slow commits, a fault of every write of one key, a switch
 //! that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was
-//! sent. Beside it, an in-memory bucket whose puts can fail or take time.
+//! sent. Beside it, an in-memory bucket whose puts and deletes can fail or take time.
 //! The broker server's tests use them too.
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -62,6 +62,17 @@ pub enum Step {
     Pass,
 }
 
+/// What becomes of every submit that writes one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// It is never applied, and is answered `UNAVAILABLE`.
+    Lost,
+    /// It is applied, and is answered `UNAVAILABLE`.
+    Unanswered,
+    /// It is refused, and sending it again cannot help.
+    Refused,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     data: BTreeMap<Vec<u8>, (Version, Vec<u8>)>,
@@ -72,7 +83,7 @@ struct Inner {
     cut_off_after_submit: bool,
     lag: Duration,
     commit_wait: Duration,
-    lost_key: Option<Vec<u8>>,
+    faulty: Option<(Vec<u8>, Fault)>,
     outcomes: HashMap<Vec<u8>, submit_response::Outcome>,
     txn_ids: Vec<Vec<u8>>,
     submits: Vec<Vec<Op>>,
@@ -260,7 +271,12 @@ impl Fake {
     /// Every submit from now on that puts or deletes `key` is lost: it is never applied, and is
     /// answered `UNAVAILABLE`. `None` ends that.
     pub fn lose_writes_of(&self, key: Option<&[u8]>) {
-        self.lock().lost_key = key.map(<[u8]>::to_vec);
+        self.fault_writes_of(key, Fault::Lost);
+    }
+
+    /// Every submit from now on that puts or deletes `key` meets `fault`. `None` ends that.
+    pub fn fault_writes_of(&self, key: Option<&[u8]>, fault: Fault) {
+        self.lock().faulty = key.map(|key| (key.to_vec(), fault));
     }
 
     /// Writes `value` at `key` with a new version, as another writer would.
@@ -449,9 +465,14 @@ impl KvService for Fake {
         if request.ops.len() > 100 {
             return Err(Status::invalid_argument("a submit holds at most 100 ops"));
         }
-        let lost_key = self.lock().lost_key.clone();
-        if lost_key.is_some_and(|key| request.ops.iter().any(|op| written(op) == Some(&key))) {
-            return Err(Status::unavailable("the submit was lost"));
+        let faulty = self.lock().faulty.clone();
+        let faulty =
+            faulty.filter(|(key, _)| request.ops.iter().any(|op| written(op) == Some(key)));
+        let fault = faulty.map(|(_, fault)| fault);
+        match fault {
+            Some(Fault::Lost) => return Err(Status::unavailable("the submit was lost")),
+            Some(Fault::Refused) => return Err(Status::invalid_argument("refused")),
+            Some(Fault::Unanswered) | None => {}
         }
         let wait = self.lock().commit_wait;
         let (outcome, lag) = if wait.is_zero() {
@@ -474,6 +495,9 @@ impl KvService for Fake {
             }
             Some(Step::Stall) => std::future::pending::<()>().await,
             _ => {}
+        }
+        if fault == Some(Fault::Unanswered) {
+            return Err(Status::unavailable("the answer was lost"));
         }
         Ok(Response::new(SubmitResponse {
             outcome: Some(outcome),
@@ -590,14 +614,17 @@ struct BucketState {
     read_wait: Duration,
     reads: Vec<(String, std::ops::Range<u64>)>,
     waits: VecDeque<Duration>,
+    undeletable: std::collections::BTreeSet<String>,
+    delete_wait: Duration,
+    deletes: Vec<(String, Instant)>,
     attempts: Vec<String>,
     under_way: usize,
     most_under_way: usize,
 }
 
-/// An in-memory bucket. A put can be made to take time, or to fail while the bucket is down, and
-/// a read to fail; every put attempt and every range read is recorded. Nothing may list, copy or
-/// delete in it.
+/// An in-memory bucket. A put or a delete can be made to take time or to fail, and a read to fail;
+/// every put attempt, every range read and every delete is recorded. Nothing may list or copy in it,
+/// or delete more than one object in a call.
 #[derive(Clone, Debug, Default)]
 pub struct Bucket {
     objects: Arc<InMemory>,
@@ -651,6 +678,55 @@ impl Bucket {
     /// The next puts are served after these waits, one each.
     pub fn slow_puts(&self, waits: impl IntoIterator<Item = Duration>) {
         self.state.lock().unwrap().waits.extend(waits);
+    }
+
+    /// While `refused` is set, every delete of the object `name` fails.
+    pub fn undeletable(&self, name: &str, refused: bool) {
+        let mut state = self.state.lock().unwrap();
+        if refused {
+            state.undeletable.insert(name.to_owned());
+        } else {
+            state.undeletable.remove(name);
+        }
+    }
+
+    /// Every delete from now on is done and answered `wait` after it was sent.
+    pub fn slow_deletes(&self, wait: Duration) {
+        self.state.lock().unwrap().delete_wait = wait;
+    }
+
+    /// The name of every delete sent, in order, and when it was sent.
+    pub fn deletes(&self) -> Vec<(String, Instant)> {
+        self.state.lock().unwrap().deletes.clone()
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "this is the bucket itself")]
+    async fn delete(&self, name: &Path) -> object_store::Result<()> {
+        let wait = {
+            let mut state = self.state.lock().unwrap();
+            state.deletes.push((name.to_string(), Instant::now()));
+            state.delete_wait
+        };
+        sleep(wait).await;
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .undeletable
+            .contains(name.as_ref())
+        {
+            return Err(object_store::Error::Generic {
+                store: "Bucket",
+                source: "the object cannot be deleted".into(),
+            });
+        }
+        if self.object(name.as_ref()).await.is_none() {
+            return Err(object_store::Error::NotFound {
+                path: name.to_string(),
+                source: "no such object".into(),
+            });
+        }
+        object_store::ObjectStoreExt::delete(&*self.objects, name).await
     }
 
     /// The name of every put attempt, in order.
@@ -745,9 +821,16 @@ impl ObjectStore for Bucket {
 
     fn delete_stream(
         &self,
-        _: BoxStream<'static, object_store::Result<Path>>,
+        mut names: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        refused("deleted")
+        let bucket = self.clone();
+        let deleted = async move {
+            let name = names.next().await.expect("the name of an object")?;
+            assert!(names.next().await.is_none(), "one object in a call");
+            bucket.delete(&name).await?;
+            Ok(name)
+        };
+        Box::pin(futures::stream::once(deleted))
     }
 
     fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {

@@ -37,7 +37,9 @@ pub struct BrokerConfig {
     /// once it is deleted, for reads that have started. Never below `producer_history`: the
     /// footers of files that old are read to rebuild producers.
     pub gc_delay: Duration,
-    /// How long after a run is fenced the objects it never committed are deleted.
+    /// How long after a run is fenced, or gives a file up, the objects it never committed are
+    /// deleted. Never below `producer_history`: `collected` in the run record may pass every file
+    /// the run committed before them, and a rebuild reads no file up to it.
     pub orphan_sweep_delay: Duration,
     /// How far back the files of a producer are read to rebuild it on another broker: at least as
     /// long as a producer retries.

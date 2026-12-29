@@ -1,7 +1,7 @@
 //! The writer on the fake pulicat and an in-memory bucket: when files close, how they are put and
 //! committed, how each end of a commit is answered, and how the batches of idempotent producers
 //! are stored once, by one run or by two.
-use crate::common::{Bucket, Fake, Step, counting};
+use crate::common::{Bucket, EPOCH_MS, Fake, Fault, Step, counting};
 use bytes::Bytes;
 use futures::FutureExt as _;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
@@ -10,10 +10,12 @@ use mds_kafka_broker_core::ids::{NodeId, ProducerId, RunId, TopicName, TopicNum,
 use mds_kafka_broker_server::gate::{Held, ReadGate};
 use mds_kafka_broker_server::segments::Segments;
 use mds_kafka_broker_server::topics::ProduceTopics;
-use mds_kafka_broker_server::writer::{Stored, Tools, Writer};
+use mds_kafka_broker_server::writer::{Settled, Stored, Tools, Writer};
 use mds_kafka_broker_storage::catalog::{Catalog, NewTopic};
 use mds_kafka_broker_storage::commits::Commits;
 use mds_kafka_broker_storage::files::Files;
+use mds_kafka_broker_storage::garbage::Garbage;
+use mds_kafka_broker_storage::keys::dead_file_at;
 use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::registry::{Registration, Registry};
 use mds_kafka_broker_storage::values::{
@@ -26,7 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
+use tonic::Code;
 
 const RETRY_FOR: Duration = Duration::from_secs(1);
 
@@ -93,6 +96,8 @@ async fn writer_of(
         files: files.clone(),
         segments: Segments::new(files.clone(), 1 << 20),
         commits: Commits::new(kv.clone()),
+        garbage: Garbage::new(kv.clone()),
+        orphan_sweep_delay: Duration::from_hours(1),
         owners: Owners::new(kv, files, Duration::from_mins(5)),
         registry,
         topics: Arc::new(ProduceTopics::new(catalog.clone())),
@@ -190,6 +195,16 @@ impl Setup {
     fn high_watermark(&self, at: TopicPartition) -> Option<Vec<u8>> {
         let key = format!("d/{}/{}/l", at.topic.0, at.partition);
         self.fake.value(key.as_bytes())
+    }
+
+    /// The files of the run in its queue, each with the seconds after `EPOCH_MS` at which it is due.
+    fn queued(&self) -> Vec<(u64, u64)> {
+        let keys = self.fake.keys(format!("gc/{}/", self.run.0).as_bytes());
+        let row = |key: &Vec<u8>| {
+            let dead = dead_file_at(key).unwrap();
+            (dead.file.seq, (dead.due_ms - EPOCH_MS) / 1000)
+        };
+        keys.iter().map(row).collect()
     }
 
     /// How many commits were sent: Submits whose last op is an Append.
@@ -788,4 +803,120 @@ async fn a_read_of_pt_that_pulicat_does_not_answer_is_tried_until_it_does() {
     assert_eq!(answered(stalled).await, Err(ErrorCode::NotLeaderOrFollower));
     assert_eq!(answered(rest).await, Ok(0), "the rest of the file");
     assert_eq!(s.high_watermark(p), Some(encode_counter(2)));
+}
+
+/// All commits up to file `through` are over, and all had a definite answer.
+fn over(through: u64) -> Settled {
+    Settled {
+        through,
+        in_doubt: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_is_settled_once_the_run_will_not_send_its_commit_again() {
+    let s = setup().await;
+    assert_eq!(s.writer.settled(), over(0), "no file yet");
+    let p = at(s.a, 0);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    assert_eq!(s.writer.settled(), over(1));
+    // The commit of file 2 is applied, and its answers are lost for a minute.
+    let key = format!("w/{}/2", s.run.0).into_bytes();
+    s.fake.fault_writes_of(Some(&key), Fault::Unanswered);
+    let unanswered = s.writer.append(p, sent(5, 1), room());
+    sleep(Duration::from_mins(1)).await;
+    assert_eq!(s.high_watermark(p), Some(encode_counter(2)));
+    assert_eq!(s.writer.settled(), over(1), "it is sent again");
+    s.fake.fault_writes_of(None, Fault::Unanswered);
+    assert_eq!(answered(unanswered).await, Err(ErrorCode::RequestTimedOut));
+    assert_eq!(s.writer.settled(), over(2));
+    assert_eq!(s.queued(), [], "both are committed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_the_run_will_not_commit_is_queued_before_the_next_one_is_committed() {
+    let s = setup().await;
+    let p = at(s.a, 0);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    let retry = send(&s.writer, p, sent(5, 0)).await;
+    assert_eq!(retry, Ok(0), "a duplicate, alone in file 2");
+    s.catalog.delete(s.b).await.unwrap();
+    let gone = send(&s.writer, at(s.b, 0), batch(10, 1)).await;
+    assert_eq!(gone, Err(ErrorCode::UnknownTopicOrPartition), "file 3");
+    s.bucket.down(true);
+    let lost = send(&s.writer, p, batch(10, 1)).await;
+    assert_eq!(lost, Err(ErrorCode::KafkaStorageError), "file 4");
+    s.bucket.down(false);
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(s.queued(), [(2, 3600), (3, 3600), (4, 3611)]);
+    assert_eq!(s.writer.settled(), over(4));
+
+    // File 5 holds a duplicate, and pulicat is away when it is to be queued.
+    s.fake.cut_off(true);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    let mut next = s.writer.append(p, batch(10, 1), room());
+    sleep(Duration::from_mins(1)).await;
+    let committed = s.commits_sent();
+    assert_eq!(s.writer.settled(), over(4), "not queued yet");
+    s.fake.cut_off(false);
+    sleep(Duration::from_secs(10)).await;
+    assert!(is_answered(&mut next), "file 6 is committed after it");
+    assert_eq!(s.commits_sent(), committed + 1, "and not before");
+    assert_eq!(s.queued().len(), 4);
+    assert_eq!(s.writer.settled(), over(6));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_may_be_committed_or_not_stays_in_doubt() {
+    let s = setup().await;
+    let p = at(s.a, 0);
+    assert_eq!(send(&s.writer, p, batch(10, 1)).await, Ok(0));
+    let key = format!("w/{}/2", s.run.0).into_bytes();
+    s.fake.fault_writes_of(Some(&key), Fault::Refused);
+    let refused = send(&s.writer, p, batch(10, 1)).await;
+    assert_eq!(refused, Err(ErrorCode::UnknownServerError));
+    s.fake.fault_writes_of(None, Fault::Refused);
+    let in_doubt = |through| Settled {
+        through,
+        in_doubt: Some(2),
+    };
+    assert_eq!(s.writer.settled(), in_doubt(2));
+    assert_eq!(s.queued(), [], "it may be committed");
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(1));
+    assert_eq!(s.writer.settled(), in_doubt(3));
+    // Pulicat refuses to queue file 4, which holds a duplicate. The first in doubt counts.
+    s.fake.script([Step::Fail(Code::InvalidArgument)]);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(1));
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(s.queued(), []);
+    assert_eq!(s.writer.settled(), in_doubt(4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_that_cannot_be_queued_is_in_doubt() {
+    let s = setup().await;
+    let p = at(s.a, 0);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    s.fake.script([Step::Fail(Code::InvalidArgument)]);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    assert_eq!(send(&s.writer, p, sent(5, 1)).await, Ok(1));
+    let expected = Settled {
+        through: 3,
+        in_doubt: Some(2),
+    };
+    assert_eq!(s.writer.settled(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_given_up_by_a_run_that_is_fenced_is_left_to_the_sweep() {
+    let s = setup().await;
+    let p = at(s.a, 0);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    s.fake.put(format!("f/{}", s.run.0).as_bytes(), b"x");
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0), "a duplicate");
+    timeout(Duration::from_secs(1), s.writing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.writer.settled(), over(1), "or `collected` could pass 2");
 }

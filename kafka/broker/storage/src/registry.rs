@@ -286,8 +286,8 @@ impl Registry {
 
     /// Reserves the next `count` file numbers of `run`, which it may then use for its files: reads
     /// its run record (linearizable), then raises `reserved` by `count` in one Submit checked
-    /// against the version read, beside a check that the run is not fenced. Only the run writes
-    /// its record, so a Submit whose outcome is unknown is settled by reading it again.
+    /// against the version read, beside a check that the run is not fenced. Only the run raises
+    /// `reserved`, so a Submit whose outcome is unknown is settled by reading it again.
     pub async fn reserve(&self, run: RunId, count: u64) -> Result<Range<u64>, ReserveError> {
         let key = keys::run(run);
         let mut sent: Option<u64> = None;

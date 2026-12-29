@@ -869,8 +869,8 @@ crashes, ownership changes and failed DELETEs.
   - Retention and trim (K64 to K66), on one broker. It brings its file records up to date, reads
     `topics` and `t/`, and reads `i`, `l` and `s` of every partition, Linearizable, 49 partitions a
     call. It moves `s` past the slices that `retention.ms` and `retention.bytes` let go, up to 50
-    partitions a `Submit`, which also checks that each topic still exists. Then it queues every file below the trim point in `gc/{run}/{due}/{seq}`
-    and deletes its `i/` record, 50 files a `Submit`.
+    partitions a `Submit`, which also checks that each topic still exists. Then it queues every file
+    below the trim point in `gc/{run}/{due}/{seq}` and deletes its `i/` record, 50 files a `Submit`.
   - Trimmed records on the other brokers (K65): a broker starts at the first file record that
     exists, and drops trimmed records from memory in each pass.
   - The topic-delete job (K22, K70): one GC delay after the delete, clear `d/{num}/`, then

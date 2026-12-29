@@ -198,7 +198,7 @@ impl BrokerHost {
         config.group_retention_interval = Duration::from_millis(GROUP_RETENTION_INTERVAL_MS);
         set_job_times(&mut config);
         let started = loop {
-            let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host));
+            let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host, &env.wall));
             let started = lifecycle::start(
                 config.clone(),
                 kv.clone(),
