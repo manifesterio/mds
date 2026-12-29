@@ -2960,6 +2960,7 @@ dependencies = [
  "object_store",
  "pulicat-adapters",
  "pulicat-core",
+ "pulicat-decode",
  "pulicat-server",
  "serde_json",
  "tokio",
@@ -2983,6 +2984,14 @@ dependencies = [
  "postcard",
  "rpds",
  "serde",
+]
+
+[[package]]
+name = "pulicat-decode"
+version = "0.2.0"
+dependencies = [
+ "pulicat-core",
+ "serde_json",
 ]
 
 [[package]]

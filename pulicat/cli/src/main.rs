@@ -20,9 +20,8 @@
 //! podman exec pulicat-pg psql -U postgres -Atc "select encode(val,'hex') from demo_log order by sk" | pulicat decode entry
 //! AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummysecret AWS_CONFIG_FILE=/dev/null aws --endpoint-url http://localhost:8333 s3 cp "s3://pulicat/logs/vt:orders/chain" - | xxd -p | tr -d '\n' | pulicat decode chain
 //! ```
-mod decode;
-
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+use pulicat_decode as decode;
 use pulicat_server::BoxError;
 use pulicat_server::config::{Config, Listen};
 use pulicat_server::run::{Connections, serve};
