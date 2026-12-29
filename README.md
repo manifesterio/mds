@@ -179,7 +179,13 @@ mise exec -- make sim-kafka   # 1,000 simulated clusters
 | `kafka/` | The broker and the Kafka protocol |
 | `pulicat/` | The metadata store (Pulicat) |
 | `tests/` | Cluster simulation, conformance suite and end-to-end tests |
-| `tools/` | Client test suites, stress test and local playgrounds |
+| `tools/` | Client test suites, stress test, local playgrounds and `mds-inspect` |
+
+To try MDS in containers, run `tools/kafka-playground.sh up`. It starts S3, DynamoDB Local, Pulicat
+and a broker, then `tools/kafka-playground.sh cli` opens a shell with the Kafka CLI. To look at
+what the broker stored, `tools/kafka-playground.sh scan cluster` lists every key with its value
+decoded, and `log cluster` shows the log entries underneath. Both run `mds-inspect`
+(`tools/inspect`), a debugging tool that is not shipped with MDS.
 
 Found a bug? [Open an issue](https://github.com/manifesterio/mds/issues). Before you change code,
 read the [conventions](docs/kafka/conventions.md).
