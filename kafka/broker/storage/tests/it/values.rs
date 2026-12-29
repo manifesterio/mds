@@ -25,15 +25,16 @@ fn file_of_288() -> (FileName, Vec<Slice>) {
 #[test]
 fn a_file_record_round_trips() {
     let (file, slices) = file_of_288();
-    let value = FileRecordValue::from_slices(file, &slices);
+    let value = FileRecordValue::from_slices(file, 1_764_979_261_000, &slices);
     let read = FileRecordValue::decode(value.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(read.created_ms, 1_764_979_261_000);
     assert_eq!(read.into_slices(), (file, slices));
 }
 
 #[test]
 fn a_file_record_of_288_partitions_stays_small() {
     let (file, slices) = file_of_288();
-    let record_len = FileRecordValue::from_slices(file, &slices).encoded_len();
+    let record_len = FileRecordValue::from_slices(file, 1_764_979_261_000, &slices).encoded_len();
     assert!(
         record_len <= 6_000,
         "a file record of 288 partitions is {record_len} bytes"

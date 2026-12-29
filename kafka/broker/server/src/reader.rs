@@ -58,6 +58,23 @@ impl Reader {
         self.watermarks.fresh(at).await
     }
 
+    /// Moves the start of each partition up to the offset given with it, or to its end for
+    /// `None`, as DeleteRecords asks. The bounds are read at the newest state; a start at or past
+    /// the offset is left as it is, and one that another broker moved meanwhile is read and tried
+    /// again. The new starts are held, so that this broker refuses a fetch before them at once.
+    ///
+    /// Returns where each partition starts afterwards, in the order asked, and `None` for an
+    /// offset past the partition's end, which moves nothing.
+    ///
+    /// # Errors
+    /// Pulicat could not be read or written; some of the starts may have moved.
+    pub async fn delete_before(
+        &self,
+        asked: &[(TopicPartition, Option<u64>)],
+    ) -> Result<Vec<Option<u64>>, StoreError> {
+        unimplemented!("a read of the starts, and a put of each one that moves")
+    }
+
     /// Says that a fetch reached the end of these partitions, so that the next poll reads them.
     pub fn reached(&self, at: &[TopicPartition]) {
         self.watermarks.reached(at);

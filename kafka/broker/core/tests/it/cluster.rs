@@ -1,6 +1,6 @@
 use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, LiveBrokers, Route, client_zone};
-use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
-use std::collections::BTreeMap;
+use mds_kafka_broker_core::ids::{NodeId, RunId, TopicNum, Zone};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 fn broker(node: i32, zone: Option<&str>) -> Broker {
@@ -72,6 +72,28 @@ fn the_owners_are_pinned_for_every_build() {
 #[test]
 fn nobody_owns_a_group_when_no_broker_is_alive() {
     assert!(LiveBrokers::default().group_owner("g").is_none());
+}
+
+#[test]
+fn every_broker_names_the_same_planner_and_topics_and_runs_are_shared_out() {
+    let forward = live(&[(0, None), (1, None), (2, None)]);
+    let backward = live(&[(2, None), (1, None), (0, None)]);
+    assert!(forward.planner().is_some());
+    assert_eq!(forward.planner(), backward.planner());
+    let node = |owner: Option<&Broker>| owner.unwrap().node_id.0;
+    let (mut topics, mut runs) = (BTreeSet::new(), BTreeSet::new());
+    for n in 1..=100 {
+        let (topic, run) = (TopicNum(n), RunId(n));
+        assert_eq!(forward.topic_owner(topic), backward.topic_owner(topic));
+        assert_eq!(forward.run_owner(run), backward.run_owner(run));
+        topics.insert(node(forward.topic_owner(topic)));
+        runs.insert(node(forward.run_owner(run)));
+    }
+    assert_eq!((topics.len(), runs.len()), (3, 3), "every broker owns some");
+    let nobody = LiveBrokers::default();
+    assert!(nobody.planner().is_none());
+    assert!(nobody.topic_owner(TopicNum(1)).is_none());
+    assert!(nobody.run_owner(RunId(1)).is_none());
 }
 
 #[test]

@@ -413,6 +413,19 @@ impl Catalog {
         topics.sort_by_key(|topic| topic.num);
         Ok(topics)
     }
+
+    /// The topics deleted before `before_ms` whose data is not all cleared yet.
+    pub async fn deleted(&self, before_ms: u64) -> Result<Vec<TopicNum>, StoreError> {
+        unimplemented!("a scan of td/")
+    }
+
+    /// Clears what is left of a deleted topic, one Submit a call: up to 100 of the keys of its
+    /// partitions, or, once none are left, its deleted-topic record. Whether that record is left;
+    /// the caller calls again until it is not. Nothing is checked: a commit requires the topic's
+    /// record, and the number is not given out again, so the keys never come back to use.
+    pub async fn clear_deleted(&self, num: TopicNum) -> Result<bool, StoreError> {
+        unimplemented!("a page of d/ of the topic, then its td/")
+    }
 }
 
 /// Whether `record`, and the deleted-topic record made of it later, fit the value limit.

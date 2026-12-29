@@ -1,6 +1,7 @@
 //! The file records a broker holds in memory, for finding where an offset lies in a file.
 use crate::log::{Bounds, FileRecord};
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicPartition};
+use mds_kafka_broker_core::retention::LogSlice;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -19,6 +20,8 @@ struct Held {
     file: FileName,
     range: Range<u64>,
     records: u32,
+    /// When the file was committed; 0 when its record holds no time.
+    created_ms: u64,
     /// The partition's records held up to and including this slice.
     count: u64,
 }
@@ -69,11 +72,33 @@ impl Recent {
                 file: record.file,
                 range: slice.start..slice.start + slice.len,
                 records: slice.records,
+                created_ms: record.created_ms,
                 count,
             });
         }
         self.through = record.seq;
         Ok(())
+    }
+
+    /// Takes the next record read of those that still exist. Records are trimmed in order, so one
+    /// past `through() + 1` means that every record before it is gone: what is held is dropped,
+    /// and this record is the first held. So an empty `Recent` starts at the first record that
+    /// exists. A record already held changes nothing.
+    #[expect(clippy::needless_pass_by_value, reason = "it is held, once written")]
+    pub fn follow(&mut self, record: FileRecord) {
+        unimplemented!("push, after a drop when records are missing")
+    }
+
+    /// Drops every record before `first`, which were trimmed. When nothing from `first` on is
+    /// held, `first` is the next record, whether it is committed yet or not.
+    pub fn drop_before(&mut self, first: IngestSeq) {
+        unimplemented!("the held slices before a record")
+    }
+
+    /// The slices of `at` held up to the record `bounds.as_of`, oldest first, with the offset each
+    /// ends at, counted back from `bounds.end` as [`Recent::find`] does.
+    pub fn slices(&self, at: TopicPartition, bounds: Bounds) -> Vec<LogSlice> {
+        unimplemented!("the slices of a partition, for retention")
     }
 
     /// Where `offset` of `at` lies, given that the partition ended at `bounds.end` just after the

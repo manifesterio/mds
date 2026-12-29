@@ -66,12 +66,13 @@ impl SliceValue {
 }
 
 impl FileRecordValue {
-    /// The record of `file`, whose batches are stored in `slices`.
-    pub fn from_slices(file: FileName, slices: &[Slice]) -> Self {
+    /// The record of `file`, committed at `created_ms`, whose batches are stored in `slices`.
+    pub fn from_slices(file: FileName, created_ms: u64, slices: &[Slice]) -> Self {
         Self {
             run: file.run.0,
             file: file.seq,
             slices: slices.iter().map(SliceValue::from_slice).collect(),
+            created_ms,
         }
     }
 
@@ -218,8 +219,8 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
-/// The bucket, for the files of one cluster. Cheap to clone. Objects are put and read by exact
-/// name; nothing is listed.
+/// The bucket, for the files of one cluster. Cheap to clone. Objects are put, read and deleted by
+/// exact name; nothing is listed.
 #[derive(Clone, Debug)]
 pub struct Files {
     store: Arc<dyn ObjectStore>,
@@ -288,6 +289,12 @@ impl Files {
     pub async fn range(&self, object: &str, range: Range<u64>) -> Result<Bytes, FileError> {
         let name = Path::from(format!("{}/{object}", self.cluster_id));
         self.read(&name, range).await
+    }
+
+    /// Deletes the object of `file`, in one DELETE by its exact name. An object that is not there
+    /// counts as deleted, so a delete whose answer was lost is safe to send again.
+    pub async fn delete(&self, file: FileName) -> Result<(), FileError> {
+        unimplemented!("one DELETE, with a time limit")
     }
 
     async fn read(&self, name: &Path, range: Range<u64>) -> Result<Bytes, FileError> {

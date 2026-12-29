@@ -1,5 +1,5 @@
 //! What a broker reads of the partitions' logs, after files were committed through `Commits`.
-use crate::common::{Fake, counting};
+use crate::common::{EPOCH_MS, Fake, counting};
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_storage::commits::{Commits, FileCommit};
 use mds_kafka_broker_storage::files::Slice;
@@ -192,6 +192,7 @@ async fn the_file_records_after_a_place_are_read_in_order() {
     let record = |n: u64| FileRecord {
         seq: IngestSeq(n),
         file: name(n),
+        created_ms: EPOCH_MS,
         slices: files[usize::try_from(n).unwrap() - 1].clone(),
     };
     let after = |n| logs.records_after(IngestSeq(n), Consistency::Linearizable);

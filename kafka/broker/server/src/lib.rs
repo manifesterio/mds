@@ -2,11 +2,12 @@
 //! reached over gRPC.
 //!
 //! Each module uses only those below it: `lifecycle` runs the process, `listener` reads the
-//! connections, `dispatch` picks the handler, `handlers` answer, `groups` holds the groups this
-//! broker owns, `state` is what they share, `writer` gathers produced batches into files, keeps
-//! them in `segments` and commits them, `topics` keeps the topics produce requests name, `reader`
-//! finds the stored bytes of an offset with `segments`, the files kept in memory, and
-//! `watermarks`, the ends of the logs, and `gate` is the room the requests a broker holds may take.
+//! connections, `dispatch` picks the handler, `handlers` answer, `jobs` delete in the background
+//! what nothing reads any more, `groups` holds the groups this broker owns, `state` is what they
+//! share, `writer` gathers produced batches into files, keeps them in `segments` and commits them,
+//! `topics` keeps the topics produce requests name, `reader` finds the stored bytes of an offset
+//! with `segments`, the files kept in memory, and `watermarks`, the ends of the logs, and `gate` is
+//! the room the requests a broker holds may take.
 //!
 //! The library installs no `tracing` subscriber; the host process does.
 #![forbid(unsafe_code)]
@@ -23,6 +24,7 @@ pub mod env;
 pub mod gate;
 pub mod groups;
 pub mod handlers;
+pub mod jobs;
 pub mod lifecycle;
 pub mod listener;
 pub mod reader;

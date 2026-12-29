@@ -1,13 +1,13 @@
 //! The state of producers rebuilt from the footers of the files their owners committed, for a run
-//! that took them from others or forgot them. Time only chooses where a producer's files start:
-//! at the first one committed in the last 5 minutes, by the clock of the run that committed it.
+//! that took them from others or forgot them. Time only chooses where a producer's files start: at
+//! the first one committed within the producer history, by the clock of the run that committed it.
 //! From there on, every file of the producer's runs is replayed in the order of the log, however
 //! old its own time looks, since the clocks of runs differ: a file may look older than one
 //! committed before it.
 use crate::files::FileError;
 use crate::keys;
 use crate::kv::{Consistency, StoreError, corrupt};
-use crate::owners::{HISTORY_MS, Owners};
+use crate::owners::Owners;
 use crate::values::{FileValue, FooterValue, RunValue};
 use futures::{StreamExt as _, stream};
 use mds_kafka_broker_core::batch::Sequenced;
@@ -16,7 +16,6 @@ use mds_kafka_broker_core::producer::ProducerState;
 use prost::Message as _;
 use pulicat_proto::v1::Version;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Duration;
 use tokio::time::Instant;
 
 /// The most footers read at once.
@@ -24,9 +23,6 @@ const FOOTERS_AT_ONCE: usize = 32;
 
 /// The most `w/` records read in one call.
 const FILES_AT_ONCE: usize = 100;
-
-/// How long the footers read of a run are kept unused.
-const KEPT_UNUSED: Duration = Duration::from_millis(HISTORY_MS);
 
 /// Why producers could not be rebuilt. Nothing is assumed of them: the rebuild is tried again.
 #[derive(Debug)]
@@ -57,9 +53,9 @@ type Position = (u64, u32);
 type Unread = (FileName, Version, FileValue);
 
 /// The footers read so far, per run, so that the next producer taken from a run reads only the
-/// files not seen yet. Once a rebuild is done, the files of a run older than 5 minutes are dropped;
-/// a later rebuild that starts before them reads them again. A run's are dropped once unused for
-/// 5 minutes.
+/// files not seen yet. Once a rebuild is done, the files of a run older than the producer history
+/// are dropped; a later rebuild that starts before them reads them again. A run's are dropped once
+/// unused for as long as the producer history.
 #[derive(Debug, Default)]
 pub struct Footers {
     runs: HashMap<RunId, RunFiles>,
@@ -69,8 +65,8 @@ pub struct Footers {
 struct RunFiles {
     /// The committed files read, by number.
     files: BTreeMap<u64, SeenFile>,
-    /// The newest file found older than 5 minutes, by number, and its position: every file at
-    /// or below it is older too.
+    /// The newest file found older than the producer history, by number, and its position: every
+    /// file at or below it is older too.
     floor: Option<(u64, Position)>,
     used: Instant,
 }
@@ -85,32 +81,32 @@ struct SeenFile {
 }
 
 impl Footers {
-    /// Drops the footers of each run not used for 5 minutes.
-    pub fn forget_unused(&mut self) {
+    /// Drops the footers of each run not used for as long as the producer history of `owners`.
+    pub fn forget_unused(&mut self, owners: &Owners) {
         let now = Instant::now();
         self.runs
-            .retain(|_, run| now.duration_since(run.used) < KEPT_UNUSED);
+            .retain(|_, run| now.duration_since(run.used) < owners.history);
     }
 
     /// The state of each of `producers` on each partition, from the files of its own runs given
-    /// with it: the first of them committed in the last 5 minutes and every one committed after
-    /// it, in the order they were committed. A producer none of whose runs committed a file in
-    /// the last 5 minutes has no state. A batch the record of its file lists as refused was not
-    /// stored. Places are not known.
+    /// with it: the first of them committed within the producer history and every one committed
+    /// after it, in the order they were committed. A producer none of whose runs committed a file
+    /// within the producer history has no state. A batch the record of its file lists as refused
+    /// was not stored. Places are not known.
     ///
     /// Each run's `reserved` is read, then its `w/` records from there down, a hundred at a time,
-    /// until a file older than 5 minutes or number 1; a number without one was never committed,
-    /// and is read again next time. A run whose older files a producer still needs is then read
-    /// on down until a file committed before that producer's first. Then the footer of each file
-    /// not seen yet, 32 at once, each kept as it arrives: a rebuild that fails at one footer does
-    /// not read the others again.
+    /// until a file older than the producer history or number 1; a number without one was never
+    /// committed, and is read again next time. A run whose older files a producer still needs is
+    /// then read on down until a file committed before that producer's first. Then the footer of
+    /// each file not seen yet, 32 at once, each kept as it arrives: a rebuild that fails at one
+    /// footer does not read the others again.
     pub async fn rebuild<P: Copy>(
         &mut self,
         owners: &Owners,
         producers: &BTreeMap<ProducerId, BTreeSet<RunId>>,
     ) -> Result<States<P>, RebuildError> {
         let now = Instant::now();
-        let since_ms = owners.kv.now_ms().saturating_sub(HISTORY_MS);
+        let since_ms = owners.history_start(owners.kv.now_ms());
         let runs: BTreeSet<RunId> = producers.values().flatten().copied().collect();
         for &run in &runs {
             let seen = self.runs.entry(run).or_insert_with(|| RunFiles {
@@ -177,8 +173,8 @@ impl RunFiles {
         self.floor.map_or(0, |(seq, _)| seq)
     }
 
-    /// The position of the first file kept above the floor: all of those were committed in the
-    /// last 5 minutes.
+    /// The position of the first file kept above the floor: all of those were committed within
+    /// the producer history.
     fn first_recent(&self) -> Option<Position> {
         let mut recent = self.files.range(self.above() + 1..);
         recent.next().map(|(_, file)| position(&file.version))

@@ -118,6 +118,7 @@ pub async fn start(
     let files = Files::new(store, &opened.cluster_id);
     let limit = config.request_memory_bytes;
     let fetch_limit = config.fetch_memory_bytes;
+    let history = config.producer_history;
     tracing::info!(limit, fetch_limit, "the bytes the broker may hold");
     Ok(Process {
         gate: ReadGate::new(
@@ -134,7 +135,7 @@ pub async fn start(
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients.clone())),
         logs: Logs::new(clients),
-        owners: Owners::new(cluster, files.clone()),
+        owners: Owners::new(cluster, files.clone(), history),
         groups: GroupTable::new(groups),
         files,
         commits,

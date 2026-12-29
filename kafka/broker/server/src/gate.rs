@@ -77,4 +77,10 @@ impl ReadGate {
     pub async fn wait(&self) {
         let _ = self.room.acquire().await;
     }
+
+    /// Whether [`ReadGate::wait`] would wait now: there is no room, or something waits for it. A
+    /// background job, which must see two gates open at once, asks this after it waited for each.
+    pub fn closed(&self) -> bool {
+        unimplemented!("whether the gate has no free unit")
+    }
 }

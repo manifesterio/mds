@@ -15,9 +15,14 @@ const RETRY_FOR: Duration = Duration::from_secs(1);
 
 const MINUTE_MS: u64 = 60 * 1000;
 
+/// The owners, with a producer history of 5 minutes.
 fn owners(fake: &Fake) -> Owners {
+    owners_with(fake, Duration::from_mins(5))
+}
+
+fn owners_with(fake: &Fake, history: Duration) -> Owners {
     let files = Files::new(Bucket::default().store(), "c1");
-    Owners::new(fake.kv(RETRY_FOR, counting()), files)
+    Owners::new(fake.kv(RETRY_FOR, counting()), files, history)
 }
 
 fn owned(run: u64, earlier: &[(u64, u64)]) -> Vec<u8> {
@@ -213,4 +218,19 @@ async fn a_take_keeps_every_earlier_owner_from_the_first_replaced_in_the_last_5_
         owner_of(&fake, 1),
         (9, vec![(2, edge + 200), (5, edge - 150), (3, now_ms)])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shorter_producer_history_keeps_fewer_earlier_owners() {
+    let fake = Fake::default();
+    sleep(Duration::from_mins(10)).await;
+    let now_ms = EPOCH_MS + 10 * MINUTE_MS;
+    let (two, one) = (now_ms - 2 * MINUTE_MS, now_ms - MINUTE_MS);
+    fake.put(&po(1), &owned(3, &[(1, two), (2, one)]));
+    let owners = owners_with(&fake, Duration::from_mins(1));
+    let read = owners.read(&[ProducerId(1)]).await.unwrap();
+    let taken = owners.take(RunId(9), vec![(ProducerId(1), read[0].clone())]);
+    let taken = taken.await.unwrap();
+    assert_eq!(taken, [(ProducerId(1), vec![RunId(2), RunId(3)])]);
+    assert_eq!(owner_of(&fake, 1), (9, vec![(2, one), (3, now_ms)]));
 }

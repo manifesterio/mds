@@ -69,7 +69,7 @@ impl Producers {
         {
             self.remembered
                 .retain(|_, producer| now.duration_since(producer.used) < FORGOTTEN_AFTER);
-            self.footers.forget_unused();
+            self.footers.forget_unused(owners);
             self.swept = Some(now);
         }
         let unsure: BTreeSet<ProducerId> = (0..fixed.len())

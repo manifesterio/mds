@@ -1,5 +1,6 @@
 //! What a broker keeps of the logs' ends, and the one task that refreshes it.
 use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};
+use mds_kafka_broker_core::retention::LogSlice;
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
 use mds_kafka_broker_storage::log::{Bounds, Logs};
 use mds_kafka_broker_storage::recent::{Lookup, Recent};
@@ -220,6 +221,21 @@ impl Watermarks {
     /// Where `offset` of `at` lies among the file records followed.
     pub fn find(&self, at: TopicPartition, offset: u64, bounds: Bounds) -> Lookup {
         self.lock().recent.find(at, offset, bounds)
+    }
+
+    /// The slices of `at` among the file records followed, up to the record `bounds.as_of`, oldest
+    /// first. Those records are to be read first, with [`Watermarks::catch_up`].
+    pub fn slices(&self, at: TopicPartition, bounds: Bounds) -> Vec<LogSlice> {
+        self.lock().recent.slices(at, bounds)
+    }
+
+    /// Drops the file records that were trimmed: those before the first that still exists, or all
+    /// of them when none does.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn drop_trimmed(&self) -> Result<(), StoreError> {
+        unimplemented!("a read of the first file record, and a drop of those before it")
     }
 
     /// Reads, every 50 ms, the partitions fetches reached the end of since the last read.

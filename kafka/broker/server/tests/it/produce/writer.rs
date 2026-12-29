@@ -93,7 +93,7 @@ async fn writer_of(
         files: files.clone(),
         segments: Segments::new(files.clone(), 1 << 20),
         commits: Commits::new(kv.clone()),
-        owners: Owners::new(kv, files),
+        owners: Owners::new(kv, files, Duration::from_mins(5)),
         registry,
         topics: Arc::new(ProduceTopics::new(catalog.clone())),
     });

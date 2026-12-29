@@ -29,6 +29,7 @@ fn record(seq: u64, slices: &[Slice]) -> FileRecord {
     FileRecord {
         seq: IngestSeq(seq),
         file: name(seq),
+        created_ms: 0,
         slices: slices.to_vec(),
     }
 }

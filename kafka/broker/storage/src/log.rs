@@ -7,6 +7,7 @@ use crate::values::{EntryValue, FileRecordValue, decode_counter};
 use futures::future::try_join_all;
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicPartition};
 use prost::Message as _;
+use pulicat_proto::v1::Version;
 use std::ops::Range;
 
 /// The most partitions read in one `TransactGet`: `i` and two keys of each, at most 100 keys.
@@ -21,11 +22,22 @@ pub struct Bounds {
     pub as_of: IngestSeq,
 }
 
+/// A partition's bounds read so that its start can be moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogStart {
+    pub at: TopicPartition,
+    pub bounds: Bounds,
+    /// The version of the start's key; `None` while the key is absent, which means a start of 0.
+    pub version: Option<Version>,
+}
+
 /// One committed file, as its record lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRecord {
     pub seq: IngestSeq,
     pub file: FileName,
+    /// When it was committed; 0 when the record holds no time.
+    pub created_ms: u64,
     pub slices: Vec<Slice>,
 }
 
@@ -119,6 +131,31 @@ impl Logs {
             .await?;
         found.iter().map(file_record).collect()
     }
+
+    /// The first file record that still exists, at the newest state; `None` when all of them were
+    /// trimmed. Records are trimmed in order, so every record before it is gone.
+    pub async fn first_record(&self) -> Result<Option<IngestSeq>, StoreError> {
+        unimplemented!("the first key under i/")
+    }
+
+    /// The last file record committed, at the newest state, whether it still exists or not.
+    pub async fn last_record(&self) -> Result<IngestSeq, StoreError> {
+        unimplemented!("the counter i")
+    }
+
+    /// Each partition's bounds at the newest state, in the order asked, with the version that
+    /// [`Logs::move_starts`] checks. Read as [`Logs::bounds`] reads them, 49 partitions at once.
+    pub async fn starts(&self, partitions: &[TopicPartition]) -> Result<Vec<LogStart>, StoreError> {
+        unimplemented!("the bounds, with the version of each start")
+    }
+
+    /// Moves the start of up to 100 partitions, each read by [`Logs::starts`] and given with its
+    /// new start, in one Submit that checks each at the version read. A partition whose start
+    /// another broker moved since is left as it is, and the others are moved without it. Whether
+    /// each was moved, in the order given.
+    pub async fn move_starts(&self, moves: &[(LogStart, u64)]) -> Result<Vec<bool>, StoreError> {
+        unimplemented!("a put of each start at its version")
+    }
 }
 
 fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
@@ -145,6 +182,12 @@ fn file_record(entry: &Entry) -> Result<FileRecord, StoreError> {
     let key = &entry.key;
     let seq = keys::ingest_seq(key).ok_or_else(|| corrupt(key, "not the key of a file record"))?;
     let value = FileRecordValue::decode(entry.value.as_slice()).map_err(|e| corrupt(key, e))?;
+    let created_ms = value.created_ms;
     let (file, slices) = value.into_slices();
-    Ok(FileRecord { seq, file, slices })
+    Ok(FileRecord {
+        seq,
+        file,
+        created_ms,
+        slices,
+    })
 }

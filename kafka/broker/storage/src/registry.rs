@@ -186,6 +186,8 @@ impl Registry {
                 port: u32::from(broker.port),
                 started_ms: now_ms,
                 reserved: 0,
+                collected: 0,
+                swept_ms: None,
             };
             let checked = |version: Option<Version>| version.map_or(Cond::Absent, Cond::Version);
             let (counted, record) = (encode_counter(run.0), BrokerValue::from_broker(&broker));

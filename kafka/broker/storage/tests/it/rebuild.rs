@@ -55,7 +55,11 @@ impl Cluster {
     fn with_clock_ahead(run: RunId, ahead_ms: u64) -> Self {
         let (fake, bucket) = (Fake::default(), Bucket::default());
         let files = Files::new(bucket.store(), "c1");
-        let owners = Owners::new(fake.kv(RETRY_FOR, counting()), files);
+        let owners = Owners::new(
+            fake.kv(RETRY_FOR, counting()),
+            files,
+            Duration::from_mins(5),
+        );
         Self {
             fake,
             bucket,

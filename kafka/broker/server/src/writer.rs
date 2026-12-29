@@ -110,6 +110,14 @@ impl Writer {
         });
         stored
     }
+
+    /// The highest file number whose commit is over: the run will not send a commit of it, or of
+    /// any before it, again. Files are committed in the order of their numbers, so one number says
+    /// it for all. Until then a file must not be collected, even when its record was trimmed: its
+    /// `w/` record is what stops a commit sent again from applying.
+    pub fn settled(&self) -> u64 {
+        unimplemented!("the number of the last file the committer is done with")
+    }
 }
 
 /// A file being filled.
