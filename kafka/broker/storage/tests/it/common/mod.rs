@@ -1,8 +1,9 @@
 //! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions,
-//! Appends and its limits of 100 keys per transactional read and 100 ops per submit, a submit
-//! applied at most once per transaction id while the fake remembers it, scripted failures, answers
-//! that arrive late, slow commits, writes of one key that never land, a switch that cuts every
-//! caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was sent. Beside it, an in-memory bucket whose puts can fail or take time.
+//! Appends and its limits of 100 keys per transactional read, 100 ops per submit and 1 MiB per page
+//! of a scan, a submit applied at most once per transaction id while the fake remembers it, scripted
+//! failures, answers that arrive late, slow commits, writes of one key that never land, a switch
+//! that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was
+//! sent. Beside it, an in-memory bucket whose puts can fail or take time.
 //! The broker server's tests use them too.
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -39,6 +40,10 @@ use tonic::{Code, Request, Response, Status};
 
 /// The wall clock of every `Kv` of a fake, in milliseconds, when the fake is made.
 pub const EPOCH_MS: u64 = 1_000;
+
+/// A page of a scan ends before its keys and values pass this many bytes, as in pulicat, but holds
+/// one key at least.
+const SCAN_BYTES: usize = 1 << 20;
 
 /// What the next call does before it is served.
 #[derive(Debug)]
@@ -522,9 +527,18 @@ impl KvService for Fake {
                     key: key.clone(),
                     version: Some(*version),
                     value: value.clone(),
-                });
-            let items: Vec<ScanItem> = rest.by_ref().take(request.limit as usize).collect();
-            let cursor = rest.next().and(items.last()).map(|item| item.key.clone());
+                })
+                .peekable();
+            let (mut items, mut bytes) = (Vec::<ScanItem>::new(), 0);
+            while let Some(item) = rest.peek() {
+                bytes += item.key.len() + item.value.len();
+                let full = items.len() == request.limit as usize;
+                if full || (!items.is_empty() && bytes > SCAN_BYTES) {
+                    break;
+                }
+                items.extend(rest.next());
+            }
+            let cursor = rest.peek().and(items.last()).map(|item| item.key.clone());
             (items, cursor)
         };
         self.late().await;

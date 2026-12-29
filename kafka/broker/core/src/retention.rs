@@ -79,5 +79,9 @@ pub fn trim_point<'a>(
     logs: impl IntoIterator<Item = (&'a [LogSlice], u64)>,
     as_of: IngestSeq,
 ) -> IngestSeq {
-    unimplemented!("the first live slice of all partitions")
+    let first_live = logs.into_iter().filter_map(|(slices, start)| {
+        let live = slices.partition_point(|slice| slice.end <= start);
+        slices.get(live).map(|slice| slice.seq)
+    });
+    first_live.fold(IngestSeq(as_of.0.saturating_add(1)), Ord::min)
 }

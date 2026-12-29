@@ -84,15 +84,22 @@ impl Recent {
     /// past `through() + 1` means that every record before it is gone: what is held is dropped,
     /// and this record is the first held. So an empty `Recent` starts at the first record that
     /// exists. A record already held changes nothing.
-    #[expect(clippy::needless_pass_by_value, reason = "it is held, once written")]
     pub fn follow(&mut self, record: FileRecord) {
-        unimplemented!("push, after a drop when records are missing")
+        if record.seq.0 > self.through.0.saturating_add(1) {
+            self.drop_before(record.seq);
+        }
+        // One held already is refused.
+        let _ = self.push(record);
     }
 
     /// Drops every record before `first`, which were trimmed. When nothing from `first` on is
     /// held, `first` is the next record, whether it is committed yet or not.
     pub fn drop_before(&mut self, first: IngestSeq) {
-        unimplemented!("the held slices before a record")
+        self.held.retain(|_, held| {
+            held.drain(..held.partition_point(|slice| slice.seq < first));
+            !held.is_empty()
+        });
+        self.through = self.through.max(IngestSeq(first.0.saturating_sub(1)));
     }
 
     /// The slices of `at` held up to the record `bounds.as_of`, oldest first, with the offset each

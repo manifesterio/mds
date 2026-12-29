@@ -297,3 +297,28 @@ async fn a_start_is_not_written_for_a_topic_that_is_gone_and_the_others_still_mo
     let back = fake.keys(b"d/17/");
     assert!(back.is_empty(), "written after the clear: {back:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_first_record_is_the_oldest_left_and_the_last_is_the_last_committed() {
+    let (fake, logs, _) = committed().await;
+    let seq = |n| Some(IngestSeq(n));
+    for (step, trimmed, first) in [
+        ("all are there", None, seq(1)),
+        ("the first is trimmed", Some(1), seq(2)),
+        ("two are trimmed", Some(2), seq(3)),
+        ("all are trimmed", Some(3), None),
+    ] {
+        if let Some(n) = trimmed {
+            fake.delete(format!("i/{n:020}").as_bytes());
+        }
+        assert_eq!(logs.first_record().await.unwrap(), first, "{step}");
+        assert_eq!(logs.last_record().await.unwrap(), IngestSeq(3), "{step}");
+    }
+    let empty = Logs::new(Fake::default().kv(RETRY_FOR, counting()));
+    assert_eq!(empty.first_record().await.unwrap(), None);
+    assert_eq!(empty.last_record().await.unwrap(), IngestSeq(0));
+    fake.put(b"i", b"12");
+    corrupt(&logs.last_record().await);
+    fake.put(b"i/12", b"");
+    corrupt(&logs.first_record().await);
+}

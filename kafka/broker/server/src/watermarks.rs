@@ -176,8 +176,8 @@ impl Watermarks {
         held.ends.get(&at).map_or(0, |kept| kept.bounds.start)
     }
 
-    /// Reads the file records until the one numbered `upto` is held, from a replica of pulicat
-    /// first, and from its newest state if the replica is behind.
+    /// Reads the file records until the one numbered `upto` is held, or is known to be trimmed,
+    /// from a replica of pulicat first, and from its newest state if the replica is behind.
     ///
     /// # Errors
     /// Pulicat could not be read.
@@ -191,9 +191,14 @@ impl Watermarks {
             let records = self.shared.logs.records_after(through, consistency).await?;
             let mut held = self.lock();
             for record in records {
-                // A record that another call added meanwhile is held already.
-                let _ = held.recent.push(record);
+                held.recent.follow(record);
             }
+        }
+        let mut held = self.lock();
+        if held.recent.through() < upto {
+            // The newest state has no record after those held, so `upto` was trimmed, and with it
+            // every record before it.
+            held.recent.drop_before(IngestSeq(upto.0 + 1));
         }
         Ok(())
     }
@@ -247,7 +252,11 @@ impl Watermarks {
     /// # Errors
     /// Pulicat could not be read.
     pub async fn drop_trimmed(&self) -> Result<(), StoreError> {
-        unimplemented!("a read of the first file record, and a drop of those before it")
+        // What is held now is gone when no record exists; one read meanwhile is not.
+        let next = IngestSeq(self.lock().recent.through().0 + 1);
+        let first = self.shared.logs.first_record().await?;
+        self.lock().recent.drop_before(first.unwrap_or(next));
+        Ok(())
     }
 
     /// Reads, every 50 ms, the partitions fetches reached the end of since the last read.

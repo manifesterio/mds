@@ -868,8 +868,8 @@ crashes, ownership changes and failed DELETEs.
     deletes, the queues of dead files, the sweep and cleanup of fenced runs.
   - Retention and trim (K64 to K66), on one broker. It brings its file records up to date, reads
     `topics` and `t/`, and reads `i`, `l` and `s` of every partition, Linearizable, 49 partitions a
-    call. It moves `s` past the slices that `retention.ms` and `retention.bytes` let go, up to 100
-    partitions a `Submit`. Then it queues every file below the trim point in `gc/{run}/{due}/{seq}`
+    call. It moves `s` past the slices that `retention.ms` and `retention.bytes` let go, up to 50
+    partitions a `Submit`, which also checks that each topic still exists. Then it queues every file below the trim point in `gc/{run}/{due}/{seq}`
     and deletes its `i/` record, 50 files a `Submit`.
   - Trimmed records on the other brokers (K65): a broker starts at the first file record that
     exists, and drops trimmed records from memory in each pass.

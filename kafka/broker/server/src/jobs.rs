@@ -13,12 +13,13 @@ use crate::gate::ReadGate;
 use crate::state::BrokerState;
 use crate::watermarks::Watermarks;
 use mds_kafka_broker_core::ids::{RunId, TopicPartition};
-use mds_kafka_broker_core::retention::Retention;
+use mds_kafka_broker_core::retention::{Retention, trim_point};
 use mds_kafka_broker_storage::files::Files;
 use mds_kafka_broker_storage::garbage::{FencedRun, Garbage};
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_broker_storage::log::{Logs, STARTS_AT_ONCE};
 use mds_kafka_broker_storage::owners::Owners;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -58,30 +59,37 @@ impl Jobs {
         }
     }
 
-    /// One pass, its steps in this order: retention, if this broker is the planner; and the deleted
-    /// topics it owns. A step that fails is logged and left to the next pass, and the next step is
-    /// made.
+    /// One pass, its steps in this order: retention and the trim, if this broker is the planner;
+    /// the trimmed file records it holds in memory; and the deleted topics it owns. A step that
+    /// fails is logged and left to the next pass, and the next step is made.
     async fn pass(&self) {
         let live = self.state.live();
         let planner = live.planner().map(|broker| broker.node_id);
         if planner == Some(self.state.node_id())
             && let Err(error) = self.retain().await
         {
-            tracing::warn!(%error, "could not move the log starts by retention");
+            tracing::warn!(%error, "could not apply retention and trim the file records");
+        }
+        if let Err(error) = self.watermarks.drop_trimmed().await {
+            tracing::warn!(%error, "could not drop the trimmed file records from memory");
         }
         if let Err(error) = self.clear_topics().await {
             tracing::warn!(%error, "could not clear the deleted topics");
         }
     }
 
-    /// Moves the start of every partition its topic's retention lets move. A partition whose start
-    /// another broker moved meanwhile waits for the next pass.
+    /// Moves the start of every partition its topic's retention lets move, and then trims the file
+    /// records before the first one that a partition still needs. A partition whose start another
+    /// broker moved meanwhile waits for the next pass, and counts with the start read.
+    ///
+    /// The last file record is read before the topics are listed. So a slice up to it whose topic is
+    /// not listed belongs to a deleted topic and counts as dead, and no record after it is taken for
+    /// dead.
     async fn retain(&self) -> Result<(), StoreError> {
+        let last = self.logs.last_record().await?;
         let (mut at, mut retentions) = (Vec::new(), Vec::new());
         for topic in self.state.catalog().all().await? {
-            let Some(retention) = Retention::of(&topic.configs) else {
-                continue;
-            };
+            let retention = Retention::of(&topic.configs);
             for partition in 0..topic.partitions {
                 at.push(TopicPartition {
                     topic: topic.num,
@@ -94,27 +102,49 @@ impl Jobs {
         if let Some(newest) = starts.iter().map(|start| start.bounds.as_of).max() {
             self.watermarks.catch_up(newest).await?;
         }
-        let now_ms = self.state.wall().now_ms();
-        let mut moves = Vec::new();
+        let now_ms = self.now_ms();
+        // Each partition's slices, and where its log starts.
+        let (mut logs, mut moves) = (BTreeMap::new(), Vec::new());
         for (read, retention) in starts.into_iter().zip(retentions) {
             let slices = self.watermarks.slices(read.at, read.bounds);
-            let start = retention.new_start(&slices, read.bounds.start, now_ms);
-            if start > read.bounds.start {
-                moves.push((read, start));
+            let start = read.bounds.start;
+            let new_start = retention.map_or(start, |r| r.new_start(&slices, start, now_ms));
+            if new_start > start {
+                moves.push((read, new_start));
             }
+            logs.insert(read.at, (slices, start));
         }
         for page in moves.chunks(STARTS_AT_ONCE) {
-            self.logs.move_starts(page).await?;
+            let done = self.logs.move_starts(page).await?;
+            for ((read, new_start), done) in page.iter().zip(done) {
+                if let Some((_, start)) = logs.get_mut(&read.at).filter(|_| done) {
+                    *start = *new_start;
+                }
+            }
         }
-        Ok(())
+        let logs = logs.values().map(|(slices, start)| (&slices[..], *start));
+        let point = trim_point(logs, last);
+        loop {
+            let due_ms = self.now_ms().saturating_add(self.gc_delay_ms());
+            if !self.garbage.trim(point, due_ms).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.state.wall().now_ms()
+    }
+
+    fn gc_delay_ms(&self) -> u64 {
+        u64::try_from(self.gc_delay.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Clears the data of the topics this broker owns that were deleted longer than the GC delay
     /// ago. A broker that does not know yet that a topic is gone would read a cleared counter as
     /// an empty partition.
     async fn clear_topics(&self) -> Result<(), StoreError> {
-        let delay_ms = u64::try_from(self.gc_delay.as_millis()).unwrap_or(u64::MAX);
-        let before_ms = self.state.wall().now_ms().saturating_sub(delay_ms);
+        let before_ms = self.now_ms().saturating_sub(self.gc_delay_ms());
         let catalog = self.state.catalog();
         for num in catalog.deleted(before_ms).await? {
             let live = self.state.live();

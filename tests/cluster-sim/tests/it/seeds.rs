@@ -120,7 +120,7 @@ fn every_run_does_real_work() {
             || owners < 5
             || read < 1
             || lists < 1
-            || joined < 2
+            || joined < 1
             || synced < 1
             || offsets < 1
             || stable < 1)

@@ -6,6 +6,7 @@ pub mod commits;
 pub mod common;
 pub mod declared;
 pub mod files;
+pub mod garbage;
 pub mod groups;
 pub mod kv;
 pub mod log;

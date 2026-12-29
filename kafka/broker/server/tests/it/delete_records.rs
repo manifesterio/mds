@@ -15,7 +15,7 @@ use tokio::time::{sleep, timeout};
 
 /// Deletes the records before each `(partition, offset)` of each topic at `version`: each
 /// partition's `(topic, index, code, low watermark)`.
-async fn delete_all(
+pub async fn delete_all(
     conn: &mut Conn,
     version: i16,
     topics: &[(&str, &[(i32, i64)])],
@@ -50,7 +50,7 @@ async fn delete_all(
 }
 
 /// Deletes the records of partition 0 of `t` before `offset`: the code and the low watermark.
-async fn delete(conn: &mut Conn, version: i16, offset: i64) -> (i16, i64) {
+pub async fn delete(conn: &mut Conn, version: i16, offset: i64) -> (i16, i64) {
     let rows = delete_all(conn, version, &[("t", &[(0, offset)])]).await;
     let [(_, 0, code, low)] = &rows[..] else {
         panic!("one answer for partition 0, got {rows:?}");

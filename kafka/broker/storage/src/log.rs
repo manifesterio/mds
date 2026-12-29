@@ -93,16 +93,12 @@ impl Logs {
             .flat_map(|&at| [keys::high_watermark(at), keys::log_start(at)]);
         let wanted: Vec<Vec<u8>> = std::iter::once(keys::ingest()).chain(counters).collect();
         let read = self.kv.transact_get(&wanted, consistency).await?;
-        let counter = |key: &[u8], found: &Option<Entry>| match found {
-            Some(entry) => decode_counter(&entry.value).map_err(|e| corrupt(key, e)),
-            None => Ok(0),
-        };
-        let as_of = IngestSeq(counter(&wanted[0], &read[0])?);
+        let as_of = IngestSeq(counter(read[0].as_ref())?);
         let starts = partitions.iter().enumerate().map(|(n, &at)| {
             let (end, start) = (1 + 2 * n, 2 + 2 * n);
             let bounds = Bounds {
-                start: counter(&wanted[start], &read[start])?,
-                end: counter(&wanted[end], &read[end])?,
+                start: counter(read[start].as_ref())?,
+                end: counter(read[end].as_ref())?,
                 as_of,
             };
             let version = read[start].as_ref().map(|entry| entry.version);
@@ -147,12 +143,22 @@ impl Logs {
     /// The first file record that still exists, at the newest state; `None` when all of them were
     /// trimmed. Records are trimmed in order, so every record before it is gone.
     pub async fn first_record(&self) -> Result<Option<IngestSeq>, StoreError> {
-        unimplemented!("the first key under i/")
+        let newest = Consistency::Linearizable;
+        let found = self.kv.first(keys::INGEST_PREFIX, 1, newest).await?;
+        found.first().map(ingest_seq).transpose()
     }
 
     /// The last file record committed, at the newest state, whether it still exists or not.
     pub async fn last_record(&self) -> Result<IngestSeq, StoreError> {
-        unimplemented!("the counter i")
+        let newest = Consistency::Linearizable;
+        let found = self.kv.get(&keys::ingest(), newest).await?;
+        counter(found.as_ref()).map(IngestSeq)
+    }
+
+    /// Whether the topic exists, at the newest state.
+    pub async fn topic_exists(&self, num: TopicNum) -> Result<bool, StoreError> {
+        let newest = Consistency::Linearizable;
+        Ok(self.kv.get(&keys::topic(num), newest).await?.is_some())
     }
 
     /// Each partition's bounds at the newest state, in the order asked, with the version that
@@ -223,9 +229,22 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
     })
 }
 
-fn file_record(entry: &Entry) -> Result<FileRecord, StoreError> {
+/// The counter read at a key, 0 while the key is absent.
+fn counter(found: Option<&Entry>) -> Result<u64, StoreError> {
+    found.map_or(Ok(0), |entry| {
+        decode_counter(&entry.value).map_err(|e| corrupt(&entry.key, e))
+    })
+}
+
+fn ingest_seq(entry: &Entry) -> Result<IngestSeq, StoreError> {
+    let seq = keys::ingest_seq(&entry.key);
+    seq.ok_or_else(|| corrupt(&entry.key, "not the key of a file record"))
+}
+
+/// The file record read at a key under `i/`.
+pub(crate) fn file_record(entry: &Entry) -> Result<FileRecord, StoreError> {
     let key = &entry.key;
-    let seq = keys::ingest_seq(key).ok_or_else(|| corrupt(key, "not the key of a file record"))?;
+    let seq = ingest_seq(entry)?;
     let value = FileRecordValue::decode(entry.value.as_slice()).map_err(|e| corrupt(key, e))?;
     let created_ms = value.created_ms;
     let (file, slices) = value.into_slices();

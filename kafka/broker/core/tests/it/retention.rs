@@ -1,8 +1,9 @@
 //! What retention lets go of a partition: the limits a topic has, and where its log starts after a
-//! pass, as Kafka 3.9.1 reads `retention.ms`, `retention.bytes` and `cleanup.policy`.
+//! pass, as Kafka 3.9.1 reads `retention.ms`, `retention.bytes` and `cleanup.policy`. And which file
+//! records no partition needs any more.
 use mds_kafka_broker_core::configs::ConfigOverrides;
 use mds_kafka_broker_core::ids::IngestSeq;
-use mds_kafka_broker_core::retention::{LogSlice, Retention};
+use mds_kafka_broker_core::retention::{LogSlice, Retention, trim_point};
 
 const NOW: u64 = 1_000_000;
 
@@ -150,4 +151,44 @@ fn the_start_never_goes_back_and_records_before_it_do_not_count() {
         ],
     );
     starts(&[], &[("no slice", Some(0), Some(0), 7, 7)]);
+}
+
+/// The slices of a partition and where its log starts.
+type Log<'a> = (&'a [LogSlice], u64);
+
+/// A partition's slices, each the file record that lists it and the offset it ends at.
+fn listed(slices: &[(u64, u64)]) -> Vec<LogSlice> {
+    let slices = slices.iter().map(|&(seq, end)| LogSlice {
+        seq: IngestSeq(seq),
+        end,
+        bytes: 100,
+        created_ms: NOW,
+    });
+    slices.collect()
+}
+
+#[test]
+fn the_trim_point_is_the_first_live_slice_of_any_partition() {
+    let a = listed(&[(1, 10), (4, 20), (6, 30)]);
+    let b = listed(&[(2, 5), (5, 9), (5, 12)]);
+    let (a, b) = (&a[..], &b[..]);
+    let rows: [(&str, &[Log], u64, u64); 13] = [
+        ("nothing is dead", &[(a, 0), (b, 0)], 6, 1),
+        ("the first live one is in 4", &[(a, 10), (b, 5)], 6, 4),
+        ("the order does not matter", &[(b, 5), (a, 10)], 6, 4),
+        ("a start inside a slice", &[(a, 19), (b, 12)], 6, 4),
+        ("one of two slices in 5", &[(a, 20), (b, 9)], 6, 5),
+        ("the last record", &[(a, 20), (b, 12)], 6, 6),
+        ("every slice is dead", &[(a, 30), (b, 12)], 6, 7),
+        ("a deleted topic is not listed", &[(b, 5)], 6, 5),
+        ("an empty partition", &[(&[], 0), (&[], 7)], 6, 7),
+        ("no partition at all", &[], 6, 7),
+        ("nothing was committed", &[], 0, 1),
+        ("a live one after the last to trim", &[(a, 20)], 4, 5),
+        ("a live one just after it", &[(a, 20)], 5, 6),
+    ];
+    for (step, logs, as_of, expected) in rows {
+        let point = trim_point(logs.iter().copied(), IngestSeq(as_of));
+        assert_eq!(point, IngestSeq(expected), "{step}");
+    }
 }

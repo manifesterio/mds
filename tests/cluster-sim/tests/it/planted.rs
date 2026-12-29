@@ -299,8 +299,8 @@ fn a_producer_rebuilt_one_file_short_is_caught() {
 
 // No test plants an entry that begins past the offset asked: a broker reads the entries of a
 // partition only for an offset before the file records it holds, and a broker that starts reads
-// every file record from the first, so no entry is ever looked for. The refuse cases of the
-// checkers on written histories cover what such an answer would do.
+// every file record that is left, so an entry is looked for only once the offset was trimmed. The
+// refuse cases of the checkers on written histories cover what such an answer would do.
 #[test]
 fn a_get_that_answers_another_file_is_caught() {
     let bugs = Bugs {

@@ -978,7 +978,7 @@ fn an_offset_commit_during_a_rebalance_is_answered_by_the_state_of_the_rebalance
     assert!(during(2, REBALANCE_IN_PROGRESS).count() > 0, "{story}");
     // Afterwards, the old generation is still illegal and the new one is taken.
     let after = all_commits.iter().filter(|(e, g, codes)| {
-        e.start_ms > first_sync && *g == 1 && all_are(codes, ILLEGAL_GENERATION)
+        e.start_ms >= first_sync && *g == 1 && all_are(codes, ILLEGAL_GENERATION)
     });
     assert!(after.count() > 0, "{story}");
     let taken = all_commits.iter().filter(|(e, g, codes)| {

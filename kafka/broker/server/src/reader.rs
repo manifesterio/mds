@@ -18,6 +18,11 @@ const DELETE_ROUNDS: usize = 5;
 pub enum ReadError {
     Store(StoreError),
     File(FileError),
+    /// The record of the offset was trimmed: the log starts past it now. The bounds as they are
+    /// at the newest state.
+    Trimmed(Bounds),
+    /// The record of the offset was trimmed because its topic was deleted.
+    Deleted,
 }
 
 /// Whole batches of one partition as stored; the first begins at offset `base`.
@@ -141,7 +146,8 @@ impl Reader {
     /// and the slice that holds `offset` is read from its file.
     ///
     /// # Errors
-    /// Pulicat could not be read, or the GET of an object failed or took 5 s.
+    /// Pulicat could not be read, the GET of an object failed or took 5 s, or `offset` was trimmed
+    /// since `bounds` were read.
     pub async fn read(
         &self,
         at: TopicPartition,
@@ -171,8 +177,7 @@ impl Reader {
                     bytes,
                 })
             }
-            Lookup::Before => self.entry(at, offset).await,
-            Lookup::Behind => Err(missing(at, offset, "file record followed")),
+            Lookup::Before | Lookup::Behind => self.entry(at, offset).await,
         }
     }
 
@@ -184,7 +189,8 @@ impl Reader {
             .await
             .map_err(ReadError::Store)?;
         let Some(entry) = entry.filter(|entry| entry.base <= offset) else {
-            return Err(missing(at, offset, "entry that holds it"));
+            let why = self.why_missing(at, offset).await;
+            return Err(why.unwrap_or_else(ReadError::Store));
         };
         let bytes = self.files.range(&entry.object, entry.range).await;
         let bytes = bytes.map_err(ReadError::File)?;
@@ -194,6 +200,20 @@ impl Reader {
             base: entry.base,
             records,
             bytes,
+        })
+    }
+
+    /// Why no record or entry holds `offset` of `at`, which lay within the bounds read before: a
+    /// record is trimmed only once the log starts past it or its topic is deleted, so anything else
+    /// is a fault of what is stored. The bounds are read again at the newest state, and held.
+    async fn why_missing(&self, at: TopicPartition, offset: u64) -> Result<ReadError, StoreError> {
+        let bounds = self.watermarks.fresh(at).await?;
+        Ok(if offset < bounds.start {
+            ReadError::Trimmed(bounds)
+        } else if self.logs.topic_exists(at.topic).await? {
+            missing(at, offset, "file record or entry")
+        } else {
+            ReadError::Deleted
         })
     }
 }

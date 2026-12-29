@@ -172,7 +172,7 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
   Submit each, and looked up by name, by id or all at once, every read linearizable and nothing
   cached. DescribeConfigs answers broker and broker-logger resources without a call, from Kafka
   3.9.1's broker defaults (`kafka/broker/core/src/broker_configs.tsv`), and changes to them are
-  accepted and ignored. A deleted topic stays in `td/` until the job that clears it is built.
+  accepted and ignored. A deleted topic's keys under `d/{num}/` and its mark `td/{num}` are deleted one GC delay after the delete (K70).
   `tools/not-built.sh` lists each `unimplemented!` and `not_built(` in the source.
 - The whole-cluster simulation checks the registry, the catalog, Metadata routing, produce, fetch,
   ListOffsets and consumer groups. It does not simulate brokers without a zone, the config

@@ -125,9 +125,12 @@ fn store_failure(error: &StoreError, retriable: ErrorCode) -> ErrorCode {
     }
 }
 
-/// The code a partition is answered with when its bytes could not be read.
+/// The code a partition is answered with when its bytes could not be read. A partition of a topic
+/// deleted after the request found it is answered as Kafka 3.9.1 answers one it no longer has.
 fn read_failure(error: ReadError) -> ErrorCode {
     match error {
+        ReadError::Trimmed(_) => ErrorCode::OffsetOutOfRange,
+        ReadError::Deleted => ErrorCode::UnknownTopicOrPartition,
         ReadError::Store(error) => store_failure(&error, ErrorCode::KafkaStorageError),
         ReadError::File(error) => {
             tracing::warn!(?error, "a file could not be read");

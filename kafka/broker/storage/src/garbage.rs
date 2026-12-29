@@ -5,14 +5,15 @@
 //! wrote it, `gc/{run}/{due}/{seq}`, until its object is due to be deleted. Its `w/{run}/{seq}`
 //! stays until the object is gone, so that no commit of it sent again can apply. Every call that
 //! writes is one Submit, so that its caller can pause between two.
-use crate::keys::DeadFile;
-use crate::kv::{Kv, StoreError};
+use crate::keys::{self, DeadFile};
+use crate::kv::{Cond, Consistency, Kv, StoreError, Submitted, delete, put};
+use crate::log::file_record;
 use mds_kafka_broker_core::cluster::LiveBrokers;
 use mds_kafka_broker_core::ids::{IngestSeq, RunId};
 use std::ops::Range;
 
 /// The most files trimmed in one Submit: a put and a delete for each, of the 100 ops it holds.
-pub const TRIMMED_AT_ONCE: usize = 50;
+pub const TRIMMED_AT_ONCE: u32 = 50;
 
 /// The most files taken off a queue in one Submit: two deletes for each and a put of the run
 /// record, of the 100 ops it holds.
@@ -44,10 +45,31 @@ impl Garbage {
 
     /// Trims the oldest file records before `point`, up to [`TRIMMED_AT_ONCE`]: each file goes into
     /// the queue of its run, due at `due_ms`, in the Submit that deletes its record. The delete is
-    /// the claim: a record that another broker trimmed first is left out, so a file is queued once.
-    /// Whether records before `point` are left; the caller calls again until none are.
+    /// the claim: when another broker trimmed one of them first, nothing is written, and the next
+    /// call reads what is left. So a file is queued once. Whether records before `point` may be
+    /// left; the caller calls again until none are.
     pub async fn trim(&self, point: IngestSeq, due_ms: u64) -> Result<bool, StoreError> {
-        unimplemented!("a put of gc/ and a delete of i/ for each file")
+        let newest = Consistency::Linearizable;
+        let oldest = self.kv.first(keys::INGEST_PREFIX, TRIMMED_AT_ONCE, newest);
+        let oldest = oldest.await?;
+        let oldest: Vec<_> = oldest.iter().map(file_record).collect::<Result<_, _>>()?;
+        let dead = &oldest[..oldest.partition_point(|record| record.seq < point)];
+        let Some(last) = dead.last() else {
+            return Ok(false);
+        };
+        let ops = dead.iter().flat_map(|record| {
+            let queued = DeadFile {
+                file: record.file,
+                due_ms,
+            };
+            [
+                put(keys::dead_file(queued), Vec::new(), Cond::Unconditional),
+                delete(keys::file_record(record.seq), Cond::Exists),
+            ]
+        });
+        let submitted = self.kv.submit(ops.collect()).await?;
+        // Records are numbered without gaps, so `last` tells whether some before `point` are left.
+        Ok(matches!(submitted, Submitted::Aborted { .. }) || last.seq.0 + 1 < point.0)
     }
 
     /// Queues a file that its run put to S3 and will never commit.
