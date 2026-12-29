@@ -1,6 +1,6 @@
 //! What the hosts of one run note as it goes: the clients' calls, every Submit the proxies saw,
 //! what pulicat was seen to hold, and what each run did.
-use crate::history::{AbortedSubmit, Event, Sender};
+use crate::history::{AbortedSubmit, Event, GateClosed, Sender};
 use mds_kafka_broker_core::ids::{NodeId, RunId};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -69,6 +69,10 @@ pub struct Records {
     pub fetch_held: Vec<(NodeId, u64, u64)>,
     /// When a GET of a broker host met a fault of S3.
     pub read_faults: Vec<(&'static str, u64)>,
+    /// Every time through which a gate of a broker host was closed.
+    pub gates_closed: Vec<GateClosed>,
+    /// Each Submit that only a background job sends: the broker host, and when.
+    pub job_submits: Vec<(&'static str, u64)>,
     /// Each crash of a broker host: the host, when its process started, and when it crashed.
     pub crashes: Vec<(&'static str, u64, u64)>,
 }

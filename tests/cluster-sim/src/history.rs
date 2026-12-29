@@ -2,9 +2,12 @@
 use mds_kafka_broker_core::batch::Sequenced;
 use mds_kafka_broker_core::group::{self, CommittedOffset, GroupRecord, MemberRecord};
 use mds_kafka_broker_core::ids::{
-    FileName, GroupNum, IngestSeq, MemberId, NodeId, RunId, TopicNum, TopicPartition, Zone,
+    FileName, GroupNum, IngestSeq, MemberId, NodeId, ProducerId, RunId, TopicNum, TopicPartition,
+    Zone,
 };
+use mds_kafka_broker_core::retention::Retention;
 use mds_kafka_broker_storage::files::Slice;
+use mds_kafka_broker_storage::keys::DeadFile;
 use std::collections::BTreeMap;
 
 /// A client operation.
@@ -13,6 +16,8 @@ pub enum Op {
     Create {
         name: String,
         partitions: u32,
+        /// The limits it sets on the topic's log; `None` when it sets none.
+        retention: Option<Retention>,
     },
     Delete {
         name: String,
@@ -56,6 +61,13 @@ pub enum Op {
         topic: String,
         partition: i32,
         moment: Moment,
+    },
+    /// One partition in a `DeleteRecords` request of its own: every record before `offset` goes,
+    /// and every record there is for an offset of -1.
+    DeleteRecords {
+        topic: String,
+        partition: i32,
+        offset: i64,
     },
     /// A `JoinGroup`. `member_id` is empty when the member has none yet.
     JoinGroup {
@@ -210,6 +222,11 @@ pub enum Answer {
     Fetched(Fetched),
     /// The partition's answer to a `ListOffsets` call.
     Listed(Listed),
+    /// The partition's answer to a `DeleteRecords`: where its log starts now, -1 with an error.
+    RecordsDeleted {
+        error_code: i16,
+        low_watermark: i64,
+    },
     /// A `JoinGroup`'s answer. `protocol` is the one the group chose, and `members` the members it
     /// lists with their instance ids, which only the leader gets. `skip_assignment` tells a
     /// restarted static leader to leave the assignments as they are.
@@ -327,9 +344,13 @@ pub struct TopicRecord {
     pub name: String,
     pub topic_id: [u8; 16],
     pub partitions: u32,
+    /// The limits its configs set on its log; `None` when they set none. A limit left at Kafka's
+    /// default is `None`: no run lasts the 7 days of `retention.ms`, and bytes have no limit.
+    pub retention: Option<Retention>,
 }
 
-/// One key a commit wrote, decoded: the new value, or `None` for a delete.
+/// One key a commit wrote, decoded: the new value, or `None` for a delete. The variants that are
+/// for a put only say so, and the delete then has a variant of its own or is a [`Write::Other`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Write {
     /// `topics`, the last topic number given out.
@@ -358,20 +379,41 @@ pub enum Write {
     },
     /// A put of `r/{run}`.
     Run { run: RunId, node: NodeId },
+    /// A delete of `r/{run}`: nothing of the run is left to clean up.
+    RunDeleted { run: RunId },
     /// A put of `f/{run}`.
     Fence { run: RunId, by: NodeId },
     /// A put of `w/{run}/{seq}`: the file is committed.
     File { file: FileName },
-    /// `i/{seq}`: the record of a committed file, with the slices it stores, in file order.
+    /// A delete of `w/{run}/{seq}`: the object of the file is deleted.
+    FileDeleted { file: FileName },
+    /// A put of `i/{seq}`: the record of a committed file, with the time of the commit by the wall
+    /// clock of its broker, and the slices it stores, in file order.
     FileRecord {
         ingest: IngestSeq,
         file: FileName,
+        created_ms: u64,
         slices: Vec<Slice>,
     },
+    /// A delete of `i/{seq}`: the record is trimmed.
+    FileRecordDeleted { ingest: IngestSeq },
+    /// `gc/{run}/{due}/{seq}`: a file waits in the queue of its run for its object to be deleted.
+    /// `put` is false when it leaves the queue.
+    DeadFile { dead: DeadFile, put: bool },
     /// `d/{topic}/{partition}/l`: a partition's high watermark.
     HighWatermark {
         at: TopicPartition,
         value: Option<u64>,
+    },
+    /// `d/{topic}/{partition}/s`: where a partition's log starts; 0 while there is none.
+    LogStart {
+        at: TopicPartition,
+        value: Option<u64>,
+    },
+    /// `po/{producer}`: the run that owns a producer.
+    ProducerOwner {
+        producer: ProducerId,
+        run: Option<RunId>,
     },
     /// `groups`, the last group number given out.
     GroupCounter(u64),
@@ -474,6 +516,42 @@ pub struct MembershipChange {
     pub live: Vec<NodeId>,
 }
 
+/// A DELETE of a file's object that a broker sent to S3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectDelete {
+    pub file: FileName,
+    /// The host of the broker process that sent it.
+    pub host: &'static str,
+    pub sent_ms: u64,
+    /// The same moment by the wall clock of that process: the one it read to tell that the file
+    /// was due.
+    pub sent_wall_ms: u64,
+    /// When the object was removed; `None` when S3 refused the DELETE or never did it. The sender
+    /// may not know which it was.
+    pub removed_ms: Option<u64>,
+}
+
+/// A time through which a broker process had no room for one more request, or for one more answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateClosed {
+    pub host: &'static str,
+    pub from_ms: u64,
+    /// `None` when it was still closed at the end.
+    pub until_ms: Option<u64>,
+}
+
+/// The times the brokers run their background jobs by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobTimes {
+    /// From one pass to the next.
+    pub interval_ms: u64,
+    /// From the trim of a file's record to the delete of its object, and from the delete of a topic
+    /// to that of its data.
+    pub gc_delay_ms: u64,
+    /// From the fence of a run to the delete of the objects it put and never committed.
+    pub orphan_sweep_delay_ms: u64,
+}
+
 /// Everything a checker needs from one run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct History {
@@ -500,10 +578,20 @@ pub struct History {
     /// The settings every broker runs its groups with, and how often it looks at their offsets.
     pub group_config: group::Config,
     pub group_retention_interval_ms: u64,
+    /// The times every broker runs its background jobs by.
+    pub job_times: JobTimes,
     /// When the plan's faults ended, if they did.
     pub healed_ms: Option<u64>,
-    /// Every object S3 held at the end, by the file it is.
+    /// Every object S3 stored, by the file it is, those deleted since too: what a client read from
+    /// a file is judged by its bytes even when the file is gone. `deletes` says which are.
     pub objects: BTreeMap<FileName, StoredObject>,
+    /// Every DELETE S3 was sent, in the order they were sent.
+    pub deletes: Vec<ObjectDelete>,
+    /// Every time through which the produce gate or the fetch gate of a broker was closed.
+    pub gates_closed: Vec<GateClosed>,
+    /// Each Submit that only a background job sends: the host of the broker process that sent it,
+    /// and when.
+    pub job_submits: Vec<(&'static str, u64)>,
     /// Each new high of the bytes of requests a broker process held: its node, when, and how
     /// many bytes.
     pub held_bytes: Vec<(NodeId, u64, u64)>,

@@ -127,6 +127,7 @@ pub(crate) fn file_commit(
         Write::FileRecord {
             ingest: IngestSeq(pos),
             file,
+            created_ms: pos * 10,
             slices,
         },
     ];
@@ -148,6 +149,7 @@ pub(crate) fn topic_write(num: u64, name: &str, alive: bool) -> Commit {
         name: name.to_owned(),
         topic_id: [u8::try_from(num).unwrap(); 16],
         partitions: 2,
+        retention: None,
     };
     Commit {
         pos: 0,

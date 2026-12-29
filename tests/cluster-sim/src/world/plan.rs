@@ -307,6 +307,23 @@ fn group_faults(seed: u64, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
     plan
 }
 
+/// Faults of the background jobs, each in some seeds: S3 that answers some DELETEs of a broker
+/// wrongly or not at all, a crash between a DELETE and the Submit that follows it, and an owner
+/// replaced in the middle of a pass. Each is drawn from a stream of its own, so that the other
+/// faults of a seed stay as they are, and so does each of these when another changes.
+#[expect(dead_code, unused_variables, reason = "not built yet")]
+fn job_faults(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
+    unimplemented!("a window for each of the three faults")
+}
+
+/// One client that creates topics with a short `retention.ms` or `retention.bytes`, and now and
+/// then deletes the records of a partition before an offset. Drawn from a stream of its own, so
+/// that the rest of a seed stays as it is.
+#[expect(dead_code, unused_variables, reason = "not built yet")]
+fn removal_calls(seed: u64, nodes: &[NodeId]) -> Vec<Scripted> {
+    unimplemented!("the creates and the deletes of records")
+}
+
 /// One client that every second or so asks for the coordinator of a group, and then commits
 /// offsets of a topic the other clients create, fetches the group's offsets or describes the
 /// group, at the coordinator it was told. Drawn from a stream of its own, so that the rest of a
@@ -505,6 +522,7 @@ fn script(rng: &mut Rng, layout: &Layout, nodes: &[NodeId]) -> Vec<Scripted> {
             let op = Op::Create {
                 name: name.clone(),
                 partitions: u32::try_from(rng.range(1, 3)).unwrap_or(1),
+                retention: None,
             };
             step(rng, at_ms, client, op, false);
         }
@@ -539,7 +557,14 @@ fn random_op(rng: &mut Rng) -> (Op, bool) {
     let name = (*rng.pick(&NAMES)).to_owned();
     let partitions = u32::try_from(rng.range(1, 6)).unwrap_or(1);
     match rng.below(100) {
-        0..30 => (Op::Create { name, partitions }, false),
+        0..30 => {
+            let op = Op::Create {
+                name,
+                partitions,
+                retention: None,
+            };
+            (op, false)
+        }
         30..42 => (Op::Delete { name }, rng.percent(40)),
         42..52 => (Op::Grow { name, partitions }, false),
         52..72 => {

@@ -4,7 +4,7 @@
 use super::Bugs;
 use super::record::{Recorder, now_ms};
 use crate::checks::SETTLE_MS;
-use crate::history::{StoredBatch, StoredObject};
+use crate::history::{ObjectDelete, StoredBatch, StoredObject};
 use crate::rng::{Rng, derive};
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -59,6 +59,8 @@ struct State {
     tried: BTreeSet<String>,
     /// Every object stored: who put it, when, and its bytes.
     stored: BTreeMap<String, (&'static str, u64, Bytes)>,
+    /// Every DELETE sent, in order.
+    deletes: Vec<ObjectDelete>,
     /// The random choices of GETs, apart from those of puts.
     gets: Rng,
     /// Every GET is refused.
@@ -69,17 +71,18 @@ struct State {
     slow_gets: BTreeSet<&'static str>,
 }
 
-/// What becomes of one put.
+/// What becomes of one put, or of one DELETE. Both change the bucket, so either can be done while
+/// its sender is told nothing, or not be done while its sender is told it was.
 enum Fate {
-    Store,
+    Done,
     Refuse,
-    /// Stored after a while.
+    /// Done after a while.
     Late(Duration),
-    /// Stored, but the answer is lost.
+    /// Done, but the answer is lost.
     Unanswered,
-    /// Answered as stored, but not stored.
+    /// Answered as done, but not done.
     Dropped,
-    /// Never answered, nor stored.
+    /// Never answered, nor done.
     Hung,
 }
 
@@ -107,6 +110,7 @@ impl S3 {
             hung: BTreeSet::new(),
             tried: BTreeSet::new(),
             stored: BTreeMap::new(),
+            deletes: Vec::new(),
             gets: Rng::new(derive(seed, 0x6765_7473)),
             refusing_gets: false,
             flaky_gets: BTreeSet::new(),
@@ -287,12 +291,12 @@ impl S3 {
                 0..15 => Fate::Refuse,
                 15..30 => Fate::Unanswered,
                 30..55 => Fate::Late(Duration::from_millis(state.rng.range(1_000, 7_000))),
-                _ => Fate::Store,
+                _ => Fate::Done,
             }
         } else if self.bugs.lose_puts && state.rng.percent(5) {
             Fate::Dropped
         } else {
-            Fate::Store
+            Fate::Done
         }
     }
 
@@ -330,7 +334,7 @@ impl S3 {
                     extensions: Extensions::default(),
                 });
             }
-            Fate::Store | Fate::Unanswered => {}
+            Fate::Done | Fate::Unanswered => {}
         }
         let mut bytes = Bytes::from(payload);
         if self.bugs.swap_batches {
@@ -350,6 +354,19 @@ impl S3 {
             return Err(failed("the connection was reset"));
         }
         Ok(put)
+    }
+
+    /// One DELETE of `host`, whose wall clock says `wall_ms`. It is noted as sent, and then has the
+    /// [`Fate`] drawn for it from a stream apart from those of puts and GETs. Once it is done no GET
+    /// finds the object, and the time is noted. An object that is not there counts as deleted.
+    #[expect(dead_code, unused_variables, reason = "not built yet")]
+    async fn delete(
+        &self,
+        host: &'static str,
+        wall_ms: u64,
+        location: &Path,
+    ) -> object_store::Result<()> {
+        unimplemented!("a fate for the DELETE, and the removal of the object")
     }
 
     /// With the bugs that damage a file, stores the damaged copies a GET may answer with.
@@ -379,7 +396,7 @@ impl S3 {
             .await;
     }
 
-    /// Every file S3 holds, as the checkers read it.
+    /// Every file S3 stored, as the checkers read it, those deleted since too.
     pub fn objects(&self) -> BTreeMap<FileName, StoredObject> {
         let state = self.lock();
         let files = state
@@ -387,6 +404,11 @@ impl S3 {
             .iter()
             .filter_map(|(name, (_, _, bytes))| Some((file_name(name)?, stored_object(bytes))));
         files.collect()
+    }
+
+    /// Every DELETE sent, in order.
+    pub fn deletes(&self) -> Vec<ObjectDelete> {
+        self.lock().deletes.clone()
     }
 
     /// Every file stored, with the host that put it and when.

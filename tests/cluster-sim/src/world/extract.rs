@@ -5,12 +5,14 @@ use super::{Cluster, Layout, Run};
 use crate::history::{Commit, History, RunRecord, Sender, TopicRecord, Write};
 use crate::table::membership;
 use mds_kafka_broker_core::ids::{FileName, GroupNum, NodeId, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::retention::Retention;
 use mds_kafka_broker_storage::keys::{
-    self, deleted_group_num, group_member_at, group_num, group_offset_at, ingest_seq,
+    self, dead_file_at, deleted_group_num, deleted_topic_num, group_member_at, group_num,
+    group_offset_at, ingest_seq, owned_producer, run_id,
 };
 use mds_kafka_broker_storage::values::{
     BrokerValue, DeletedGroupValue, DeletedTopicValue, FenceValue, FileRecordValue,
-    GroupFenceValue, GroupMemberValue, GroupValue, OffsetValue, RunValue, TopicValue,
+    GroupFenceValue, GroupMemberValue, GroupValue, OffsetValue, OwnerValue, RunValue, TopicValue,
     decode_counter,
 };
 use prost::Message as _;
@@ -76,8 +78,12 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         group_link_faults: records.group_link_faults.clone(),
         group_config: super::group_config(),
         group_retention_interval_ms: super::GROUP_RETENTION_INTERVAL_MS,
+        job_times: super::JOB_TIMES,
         healed_ms: cluster.healed_ms,
         objects: cluster.shared.s3.objects(),
+        deletes: cluster.shared.s3.deletes(),
+        gates_closed: records.gates_closed.clone(),
+        job_submits: records.job_submits.clone(),
         held_bytes: records.held.clone(),
         request_memory: super::REQUEST_MEMORY,
         fetch_held_bytes: records.fetch_held.clone(),
@@ -191,7 +197,16 @@ fn topic(value: &TopicValue) -> Option<TopicRecord> {
         name: value.name.clone(),
         topic_id: value.topic_id.as_slice().try_into().ok()?,
         partitions: value.partitions,
+        retention: retention(&value.configs),
     })
+}
+
+/// The limits a topic's configs set on its log. A limit that is not there, or is Kafka's -1 for
+/// none, is `None`.
+fn retention(configs: &BTreeMap<String, String>) -> Option<Retention> {
+    let limit = |name: &str| configs.get(name).and_then(|value| number(value));
+    let (ms, bytes) = (limit("retention.ms"), limit("retention.bytes"));
+    (ms.is_some() || bytes.is_some()).then_some(Retention { ms, bytes })
 }
 
 fn hex_id(text: &str) -> Option<[u8; 16]> {
@@ -200,6 +215,20 @@ fn hex_id(text: &str) -> Option<[u8; 16]> {
         *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
     }
     Some(id)
+}
+
+/// The write of one counter of a partition, whose key is `d/` and `rest`.
+fn decode_counter_of_partition(rest: &str, value: Option<&[u8]>) -> Option<Write> {
+    let mut parts = rest.split('/');
+    let topic = TopicNum(number(parts.next()?)?);
+    let partition = parts.next()?.parse().ok()?;
+    let at = TopicPartition { topic, partition };
+    let value = value.and_then(|v| decode_counter(v).ok());
+    match (parts.next()?, parts.next()) {
+        ("l", None) => Some(Write::HighWatermark { at, value }),
+        ("s", None) => Some(Write::LogStart { at, value }),
+        _ => None,
+    }
 }
 
 /// One write of a commit, decoded by its key.
@@ -220,9 +249,9 @@ fn decode(key: &[u8], value: Option<&[u8]>) -> Write {
             topic_id,
             num: value.and_then(num_value),
         })
-    } else if let Some(rest) = text.strip_prefix("td/") {
-        number(rest).map(|n| Write::Deleted {
-            num: TopicNum(n),
+    } else if let Some(num) = deleted_topic_num(key) {
+        Some(Write::Deleted {
+            num,
             topic: value
                 .and_then(|v| DeletedTopicValue::decode(v).ok())
                 .and_then(|d| d.topic)
@@ -243,41 +272,51 @@ fn decode(key: &[u8], value: Option<&[u8]>) -> Write {
                 .and_then(|v| BrokerValue::decode(v).ok())
                 .map(|b| (RunId(b.run), b.heartbeat_ms)),
         })
-    } else if let (Some(rest), Some(v)) = (text.strip_prefix("r/"), value) {
-        let node = RunValue::decode(v).ok().map(|r| NodeId(r.node_id));
-        number(rest).zip(node).map(|(run, node)| Write::Run {
-            run: RunId(run),
-            node,
-        })
+    } else if let Some(run) = run_id(key) {
+        match value.map(RunValue::decode) {
+            Some(value) => value.ok().map(|v| Write::Run {
+                run,
+                node: NodeId(v.node_id),
+            }),
+            None => Some(Write::RunDeleted { run }),
+        }
     } else if let Some(rest) = text.strip_prefix("w/") {
         let mut parts = rest.split('/');
         let run = parts.next().and_then(number);
         let seq = parts.next().and_then(number);
-        run.zip(seq).map(|(run, seq)| Write::File {
-            file: FileName {
-                run: RunId(run),
-                seq,
-            },
-        })
-    } else if let (Some(ingest), Some(v)) = (ingest_seq(key), value) {
-        FileRecordValue::decode(v).ok().map(|record| {
-            let (file, slices) = record.into_slices();
-            Write::FileRecord {
-                ingest,
-                file,
-                slices,
+        run.zip(seq).map(|(run, seq)| {
+            let run = RunId(run);
+            let file = FileName { run, seq };
+            match value {
+                Some(_) => Write::File { file },
+                None => Write::FileDeleted { file },
             }
         })
-    } else if let Some(rest) = text.strip_prefix("d/").and_then(|r| r.strip_suffix("/l")) {
-        let mut parts = rest.split('/');
-        let topic = parts.next().and_then(number).map(TopicNum);
-        let partition = parts.next().and_then(|p| p.parse().ok());
-        topic
-            .zip(partition)
-            .map(|(topic, partition)| Write::HighWatermark {
-                at: TopicPartition { topic, partition },
-                value: value.and_then(|v| decode_counter(v).ok()),
-            })
+    } else if let Some(ingest) = ingest_seq(key) {
+        match value.map(FileRecordValue::decode) {
+            Some(value) => value.ok().map(|record| {
+                let created_ms = record.created_ms;
+                let (file, slices) = record.into_slices();
+                Write::FileRecord {
+                    ingest,
+                    file,
+                    created_ms,
+                    slices,
+                }
+            }),
+            None => Some(Write::FileRecordDeleted { ingest }),
+        }
+    } else if let Some(dead) = dead_file_at(key) {
+        let put = value.is_some();
+        Some(Write::DeadFile { dead, put })
+    } else if let Some(producer) = owned_producer(key) {
+        let owner = value.map(OwnerValue::decode).transpose().ok();
+        owner.map(|owner| Write::ProducerOwner {
+            producer,
+            run: owner.map(|o| RunId(o.run)),
+        })
+    } else if let Some(rest) = text.strip_prefix("d/") {
+        decode_counter_of_partition(rest, value)
     } else if let (Some(rest), Some(v)) = (text.strip_prefix("f/"), value) {
         let by = FenceValue::decode(v).ok().map(|f| NodeId(f.by_node));
         number(rest).zip(by).map(|(run, by)| Write::Fence {
@@ -354,4 +393,75 @@ fn decode_group(key: &[u8], value: Option<&[u8]>) -> Write {
         })
     };
     decoded.unwrap_or(Write::Other(text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mds_kafka_broker_core::ids::{IngestSeq, ProducerId};
+    use mds_kafka_broker_storage::keys::DeadFile;
+    use mds_kafka_broker_storage::values::encode_counter;
+
+    const RUN: RunId = RunId(9);
+
+    /// What a put of `value` at `key` decodes to, and what a delete of `key` does.
+    fn both(key: &[u8], value: &[u8]) -> [Write; 2] {
+        [decode(key, Some(value)), decode(key, None)]
+    }
+
+    #[test]
+    fn a_file_from_its_commit_to_the_delete_of_its_object() {
+        let file = FileName { run: RUN, seq: 120 };
+        let (ingest, created_ms, slices) = (IngestSeq(42), 300, Vec::new());
+        let value = FileRecordValue::from_slices(file, created_ms, &slices).encode_to_vec();
+        let record = Write::FileRecord {
+            ingest,
+            file,
+            created_ms,
+            slices,
+        };
+        let trimmed = Write::FileRecordDeleted { ingest };
+        assert_eq!(both(&keys::file_record(ingest), &value), [record, trimmed]);
+        let due_ms = 1_764_979_861_000;
+        let dead = DeadFile { file, due_ms };
+        let queued = |put| Write::DeadFile { dead, put };
+        let found = both(&keys::dead_file(dead), b"");
+        assert_eq!(found, [queued(true), queued(false)]);
+        let found = both(&keys::file(file), b"");
+        assert_eq!(found, [Write::File { file }, Write::FileDeleted { file }]);
+    }
+
+    #[test]
+    fn the_start_of_a_log_the_owner_of_a_producer_and_what_a_cleanup_deletes() {
+        let (topic, partition) = (TopicNum(17), 3);
+        let at = TopicPartition { topic, partition };
+        let start = |value| Write::LogStart { at, value };
+        let found = both(&keys::log_start(at), &encode_counter(1_250));
+        assert_eq!(found, [start(Some(1_250)), start(None)]);
+        let (producer, earlier) = (ProducerId(48_000), Vec::new());
+        let owned = |run| Write::ProducerOwner { producer, run };
+        let value = OwnerValue { run: 9, earlier }.encode_to_vec();
+        let found = both(&keys::producer_owner(producer), &value);
+        assert_eq!(found, [owned(Some(RUN)), owned(None)]);
+        let run = RUN;
+        assert_eq!(decode(&keys::run(run), None), Write::RunDeleted { run });
+        let (num, topic) = (topic, None);
+        let mark = decode(&keys::deleted_topic(num), None);
+        assert_eq!(mark, Write::Deleted { num, topic });
+    }
+
+    #[test]
+    fn a_value_that_does_not_decode_is_not_taken_for_a_delete() {
+        let owner = keys::producer_owner(ProducerId(48_000));
+        for key in [keys::file_record(IngestSeq(42)), keys::run(RUN), owner] {
+            let text = String::from_utf8_lossy(&key).into_owned();
+            assert_eq!(decode(&key, Some(b"\xff")), Write::Other(text));
+        }
+    }
+
+    #[test]
+    fn a_limit_of_minus_one_is_no_limit() {
+        let configs = [("retention.ms".to_owned(), "-1".to_owned())];
+        assert_eq!(retention(&configs.into()), None);
+    }
 }

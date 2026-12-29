@@ -306,6 +306,7 @@ fn requests(rng: &mut Rng, topics: &[String], groups: &[&str], nodes: &[NodeId])
             let create = Op::Create {
                 name: topic.clone(),
                 partitions,
+                retention: None,
             };
             step(rng, again + 100 * k as u64, create);
         }

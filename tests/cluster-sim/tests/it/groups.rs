@@ -75,6 +75,7 @@ fn walk(
     let create = Op::Create {
         name: "orders".to_owned(),
         partitions,
+        retention: None,
     };
     let mut script = vec![step(0, NodeId(1), 1_000, create)];
     script.extend_from_slice(steps);

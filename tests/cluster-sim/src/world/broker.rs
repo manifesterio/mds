@@ -7,7 +7,8 @@ use super::proxy::{Process, Proxy, Setup};
 use super::record::{Recorder, Table, now_ms};
 use super::s3::{Bucket, S3};
 use super::{
-    Bugs, GROUP_RETENTION_INTERVAL_MS, SEGMENT_CACHE, fetch_memory, group_config, request_memory,
+    Bugs, GROUP_RETENTION_INTERVAL_MS, JOB_TIMES, PRODUCER_HISTORY_MS, SEGMENT_CACHE, fetch_memory,
+    group_config, request_memory,
 };
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::group;
@@ -195,6 +196,7 @@ impl BrokerHost {
         config.segment_cache_bytes = usize::try_from(SEGMENT_CACHE).unwrap_or(usize::MAX);
         config.group = group_settings(shared.bugs);
         config.group_retention_interval = Duration::from_millis(GROUP_RETENTION_INTERVAL_MS);
+        set_job_times(&mut config);
         let started = loop {
             let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host));
             let started = lifecycle::start(
@@ -245,6 +247,14 @@ impl BrokerHost {
     pub fn clock_offset_ms(&self) -> i64 {
         i64::try_from(EPOCH_MS).unwrap_or(i64::MAX) + self.skew_ms
     }
+}
+
+/// Sets the times a broker runs its background jobs by.
+fn set_job_times(config: &mut BrokerConfig) {
+    config.retention_interval = Duration::from_millis(JOB_TIMES.interval_ms);
+    config.gc_delay = Duration::from_millis(JOB_TIMES.gc_delay_ms);
+    config.orphan_sweep_delay = Duration::from_millis(JOB_TIMES.orphan_sweep_delay_ms);
+    config.producer_history = Duration::from_millis(PRODUCER_HISTORY_MS);
 }
 
 /// The settings the brokers run their groups with: those the history reports, or the wrong ones a

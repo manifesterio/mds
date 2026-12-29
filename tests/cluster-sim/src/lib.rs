@@ -40,9 +40,9 @@ pub use checks::{
 };
 pub use history::{
     AbortedSubmit, Answer, Commit, CommitOffset, DescribedGroup, Event, Fetch, Fetched,
-    FetchedBatch, FetchedOffset, History, Listed, MembershipChange, Moment, Op, PartitionAnswer,
-    RunRecord, Sender, SentBatch, StoredBatch, StoredObject, TopicAnswer, TopicRecord, Violation,
-    Write,
+    FetchedBatch, FetchedOffset, GateClosed, History, JobTimes, Listed, MembershipChange, Moment,
+    ObjectDelete, Op, PartitionAnswer, RunRecord, Sender, SentBatch, StoredBatch, StoredObject,
+    TopicAnswer, TopicRecord, Violation, Write,
 };
 pub use world::{
     Action, Assignor, Bugs, Consumer, Ending, Layout, Membership, Planned, Producer, Run, Scripted,

@@ -15,7 +15,7 @@ mod s3;
 
 pub use record::Ending;
 
-use crate::history::{History, Op};
+use crate::history::{History, JobTimes, Op};
 use crate::rng::{Rng, derive};
 use broker::{BrokerHost, Held, Measured, Shared};
 use group_replicas::GroupReplicas;
@@ -96,6 +96,17 @@ pub enum Action {
     /// until [`Action::SteadyPuts`].
     FlakyPuts(NodeId),
     SteadyPuts(NodeId),
+    /// S3 answers some DELETEs of a broker late, refuses some, does some without answering, and
+    /// never answers some, until [`Action::SteadyDeletes`].
+    FlakyDeletes(NodeId),
+    SteadyDeletes(NodeId),
+    /// Crashes a broker once S3 has deleted the next objects its jobs ask it to, before the Submit
+    /// that takes their files off the queue reaches pulicat.
+    CrashAfterDelete(NodeId),
+    /// Replaces a broker in the middle of a pass of its jobs: once they send their next Submit, its
+    /// heartbeats are lost, and that Submit reaches pulicat only after another broker has taken
+    /// over what the jobs owned.
+    ReplaceInPass(NodeId),
     /// S3 holds every put of a broker until [`Action::ReleasePuts`], then stores it.
     HoldPuts(NodeId),
     ReleasePuts(NodeId),
@@ -469,6 +480,17 @@ pub fn group_config() -> group::Config {
     }
 }
 
+/// How far back the brokers read the files of a producer to rebuild it.
+pub const PRODUCER_HISTORY_MS: u64 = 110_000;
+
+/// The times every broker runs its background jobs by, cut to fit a run. An object is kept as long
+/// as a rebuild may read its footer, and a fenced run is swept once no put it sent can still come.
+pub const JOB_TIMES: JobTimes = JobTimes {
+    interval_ms: 5_000,
+    gc_delay_ms: PRODUCER_HISTORY_MS,
+    orphan_sweep_delay_ms: 30_000,
+};
+
 /// How far a broker's wall clock may be from true time.
 pub const MAX_SKEW_MS: u64 = 250;
 
@@ -837,7 +859,7 @@ impl Cluster<'_> {
         }
     }
 
-    /// Does an action of the faults of the `groups` table.
+    /// Does an action of the faults of the `groups` table or of the background jobs.
     fn apply_group_fault(&mut self, action: Action) {
         match action {
             Action::CutOffGroups(node) => {
@@ -880,6 +902,10 @@ impl Cluster<'_> {
                 self.shared.group_lag.set(replica, true);
             }
             Action::CatchUpGroups(replica) => self.shared.group_lag.set(replica, false),
+            Action::FlakyDeletes(_)
+            | Action::SteadyDeletes(_)
+            | Action::CrashAfterDelete(_)
+            | Action::ReplaceInPass(_) => unimplemented!("the faults of the background jobs"),
             _ => {}
         }
     }
