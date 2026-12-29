@@ -8,6 +8,11 @@ use mds_kafka_broker_storage::kv::{Consistency, StoreError};
 use mds_kafka_broker_storage::log::{Bounds, Logs, STARTS_AT_ONCE};
 use mds_kafka_broker_storage::recent::Lookup;
 
+/// How many times DeleteRecords reads the starts and moves those short of their offsets before it
+/// gives up. One round moves them and the next finds them moved; the others are for starts that
+/// another broker moved first.
+const DELETE_ROUNDS: usize = 5;
+
 /// Why a partition could not be read.
 #[derive(Debug)]
 pub enum ReadError {
@@ -67,14 +72,16 @@ impl Reader {
     /// offset past the partition's end, which moves nothing.
     ///
     /// # Errors
-    /// Pulicat could not be read or written; some of the starts may have moved.
+    /// Pulicat could not be read or written, or a start was still short of its offset after
+    /// [`DELETE_ROUNDS`], as when its topic was deleted meanwhile. Some of the starts may have
+    /// moved.
     pub async fn delete_before(
         &self,
         asked: &[(TopicPartition, Option<u64>)],
     ) -> Result<Vec<Option<u64>>, StoreError> {
         let at: Vec<TopicPartition> = asked.iter().map(|&(at, _)| at).collect();
         let mut wanted: Vec<Option<u64>> = asked.iter().map(|&(_, offset)| offset).collect();
-        loop {
+        for _ in 0..DELETE_ROUNDS {
             // The starts read last are the answer: what is still short of its offset is moved,
             // and then all are read again.
             let read = self.logs.starts(&at).await?;
@@ -98,6 +105,7 @@ impl Reader {
                 }
             }
         }
+        Err(StoreError::OutcomeUnknown)
     }
 
     /// Where the log of `at` starts by the bounds held, and 0 when none are.

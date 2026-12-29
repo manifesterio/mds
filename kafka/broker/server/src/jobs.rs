@@ -7,7 +7,7 @@
 //! of the live brokers at each step; two that both think a job is theirs for a while do no harm.
 #![expect(
     dead_code,
-    reason = "the steps after moving the log starts are not built yet"
+    reason = "the steps that delete files and clean up runs are not built yet"
 )]
 use crate::gate::ReadGate;
 use crate::state::BrokerState;
@@ -58,8 +58,9 @@ impl Jobs {
         }
     }
 
-    /// One pass: retention, if this broker is the planner. A step that fails is logged and left to
-    /// the next pass.
+    /// One pass, its steps in this order: retention, if this broker is the planner; and the deleted
+    /// topics it owns. A step that fails is logged and left to the next pass, and the next step is
+    /// made.
     async fn pass(&self) {
         let live = self.state.live();
         let planner = live.planner().map(|broker| broker.node_id);
@@ -67,6 +68,9 @@ impl Jobs {
             && let Err(error) = self.retain().await
         {
             tracing::warn!(%error, "could not move the log starts by retention");
+        }
+        if let Err(error) = self.clear_topics().await {
+            tracing::warn!(%error, "could not clear the deleted topics");
         }
     }
 
@@ -109,7 +113,17 @@ impl Jobs {
     /// ago. A broker that does not know yet that a topic is gone would read a cleared counter as
     /// an empty partition.
     async fn clear_topics(&self) -> Result<(), StoreError> {
-        unimplemented!("each deleted topic, a page at a time")
+        let delay_ms = u64::try_from(self.gc_delay.as_millis()).unwrap_or(u64::MAX);
+        let before_ms = self.state.wall().now_ms().saturating_sub(delay_ms);
+        let catalog = self.state.catalog();
+        for num in catalog.deleted(before_ms).await? {
+            let live = self.state.live();
+            let owner = live.topic_owner(num).map(|broker| broker.node_id);
+            if owner == Some(self.state.node_id()) {
+                while catalog.clear_deleted(num).await? {}
+            }
+        }
+        Ok(())
     }
 
     /// Deletes the objects of the files of `run` that are due, [`DELETES_AT_ONCE`] at once, and

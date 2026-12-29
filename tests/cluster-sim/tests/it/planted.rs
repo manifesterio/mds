@@ -2,8 +2,8 @@
 use crate::common::{first, replay, run};
 use manifester_cluster_sim::{Bugs, check_all};
 
-/// How many seeds a planted bug may take to be caught.
-const BUG_SEEDS: u64 = 24;
+/// How many seeds a planted bug may take to be caught. Some are caught at only one seed in ten.
+const BUG_SEEDS: u64 = 48;
 
 /// The first seed from the sweep's first one at which `invariant` catches `bugs`.
 #[track_caller]

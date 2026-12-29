@@ -17,6 +17,9 @@ const MAX_VALUE: usize = 64 * 1024;
 /// The most keys one transactional read takes.
 const READ_BATCH: usize = 100;
 
+/// The most keys of a deleted topic deleted in one Submit: each is one of the 100 ops it holds.
+const CLEARED_AT_ONCE: u32 = 100;
+
 /// A topic to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewTopic {
@@ -416,15 +419,39 @@ impl Catalog {
 
     /// The topics deleted before `before_ms` whose data is not all cleared yet.
     pub async fn deleted(&self, before_ms: u64) -> Result<Vec<TopicNum>, StoreError> {
-        unimplemented!("a scan of td/")
+        let marks = self
+            .kv
+            .scan_all(keys::DELETED_TOPICS_PREFIX, Linearizable)
+            .await?;
+        let mut found = Vec::new();
+        for mark in marks {
+            let num = keys::deleted_topic_num(&mark.key)
+                .ok_or_else(|| corrupt(&mark.key, "not a deleted topic"))?;
+            let deleted = DeletedTopicValue::decode(mark.value.as_slice())
+                .map_err(|e| corrupt(&mark.key, e))?;
+            if deleted.deleted_ms < before_ms {
+                found.push(num);
+            }
+        }
+        Ok(found)
     }
 
     /// Clears what is left of a deleted topic, one Submit a call: up to 100 of the keys of its
     /// partitions, or, once none are left, its deleted-topic record. Whether that record is left;
-    /// the caller calls again until it is not. Nothing is checked: a commit requires the topic's
-    /// record, and the number is not given out again, so the keys never come back to use.
+    /// the caller calls again until it is not. Nothing is checked: a commit and a move of a log
+    /// start both require the topic's record, and the number is not given out again, so the keys
+    /// never come back.
     pub async fn clear_deleted(&self, num: TopicNum) -> Result<bool, StoreError> {
-        unimplemented!("a page of d/ of the topic, then its td/")
+        let data = keys::topic_data(num);
+        let page = self.kv.first(&data, CLEARED_AT_ONCE, Linearizable).await?;
+        let cleared = page.is_empty();
+        let mut gone: Vec<Vec<u8>> = page.into_iter().map(|entry| entry.key).collect();
+        if cleared {
+            gone.push(keys::deleted_topic(num));
+        }
+        let deletes = gone.into_iter().map(|key| delete(key, Cond::Unconditional));
+        self.kv.submit(deletes.collect()).await?;
+        Ok(!cleared)
     }
 }
 

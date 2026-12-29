@@ -2,19 +2,21 @@
 //! into other objects, and the files committed.
 use crate::files::Slice;
 use crate::keys;
-use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, corrupt, put};
+use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, check, corrupt, put};
 use crate::values::{EntryValue, FileRecordValue, decode_counter, encode_counter};
 use futures::future::try_join_all;
-use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicPartition};
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicNum, TopicPartition};
 use prost::Message as _;
 use pulicat_proto::v1::Version;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// The most partitions read in one `TransactGet`: `i` and two keys of each, at most 100 keys.
 const PARTITIONS_AT_ONCE: usize = 49;
 
-/// The most log starts moved in one Submit: a put of each, of the 100 ops it holds.
-pub const STARTS_AT_ONCE: usize = 100;
+/// The most log starts moved in one Submit: a put of each and at most as many checks of topics, of
+/// the 100 ops it holds.
+pub const STARTS_AT_ONCE: usize = 50;
 
 /// A partition's log as one read saw it: it holds the offsets `start..end`, and `end` is where it
 /// ended just after the file record `as_of`.
@@ -165,9 +167,11 @@ impl Logs {
     }
 
     /// Moves the start of up to [`STARTS_AT_ONCE`] partitions, each read by [`Logs::starts`] and
-    /// given with its new start, in one Submit that checks each at the version read. A partition
-    /// whose start another broker moved since is left as it is, and the others are moved without
-    /// it, in a Submit of their own. Whether each was moved, in the order given.
+    /// given with its new start, in one Submit that checks each at the version read. It checks too
+    /// that each topic still exists, so that no start comes back once a deleted topic is cleared.
+    /// A partition whose start another broker moved since, and every partition of a topic that is
+    /// gone, is left as it is, and the others are moved without it, in a Submit of their own.
+    /// Whether each was moved, in the order given.
     pub async fn move_starts(&self, moves: &[(LogStart, u64)]) -> Result<Vec<bool>, StoreError> {
         let mut done = vec![true; moves.len()];
         loop {
@@ -175,14 +179,25 @@ impl Logs {
             if left.is_empty() {
                 return Ok(done);
             }
+            let topics: BTreeSet<TopicNum> = left.iter().map(|&n| moves[n].0.at.topic).collect();
+            let exist = topics
+                .iter()
+                .map(|&num| check(keys::topic(num), Cond::Exists));
             let puts = left.iter().map(|&n| {
                 let (read, start) = &moves[n];
                 let cond = read.version.map_or(Cond::Absent, Cond::Version);
                 put(keys::log_start(read.at), encode_counter(*start), cond)
             });
-            match self.kv.submit(puts.collect()).await? {
+            match self.kv.submit(exist.chain(puts).collect()).await? {
                 Submitted::Committed { .. } => return Ok(done),
-                Submitted::Aborted { failed_op, .. } => done[left[failed_op]] = false,
+                Submitted::Aborted { failed_op, .. } => match topics.iter().nth(failed_op) {
+                    Some(&gone) => {
+                        for n in left {
+                            done[n] = moves[n].0.at.topic != gone;
+                        }
+                    }
+                    None => done[left[failed_op - topics.len()]] = false,
+                },
             }
         }
     }

@@ -20,9 +20,9 @@ const TO_THE_END: i64 = -1;
 /// A partition that does not exist answers UNKNOWN_TOPIC_OR_PARTITION, a partition of a topic whose
 /// `cleanup.policy` does not hold `delete` POLICY_VIOLATION, and an offset past the end or below -1
 /// OFFSET_OUT_OF_RANGE; the low watermark is then -1. One partition's error never changes
-/// another's answer, except that when pulicat cannot be reached every partition that could be moved
-/// has the same. A partition asked twice is answered once, for the last offset asked, as Kafka
-/// 3.9.1 does.
+/// another's answer, except that when pulicat cannot be reached, or a start does not move because
+/// its topic was deleted meanwhile, every partition that could be moved has the same, which clients
+/// retry. A partition asked twice is answered once, for the last offset asked, as Kafka 3.9.1 does.
 pub async fn handle(
     state: &BrokerState,
     ctx: &RequestContext,

@@ -277,3 +277,23 @@ async fn a_start_another_broker_moved_is_left_and_the_others_still_move() {
     let again = logs.move_starts(&moves).await.unwrap();
     assert_eq!(again, [false; 4], "every start moved since it was read");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_is_not_written_for_a_topic_that_is_gone_and_the_others_still_move() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"d/17/1/s", &encode_counter(1));
+    let asked = [at(17, 0), at(18, 0), at(17, 1)];
+    let starts = logs.starts(&asked).await.unwrap();
+    // Topic 17 is deleted and cleared after its starts were read.
+    fake.delete(b"t/17");
+    for key in fake.keys(b"d/17/") {
+        fake.delete(&key);
+    }
+    let moves = [(starts[0], 5), (starts[1], 1), (starts[2], 2)];
+    let done = logs.move_starts(&moves).await.unwrap();
+    assert_eq!(done, [false, true, false]);
+    let after = logs.starts(&[at(18, 0)]).await.unwrap();
+    assert_eq!(after[0].bounds.start, 1);
+    let back = fake.keys(b"d/17/");
+    assert!(back.is_empty(), "written after the clear: {back:?}");
+}

@@ -1,9 +1,12 @@
-//! The background jobs of a run, every 5 minutes: which log starts retention moves, which broker
-//! moves them, how many at once, and a pass that fails.
+//! The background jobs of a run, every 5 minutes: which log starts retention moves, which deleted
+//! topics are cleared 10 minutes after their delete, which broker does each, how many starts move at
+//! once, and a step that fails.
 use crate::common::{Conn, Fake, Serving, broker};
+use crate::list_offsets::{LATEST, one};
 use crate::produce::request;
-use crate::topics::{create, creates, topic, with_configs};
+use crate::topics::{self, create, creates, deletes_by_name, topic, with_configs};
 use mds_kafka_broker_core::cluster::LiveBrokers;
+use mds_kafka_broker_core::ids::TopicNum;
 use mds_kafka_broker_storage::values::decode_counter;
 use pulicat_proto::v1::{Op, op};
 use std::time::Duration;
@@ -34,6 +37,19 @@ async fn produce(conn: &mut Conn, topic: &str, partitions: &[i32], count: i32) {
     let stored = answer.responses.unwrap()[0].partition_responses.clone();
     let codes: Vec<i16> = stored.iter().flatten().map(|p| p.error_code).collect();
     assert_eq!(codes, vec![0; partitions.len()]);
+}
+
+/// Deletes the topic `name`.
+async fn delete(conn: &mut Conn, name: &str) {
+    let deleted = topics::delete(conn, 5, deletes_by_name(&[name], 30_000)).await;
+    assert_eq!(deleted[0].2, 0, "{deleted:?}");
+}
+
+/// The keys left of the partitions of the topic numbered `num`, and whether its mark is left.
+fn left(serving: &Serving, num: u64) -> (usize, bool) {
+    let data = serving.fake.keys(format!("d/{num}/").as_bytes());
+    let mark = serving.fake.value(format!("td/{num}").as_bytes());
+    (data.len(), mark.is_some())
 }
 
 /// Where partition 0 of the topic numbered `num` starts; `None` while no start was written.
@@ -111,17 +127,23 @@ async fn only_the_planner_moves_starts_and_another_broker_goes_on_when_it_is_gon
 }
 
 #[tokio::test(start_paused = true)]
-async fn at_most_100_starts_move_in_one_submit() {
+async fn at_most_50_starts_move_in_one_submit_beside_the_checks_of_their_topics() {
     let serving = Serving::start().await;
     let started = Instant::now();
     let mut conn = serving.connect().await;
-    let topics = vec![with_configs(topic("t", 120, 1), &[MINUTE])];
-    let created = create(&mut conn, 7, creates(topics, 30_000, false)).await;
-    assert_eq!(created[0].error_code, 0);
-    let all: Vec<i32> = (0..120).collect();
-    produce(&mut conn, "t", &all, 1).await;
+    let names: Vec<String> = (0..120).map(|n| format!("t{n}")).collect();
+    let topics: Vec<Topic<'_>> = names
+        .iter()
+        .map(|name| (name.as_str(), &[MINUTE][..]))
+        .collect();
+    with_topics(&mut conn, &topics).await;
+    for name in &names {
+        produce(&mut conn, name, &[0], 1).await;
+    }
     at(started, 301).await;
-    assert_eq!(moves(&serving), [100, 20]);
+    assert_eq!(moves(&serving), [50, 50, 20]);
+    let still = (1..=120).filter(|&num| start(&serving, num) != Some(1));
+    assert_eq!(still.count(), 0, "starts that did not move");
 }
 
 #[tokio::test(start_paused = true)]
@@ -139,4 +161,87 @@ async fn a_pass_that_fails_is_made_up_for_by_the_next() {
     assert_eq!(start(&serving, 1), None, "the pass at 300 s failed");
     at(started, 601).await;
     assert_eq!(start(&serving, 1), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deleted_topic_is_cleared_once_its_delete_is_older_than_the_gc_delay() {
+    let serving = Serving::start().await;
+    let started = Instant::now();
+    let mut conn = serving.connect().await;
+    with_topics(&mut conn, &[("t", &[MINUTE])]).await;
+    produce(&mut conn, "t", &[0], 2).await;
+    at(started, 310).await;
+    assert_eq!(left(&serving, 1), (2, false), "an end and a start");
+    delete(&mut conn, "t").await;
+    with_topics(&mut conn, &[("t", &[])]).await;
+    produce(&mut conn, "t", &[0], 3).await;
+    at(started, 901).await;
+    assert_eq!(left(&serving, 1), (2, true), "deleted 590 s ago");
+    at(started, 1201).await;
+    assert_eq!(left(&serving, 1), (0, false));
+    assert_eq!(left(&serving, 2), (1, false), "the topic created again");
+    assert_eq!(one(&mut conn, 9, (0, LATEST)).await, (0, 3, -1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_owner_of_a_deleted_topic_clears_it_and_another_goes_on_when_it_is_gone() {
+    let both = LiveBrokers::new(vec![broker(0, None), broker(1, None)]);
+    let owner_of = |num| both.topic_owner(TopicNum(num)).unwrap().node_id.0;
+    let owner = owner_of(1);
+    let next = (2..=100).find(|&num| owner_of(num) == owner).unwrap();
+    let first = Serving::on(&Fake::default(), 1 - owner, None).await;
+    let started = Instant::now();
+    let mut conn = first.connect().await;
+    for num in 1..=next {
+        let name = format!("t{num}");
+        with_topics(&mut conn, &[(&name, &[])]).await;
+        produce(&mut conn, &name, &[0], 1).await;
+    }
+    at(started, 100).await;
+    delete(&mut conn, "t1").await;
+    at(started, 350).await;
+    let second = first.beside(owner).await;
+    at(started, 910).await;
+    assert_eq!(left(&first, 1), (1, true), "the pass of the other broker");
+    at(started, 951).await;
+    assert_eq!(left(&first, 1), (0, false), "the pass of the owner");
+    delete(&mut conn, &format!("t{next}")).await;
+    second.stop().await;
+    at(started, 1501).await;
+    assert_eq!(left(&first, next), (1, true), "deleted 550 s ago");
+    at(started, 1801).await;
+    assert_eq!(left(&first, next), (0, false), "the owner is gone");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_fails_is_made_up_for_by_the_next_pass() {
+    let serving = Serving::start().await;
+    let started = Instant::now();
+    let mut conn = serving.connect().await;
+    with_topics(&mut conn, &[("t", &[])]).await;
+    produce(&mut conn, "t", &[0], 1).await;
+    delete(&mut conn, "t").await;
+    at(started, 890).await;
+    serving.fake.lose_writes_of(Some(b"d/1/0/l"));
+    at(started, 1190).await;
+    assert_eq!(left(&serving, 1), (1, true), "the pass at 900 s failed");
+    serving.fake.lose_writes_of(None);
+    at(started, 1201).await;
+    assert_eq!(left(&serving, 1), (0, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_that_fails_does_not_stop_the_next() {
+    let serving = Serving::start().await;
+    let started = Instant::now();
+    let mut conn = serving.connect().await;
+    with_topics(&mut conn, &[("gone", &[]), ("kept", &[MINUTE])]).await;
+    produce(&mut conn, "gone", &[0], 1).await;
+    delete(&mut conn, "gone").await;
+    at(started, 800).await;
+    produce(&mut conn, "kept", &[0], 2).await;
+    serving.fake.lose_writes_of(Some(b"d/2/0/s"));
+    at(started, 1190).await;
+    assert_eq!(start(&serving, 2), None, "retention failed at 900 s");
+    assert_eq!(left(&serving, 1), (0, false), "the clear at 900 s");
 }

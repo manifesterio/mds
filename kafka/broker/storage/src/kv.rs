@@ -330,6 +330,16 @@ impl Kv {
         Ok(first.into_iter().next())
     }
 
+    /// The first keys under `prefix`, in key order, at most `most` of them.
+    pub async fn first(
+        &self,
+        prefix: &[u8],
+        most: u32,
+        consistency: Consistency,
+    ) -> Result<Vec<Entry>, StoreError> {
+        self.scan(prefix, None, Some(most), consistency).await
+    }
+
     /// Every key under `prefix`, in key order, read in pages. Each page is read at one position;
     /// the pages together are not one snapshot.
     pub async fn scan_all(

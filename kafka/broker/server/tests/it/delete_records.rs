@@ -1,16 +1,17 @@
 //! `DeleteRecords` through a connection: where a log starts afterwards, the codes of what cannot be
-//! deleted, two brokers that delete at once, and what fetches and produces see of the new start.
+//! deleted, two brokers that delete at once, a start that cannot be moved, and what fetches and
+//! produces see of the new start.
 //! The answers are those of Kafka 3.9.1.
 use crate::common::{Conn, Serving, Step};
 use crate::fetch::{Asked, Limits, fetch_request};
 use crate::list_offsets::{EARLIEST, one};
 use crate::produce::request;
-use crate::topics::{create, create_ok, creates, topic, with_configs};
+use crate::topics::{self, create, create_ok, creates, deletes_by_name, topic, with_configs};
 use mds_kafka_protocol::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
 use mds_kafka_protocol::{DeleteRecordsRequest, ErrorCode};
 use pulicat_proto::v1::{Op, op};
 use std::time::Duration;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 /// Deletes the records before each `(partition, offset)` of each topic at `version`: each
 /// partition's `(topic, index, code, low watermark)`.
@@ -177,6 +178,8 @@ async fn two_brokers_that_delete_at_once_end_at_the_larger_offset() {
     assert!(answer.responses.is_some());
     let second = first.beside(1).await;
     let mut other = second.connect().await;
+    let nothing = delete_all(&mut other, 2, &[("t", &[(0, 0)])]).await;
+    assert_eq!((nothing[0].2, nothing[0].3), (0, 0), "it serves");
     // Both read the starts before either has moved one.
     first.fake.slow_commits(Duration::from_millis(100));
     let (one, two) = tokio::join!(
@@ -212,6 +215,44 @@ async fn while_pulicat_cannot_be_reached_the_code_is_one_that_clients_retry() {
     assert_eq!(delete(&mut conn, 2, 2).await, expected);
     serving.fake.cut_off(false);
     assert_eq!(delete(&mut conn, 2, 2).await, (0, 2));
+}
+
+/// Deletes the records of partition 0 of `t` before offset 2, which must be answered in a minute.
+async fn answered(conn: &mut Conn) -> (i16, i64) {
+    let answer = timeout(Duration::from_mins(1), delete(conn, 2, 2)).await;
+    answer.expect("an answer to DeleteRecords within a minute")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_that_never_lands_is_answered_with_a_code_that_clients_retry() {
+    let (serving, mut conn, _) = with_records().await;
+    serving.fake.lose_writes_of(Some(b"d/1/0/s"));
+    let expected = (code(ErrorCode::KafkaStorageError), -1);
+    assert_eq!(answered(&mut conn).await, expected);
+    serving.fake.lose_writes_of(None);
+    assert_eq!(answered(&mut conn).await, (0, 2), "the client's retry");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_topic_deleted_after_it_was_found_is_answered_and_gets_no_start() {
+    let (first, mut conn, _) = with_records().await;
+    let second = first.beside(1).await;
+    let mut other = second.connect().await;
+    assert_eq!(delete(&mut other, 2, 0).await, (0, 0), "it serves");
+    // The delete of the topic is applied after the handler found it and before the start moves.
+    first.fake.slow_commits(Duration::from_millis(100));
+    let (gone, answer) = tokio::join!(
+        topics::delete(&mut other, 5, deletes_by_name(&["t"], 30_000)),
+        async {
+            sleep(Duration::from_millis(50)).await;
+            answered(&mut conn).await
+        }
+    );
+    assert_eq!(gone[0].2, 0, "the topic is deleted");
+    assert_eq!(answer, (code(ErrorCode::KafkaStorageError), -1));
+    let unknown = (code(ErrorCode::UnknownTopicOrPartition), -1);
+    assert_eq!(answered(&mut conn).await, unknown, "the client's retry");
+    assert_eq!(first.fake.value(b"d/1/0/s"), None, "a start came back");
 }
 
 #[tokio::test(start_paused = true)]

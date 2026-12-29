@@ -1,8 +1,8 @@
 //! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions,
-//! Appends and its limit of 100 keys per transactional read, a submit applied at most once per
-//! transaction id while the fake remembers it, scripted failures, answers that arrive late, slow
-//! commits, a switch that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a
-//! record of what it was sent. Beside it, an in-memory bucket whose puts can fail or take time.
+//! Appends and its limits of 100 keys per transactional read and 100 ops per submit, a submit
+//! applied at most once per transaction id while the fake remembers it, scripted failures, answers
+//! that arrive late, slow commits, writes of one key that never land, a switch that cuts every
+//! caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was sent. Beside it, an in-memory bucket whose puts can fail or take time.
 //! The broker server's tests use them too.
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -67,6 +67,7 @@ struct Inner {
     cut_off_after_submit: bool,
     lag: Duration,
     commit_wait: Duration,
+    lost_key: Option<Vec<u8>>,
     outcomes: HashMap<Vec<u8>, submit_response::Outcome>,
     txn_ids: Vec<Vec<u8>>,
     submits: Vec<Vec<Op>>,
@@ -191,6 +192,15 @@ fn aborted(index: usize, reason: Reason) -> submit_response::Outcome {
     })
 }
 
+/// The key that a put or a delete writes; `None` for the other ops.
+fn written(operation: &Op) -> Option<&Vec<u8>> {
+    match &operation.op {
+        Some(op::Op::Put(put)) => Some(&put.key),
+        Some(op::Op::Delete(delete)) => Some(&delete.key),
+        _ => None,
+    }
+}
+
 /// The state of the fake, shared with the test.
 #[derive(Clone, Debug)]
 pub struct Fake {
@@ -240,6 +250,12 @@ impl Fake {
     /// pulicat's log is slow to write. Reads are not slowed.
     pub fn slow_commits(&self, wait: Duration) {
         self.lock().commit_wait = wait;
+    }
+
+    /// Every submit from now on that puts or deletes `key` is lost: it is never applied, and is
+    /// answered `UNAVAILABLE`. `None` ends that.
+    pub fn lose_writes_of(&self, key: Option<&[u8]>) {
+        self.lock().lost_key = key.map(<[u8]>::to_vec);
     }
 
     /// Writes `value` at `key` with a new version, as another writer would.
@@ -425,6 +441,13 @@ impl KvService for Fake {
             inner.submits.push(request.ops.clone());
         }
         let step = self.step().await?;
+        if request.ops.len() > 100 {
+            return Err(Status::invalid_argument("a submit holds at most 100 ops"));
+        }
+        let lost_key = self.lock().lost_key.clone();
+        if lost_key.is_some_and(|key| request.ops.iter().any(|op| written(op) == Some(&key))) {
+            return Err(Status::unavailable("the submit was lost"));
+        }
         let wait = self.lock().commit_wait;
         let (outcome, lag) = if wait.is_zero() {
             self.apply(request)
