@@ -160,8 +160,20 @@ impl Watermarks {
             .logs
             .bounds(&[at], Consistency::Linearizable)
             .await?;
-        self.lock().hold(at, read[0], Instant::now());
+        self.hold(at, read[0]);
         Ok(read[0])
+    }
+
+    /// Holds the bounds of `at` just read at the newest state of pulicat, when they are the latest
+    /// read, so that the next fetches go by them.
+    pub fn hold(&self, at: TopicPartition, read: Bounds) {
+        self.lock().hold(at, read, Instant::now());
+    }
+
+    /// Where the log of `at` starts by the bounds held, and 0 when none are. Reads nothing.
+    pub fn start_held(&self, at: TopicPartition) -> u64 {
+        let held = self.lock();
+        held.ends.get(&at).map_or(0, |kept| kept.bounds.start)
     }
 
     /// Reads the file records until the one numbered `upto` is held, from a replica of pulicat

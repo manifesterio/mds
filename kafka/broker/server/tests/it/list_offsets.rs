@@ -11,7 +11,7 @@ use mds_kafka_protocol::list_offsets_response::ListOffsetsPartitionResponse;
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{BatchAttribute, Compression, ErrorCode, ListOffsetsRequest};
 
-const EARLIEST: i64 = -2;
+pub const EARLIEST: i64 = -2;
 pub const LATEST: i64 = -1;
 const LARGEST: i64 = -3;
 const EARLIEST_LOCAL: i64 = -4;

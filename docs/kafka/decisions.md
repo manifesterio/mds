@@ -863,8 +863,12 @@ confirmed on 2026-12-18.**
   definite answer. The live broker with the highest hash of the run number collects the queue of a
   fenced run.
 - To collect, the broker deletes the due objects by name, one object a call and 8 calls at once.
-  Then one `Submit` deletes their `gc/` and `w/` keys and moves `collected` in `r/{run}`: every `w/`
-  record of the run up to that number is gone. The rebuild of a producer's state (K59) stops there.
+  Then one `Submit` deletes their `gc/` and `w/` keys and raises `collected` in `r/{run}`, the
+  highest file number collected. A queue is not in the order of the numbers, so a file below
+  `collected` may still wait in it; every file the run committed below `collected` is dead all the
+  same. The rebuild of a producer's state (K59) stops there.
+- A live run holds `collected` below a file whose commit ended with no definite answer. If that file
+  was never committed, nothing queues it, and the sweep (K68) looks only above `collected`.
 - A run's queue stops at the first DELETE that fails, and the entry stays for the next pass. A crash
   between the DELETE and the `Submit` repeats the DELETE later, and S3 accepts a DELETE of a missing
   object.
@@ -936,8 +940,9 @@ Decided on 2026-12-29.**
 **K74. The producer history is a setting, and the GC delay is never below it. Decided on
 2026-12-29.**
 - `MDS_PRODUCER_HISTORY_MS` is how far back K59 looks for the first file of a producer, 5 minutes by
-  default. A broker refuses to start when its GC delay is below it, because the rebuild reads the
-  footers of files that old, and their objects must still exist.
+  default. A broker refuses to start when its GC delay or its orphan sweep delay is below it, because
+  the rebuild reads the footers of files that old, and their objects must still exist. A file that
+  a run puts and will not commit is due after the orphan sweep delay (K67).
 - The simulation sets both to about 110 s and gains a quiet time at the end, so a seed takes about
   2.3 times as long (estimated).
 - Rejected: keeping 5 minutes fixed, with seeds about 4 times as long (estimated).

@@ -4,10 +4,11 @@ use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPart
 use mds_kafka_broker_storage::commits::{Commits, FileCommit};
 use mds_kafka_broker_storage::files::Slice;
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
-use mds_kafka_broker_storage::log::{Bounds, FileRecord, Logs, SplitEntry};
+use mds_kafka_broker_storage::log::{Bounds, FileRecord, LogStart, Logs, SplitEntry};
 use mds_kafka_broker_storage::values::{EntryValue, encode_counter};
 use prost::Message as _;
 use std::time::Duration;
+use tokio::time::Instant;
 
 const RETRY_FOR: Duration = Duration::from_secs(1);
 
@@ -207,4 +208,72 @@ async fn a_file_record_that_cannot_be_read_is_corrupt() {
     fake.put(b"i/00000000000000000004", b"\xff");
     let read = logs.records_after(IngestSeq(2), Consistency::Stale).await;
     corrupt(&read);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_starts_are_the_bounds_with_the_version_of_each_start() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"d/17/1/s", &encode_counter(1));
+    let asked = [at(17, 1), at(17, 0)];
+    let bounds = logs.bounds(&asked, Consistency::Linearizable).await;
+    let versions = [fake.version(b"d/17/1/s"), None];
+    let expected: Vec<LogStart> = asked
+        .into_iter()
+        .zip(bounds.unwrap())
+        .zip(versions)
+        .map(|((at, bounds), version)| LogStart {
+            at,
+            bounds,
+            version,
+        })
+        .collect();
+    assert_eq!(logs.starts(&asked).await.unwrap(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_starts_of_many_partitions_are_read_one_call_after_another() {
+    let (fake, logs, _) = committed().await;
+    let asked: Vec<TopicPartition> = (0..120).map(|n| at(17, n)).collect();
+    fake.lag(Duration::from_millis(10));
+    let began = Instant::now();
+    let starts = logs.starts(&asked).await.unwrap();
+    assert_eq!(began.elapsed(), Duration::from_millis(30), "3 reads");
+    let read: Vec<TopicPartition> = starts.iter().map(|start| start.at).collect();
+    assert_eq!(read, asked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_starts_move_in_one_submit() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"d/17/1/s", &encode_counter(1));
+    let starts = logs.starts(&[at(17, 0), at(17, 1)]).await.unwrap();
+    let submits = fake.submits().len();
+    let moves = [(starts[0], 5), (starts[1], 2)];
+    assert_eq!(logs.move_starts(&moves).await.unwrap(), [true, true]);
+    assert_eq!(fake.submits().len() - submits, 1, "Submits");
+    let after = logs.starts(&[at(17, 0), at(17, 1)]).await.unwrap();
+    let ranges: Vec<(u64, u64)> = after
+        .iter()
+        .map(|start| (start.bounds.start, start.bounds.end))
+        .collect();
+    assert_eq!(ranges, [(5, 12), (2, 2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_another_broker_moved_is_left_and_the_others_still_move() {
+    let (fake, logs, _) = committed().await;
+    fake.put(b"d/17/2/s", &encode_counter(1));
+    let asked = [at(17, 0), at(17, 1), at(17, 2), at(18, 0)];
+    let starts = logs.starts(&asked).await.unwrap();
+    // One start that was absent, and one that was there, move after they were read.
+    fake.put(b"d/17/1/s", &encode_counter(2));
+    fake.put(b"d/17/2/s", &encode_counter(3));
+    let moves: Vec<(LogStart, u64)> = starts.into_iter().map(|start| (start, 1)).collect();
+    let first = logs.move_starts(&moves).await.unwrap();
+    assert_eq!(first, [true, false, false, true]);
+    let after = logs.starts(&asked).await.unwrap();
+    let starts: Vec<u64> = after.iter().map(|start| start.bounds.start).collect();
+    assert_eq!(starts, [1, 2, 3, 1]);
+    let again = logs.move_starts(&moves).await.unwrap();
+    assert_eq!(again, [false; 4], "every start moved since it was read");
 }

@@ -5,6 +5,7 @@ use crate::config::BrokerConfig;
 use crate::env::Env;
 use crate::gate::ReadGate;
 use crate::groups::Groups;
+use crate::jobs::Jobs;
 use crate::listener::{Accepted, serve};
 use crate::reader::Reader;
 use crate::segments::Segments;
@@ -18,6 +19,7 @@ use mds_kafka_broker_core::ids::{NodeId, RunId};
 use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::commits::Commits;
 use mds_kafka_broker_storage::files::Files;
+use mds_kafka_broker_storage::garbage::Garbage;
 use mds_kafka_broker_storage::groups::GroupTable;
 use mds_kafka_broker_storage::kv::{Kv, StoreError};
 use mds_kafka_broker_storage::log::Logs;
@@ -41,8 +43,8 @@ use tokio_stream::Stream;
 /// The pause before the cluster record is opened again.
 const READY_PAUSE: Duration = Duration::from_millis(500);
 
-/// The most calls that clients cause, to the catalog and for producer ids, may have in progress
-/// on the connection to pulicat, so that heartbeats and reads of the brokers always find room.
+/// The most calls that clients and the background jobs cause may have in progress on the connection
+/// to pulicat, so that heartbeats and reads of the brokers always find room.
 const CLIENT_CALLS: usize = 48;
 
 /// A broker process that has opened its cluster. [`Process::run`] serves it.
@@ -57,6 +59,8 @@ pub struct Process {
     commits: Commits,
     owners: Owners,
     groups: GroupTable,
+    /// The client whose calls wait for the [`CLIENT_CALLS`] slots.
+    clients: Kv,
     cluster: Cluster,
     env: Env,
     gate: ReadGate,
@@ -134,9 +138,10 @@ pub async fn start(
         config,
         catalog: Catalog::new(clients.clone()),
         producer_ids: Arc::new(ProducerIds::new(clients.clone())),
-        logs: Logs::new(clients),
+        logs: Logs::new(clients.clone()),
         owners: Owners::new(cluster, files.clone(), history),
         groups: GroupTable::new(groups),
+        clients,
         files,
         commits,
         registry,
@@ -173,7 +178,7 @@ impl Process {
         let (watermarks, polling) = Watermarks::new(self.logs.clone());
         let segments = Segments::new(self.files.clone(), self.config.segment_cache_bytes);
         let (logs, files) = (self.logs.clone(), self.files.clone());
-        let reader = Reader::new(watermarks, logs, segments.clone(), files);
+        let reader = Reader::new(watermarks.clone(), logs, segments.clone(), files);
         // The work of the watermarks lasts as long as the process serves.
         let polling = async {
             polling.await;
@@ -213,6 +218,8 @@ impl Process {
             );
             let grouping = Box::pin(grouping);
             let state = Arc::new(self.state(this, topics, writer, reader.clone(), groups));
+            let jobs = self.jobs(Arc::clone(&state), watermarks.clone());
+            let working = Box::pin(jobs.run());
             let _ = timeout(HEARTBEAT_INTERVAL, self.refresh(&state, &mut seen)).await;
             tracing::info!(run = run.0, "registered; serving");
             let ended = tokio::select! {
@@ -220,6 +227,7 @@ impl Process {
                 () = self.keep_alive(&state, &mut registered, &mut seen) => true,
                 () = writing => true,
                 () = grouping => true,
+                () = working => true,
                 () = &mut polling => false,
                 () = &mut stop => false,
             };
@@ -256,6 +264,24 @@ impl Process {
             this,
             wall,
         )
+    }
+
+    /// The background jobs of the run `state`.
+    fn jobs(&self, state: Arc<BrokerState>, watermarks: Watermarks) -> Jobs {
+        let (clients, files) = (self.clients.clone(), self.files.clone());
+        let history = self.config.producer_history;
+        Jobs {
+            state,
+            gate: self.gate.clone(),
+            watermarks,
+            logs: self.logs.clone(),
+            garbage: Garbage::new(clients.clone()),
+            owners: Owners::new(clients, files.clone(), history),
+            files,
+            interval: self.config.retention_interval,
+            gc_delay: self.config.gc_delay,
+            orphan_sweep_delay: self.config.orphan_sweep_delay,
+        }
     }
 
     /// Registers a new run, trying again every heartbeat interval until pulicat takes it.

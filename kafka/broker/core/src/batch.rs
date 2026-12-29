@@ -1,5 +1,5 @@
 //! A produced batch: the checks that need no stored state, and what is kept of it.
-use crate::configs::{ConfigOverrides, config_def};
+use crate::configs::ConfigOverrides;
 use crate::ids::ProducerId;
 use bytes::Bytes;
 use mds_kafka_protocol::record::deflated::{self, BATCH_OVERHEAD, Frame};
@@ -81,13 +81,7 @@ impl ProduceConfigs {
     /// timestamp bound left at its default takes the older `message.timestamp.difference.max.ms`,
     /// and a bound of `i64::MAX` is no bound.
     pub fn of(overrides: &ConfigOverrides) -> Self {
-        let value = |name| {
-            let set = overrides
-                .get(name)
-                .or_else(|| config_def(name).map(|def| def.default));
-            set.unwrap_or_default().trim()
-        };
-        let number = |name| value(name).parse::<i64>().unwrap_or(i64::MAX);
+        let number = |name| overrides.value(name).parse::<i64>().unwrap_or(i64::MAX);
         let difference = number("message.timestamp.difference.max.ms");
         let bound = |name| match number(name) {
             i64::MAX => u64::try_from(difference)
@@ -95,7 +89,7 @@ impl ProduceConfigs {
                 .filter(|_| difference != i64::MAX),
             ms => u64::try_from(ms).ok(),
         };
-        let timestamps = match value("message.timestamp.type") {
+        let timestamps = match overrides.value("message.timestamp.type") {
             "LogAppendTime" => Timestamps::LogAppend,
             _ => Timestamps::Create {
                 before_max_ms: bound("message.timestamp.before.max.ms"),

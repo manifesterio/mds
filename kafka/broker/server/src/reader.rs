@@ -5,7 +5,7 @@ use bytes::Bytes;
 use mds_kafka_broker_core::ids::TopicPartition;
 use mds_kafka_broker_storage::files::{FileError, Files};
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
-use mds_kafka_broker_storage::log::{Bounds, Logs};
+use mds_kafka_broker_storage::log::{Bounds, Logs, STARTS_AT_ONCE};
 use mds_kafka_broker_storage::recent::Lookup;
 
 /// Why a partition could not be read.
@@ -72,7 +72,37 @@ impl Reader {
         &self,
         asked: &[(TopicPartition, Option<u64>)],
     ) -> Result<Vec<Option<u64>>, StoreError> {
-        unimplemented!("a read of the starts, and a put of each one that moves")
+        let at: Vec<TopicPartition> = asked.iter().map(|&(at, _)| at).collect();
+        let mut wanted: Vec<Option<u64>> = asked.iter().map(|&(_, offset)| offset).collect();
+        loop {
+            // The starts read last are the answer: what is still short of its offset is moved,
+            // and then all are read again.
+            let read = self.logs.starts(&at).await?;
+            let (mut answer, mut moves) = (Vec::with_capacity(read.len()), Vec::new());
+            for (read, wanted) in read.into_iter().zip(&mut wanted) {
+                let Bounds { start, end, .. } = read.bounds;
+                let offset = *wanted.get_or_insert(end);
+                if start < offset && offset <= end {
+                    moves.push((read, offset));
+                }
+                self.watermarks.hold(read.at, read.bounds);
+                answer.push((offset <= end).then_some(start));
+            }
+            if moves.is_empty() {
+                return Ok(answer);
+            }
+            for page in moves.chunks(STARTS_AT_ONCE) {
+                match self.logs.move_starts(page).await {
+                    Ok(_) | Err(StoreError::OutcomeUnknown) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    /// Where the log of `at` starts by the bounds held, and 0 when none are.
+    pub fn start_held(&self, at: TopicPartition) -> u64 {
+        self.watermarks.start_held(at)
     }
 
     /// Says that a fetch reached the end of these partitions, so that the next poll reads them.

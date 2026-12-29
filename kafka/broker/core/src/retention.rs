@@ -31,7 +31,16 @@ impl Retention {
     /// is no limit. `None` when `cleanup.policy` does not hold `delete`: the topic is only
     /// compacted, so retention skips it and DeleteRecords on it is refused.
     pub fn of(overrides: &ConfigOverrides) -> Option<Self> {
-        unimplemented!("the retention configs of a topic")
+        let limit = |name| {
+            let limit = overrides.value(name).parse::<i64>().ok()?;
+            u64::try_from(limit).ok()
+        };
+        let mut policies = overrides.value("cleanup.policy").split(',');
+        let deletes = policies.any(|policy| policy.trim() == "delete");
+        deletes.then(|| Self {
+            ms: limit("retention.ms"),
+            bytes: limit("retention.bytes"),
+        })
     }
 
     /// Where a partition's log starts after a pass at `now_ms`, given where it starts now and its
@@ -39,8 +48,23 @@ impl Retention {
     /// first that is not, and then those that `retention.bytes` lets go. The answer is `start` or
     /// the end of a slice past it, so the start never goes back and never passes the end of the
     /// log.
-    pub fn new_start(&self, slices: &[LogSlice], start: u64, now_ms: u64) -> u64 {
-        unimplemented!("the new start of a partition")
+    pub fn new_start(&self, slices: &[LogSlice], mut start: u64, now_ms: u64) -> u64 {
+        let old = |slice: &LogSlice| {
+            let age = now_ms.saturating_sub(slice.created_ms);
+            self.ms.is_some_and(|ms| slice.created_ms == 0 || age > ms)
+        };
+        let live = &slices[slices.partition_point(|slice| slice.end <= start)..];
+        let mut left: u64 = live.iter().map(|slice| slice.bytes).sum();
+        let mut all_old = true;
+        for slice in live {
+            left -= slice.bytes;
+            all_old = all_old && old(slice);
+            if !all_old && self.bytes.is_none_or(|limit| left < limit) {
+                break;
+            }
+            start = slice.end;
+        }
+        start
     }
 }
 

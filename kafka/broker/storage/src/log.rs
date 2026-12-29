@@ -2,8 +2,8 @@
 //! into other objects, and the files committed.
 use crate::files::Slice;
 use crate::keys;
-use crate::kv::{Consistency, Entry, Kv, StoreError, corrupt};
-use crate::values::{EntryValue, FileRecordValue, decode_counter};
+use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, corrupt, put};
+use crate::values::{EntryValue, FileRecordValue, decode_counter, encode_counter};
 use futures::future::try_join_all;
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicPartition};
 use prost::Message as _;
@@ -12,6 +12,9 @@ use std::ops::Range;
 
 /// The most partitions read in one `TransactGet`: `i` and two keys of each, at most 100 keys.
 const PARTITIONS_AT_ONCE: usize = 49;
+
+/// The most log starts moved in one Submit: a put of each, of the 100 ops it holds.
+pub const STARTS_AT_ONCE: usize = 100;
 
 /// A partition's log as one read saw it: it holds the offsets `start..end`, and `end` is where it
 /// ended just after the file record `as_of`.
@@ -72,15 +75,17 @@ impl Logs {
     ) -> Result<Vec<Bounds>, StoreError> {
         let reads = partitions
             .chunks(PARTITIONS_AT_ONCE)
-            .map(|chunk| self.bounds_of(chunk, consistency));
-        Ok(try_join_all(reads).await?.concat())
+            .map(|chunk| self.starts_of(chunk, consistency));
+        let read = try_join_all(reads).await?.concat();
+        Ok(read.into_iter().map(|start| start.bounds).collect())
     }
 
-    async fn bounds_of(
+    /// One `TransactGet`, of at most 49 partitions.
+    async fn starts_of(
         &self,
         partitions: &[TopicPartition],
         consistency: Consistency,
-    ) -> Result<Vec<Bounds>, StoreError> {
+    ) -> Result<Vec<LogStart>, StoreError> {
         let counters = partitions
             .iter()
             .flat_map(|&at| [keys::high_watermark(at), keys::log_start(at)]);
@@ -91,16 +96,21 @@ impl Logs {
             None => Ok(0),
         };
         let as_of = IngestSeq(counter(&wanted[0], &read[0])?);
-        (0..partitions.len())
-            .map(|n| {
-                let (end, start) = (1 + 2 * n, 2 + 2 * n);
-                Ok(Bounds {
-                    start: counter(&wanted[start], &read[start])?,
-                    end: counter(&wanted[end], &read[end])?,
-                    as_of,
-                })
+        let starts = partitions.iter().enumerate().map(|(n, &at)| {
+            let (end, start) = (1 + 2 * n, 2 + 2 * n);
+            let bounds = Bounds {
+                start: counter(&wanted[start], &read[start])?,
+                end: counter(&wanted[end], &read[end])?,
+                as_of,
+            };
+            let version = read[start].as_ref().map(|entry| entry.version);
+            Ok(LogStart {
+                at,
+                bounds,
+                version,
             })
-            .collect()
+        });
+        starts.collect()
     }
 
     /// The first entry of `at` that ends past `offset`, if any. It may begin past `offset` too.
@@ -144,17 +154,37 @@ impl Logs {
     }
 
     /// Each partition's bounds at the newest state, in the order asked, with the version that
-    /// [`Logs::move_starts`] checks. Read as [`Logs::bounds`] reads them, 49 partitions at once.
+    /// [`Logs::move_starts`] checks. Up to 49 partitions are read in one call, and one call is
+    /// made after another, as the background jobs must.
     pub async fn starts(&self, partitions: &[TopicPartition]) -> Result<Vec<LogStart>, StoreError> {
-        unimplemented!("the bounds, with the version of each start")
+        let mut starts = Vec::with_capacity(partitions.len());
+        for chunk in partitions.chunks(PARTITIONS_AT_ONCE) {
+            starts.extend(self.starts_of(chunk, Consistency::Linearizable).await?);
+        }
+        Ok(starts)
     }
 
-    /// Moves the start of up to 100 partitions, each read by [`Logs::starts`] and given with its
-    /// new start, in one Submit that checks each at the version read. A partition whose start
-    /// another broker moved since is left as it is, and the others are moved without it. Whether
-    /// each was moved, in the order given.
+    /// Moves the start of up to [`STARTS_AT_ONCE`] partitions, each read by [`Logs::starts`] and
+    /// given with its new start, in one Submit that checks each at the version read. A partition
+    /// whose start another broker moved since is left as it is, and the others are moved without
+    /// it, in a Submit of their own. Whether each was moved, in the order given.
     pub async fn move_starts(&self, moves: &[(LogStart, u64)]) -> Result<Vec<bool>, StoreError> {
-        unimplemented!("a put of each start at its version")
+        let mut done = vec![true; moves.len()];
+        loop {
+            let left: Vec<usize> = (0..moves.len()).filter(|&n| done[n]).collect();
+            if left.is_empty() {
+                return Ok(done);
+            }
+            let puts = left.iter().map(|&n| {
+                let (read, start) = &moves[n];
+                let cond = read.version.map_or(Cond::Absent, Cond::Version);
+                put(keys::log_start(read.at), encode_counter(*start), cond)
+            });
+            match self.kv.submit(puts.collect()).await? {
+                Submitted::Committed { .. } => return Ok(done),
+                Submitted::Aborted { failed_op, .. } => done[left[failed_op]] = false,
+            }
+        }
     }
 }
 

@@ -8,4 +8,5 @@ pub mod declared;
 pub mod fetch;
 pub mod group;
 pub mod producer;
+pub mod retention;
 pub mod topic;

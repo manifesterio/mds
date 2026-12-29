@@ -5,18 +5,23 @@
 //! reads from the tables what is left to do. So a pass that fails is made up for by the next, and a
 //! broker that takes over a job goes on where the last one stopped. Which broker does what is asked
 //! of the live brokers at each step; two that both think a job is theirs for a while do no harm.
-#![expect(dead_code, reason = "no run starts its jobs yet")]
+#![expect(
+    dead_code,
+    reason = "the steps after moving the log starts are not built yet"
+)]
 use crate::gate::ReadGate;
 use crate::state::BrokerState;
 use crate::watermarks::Watermarks;
-use mds_kafka_broker_core::ids::RunId;
+use mds_kafka_broker_core::ids::{RunId, TopicPartition};
+use mds_kafka_broker_core::retention::Retention;
 use mds_kafka_broker_storage::files::Files;
 use mds_kafka_broker_storage::garbage::{FencedRun, Garbage};
 use mds_kafka_broker_storage::kv::StoreError;
-use mds_kafka_broker_storage::log::Logs;
+use mds_kafka_broker_storage::log::{Logs, STARTS_AT_ONCE};
 use mds_kafka_broker_storage::owners::Owners;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 /// How many objects are deleted from S3 at once.
 const DELETES_AT_ONCE: usize = 8;
@@ -45,25 +50,59 @@ impl Jobs {
     /// Makes a pass every interval, the first one interval from now, for ever. The run drops it
     /// when it ends.
     pub(crate) async fn run(self) {
-        unimplemented!("a pass at each tick")
+        let mut ticks = interval_at(Instant::now() + self.interval, self.interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            self.pass().await;
+        }
     }
 
-    /// One pass, its steps in this order: retention and trim, if this broker is the planner; the
-    /// deleted topics it owns; the dead files of this run and of the fenced runs it owns; and the
-    /// cleanup of those fenced runs. After the first step every broker drops the trimmed file
-    /// records from memory. A step that fails is logged and the next one is made.
+    /// One pass: retention, if this broker is the planner. A step that fails is logged and left to
+    /// the next pass.
     async fn pass(&self) {
-        unimplemented!("the steps")
+        let live = self.state.live();
+        let planner = live.planner().map(|broker| broker.node_id);
+        if planner == Some(self.state.node_id())
+            && let Err(error) = self.retain().await
+        {
+            tracing::warn!(%error, "could not move the log starts by retention");
+        }
     }
 
-    /// Moves the start of every partition its topic's retention lets move, then trims the file
-    /// records that no partition needs any more.
-    ///
-    /// The last file record is read before the topics are listed, so that a slice up to it whose
-    /// topic is not listed is known to belong to a deleted one. A partition whose start another
-    /// broker moved meanwhile counts with the start read, and waits for the next pass.
+    /// Moves the start of every partition its topic's retention lets move. A partition whose start
+    /// another broker moved meanwhile waits for the next pass.
     async fn retain(&self) -> Result<(), StoreError> {
-        unimplemented!("the new starts, then the trim point")
+        let (mut at, mut retentions) = (Vec::new(), Vec::new());
+        for topic in self.state.catalog().all().await? {
+            let Some(retention) = Retention::of(&topic.configs) else {
+                continue;
+            };
+            for partition in 0..topic.partitions {
+                at.push(TopicPartition {
+                    topic: topic.num,
+                    partition,
+                });
+                retentions.push(retention);
+            }
+        }
+        let starts = self.logs.starts(&at).await?;
+        if let Some(newest) = starts.iter().map(|start| start.bounds.as_of).max() {
+            self.watermarks.catch_up(newest).await?;
+        }
+        let now_ms = self.state.wall().now_ms();
+        let mut moves = Vec::new();
+        for (read, retention) in starts.into_iter().zip(retentions) {
+            let slices = self.watermarks.slices(read.at, read.bounds);
+            let start = retention.new_start(&slices, read.bounds.start, now_ms);
+            if start > read.bounds.start {
+                moves.push((read, start));
+            }
+        }
+        for page in moves.chunks(STARTS_AT_ONCE) {
+            self.logs.move_starts(page).await?;
+        }
+        Ok(())
     }
 
     /// Clears the data of the topics this broker owns that were deleted longer than the GC delay

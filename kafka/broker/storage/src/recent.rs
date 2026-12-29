@@ -96,9 +96,26 @@ impl Recent {
     }
 
     /// The slices of `at` held up to the record `bounds.as_of`, oldest first, with the offset each
-    /// ends at, counted back from `bounds.end` as [`Recent::find`] does.
+    /// ends at, counted back from `bounds.end` as [`Recent::find`] does. Empty while that record is
+    /// not held yet, since no end can be told then.
     pub fn slices(&self, at: TopicPartition, bounds: Bounds) -> Vec<LogSlice> {
-        unimplemented!("the slices of a partition, for retention")
+        let held = self.held_up_to(at, bounds).unwrap_or_default();
+        let slices = held.iter().map(|slice| LogSlice {
+            seq: slice.seq,
+            end: end_of(slice, held, bounds),
+            bytes: slice.range.end - slice.range.start,
+            created_ms: slice.created_ms,
+        });
+        slices.collect()
+    }
+
+    /// The slices of `at` up to the record `bounds.as_of`; `None` when that is not held yet.
+    fn held_up_to(&self, at: TopicPartition, bounds: Bounds) -> Option<&[Held]> {
+        if bounds.as_of > self.through {
+            return None;
+        }
+        let held = self.held.get(&at).map_or(&[][..], Vec::as_slice);
+        Some(&held[..held.partition_point(|slice| slice.seq <= bounds.as_of)])
     }
 
     /// Where `offset` of `at` lies, given that the partition ended at `bounds.end` just after the
@@ -109,19 +126,14 @@ impl Recent {
     /// the last slice of a record at or before `bounds.as_of`, a slice of count `u` ends at
     /// `bounds.end - (c - u)`.
     pub fn find(&self, at: TopicPartition, offset: u64, bounds: Bounds) -> Lookup {
-        if bounds.as_of > self.through {
+        let Some(held) = self.held_up_to(at, bounds) else {
             return Lookup::Behind;
-        }
-        let held = self.held.get(&at).map_or(&[][..], Vec::as_slice);
-        let held = &held[..held.partition_point(|slice| slice.seq <= bounds.as_of)];
-        let Some(last) = held.last() else {
+        };
+        let end = |slice: &Held| end_of(slice, held, bounds);
+        let Some(slice) = held.get(held.partition_point(|slice| end(slice) <= offset)) else {
             return Lookup::Before;
         };
-        let end_of = |slice: &Held| bounds.end.saturating_sub(last.count - slice.count);
-        let Some(slice) = held.get(held.partition_point(|slice| end_of(slice) <= offset)) else {
-            return Lookup::Before;
-        };
-        let base = end_of(slice).saturating_sub(u64::from(slice.records));
+        let base = end(slice).saturating_sub(u64::from(slice.records));
         if base > offset {
             return Lookup::Before;
         }
@@ -132,4 +144,11 @@ impl Recent {
             records: slice.records,
         }
     }
+}
+
+/// The offset `slice` ends at, one of the slices `held` of a partition that ended at `bounds.end`
+/// just after the last of them.
+fn end_of(slice: &Held, held: &[Held], bounds: Bounds) -> u64 {
+    let count = held.last().map_or(0, |last| last.count);
+    bounds.end.saturating_sub(count - slice.count)
 }

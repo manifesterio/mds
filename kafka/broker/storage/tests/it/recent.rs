@@ -1,5 +1,6 @@
 //! Where an offset lies among the file records held in memory.
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::retention::LogSlice;
 use mds_kafka_broker_storage::files::Slice;
 use mds_kafka_broker_storage::log::{Bounds, FileRecord};
 use mds_kafka_broker_storage::recent::{Lookup, Recent};
@@ -182,4 +183,38 @@ fn a_record_is_added_only_when_it_is_the_next() {
     );
     assert_eq!(recent.through(), IngestSeq(5));
     assert_eq!(recent.find(at(0), 0, bounds(1, 5)), found(5, 0, 0, 1));
+}
+
+/// The place, end, bytes and commit time of each slice of `at` up to the record of `bounds`.
+fn slices(recent: &Recent, at: TopicPartition, bounds: Bounds) -> Vec<(u64, u64, u64, u64)> {
+    let slices = recent.slices(at, bounds);
+    let row = |s: &LogSlice| (s.seq.0, s.end, s.bytes, s.created_ms);
+    slices.iter().map(row).collect()
+}
+
+#[test]
+fn the_slices_of_a_partition_are_listed_oldest_first_with_the_offset_each_ends_at() {
+    let (a, b) = (at(0), at(1));
+    let committed = |seq, created_ms, slices: &[Slice]| FileRecord {
+        created_ms,
+        ..record(seq, slices)
+    };
+    let recent = holding(
+        10,
+        vec![
+            committed(11, 0, &[slice(a, 0, 3), slice(b, 30, 2)]),
+            committed(12, 500, &[slice(b, 0, 4)]),
+            committed(13, 700, &[slice(a, 0, 2), slice(b, 20, 1), slice(a, 30, 5)]),
+        ],
+    );
+    let all = [(11, 103, 30, 0), (13, 105, 20, 700), (13, 110, 50, 700)];
+    assert_eq!(slices(&recent, a, bounds(110, 13)), all);
+    let to_12 = [(11, 2, 20, 0), (12, 6, 40, 500)];
+    assert_eq!(slices(&recent, b, bounds(6, 12)), to_12, "older bounds");
+    assert_eq!(slices(&recent, at(2), bounds(0, 13)), [], "no record");
+    assert_eq!(
+        slices(&recent, a, bounds(112, 14)),
+        [],
+        "bounds read after a record not held yet: no end can be told"
+    );
 }
