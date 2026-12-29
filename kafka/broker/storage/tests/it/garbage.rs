@@ -1,7 +1,8 @@
 //! The trim of file records: which go, in what order and how many at once, the queue their files are
 //! put in, and that a file is queued once whatever fails and whoever trims beside. Then the way off
 //! the queue: which files are due, what a page of them takes with it, how `collected` rises, which
-//! runs are fenced, and a file that its run gave up.
+//! runs are fenced, and a file that its run gave up. Last the cleanup of a fenced run: the numbers it
+//! never committed, what the sweep writes, whether a file is left, and the delete of its records.
 use crate::common::{Fake, Step, counting};
 use mds_kafka_broker_core::cluster::{Broker, LiveBrokers};
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, NodeId, RunId, TopicNum, TopicPartition};
@@ -363,4 +364,79 @@ async fn the_fenced_runs_are_those_with_a_record_and_a_fence_that_are_not_live()
         swept: run == 6,
     });
     assert_eq!(found, expected.collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_uncommitted_numbers_of_a_run_are_those_without_a_record_of_it() {
+    let fake = Fake::default();
+    for (run, seq) in [(RUN, 1), (RUN, 42), (RUN, 100), (RUN, 101), (RunId(77), 2)] {
+        fake.put(&written(FileName { run, seq }), b"x");
+    }
+    let found = garbage(&fake).uncommitted(RUN, 1..101).await.unwrap();
+    let expected = (1..=100).filter(|seq| ![1, 42, 100].contains(seq));
+    assert_eq!(found, expected.collect::<Vec<_>>());
+    assert_eq!(fake.transact_reads().len(), 1, "at one log position");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_sweep_is_written_once_and_beside_what_another_broker_writes() {
+    let fake = Fake::default();
+    put_run(&fake, RUN, &run_record(3));
+    // Both read the record of the run before either writes it.
+    fake.slow_commits(Duration::from_millis(100));
+    let (one, other) = (garbage(&fake), garbage(&fake));
+    let (swept, raised) = tokio::join!(one.swept(RUN), other.raise_collected(RUN, 90));
+    swept.unwrap();
+    raised.unwrap();
+    let both = RunValue {
+        swept_ms: Some(1_000),
+        ..run_record(90)
+    };
+    assert_eq!(stored_run(&fake), both);
+    one.swept(RUN).await.unwrap();
+    one.raise_collected(RUN, 60).await.unwrap();
+    assert_eq!(stored_run(&fake), both, "it was swept then, and up to 90");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_written_of_a_sweep_once_the_run_was_cleaned_up() {
+    let fake = Fake::default();
+    let garbage = garbage(&fake);
+    garbage.swept(RUN).await.unwrap();
+    garbage.raise_collected(RUN, 9).await.unwrap();
+    assert_eq!(fake.keys(b"").len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_is_collected_once_it_has_neither_a_file_record_nor_a_file_in_its_queue() {
+    let fake = Fake::default();
+    let (file, other) = (dead(RUN, 4, 100), dead(RunId(77), 4, 100));
+    queue(&fake, other);
+    let garbage = garbage(&fake);
+    let is_collected = async || garbage.is_collected(RUN).await.unwrap();
+    assert!(is_collected().await, "the files of run 77 do not count");
+    for key in [written(file.file), dead_file(file)] {
+        fake.put(&key, b"");
+        assert!(!is_collected().await);
+        fake.delete(&key);
+    }
+    assert!(is_collected().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_is_forgotten_in_one_submit_and_its_fence_stays() {
+    let fake = Fake::default();
+    for run in [7, 77] {
+        put_run(&fake, RunId(run), &run_record(0));
+        for kind in ["f", "pt"] {
+            fake.put(format!("{kind}/{run}").as_bytes(), b"x");
+        }
+    }
+    let garbage = garbage(&fake);
+    garbage.forget_run(RUN).await.unwrap();
+    let left = [&b"f/7"[..], b"f/77", b"pt/77", b"r/77"];
+    assert_eq!(fake.keys(b""), left);
+    assert_eq!(fake.submits().len(), 1);
+    garbage.forget_run(RUN).await.unwrap();
+    assert_eq!(fake.keys(b""), left, "safe to repeat");
 }

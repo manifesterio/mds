@@ -313,10 +313,12 @@ fn kind(ops: &[pb::Op]) -> Kind {
     if ops.first().is_some_and(is_put) && keys.first().is_some_and(|k| k.starts_with(b"w/")) {
         return Kind::FileCommit;
     }
-    if let Some(run) = ops
-        .iter()
-        .filter(|o| is_put(o))
-        .find_map(|o| number(key(o), "r/"))
+    // A registration raises `runs`, and a reservation of file numbers checks the fence. Other
+    // writes of a run record are of the jobs, and may be of another run than the sender's.
+    let of_own_run = |k: &&[u8]| *k == b"runs" || k.starts_with(b"f/");
+    let mut puts = ops.iter().filter(|o| is_put(o));
+    if keys.iter().any(of_own_run)
+        && let Some(run) = puts.find_map(|o| number(key(o), "r/"))
     {
         return Kind::Registration(RunId(run));
     }

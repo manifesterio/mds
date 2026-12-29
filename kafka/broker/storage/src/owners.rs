@@ -4,7 +4,7 @@
 //! lives only in the memory of its owner.
 use crate::files::Files;
 use crate::keys;
-use crate::kv::{Cond, Consistency, Kv, StoreError, Submitted, corrupt, put};
+use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, corrupt, delete, put};
 use crate::values::{EarlierOwner, OwnerValue, TakenValue};
 use mds_kafka_broker_core::ids::{ProducerId, RunId};
 use prost::Message as _;
@@ -12,8 +12,9 @@ use pulicat_proto::v1::Version;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-/// The most keys one transactional read or one Submit holds.
-const AT_ONCE: usize = 100;
+/// The most keys one transactional read or one Submit holds, and so the most owners deleted at
+/// once.
+pub const OWNERS_AT_ONCE: usize = 100;
 
 /// The owner of a producer, as read.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,24 +53,14 @@ impl Owners {
     /// for a producer nobody owns.
     pub async fn read(&self, producers: &[ProducerId]) -> Result<Vec<Option<Owner>>, StoreError> {
         let mut owners = Vec::with_capacity(producers.len());
-        for hundred in producers.chunks(AT_ONCE) {
+        for hundred in producers.chunks(OWNERS_AT_ONCE) {
             let keys: Vec<Vec<u8>> = hundred.iter().map(|&p| keys::producer_owner(p)).collect();
             for entry in self
                 .kv
                 .transact_get(&keys, Consistency::Linearizable)
                 .await?
             {
-                let owner = entry.map(|entry| {
-                    let value = OwnerValue::decode(entry.value.as_slice())
-                        .map_err(|e| corrupt(&entry.key, e))?;
-                    let earlier = value.earlier.iter();
-                    Ok::<_, StoreError>(Owner {
-                        run: RunId(value.run),
-                        earlier: earlier.map(|e| (RunId(e.run), e.replaced_ms)).collect(),
-                        version: entry.version,
-                    })
-                });
-                owners.push(owner.transpose()?);
+                owners.push(entry.as_ref().map(owner_in).transpose()?);
             }
         }
         Ok(owners)
@@ -98,7 +89,7 @@ impl Owners {
                 while let Some((producer, owner)) = pending.pop() {
                     let old_run = owner.as_ref().map(|o| o.run).filter(|&run| run != by);
                     let more = 1 + usize::from(old_run.is_some_and(|run| !runs.contains(&run)));
-                    if ops.len() + runs.len() + more > AT_ONCE {
+                    if ops.len() + runs.len() + more > OWNERS_AT_ONCE {
                         pending.push((producer, owner));
                         break;
                     }
@@ -154,15 +145,51 @@ impl Owners {
 
     /// The producers that `run` owns, from a read of every `po/` record.
     pub async fn of_run(&self, run: RunId) -> Result<Vec<(ProducerId, Owner)>, StoreError> {
-        unimplemented!("a scan of po/")
+        let newest = Consistency::Linearizable;
+        let entries = self.kv.scan_all(keys::PRODUCER_OWNERS_PREFIX, newest);
+        let mut found = Vec::new();
+        for entry in entries.await? {
+            let producer = keys::owned_producer(&entry.key)
+                .ok_or_else(|| corrupt(&entry.key, "not the key of a producer's owner"))?;
+            let owner = owner_in(&entry)?;
+            if owner.run == run {
+                found.push((producer, owner));
+            }
+        }
+        Ok(found)
     }
 
-    /// Deletes the owners of up to 100 producers, each at the version read, in one Submit: of
-    /// those that a live run has not used for a day, or of all that a fenced run still owns. A
-    /// producer taken by another run since keeps its owner.
+    /// Deletes the owners of up to [`OWNERS_AT_ONCE`] producers, each at the version read, in one
+    /// Submit: of those that a live run has not used for a day, or of all that a fenced run still
+    /// owns. A producer taken by another run since keeps its owner, and the others are sent again
+    /// without it. Returns only once pulicat has answered, however long that takes: a delete still
+    /// under way could undo what the run learns when it next reads the owner.
     pub async fn forget(&self, producers: &[(ProducerId, Owner)]) -> Result<(), StoreError> {
-        unimplemented!("a delete of each po/ at its version")
+        let mut left = producers.to_vec();
+        while !left.is_empty() {
+            let ops = left.iter().map(|(producer, owner)| {
+                let at_version = Cond::Version(owner.version);
+                delete(keys::producer_owner(*producer), at_version)
+            });
+            let answered = self.kv.submit_until_answered(ops.collect()).await?;
+            let Submitted::Aborted { failed_op, .. } = answered.outcome else {
+                break;
+            };
+            left.remove(failed_op);
+        }
+        Ok(())
     }
+}
+
+/// The owner in a `po/` record.
+fn owner_in(entry: &Entry) -> Result<Owner, StoreError> {
+    let value = OwnerValue::decode(entry.value.as_slice()).map_err(|e| corrupt(&entry.key, e))?;
+    let earlier = value.earlier.iter();
+    Ok(Owner {
+        run: RunId(value.run),
+        earlier: earlier.map(|e| (RunId(e.run), e.replaced_ms)).collect(),
+        version: entry.version,
+    })
 }
 
 /// The record of a producer owned by `by`, taken from `owner` at `now_ms`, or claimed when nobody

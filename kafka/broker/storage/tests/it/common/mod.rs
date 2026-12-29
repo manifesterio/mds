@@ -462,8 +462,8 @@ impl KvService for Fake {
             inner.submits.push(request.ops.clone());
         }
         let step = self.step().await?;
-        if request.ops.len() > 100 {
-            return Err(Status::invalid_argument("a submit holds at most 100 ops"));
+        if !(1..=100).contains(&request.ops.len()) {
+            return Err(Status::invalid_argument("a submit holds 1 to 100 ops"));
         }
         let faulty = self.lock().faulty.clone();
         let faulty =

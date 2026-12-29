@@ -4,7 +4,8 @@ use super::{Closed, fix};
 use mds_kafka_broker_core::batch::Sequenced;
 use mds_kafka_broker_core::ids::{ProducerId, RunId, TopicPartition};
 use mds_kafka_broker_core::producer::{ProducerState, Verdict};
-use mds_kafka_broker_storage::owners::Owners;
+use mds_kafka_broker_storage::kv::StoreError;
+use mds_kafka_broker_storage::owners::{OWNERS_AT_ONCE, Owners};
 use mds_kafka_broker_storage::rebuild::Footers;
 use mds_kafka_protocol::ErrorCode;
 use pulicat_proto::v1::Version;
@@ -67,8 +68,9 @@ impl Producers {
             .swept
             .is_none_or(|swept| now.duration_since(swept) >= SWEEP_EVERY)
         {
-            self.remembered
-                .retain(|_, producer| now.duration_since(producer.used) < FORGOTTEN_AFTER);
+            if let Err(error) = self.forget_idle(owners, run, now).await {
+                tracing::warn!(%error, "could not delete the owners of idle producers");
+            }
             self.footers.forget_unused(owners);
             self.swept = Some(now);
         }
@@ -146,6 +148,30 @@ impl Producers {
                 answer(fixed, file, &rebuilt, ErrorCode::KafkaStorageError);
             }
         }
+    }
+
+    /// Forgets the producers not used for a day, and deletes the owner of each that is still the
+    /// run's, so that the next batch of one claims it anew. An owner that could not be deleted goes
+    /// with the records of the run, once that is fenced.
+    async fn forget_idle(
+        &mut self,
+        owners: &Owners,
+        run: RunId,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let idle = self
+            .remembered
+            .extract_if(|_, producer| now.duration_since(producer.used) >= FORGOTTEN_AFTER);
+        let idle: Vec<ProducerId> = idle.map(|(producer, _)| producer).collect();
+        for page in idle.chunks(OWNERS_AT_ONCE) {
+            let read = page.iter().copied().zip(owners.read(page).await?);
+            let ours = read.filter_map(|(producer, owner)| {
+                let owner = owner.filter(|owner| owner.run == run)?;
+                Some((producer, owner))
+            });
+            owners.forget(&ours.collect::<Vec<_>>()).await?;
+        }
+        Ok(())
     }
 
     /// The verdict on each batch of `file`, in the order they came, on a copy of the states: a

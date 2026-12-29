@@ -39,7 +39,7 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         .values()
         .map(|b| (b.host, b.clock_offset_ms()))
         .collect();
-    // A run belongs to the process whose Submit registered it.
+    // A run belongs to the process whose Submit registered it: the first that wrote its record.
     let registered = applied.iter().zip(&commits).flat_map(|(txn, commit)| {
         let host = records.sent.get(&txn.txn_id).map(|(_, host)| *host);
         commit.writes.iter().filter_map(move |w| match w {
@@ -47,7 +47,9 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
             _ => None,
         })
     });
+    let mut known = BTreeSet::new();
     let runs: Vec<RunRecord> = registered
+        .filter(|(run, ..)| known.insert(*run))
         .filter_map(|(run, node, host)| {
             let facts = records.runs.get(&run).cloned().unwrap_or_default();
             Some(RunRecord {

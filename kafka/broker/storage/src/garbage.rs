@@ -23,6 +23,9 @@ pub const TRIMMED_AT_ONCE: u32 = 50;
 /// record, of the 100 ops it holds.
 pub const COLLECTED_AT_ONCE: u32 = 49;
 
+/// The most file numbers looked up in one call: the keys it holds.
+pub const SWEPT_AT_ONCE: u64 = 100;
+
 /// The most runs read in one call: the record and the fence of each, of the 100 keys it holds.
 const RUNS_AT_ONCE: usize = 50;
 
@@ -121,28 +124,39 @@ impl Garbage {
         files: &[DeadFile],
         in_doubt: Option<u64>,
     ) -> Result<(), StoreError> {
-        let key = keys::run(run);
         let records = files
             .iter()
             .flat_map(|&dead| [keys::dead_file(dead), keys::file(dead.file)]);
-        let deletes: Vec<Op> = records
-            .map(|key| delete(key, Cond::Unconditional))
-            .collect();
+        let deletes = records.map(|key| delete(key, Cond::Unconditional));
         let highest = files.iter().map(|dead| dead.file.seq).max().unwrap_or(0);
         let highest = in_doubt.map_or(highest, |seq| highest.min(seq.saturating_sub(1)));
-        // The run itself may reserve file numbers in its record meanwhile.
+        let raise = |record: &mut RunValue| record.collected = record.collected.max(highest);
+        self.change_run(run, deletes.collect(), raise).await
+    }
+
+    /// One Submit of `ops` and of the record of `run` as `change` leaves it, at the version read. A
+    /// run that was cleaned up has no record and gets none.
+    async fn change_run(
+        &self,
+        run: RunId,
+        ops: Vec<Op>,
+        change: impl Fn(&mut RunValue),
+    ) -> Result<(), StoreError> {
+        let key = keys::run(run);
+        // The run itself, or another broker that cleans up after it, may write the record meanwhile.
         loop {
-            let mut ops = deletes.clone();
+            let mut ops = ops.clone();
             if let Some(entry) = self.kv.get(&key, Consistency::Linearizable).await? {
-                let record = RunValue::decode(entry.value.as_slice());
-                let mut record = record.map_err(|e| corrupt(&key, e))?;
-                if record.collected < highest {
-                    record.collected = highest;
+                let old = RunValue::decode(entry.value.as_slice());
+                let old = old.map_err(|e| corrupt(&key, e))?;
+                let mut record = old.clone();
+                change(&mut record);
+                if record != old {
                     let at_version = Cond::Version(entry.version);
                     ops.push(put(key.clone(), record.encode_to_vec(), at_version));
                 }
             }
-            if matches!(self.kv.submit(ops).await?, Submitted::Committed { .. }) {
+            if ops.is_empty() || matches!(self.kv.submit(ops).await?, Submitted::Committed { .. }) {
                 return Ok(());
             }
         }
@@ -184,31 +198,60 @@ impl Garbage {
         Ok(fenced)
     }
 
-    /// The numbers among `numbers`, at most 100, that have no `w/` record: for a fenced run, the
-    /// files that will never be committed, whose objects may have been put all the same.
+    /// The numbers among `numbers`, at most [`SWEPT_AT_ONCE`], that have no `w/` record: for a
+    /// fenced run, the files that will never be committed, whose objects may have been put all the
+    /// same, and those collected already.
     pub async fn uncommitted(
         &self,
         run: RunId,
         numbers: Range<u64>,
     ) -> Result<Vec<u64>, StoreError> {
-        unimplemented!("a read of w/ for each number")
+        let files = numbers.clone().map(|seq| keys::file(FileName { run, seq }));
+        let files: Vec<_> = files.collect();
+        let found = self
+            .kv
+            .transact_get(&files, Consistency::Linearizable)
+            .await?;
+        let missing = numbers.zip(found).filter(|(_, found)| found.is_none());
+        Ok(missing.map(|(seq, _)| seq).collect())
     }
 
     /// Writes that every object `run` never committed is deleted, at the version of its record
     /// read.
     pub async fn swept(&self, run: RunId) -> Result<(), StoreError> {
-        unimplemented!("a put of r/ with the time of the sweep")
+        let now_ms = self.kv.now_ms();
+        let sweep = |record: &mut RunValue| {
+            record.swept_ms.get_or_insert(now_ms);
+        };
+        self.change_run(run, Vec::new(), sweep).await
+    }
+
+    /// Raises `collected` of a fenced run to `number`, once no file up to there is left: the sweep
+    /// deleted those never committed, and the others were collected. So a sweep that stops halfway
+    /// is gone on with from there.
+    pub async fn raise_collected(&self, run: RunId, number: u64) -> Result<(), StoreError> {
+        let raise = |record: &mut RunValue| record.collected = record.collected.max(number);
+        self.change_run(run, Vec::new(), raise).await
     }
 
     /// Whether no file of `run` is left to collect: nothing is under `w/{run}/` or `gc/{run}/`.
     pub async fn is_collected(&self, run: RunId) -> Result<bool, StoreError> {
-        unimplemented!("the first key under w/ and gc/ of the run")
+        // The records first: a fenced run without one gets no new file in its queue.
+        for prefix in [keys::files(run), keys::dead_files(run)] {
+            let left = self.kv.first(&prefix, 1, Consistency::Linearizable).await?;
+            if !left.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Forgets a run that is swept, is collected and owns no producer: one Submit deletes `r/{run}`
     /// and `pt/{run}`. `f/{run}` stays for ever, because it is what refuses a commit of the run if
     /// its process wakes from a long pause.
     pub async fn forget_run(&self, run: RunId) -> Result<(), StoreError> {
-        unimplemented!("the deletes of r/ and pt/")
+        let records = [keys::run(run), keys::taken(run)];
+        let ops = records.map(|key| delete(key, Cond::Unconditional));
+        self.kv.submit(ops.into()).await.map(drop)
     }
 }

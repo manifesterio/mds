@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// The name of the object of file `seq` of run 1.
-fn name(serving: &Serving, seq: u64) -> String {
+pub fn name(serving: &Serving, seq: u64) -> String {
     let cluster = serving.fake.value(b"cluster").unwrap();
     let cluster = ClusterValue::decode(cluster.as_slice()).unwrap();
     format!("{}/wal/1/{seq}", cluster.cluster_id)
@@ -34,7 +34,7 @@ async fn stored(serving: &Serving) -> Vec<u64> {
 }
 
 /// The files of run 1 whose objects a broker sent a delete for, in order.
-fn deletes(serving: &Serving) -> Vec<u64> {
+pub fn deletes(serving: &Serving) -> Vec<u64> {
     let of = name(serving, 0);
     let prefix = of.strip_suffix('0').unwrap();
     let sent = serving.bucket.deletes();
@@ -49,7 +49,7 @@ fn written(serving: &Serving) -> Vec<u64> {
 }
 
 /// The record of run 1.
-fn run(serving: &Serving) -> RunValue {
+pub fn run(serving: &Serving) -> RunValue {
     RunValue::decode(serving.fake.value(b"r/1").unwrap().as_slice()).unwrap()
 }
 
@@ -71,7 +71,7 @@ async fn with_files(files: usize) -> (Serving, Conn, Instant) {
 }
 
 /// The code a produce is answered with.
-async fn code(conn: &mut Conn, request: ProduceRequest) -> i16 {
+pub async fn code(conn: &mut Conn, request: ProduceRequest) -> i16 {
     let answer = conn.call("app", 11, request).await;
     let topics = answer.responses.unwrap();
     topics[0].partition_responses.as_ref().unwrap()[0].error_code
@@ -229,9 +229,15 @@ async fn only_its_owner_collects_for_a_fenced_run_and_another_broker_when_that_i
     let first = Serving::on(&Fake::default(), 0, None).await;
     let started = Instant::now();
     let mut conn = first.connect().await;
-    with_topics(&mut conn, &[("t", &[MINUTE]), ("kept", &[FOR_EVER])]).await;
-    produce(&mut conn, "t", &[0], 1).await;
-    produce(&mut conn, "kept", &[0], 1).await;
+    let kept = &[FOR_EVER][..];
+    with_topics(
+        &mut conn,
+        &[("t", &[MINUTE]), ("kept", kept), ("last", kept)],
+    )
+    .await;
+    for topic in ["t", "kept", "last"] {
+        produce(&mut conn, topic, &[0], 1).await;
+    }
     at(started, 10).await;
     let other = first.beside(3 - owner).await;
     at(started, 20).await;
@@ -240,12 +246,12 @@ async fn only_its_owner_collects_for_a_fenced_run_and_another_broker_when_that_i
     let owner = first.beside(owner).await;
     // Either is the planner and trims file 1, at 310 s or at 460 s.
     at(started, 1050).await;
-    assert_eq!(records(&first), [2]);
+    assert_eq!(records(&first), [2, 3]);
     assert_eq!(deletes(&first), [0; 0], "the passes of the other broker");
     at(started, 1065).await;
     assert_eq!(deletes(&first), [1], "the pass of the owner");
     assert_eq!(waiting(&first), [0; 0]);
-    assert_eq!(written(&first), [2]);
+    assert_eq!(written(&first), [2, 3]);
     let left = run(&first);
     assert_eq!(left.collected, 0, "it stays until the run is swept");
     let swept = RunValue {

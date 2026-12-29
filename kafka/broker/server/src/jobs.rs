@@ -5,19 +5,18 @@
 //! reads from the tables what is left to do. So a pass that fails is made up for by the next, and a
 //! broker that takes over a job goes on where the last one stopped. Which broker does what is asked
 //! of the live brokers at each step; two that both think a job is theirs for a while do no harm.
-#![expect(dead_code, reason = "the cleanup of fenced runs is not built yet")]
 use crate::gate::ReadGate;
 use crate::state::BrokerState;
 use crate::watermarks::Watermarks;
 use crate::writer::Settled;
 use futures::{StreamExt as _, stream};
-use mds_kafka_broker_core::ids::{RunId, TopicPartition};
+use mds_kafka_broker_core::ids::{FileName, RunId, TopicPartition};
 use mds_kafka_broker_core::retention::{Retention, trim_point};
 use mds_kafka_broker_storage::files::Files;
-use mds_kafka_broker_storage::garbage::{FencedRun, Garbage};
+use mds_kafka_broker_storage::garbage::{FencedRun, Garbage, SWEPT_AT_ONCE};
 use mds_kafka_broker_storage::kv::StoreError;
 use mds_kafka_broker_storage::log::{Logs, STARTS_AT_ONCE};
-use mds_kafka_broker_storage::owners::Owners;
+use mds_kafka_broker_storage::owners::{OWNERS_AT_ONCE, Owners};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,6 +32,7 @@ pub(crate) struct Jobs {
     /// The run: its live brokers, its catalog, its writer and the room of its fetched records.
     pub(crate) state: Arc<BrokerState>,
     /// The room of the requests held.
+    #[expect(dead_code, reason = "no job waits for the gates yet")]
     pub(crate) gate: ReadGate,
     /// The file records held in memory, which retention counts in.
     pub(crate) watermarks: Watermarks,
@@ -59,9 +59,9 @@ impl Jobs {
     }
 
     /// One pass, its steps in this order: retention and the trim, if this broker is the planner;
-    /// the trimmed file records it holds in memory; the deleted topics it owns; and the dead files
-    /// of its own run and of the fenced runs it owns. A step that fails is logged and left to the
-    /// next pass, and the next step is made.
+    /// the trimmed file records it holds in memory; the deleted topics it owns; the dead files of
+    /// its own run; and for each fenced run it owns, its dead files and then what else is left of
+    /// it. A step that fails is logged and left to the next pass, and the next step is made.
     async fn pass(&self) {
         let live = self.state.live();
         let planner = live.planner().map(|broker| broker.node_id);
@@ -77,7 +77,7 @@ impl Jobs {
             tracing::warn!(%error, "could not clear the deleted topics");
         }
         if let Err(error) = self.collect_due().await {
-            tracing::warn!(%error, "could not delete the dead files");
+            tracing::warn!(%error, "could not delete the dead files or clean up after a run");
         }
     }
 
@@ -128,7 +128,7 @@ impl Jobs {
         let logs = logs.values().map(|(slices, start)| (&slices[..], *start));
         let point = trim_point(logs, last);
         loop {
-            let due_ms = self.now_ms().saturating_add(self.gc_delay_ms());
+            let due_ms = self.now_ms().saturating_add(millis(self.gc_delay));
             if !self.garbage.trim(point, due_ms).await? {
                 return Ok(());
             }
@@ -139,15 +139,11 @@ impl Jobs {
         self.state.wall().now_ms()
     }
 
-    fn gc_delay_ms(&self) -> u64 {
-        u64::try_from(self.gc_delay.as_millis()).unwrap_or(u64::MAX)
-    }
-
     /// Clears the data of the topics this broker owns that were deleted longer than the GC delay
     /// ago. A broker that does not know yet that a topic is gone would read a cleared counter as
     /// an empty partition.
     async fn clear_topics(&self) -> Result<(), StoreError> {
-        let before_ms = self.now_ms().saturating_sub(self.gc_delay_ms());
+        let before_ms = self.now_ms().saturating_sub(millis(self.gc_delay));
         let catalog = self.state.catalog();
         for num in catalog.deleted(before_ms).await? {
             let live = self.state.live();
@@ -159,9 +155,10 @@ impl Jobs {
         Ok(())
     }
 
-    /// Collects the dead files of this run, and those of the fenced runs this broker owns. A fenced
-    /// run can commit nothing, so all its files are settled. Until it is swept its `collected` stays
-    /// where it is: any number above may be a file that it put and that nothing points at.
+    /// Collects the dead files of this run, and those of the fenced runs this broker owns, and
+    /// cleans up after each of those. A fenced run can commit nothing, so all its files are settled.
+    /// Until it is swept only the sweep raises its `collected`: any number above may be a file that
+    /// it put and that nothing points at.
     async fn collect_due(&self) -> Result<(), StoreError> {
         let settled = self.state.writer().settled();
         self.collect(self.state.this().run, settled).await?;
@@ -174,14 +171,15 @@ impl Jobs {
                     in_doubt: (!fenced.swept).then_some(fenced.collected + 1),
                 };
                 self.collect(fenced.run, settled).await?;
+                self.clean_up(fenced).await?;
             }
         }
         Ok(())
     }
 
-    /// Deletes the objects of the files of `run` that are due and `settled`, [`DELETES_AT_ONCE`] at
-    /// once, and then takes them off its queue. Stops at the first delete that fails: that file and
-    /// those after it wait for the next pass.
+    /// Deletes the objects of the files of `run` that are due and `settled`, and then takes them off
+    /// its queue. Stops at the first delete that fails: that file and those after it wait for the
+    /// next pass.
     async fn collect(&self, run: RunId, settled: Settled) -> Result<(), StoreError> {
         loop {
             let mut due = self.garbage.due(run, self.now_ms()).await?;
@@ -189,40 +187,88 @@ impl Jobs {
             if due.is_empty() {
                 return Ok(());
             }
-            let mut answers = stream::iter(due.clone())
-                .map(|dead| self.files.delete(dead.file))
-                .buffered(DELETES_AT_ONCE);
-            let mut deleted = 0;
-            let failure = loop {
-                match answers.next().await {
-                    Some(Ok(())) => deleted += 1,
-                    Some(Err(error)) => break Some(error),
-                    None => break None,
-                }
-            };
-            drop(answers);
+            let files = due.iter().map(|dead| dead.file);
+            let deleted = self.delete(files.collect()).await;
             if deleted > 0 {
                 let done = &due[..deleted];
                 self.garbage.collected(run, done, settled.in_doubt).await?;
             }
-            if let Some(error) = failure {
-                tracing::warn!(?error, run = run.0, "S3 did not delete a file");
+            if deleted < due.len() {
                 return Ok(());
             }
         }
+    }
+
+    /// Deletes the objects of `files`, [`DELETES_AT_ONCE`] at once, up to the first delete that
+    /// fails. How many of them are deleted, counted from the first.
+    async fn delete(&self, files: Vec<FileName>) -> usize {
+        let mut answers = stream::iter(files)
+            .map(|file| async move { (file, self.files.delete(file).await) })
+            .buffered(DELETES_AT_ONCE);
+        let mut deleted = 0;
+        while let Some((file, answer)) = answers.next().await {
+            if let Err(error) = answer {
+                tracing::warn!(?error, ?file, "S3 did not delete a file");
+                break;
+            }
+            deleted += 1;
+        }
+        deleted
     }
 
     /// Cleans up after a fenced run. Once, the orphan sweep delay after its fence, the objects it
     /// put without committing them are deleted: every number after the last collected that it
     /// reserved and that has no `w/` record. When it is swept and has no file left to collect, the
     /// producers it still owns are forgotten, and then the run.
-    async fn clean_up(&self, run: FencedRun) -> Result<(), StoreError> {
-        unimplemented!("the sweep, then the records of the run")
+    async fn clean_up(&self, fenced: FencedRun) -> Result<(), StoreError> {
+        let run = fenced.run;
+        let due_ms = fenced
+            .fenced_ms
+            .saturating_add(millis(self.orphan_sweep_delay));
+        let swept = fenced.swept || (due_ms <= self.now_ms() && self.sweep(fenced).await?);
+        if !swept || !self.garbage.is_collected(run).await? {
+            return Ok(());
+        }
+        for page in self.owners.of_run(run).await?.chunks(OWNERS_AT_ONCE) {
+            self.owners.forget(page).await?;
+        }
+        self.garbage.forget_run(run).await
+    }
+
+    /// Sweeps a fenced run, [`SWEPT_AT_ONCE`] numbers at a time. Whether it got to the end: `false`
+    /// once S3 did not delete an object. The next pass then starts after `collected`, which rises
+    /// here until the first number that still has a `w/` record.
+    async fn sweep(&self, fenced: FencedRun) -> Result<bool, StoreError> {
+        let (run, end) = (fenced.run, fenced.reserved + 1);
+        let mut next = fenced.collected + 1;
+        // Whether no number before `next` has a `w/` record.
+        let mut none_left = true;
+        while next < end {
+            let numbers = next..end.min(next + SWEPT_AT_ONCE);
+            next = numbers.end;
+            let looked_up = numbers.clone().count();
+            let orphans = self.garbage.uncommitted(run, numbers).await?;
+            let files = orphans.iter().map(|&seq| FileName { run, seq });
+            if self.delete(files.collect()).await < orphans.len() {
+                return Ok(false);
+            }
+            none_left &= orphans.len() == looked_up;
+            if none_left {
+                self.garbage.raise_collected(run, next - 1).await?;
+            }
+        }
+        self.garbage.swept(run).await?;
+        Ok(true)
     }
 
     /// Returns once both gates are open at the same time. Every Submit and every group of deletes
     /// waits here first, so that the jobs stand back while clients fill the broker.
+    #[expect(dead_code, reason = "no job waits for the gates yet")]
     async fn room(&self) {
         unimplemented!("a wait for each gate until neither is closed")
     }
+}
+
+fn millis(delay: Duration) -> u64 {
+    u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)
 }

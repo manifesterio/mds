@@ -20,6 +20,7 @@ pub mod lifecycle;
 pub mod list_offsets;
 pub mod listener;
 pub mod produce;
+pub mod sweep;
 pub mod topics;
 pub mod trimmed;
 pub mod watermarks;

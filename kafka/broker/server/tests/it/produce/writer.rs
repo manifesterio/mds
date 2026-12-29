@@ -207,6 +207,15 @@ impl Setup {
         keys.iter().map(row).collect()
     }
 
+    /// Each producer that a run owns, with that run.
+    fn owners(&self) -> Vec<(String, u64)> {
+        let row = |key: Vec<u8>| {
+            let owner = OwnerValue::decode(self.fake.value(&key).unwrap().as_slice());
+            (String::from_utf8(key).unwrap(), owner.unwrap().run)
+        };
+        self.fake.keys(b"po/").into_iter().map(row).collect()
+    }
+
     /// How many commits were sent: Submits whose last op is an Append.
     fn commits_sent(&self) -> usize {
         use pulicat_proto::v1::op;
@@ -919,4 +928,47 @@ async fn a_file_given_up_by_a_run_that_is_fenced_is_left_to_the_sweep() {
         .unwrap()
         .unwrap();
     assert_eq!(s.writer.settled(), over(1), "or `collected` could pass 2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_owner_of_a_producer_idle_for_a_day_is_deleted_unless_another_run_took_it() {
+    let s = setup().await;
+    let p = at(s.a, 0);
+    for producer in [5, 6, 7] {
+        assert!(send(&s.writer, p, sent(producer, 0)).await.is_ok());
+    }
+    let (b, writer_b, _writing_b) = s.second().await;
+    assert!(send(&writer_b, p, sent(7, 1)).await.is_ok());
+    sleep(Duration::from_hours(23)).await;
+    assert!(send(&s.writer, p, sent(6, 1)).await.is_ok());
+    sleep(Duration::from_mins(58)).await;
+    assert!(send(&s.writer, p, batch(10, 1)).await.is_ok());
+    let row = |producer: i64, run: RunId| (format!("po/{producer}"), run.0);
+    let (five, rest) = (row(5, s.run), [row(6, s.run), row(7, b)]);
+    assert_eq!(s.owners(), [&[five.clone()][..], &rest].concat());
+    sleep(Duration::from_mins(4)).await;
+    assert!(send(&s.writer, p, batch(10, 1)).await.is_ok());
+    assert_eq!(s.owners(), rest, "a day after its last batch");
+    assert!(
+        send(&s.writer, p, sent(5, 9)).await.is_ok(),
+        "it starts anew"
+    );
+    assert_eq!(s.owners(), [&[five][..], &rest].concat());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_producer_that_comes_back_while_its_owner_is_being_deleted_is_owned_again() {
+    let s = setup().await;
+    let p = at(s.a, 0);
+    assert_eq!(send(&s.writer, p, sent(5, 0)).await, Ok(0));
+    sleep(Duration::from_hours(25)).await;
+    // Pulicat carries the delete out 10 s after it came, long after a call counts as unanswered.
+    s.fake.slow_commits(Duration::from_secs(10));
+    let back = s.writer.append(p, sent(5, 1), room());
+    sleep(Duration::from_secs(8)).await;
+    s.fake.slow_commits(Duration::ZERO);
+    assert_eq!(answered(back).await, Ok(1));
+    sleep(Duration::from_mins(1)).await;
+    let owned = [("po/5".to_owned(), s.run.0)];
+    assert_eq!(s.owners(), owned, "or the next broker would find it free");
 }
