@@ -10,6 +10,7 @@ use super::{
     Bugs, GROUP_RETENTION_INTERVAL_MS, JOB_TIMES, PRODUCER_HISTORY_MS, SEGMENT_CACHE, fetch_memory,
     group_config, request_memory,
 };
+use crate::history::GateClosed;
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
@@ -434,6 +435,7 @@ impl<F: Future> Future for Measured<F> {
 /// The gauge of the bytes a read gate holds; every other metric goes nowhere.
 #[derive(Clone, Debug)]
 pub struct Held {
+    pub host: &'static str,
     pub node: NodeId,
     /// The bytes of requests the broker may hold.
     pub limit: u64,
@@ -462,6 +464,8 @@ struct HeldGauge {
     held: Held,
     gate: Gate,
     state: Mutex<(f64, u64, bool)>,
+    /// Which of the times noted this gate has been closed through until now, if it is closed.
+    closed: Mutex<Option<usize>>,
 }
 
 impl HeldGauge {
@@ -487,11 +491,35 @@ impl HeldGauge {
             Gate::Requests => (self.held.limit, LARGEST_REQUEST, "gate.closed_then_opened"),
             Gate::Fetches => (self.held.fetch_limit, FULL, "gate.fetch_closed_then_opened"),
         };
+        self.note_closed(bytes >= limit);
         if bytes + near > limit {
             *filled = true;
         } else if bytes == 0 && *filled {
             *filled = false;
             self.held.recorder.bump(name);
+        }
+    }
+
+    /// Notes when the gate closes and when it opens. It is closed when it holds all it may, so that
+    /// no unit of its room is free. It is closed too while something waits for the units that are
+    /// left, and then the gauge does not show it: each time noted is true, and some are missed.
+    fn note_closed(&self, is_full: bool) {
+        let mut closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        let times = &mut self.held.recorder.lock().gates_closed;
+        match *closed {
+            None if is_full => {
+                *closed = Some(times.len());
+                times.push(GateClosed {
+                    host: self.held.host,
+                    from_ms: now_ms(),
+                    until_ms: None,
+                });
+            }
+            Some(at) if !is_full => {
+                times[at].until_ms.get_or_insert_with(now_ms);
+                *closed = None;
+            }
+            _ => {}
         }
     }
 }
@@ -539,6 +567,7 @@ impl metrics::Recorder for Held {
             held: self.clone(),
             gate,
             state: Mutex::new((0.0, 0, false)),
+            closed: Mutex::default(),
         }))
     }
 

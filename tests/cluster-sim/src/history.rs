@@ -377,12 +377,24 @@ pub enum Write {
         node: NodeId,
         held: Option<(RunId, u64)>,
     },
-    /// A put of `r/{run}`.
-    Run { run: RunId, node: NodeId },
+    /// A put of `r/{run}`: the node it runs on, the file numbers it may use, which are 1 to
+    /// `reserved`, the highest of them that was collected, and whether the objects that the run
+    /// never committed are deleted.
+    Run {
+        run: RunId,
+        node: NodeId,
+        reserved: u64,
+        collected: u64,
+        swept: bool,
+    },
     /// A delete of `r/{run}`: nothing of the run is left to clean up.
     RunDeleted { run: RunId },
-    /// A put of `f/{run}`.
-    Fence { run: RunId, by: NodeId },
+    /// A put of `f/{run}`, with its time by the wall clock of the broker that fenced the run.
+    Fence {
+        run: RunId,
+        by: NodeId,
+        fenced_ms: u64,
+    },
     /// A put of `w/{run}/{seq}`: the file is committed.
     File { file: FileName },
     /// A delete of `w/{run}/{seq}`: the object of the file is deleted.
@@ -540,6 +552,19 @@ pub struct GateClosed {
     pub until_ms: Option<u64>,
 }
 
+/// A time through which a fault that the plan puts on the background jobs of a broker kept them
+/// from their work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobFault {
+    pub node: NodeId,
+    pub from_ms: u64,
+    /// `None` when it was not over at the end.
+    pub until_ms: Option<u64>,
+    /// Whether it ended the broker's run, so that clients found no broker there: the fault is over
+    /// once the node is registered again. Otherwise S3 answered the DELETEs of the broker badly.
+    pub ended_its_run: bool,
+}
+
 /// The times the brokers run their background jobs by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JobTimes {
@@ -575,6 +600,9 @@ pub struct History {
     pub link_faults: Vec<(NodeId, u64)>,
     /// The same for a broker's calls to the `groups` table.
     pub group_link_faults: Vec<(NodeId, u64)>,
+    /// Each moment a broker's read of the logs was answered with what a replica that was behind
+    /// had held a while before.
+    pub old_reads: Vec<(NodeId, u64)>,
     /// The settings every broker runs its groups with, and how often it looks at their offsets.
     pub group_config: group::Config,
     pub group_retention_interval_ms: u64,
@@ -587,10 +615,14 @@ pub struct History {
     pub objects: BTreeMap<FileName, StoredObject>,
     /// Every DELETE S3 was sent, in the order they were sent.
     pub deletes: Vec<ObjectDelete>,
-    /// Every time through which the produce gate or the fetch gate of a broker was closed.
+    /// The times through which the produce gate or the fetch gate of a broker held all it may, and
+    /// so was closed. It is closed too while something waits for the last of its room; those times
+    /// are not known.
     pub gates_closed: Vec<GateClosed>,
-    /// Each Submit that only a background job sends: the host of the broker process that sent it,
-    /// and when.
+    /// The faults that were put on the background jobs.
+    pub job_faults: Vec<JobFault>,
+    /// Each Submit that starts a batch of a background job, of those that only a job sends: the host
+    /// of the broker process that sent it, and when.
     pub job_submits: Vec<(&'static str, u64)>,
     /// Each new high of the bytes of requests a broker process held: its node, when, and how
     /// many bytes.

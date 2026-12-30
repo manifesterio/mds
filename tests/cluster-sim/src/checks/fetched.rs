@@ -48,7 +48,7 @@ const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
 
 /// The most violations one checker reports of one kind: a run that breaks one thing breaks it
 /// again and again.
-const MOST: usize = 5;
+pub(super) const MOST: usize = 5;
 
 /// One topic number, its name and id, and when it may have existed.
 struct Life {

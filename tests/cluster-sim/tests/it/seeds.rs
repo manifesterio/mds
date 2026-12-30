@@ -14,6 +14,25 @@ const REMOVED: [(&str, u64); 5] = [
     ("removal.topics_cleared", 2),
 ];
 
+/// The faults of the background jobs: what a run counts when its plan has one, and what it counts
+/// when the fault changed what a job did.
+const JOB_FAULTS: [(&str, &[&str]); 3] = [
+    (
+        "jobs.flaky_deletes",
+        &[
+            "s3.refused_deletes",
+            "s3.hung_deletes",
+            "s3.late_deletes",
+            "s3.unanswered_deletes",
+        ],
+    ),
+    ("jobs.crash_armed", &["jobs.crashed_after_delete"]),
+    (
+        "jobs.replace_armed",
+        &["jobs.late_submit_applied", "jobs.late_submit_aborted"],
+    ),
+];
+
 #[test]
 fn one_seed() {
     let Some(seed) = std::env::var("CLUSTER_SIM_SEED")
@@ -127,8 +146,7 @@ fn every_run_does_real_work() {
         let stable = counted("groups.reached_stable");
         let removed = REMOVED.map(|(name, least)| (name, counted(name), least));
         let too_few = removed.iter().any(|(_, count, least)| count < least);
-        let fenced = counted("removal.runs_fenced");
-        let cleaned_up = counted("removal.runs_cleaned_up");
+        let left_behind = counted("removal.runs_left_behind");
         (created < 3
             || listed < 10
             || owners < 5
@@ -139,13 +157,13 @@ fn every_run_does_real_work() {
             || offsets < 1
             || stable < 1
             || too_few
-            || (fenced > 0 && cleaned_up == 0))
+            || left_behind > 0)
             .then(|| {
                 format!(
                     "{created} creates, {listed} Metadata answers with topics, {owners} owners, \
                  {read} fetches that returned records, {lists} offsets listed, {joined} joins and \
                  {synced} assignments of groups, {offsets} offsets written, {stable} groups stable, \
-                 {removed:?} by name, count and floor, and {cleaned_up} of {fenced} fenced runs cleaned up"
+                 {removed:?} by name, count and floor, and {left_behind} fenced runs never cleaned up"
                 )
             })
     }) {
@@ -154,6 +172,22 @@ fn every_run_does_real_work() {
             "seed {seed}: too little work: {problem:?}; {}",
             replay(seed)
         );
+    }
+    // A planned fault finds no work now and then, as in a run whose broker has nothing to delete.
+    for (planned, acted) in JOB_FAULTS {
+        let runs = sweep(|seed| {
+            let run = clean(seed);
+            let count = |name: &str| run.as_ref().as_ref().ok()?.counters.get(name).copied();
+            let acted = acted.iter().any(|name| count(name).is_some());
+            count(planned).map(|_| acted)
+        });
+        let runs: Vec<bool> = runs.into_iter().filter_map(|(_, acted)| acted).collect();
+        let acted = runs.iter().filter(|acted| **acted).count();
+        println!(
+            "{planned}: acted in {acted} of the {} runs that plan it",
+            runs.len()
+        );
+        assert!(2 * acted >= runs.len(), "{planned} acted in too few runs");
     }
 }
 

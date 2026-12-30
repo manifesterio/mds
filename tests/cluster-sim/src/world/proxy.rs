@@ -21,7 +21,7 @@ use pulicat_proto::v1::kv_server::Kv;
 use pulicat_proto::v1::{self as pb, op, read_consistency, submit_response};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -81,6 +81,8 @@ enum Kind {
     ProducerIds,
     /// The commit of a file: its first op puts `w/{run}/{seq}`.
     FileCommit,
+    /// One that only a background job sends.
+    Job,
     Other,
 }
 
@@ -110,6 +112,8 @@ pub struct Proxy {
     remembered: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// The high watermarks file commits added to, for the bug that resets one.
     marks: Mutex<BTreeSet<Vec<u8>>>,
+    /// Whether the last Submit of a job aborted: the next may be the same change made again at once.
+    job_aborted: AtomicBool,
     /// The files whose commit aborted, by their `w/` key, with the path their next commit takes.
     aborted: Mutex<BTreeMap<Vec<u8>, &'static str>>,
     /// The answers to reads of the logs from the last seconds, for a replica that is behind, and
@@ -126,6 +130,7 @@ impl Proxy {
             process,
             remembered: Mutex::default(),
             marks: Mutex::default(),
+            job_aborted: AtomicBool::default(),
             aborted: Mutex::default(),
             kept: Mutex::default(),
         }
@@ -141,6 +146,13 @@ impl Proxy {
 
     fn bump(&self, name: &'static str) {
         self.recorder.bump(name);
+    }
+
+    /// Notes that a read of the logs was answered with what the replica held a while ago.
+    fn note_old_read(&self) {
+        self.bump("proxy.lagged_reads");
+        let read = (self.setup.node, now_ms());
+        self.recorder.lock().old_reads.push(read);
     }
 
     fn saw(&self, len: u64) {
@@ -163,14 +175,26 @@ impl Proxy {
         self.setup.zones.clone()
     }
 
-    fn note_sent(&self, txn_id: &[u8]) {
-        self.recorder.sent(txn_id, self.setup.host);
+    /// Notes a Submit of `kind`. One of a job is noted as the start of a batch, unless it was sent
+    /// before or follows one that aborted.
+    fn note_sent(&self, txn_id: &[u8], kind: Kind) {
+        let is_new = self.recorder.sent(txn_id, self.setup.host);
+        if kind == Kind::Job && is_new && !self.job_aborted.swap(false, Ordering::SeqCst) {
+            let batch = (self.setup.host, now_ms());
+            self.recorder.lock().job_submits.push(batch);
+        }
     }
 
     fn sent_at(&self, txn_id: &[u8]) -> Option<u64> {
         <[u8; 16]>::try_from(txn_id)
             .ok()
             .and_then(|id| self.recorder.lock().sent.get(&id).map(|(at, _)| *at))
+    }
+
+    /// Notes that the node is registered: a fault that ended its run is over.
+    fn note_registered(&self) {
+        self.recorder
+            .job_fault_over(self.setup.node, now_ms(), true);
     }
 
     fn note_run_write(&self, run: RunId, now: u64) {
@@ -275,6 +299,16 @@ impl Proxy {
             .swap(false, Ordering::SeqCst)
     }
 
+    fn take_crash_after_delete(&self) -> bool {
+        let faults = self.link.faults();
+        faults.crash_after_delete.swap(false, Ordering::SeqCst)
+    }
+
+    fn take_replace_in_pass(&self) -> bool {
+        let faults = self.link.faults();
+        faults.replace_in_pass.swap(false, Ordering::SeqCst)
+    }
+
     fn take_armed(&self) -> Option<Ending> {
         lock(&self.link.faults().armed).take()
     }
@@ -299,6 +333,10 @@ fn put_of(op: &mut pb::Op) -> Option<&mut pb::Put> {
 
 fn is_put(op: &pb::Op) -> bool {
     matches!(op.op, Some(op::Op::Put(_)))
+}
+
+fn keys_of(ops: &[pb::Op]) -> BTreeSet<Vec<u8>> {
+    ops.iter().map(|op| key(op).to_vec()).collect()
 }
 
 fn number(key: &[u8], prefix: &str) -> Option<u64> {
@@ -332,7 +370,25 @@ fn kind(ops: &[pb::Op]) -> Kind {
         ([.., td], _) if td.starts_with(b"td/") && ops.last().is_some_and(is_put) => Kind::Delete,
         ([t], _) if t.starts_with(b"t/") => Kind::Grow,
         ([p], _) if *p == b"pid" => Kind::ProducerIds,
+        _ if is_of_a_job(ops) => Kind::Job,
         _ => Kind::Other,
+    }
+}
+
+/// Whether only a background job sends a Submit of `ops`: one that trims file records, takes files
+/// off a queue, changes nothing but the record of a run, forgets a run, or clears a deleted topic.
+/// A `DeleteRecords` moves log starts by the same Submit as a job, and a writer too deletes the
+/// owners of producers, so those are not told apart here.
+fn is_of_a_job(ops: &[pb::Op]) -> bool {
+    let puts = |op: &pb::Op, prefix: &[u8]| is_put(op) && key(op).starts_with(prefix);
+    match ops {
+        [record] if puts(record, b"r/") => true,
+        [queued, trimmed, ..] if puts(queued, b"gc/") => key(trimmed).starts_with(b"i/"),
+        [first, ..] => {
+            let prefixes: [&[u8]; 4] = [b"gc/", b"r/", b"d/", b"td/"];
+            !is_put(first) && prefixes.iter().any(|p| key(first).starts_with(p))
+        }
+        [] => false,
     }
 }
 
@@ -373,6 +429,9 @@ impl Kv for Proxy {
             self.link.fault("proxy.lost_heartbeats");
             return Err(Status::unavailable("the heartbeat was lost"));
         }
+        self.replace(kind, &request).await?;
+        self.crash_after_delete(kind, &request.ops).await;
+        let job_keys = (kind == Kind::Job).then(|| keys_of(&request.ops));
         if self.link.faults().slow_commits.load(Ordering::SeqCst) {
             self.bump("proxy.slowed_commits");
             sleep(self.millis(2_100, 3_200)).await;
@@ -387,6 +446,9 @@ impl Kv for Proxy {
         let committed = match &answer.outcome {
             Some(submit_response::Outcome::Committed(done)) => done.version,
             Some(submit_response::Outcome::Aborted(aborted)) => {
+                if kind == Kind::Job {
+                    self.job_aborted.store(true, Ordering::SeqCst);
+                }
                 if aborted.failed_op == 0 && matches!(kind, Kind::Create | Kind::Registration(_)) {
                     self.bump("counter.races");
                 }
@@ -408,6 +470,9 @@ impl Kv for Proxy {
                 if self.setup.bugs.commit_twice {
                     self.commit_again(ops).await;
                 }
+            }
+            if let Some(keys) = &job_keys {
+                self.recorder.job_done(self.setup.host, keys);
             }
             self.note_committed(&txn_id, kind);
         }
@@ -453,18 +518,7 @@ impl Kv for Proxy {
         {
             return Ok(Response::new(old));
         }
-        let owners: Vec<bool> = keys.iter().map(|k| k.starts_with(b"po/")).collect();
-        let numbers: Vec<u64> = keys
-            .iter()
-            .map(|k| {
-                let seq = k
-                    .strip_prefix(b"w/")
-                    .and_then(|r| r.rsplit(|b| *b == b'/').next());
-                seq.and_then(|n| std::str::from_utf8(n).ok()?.parse().ok())
-                    .unwrap_or(0)
-            })
-            .collect();
-        let files = keys.iter().all(|k| k.starts_with(b"w/"));
+        let keys = request.keys.clone();
         let mut answer = self
             .forward(|mut c| async move { c.transact_get(request).await })
             .await?;
@@ -474,23 +528,9 @@ impl Kv for Proxy {
         }
         if let Some(read) = log {
             self.note_log_answer(bytes, read, level, &answer);
-            self.plant_in_bounds(&mut answer.states);
+            self.plant_in_bounds(&mut answer.states, level);
         }
-        if self.setup.bugs.hide_producer_owners {
-            for (state, owner) in answer.states.iter_mut().zip(owners) {
-                if owner {
-                    *state = pb::KeyState::default();
-                }
-            }
-        }
-        if self.setup.bugs.rebuild_one_file_short && files {
-            let newest = (answer.states.iter_mut().zip(&numbers))
-                .filter(|(state, _)| state.found.is_some())
-                .max_by_key(|(_, seq)| **seq);
-            if let Some((state, _)) = newest {
-                *state = pb::KeyState::default();
-            }
-        }
+        self.plant_in_states(&keys, &mut answer.states);
         Ok(Response::new(answer))
     }
 
@@ -499,7 +539,7 @@ impl Kv for Proxy {
         request: Request<pb::ScanRequest>,
     ) -> Result<Response<pb::ScanResponse>, Status> {
         let request = request.into_inner();
-        let brokers = request.prefix == b"b/";
+        let (brokers, topics) = (request.prefix == b"b/", request.prefix == b"t/");
         let stale = catalog_read(&[&request.prefix], request.consistency.as_ref());
         let bytes = request.encode_to_vec();
         if stale && let Some(old) = self.old_answer(&bytes) {
@@ -529,6 +569,9 @@ impl Kv for Proxy {
         if brokers {
             self.plant_in_scan(&mut answer.items);
         }
+        if topics && self.setup.bugs.short_log_retention {
+            Self::shorten_retention(&mut answer.items);
+        }
         Ok(Response::new(answer))
     }
 }
@@ -536,17 +579,64 @@ impl Kv for Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mds_kafka_broker_core::ids::TopicNum;
-    use mds_kafka_broker_storage::keys::{deleted_topic, topic};
-    use mds_kafka_broker_storage::kv::{Cond, delete, put};
+    use mds_kafka_broker_core::ids::{FileName, ProducerId, TopicNum, TopicPartition};
+    use mds_kafka_broker_storage::keys::{self, DeadFile};
+    use mds_kafka_broker_storage::kv::{Cond, check, delete, put};
+
+    fn put_at(key: Vec<u8>) -> pb::Op {
+        put(key, Vec::new(), Cond::Unconditional)
+    }
+
+    fn delete_at(key: Vec<u8>) -> pb::Op {
+        delete(key, Cond::Unconditional)
+    }
 
     #[test]
     fn a_topic_is_deleted_by_the_submit_that_puts_its_mark_and_not_by_the_clear() {
         let num = TopicNum(17);
-        let gone = delete(topic(num), Cond::Unconditional);
-        let mark = put(deleted_topic(num), Vec::new(), Cond::Absent);
-        assert_eq!(kind(&[gone, mark]), Kind::Delete);
-        let clear = delete(deleted_topic(num), Cond::Unconditional);
-        assert_eq!(kind(&[clear]), Kind::Other);
+        let mark = keys::deleted_topic(num);
+        let deletes = [delete_at(keys::topic(num)), put_at(mark.clone())];
+        assert_eq!(kind(&deletes), Kind::Delete);
+        assert_eq!(kind(&[delete_at(mark)]), Kind::Job);
+    }
+
+    #[test]
+    fn the_submits_of_the_jobs_are_told_from_those_that_look_like_them() {
+        let (run, seq) = (RunId(9), 120);
+        let file = FileName { run, seq };
+        let dead = keys::dead_file(DeadFile { file, due_ms: 1 });
+        let (topic, partition) = (TopicNum(17), 3);
+        let at = TopicPartition { topic, partition };
+        let record = || put_at(keys::run(run));
+        let jobs = [
+            vec![put_at(dead.clone()), delete_at(file_record(IngestSeq(42)))],
+            vec![
+                delete_at(dead.clone()),
+                delete_at(keys::file(file)),
+                record(),
+            ],
+            vec![record()],
+            vec![delete_at(keys::run(run)), delete_at(keys::taken(run))],
+            vec![delete_at(keys::high_watermark(at))],
+        ];
+        for ops in jobs {
+            assert_eq!(kind(&ops), Kind::Job, "{ops:?}");
+        }
+        let not_fenced = || check(keys::fence(run), Cond::Absent);
+        let others = [
+            // A run gives up a file it put.
+            vec![put_at(dead), not_fenced()],
+            // A run reserves file numbers.
+            vec![record(), not_fenced()],
+            // A `DeleteRecords`, or retention.
+            vec![
+                check(keys::topic(topic), Cond::Exists),
+                put_at(keys::log_start(at)),
+            ],
+            vec![delete_at(keys::producer_owner(ProducerId(7)))],
+        ];
+        for ops in others {
+            assert_ne!(kind(&ops), Kind::Job, "{ops:?}");
+        }
     }
 }

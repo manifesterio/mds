@@ -5,6 +5,7 @@ pub mod group_checkers;
 pub mod groups;
 pub mod planted;
 pub mod produce_checkers;
+pub mod removal_checkers;
 pub mod replay;
 pub mod scenarios;
 pub mod seeds;

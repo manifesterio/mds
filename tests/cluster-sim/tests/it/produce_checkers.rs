@@ -1,7 +1,7 @@
 //! Small hand-made histories of produced batches that each checker must accept or refuse.
 use manifester_cluster_sim::{
-    Answer, Commit, Event, History, Op, SentBatch, StoredBatch, StoredObject, TopicRecord,
-    Violation, Write, acknowledged_batches_are_stored, deleted_topics_take_no_batches,
+    Answer, Commit, Event, History, JobFault, Op, SentBatch, StoredBatch, StoredObject,
+    TopicRecord, Violation, Write, acknowledged_batches_are_stored, deleted_topics_take_no_batches,
     fenced_runs_commit_nothing, files_commit_once, held_bytes_stay_within_the_limit,
     high_watermarks_never_fall, no_batch_is_stored_twice, offsets_are_dense,
     out_of_order_refusals_are_true, producers_find_their_batches_in_order,
@@ -451,6 +451,7 @@ fn fence(run: u64) -> Commit {
         writes: vec![Write::Fence {
             run: RunId(run),
             by: NodeId(2),
+            fenced_ms: 0,
         }],
         sender: None,
     }
@@ -664,6 +665,39 @@ fn the_heal_checker_refuses_a_timeout_a_storage_error_and_no_answer_once_settled
             &history,
             "produces_are_answered_after_the_heal",
         );
+    }
+}
+
+#[test]
+fn the_heal_checker_does_not_judge_calls_to_a_broker_whose_run_a_later_fault_ended() {
+    let unanswered = |node, start_ms| {
+        let answer = Answer::None("connection: reset".to_owned());
+        let mut history = two_files();
+        // It lasts 100 ms.
+        let event = produce(start_ms, "t", 0, plain(1, 50), answer);
+        let broker = NodeId(node);
+        history.events = vec![Event { broker, ..event }];
+        history.job_faults = vec![JobFault {
+            node: NodeId(1),
+            from_ms: 120_000,
+            until_ms: Some(130_000),
+            ended_its_run: true,
+        }];
+        history
+    };
+    let settled_ms = 130_000 + SETTLED_MS - HEALED_MS;
+    let rule = "produces_are_answered_after_the_heal";
+    for start_ms in [119_900, 125_000, settled_ms - 1] {
+        accepts(
+            produces_are_answered_after_the_heal,
+            &unanswered(1, start_ms),
+        );
+        let other = unanswered(2, start_ms);
+        refuses(produces_are_answered_after_the_heal, &other, rule);
+    }
+    for start_ms in [119_899, settled_ms] {
+        let judged = unanswered(1, start_ms);
+        refuses(produces_are_answered_after_the_heal, &judged, rule);
     }
 }
 

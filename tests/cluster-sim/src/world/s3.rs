@@ -52,6 +52,8 @@ struct State {
     refusing: bool,
     /// The hosts whose puts and DELETEs are late, refused or unanswered now and then.
     flaky: BTreeSet<&'static str>,
+    /// The hosts whose DELETEs alone are.
+    flaky_deletes: BTreeSet<&'static str>,
     /// The hosts whose puts wait.
     holding: BTreeSet<&'static str>,
     healed_ms: Option<u64>,
@@ -103,12 +105,19 @@ enum GetFate {
 /// The bytes of a GET take this long to come, and this much longer at most.
 const GET_MS: (u64, u64) = (2, 30);
 
+/// The same for the answer to a DELETE.
+const DELETE_MS: (u64, u64) = (2, 30);
+
+/// How long after a DELETE the bug that repeats it sends it again.
+const REPEATED_AFTER: Duration = Duration::from_secs(3);
+
 impl S3 {
     pub fn new(seed: u64, bugs: Bugs, recorder: Recorder) -> Self {
         let state = State {
             rng: Rng::new(seed),
             refusing: false,
             flaky: BTreeSet::new(),
+            flaky_deletes: BTreeSet::new(),
             holding: BTreeSet::new(),
             healed_ms: None,
             hung: BTreeSet::new(),
@@ -147,6 +156,15 @@ impl S3 {
             self.recorder.bump("s3.flaky");
         } else {
             state.flaky.remove(host);
+        }
+    }
+
+    pub fn flaky_deletes(&self, host: &'static str, flaky: bool) {
+        let mut state = self.lock();
+        if flaky {
+            state.flaky_deletes.insert(host);
+        } else {
+            state.flaky_deletes.remove(host);
         }
     }
 
@@ -192,6 +210,7 @@ impl S3 {
         let mut state = self.lock();
         state.refusing = false;
         state.flaky.clear();
+        state.flaky_deletes.clear();
         state.holding.clear();
         state.refusing_gets = false;
         state.flaky_gets.clear();
@@ -309,7 +328,7 @@ impl S3 {
         let mut state = self.lock();
         if state.refusing {
             Fate::Refuse
-        } else if state.flaky.contains(host) {
+        } else if state.flaky.contains(host) || state.flaky_deletes.contains(host) {
             match state.deleting.below(100) {
                 0..15 => Fate::Refuse,
                 15..30 => Fate::Unanswered,
@@ -419,6 +438,8 @@ impl S3 {
             }
             Fate::Done | Fate::Unanswered | Fate::Dropped => {}
         }
+        let wait = self.lock().deleting.range(DELETE_MS.0, DELETE_MS.1);
+        sleep(Duration::from_millis(wait)).await;
         match self.objects.delete(location).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(error) => return Err(error),
@@ -673,6 +694,14 @@ impl ObjectStore for Bucket {
             let name = name?;
             if names.next().await.is_some() {
                 never::<()>("sent one delete for more than");
+            }
+            if s3.bugs.repeat_deletes {
+                let (s3, name) = (Arc::clone(&s3), name.clone());
+                tokio::spawn(async move {
+                    sleep(REPEATED_AFTER).await;
+                    let wall_ms = wall_ms + 3_000;
+                    let _ = s3.delete(host, wall_ms, &name).await;
+                });
             }
             s3.delete(host, wall_ms, &name).await?;
             Ok(name)

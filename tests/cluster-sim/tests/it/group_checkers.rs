@@ -1125,6 +1125,9 @@ fn first_join(answered_at: u64) -> History {
         writes: vec![Write::Run {
             run: RunId(7),
             node: NodeId(1),
+            reserved: 0,
+            collected: 0,
+            swept: false,
         }],
         sender: None,
     }];

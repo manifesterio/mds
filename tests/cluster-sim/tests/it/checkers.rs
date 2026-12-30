@@ -581,6 +581,9 @@ fn register(run: u64, node: i32, heartbeat_ms: u64, fences: Option<u64>) -> Vec<
         Write::Run {
             run: RunId(run),
             node: NodeId(node),
+            reserved: 0,
+            collected: 0,
+            swept: false,
         },
         beat(run, node, heartbeat_ms)[0].clone(),
     ];
@@ -588,6 +591,7 @@ fn register(run: u64, node: i32, heartbeat_ms: u64, fences: Option<u64>) -> Vec<
         writes.push(Write::Fence {
             run: RunId(old),
             by: NodeId(node),
+            fenced_ms: heartbeat_ms,
         });
     }
     writes
@@ -605,6 +609,7 @@ fn fence_by(run: u64, node: i32, by: i32) -> Vec<Write> {
         Write::Fence {
             run: RunId(run),
             by: NodeId(by),
+            fenced_ms: 0,
         },
         Write::Broker {
             node: NodeId(node),

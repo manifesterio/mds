@@ -6,7 +6,7 @@ use pulicat_proto::v1 as pb;
 impl Proxy {
     /// What a Submit of `kind` changes in what the proxy knows, before it is sent.
     pub(super) fn note_submit(&self, txn_id: &[u8], kind: Kind) {
-        self.note_sent(txn_id);
+        self.note_sent(txn_id, kind);
         let now = now_ms();
         self.with_process(|process| {
             match kind {
@@ -63,6 +63,7 @@ impl Proxy {
         let sent = self.sent_at(txn_id).unwrap_or_else(now_ms);
         self.with_process(|process| match kind {
             Kind::Registration(run) => {
+                self.note_registered();
                 let started = process.registering.take().map_or(sent, |(at, _)| at);
                 process.current = Some(run);
                 process.last_beat_ms = started;

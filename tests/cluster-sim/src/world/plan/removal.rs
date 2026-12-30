@@ -6,7 +6,7 @@
 use super::{NAMES, PRODUCE_UNTIL_MS, QUIET_FROM_MS, RUN_MS};
 use crate::history::Op;
 use crate::rng::{Rng, derive};
-use crate::world::{Consumer, Layout, Planned, Producer, Scripted};
+use crate::world::{Consumer, FETCH_MEMORY, Layout, Planned, Producer, Scripted, Stall};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
 use mds_kafka_broker_core::retention::Retention;
 
@@ -33,17 +33,22 @@ pub(super) fn draw(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Removal {
     let zones: Vec<Zone> = layout.zones.iter().map(|(z, _)| z.clone()).collect();
     let mut bootstrap = nodes.to_vec();
     bootstrap.rotate_left(usize::try_from(rng.below(nodes.len() as u64)).unwrap_or(0));
+    let script = script(&mut rng, nodes);
+    let (zone, fills) = (rng.pick(&zones).clone(), fills(seed));
+    let mut batches = batches(&mut rng);
+    batches.extend(large_batches(&fills));
+    batches.sort_by_key(|batch| batch.at_ms);
     Removal {
-        script: script(&mut rng, nodes),
+        script,
         producer: Producer {
             index: PRODUCER,
-            zone: Some(rng.pick(&zones).clone()),
+            zone: Some(zone),
             bootstrap: bootstrap.clone(),
             idempotent: true,
             acks: -1,
             elsewhere: 10,
-            batches: batches(&mut rng),
-            stalls: Vec::new(),
+            batches,
+            stalls: fills,
             until_ms: RUN_MS - 5_000,
         },
         consumer: Consumer {
@@ -58,6 +63,36 @@ pub(super) fn draw(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Removal {
             group: None,
         },
     }
+}
+
+/// Every 8 to 14 s, while objects fall due, its producer closes the produce gate or the fetch gate
+/// of its broker for a while. Drawn from a stream of its own, so that what else it does stays as it
+/// is.
+fn fills(seed: u64) -> Vec<(u64, Stall)> {
+    let mut rng = Rng::new(derive(seed, 0x6669_6c6c));
+    let mut fills = Vec::new();
+    let mut at_ms = rng.range(105_000, 115_000);
+    while at_ms < RUN_MS - 15_000 {
+        let gate = *rng.pick(&[Stall::FillProduceGate, Stall::FillFetchGate]);
+        fills.push((at_ms, gate));
+        at_ms += rng.range(8_000, 14_000);
+    }
+    fills
+}
+
+/// A batch as large as all the records a broker may hold, a second before each time the producer
+/// fills the fetch gate. It is of the topic that keeps its records for a short time.
+fn large_batches(fills: &[(u64, Stall)]) -> impl Iterator<Item = Planned> {
+    let fetched = fills
+        .iter()
+        .filter(|(_, gate)| *gate == Stall::FillFetchGate);
+    fetched.map(|(at_ms, _)| Planned {
+        at_ms: at_ms - 1_000,
+        topic: TOPICS[0].to_owned(),
+        key: 0,
+        records: 1,
+        value_bytes: u32::try_from(FETCH_MEMORY).unwrap_or(0),
+    })
 }
 
 /// A batch every 150 to 450 ms, and once the other producers have stopped one every 2 to 5 s.

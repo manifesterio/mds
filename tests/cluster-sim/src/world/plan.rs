@@ -3,7 +3,8 @@
 //! Faults happen in the first part of a run and end in a heal. Clients work all through it, and
 //! after the heal and the settling of the live set they ask every broker for Metadata and group
 //! owners, so that the settled answers can be compared. Then a quiet part follows, in which only
-//! one producer goes on, slowly, and the brokers remove what the run left dead.
+//! one producer goes on, slowly, and the brokers remove what the run left dead. The faults of the
+//! jobs that remove it come in that part.
 mod groups;
 mod removal;
 
@@ -25,8 +26,13 @@ const SETTLED_FROM_MS: u64 = 68_000;
 const QUIET_FROM_MS: u64 = 80_000;
 /// How long a run lasts. The records deleted as the quiet part begins are trimmed by the next pass
 /// of the jobs, their files go one GC delay after that, and the runs that wrote them with the
-/// files; the rest is room for a pass that is late.
-pub const RUN_MS: u64 = QUIET_FROM_MS + JOB_TIMES.gc_delay_ms + 5 * JOB_TIMES.interval_ms;
+/// files; the rest is room to make up for the faults of the jobs.
+pub const RUN_MS: u64 = QUIET_FROM_MS + JOB_TIMES.gc_delay_ms + 6 * JOB_TIMES.interval_ms;
+/// When the faults of the background jobs may start, and when S3 answers DELETEs well again. The
+/// first objects fall due at 115 to 172 s, and most of a run's at 190 to 200 s.
+const JOB_FAULTS_FROM_MS: u64 = 125_000;
+const JOB_FAULTS_UNTIL_MS: u64 = 175_000;
+const JOB_FAULTS_END_MS: u64 = 203_000;
 /// When producers stop sending.
 const PRODUCE_UNTIL_MS: u64 = HEAL_MS + 30_000;
 
@@ -78,6 +84,7 @@ pub fn scenario(seed: u64) -> Scenario {
         &nodes,
         usize::from(layout.group_replicas),
     ));
+    plan.extend(job_faults(seed, &nodes));
     let drawn = groups::draw(seed, &layout, &nodes);
     plan.extend(drawn.plan);
     plan.push(Timed {
@@ -322,10 +329,29 @@ fn group_faults(seed: u64, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
 /// Faults of the background jobs, each in some seeds: S3 that answers some DELETEs of a broker
 /// wrongly or not at all, a crash between a DELETE and the Submit that follows it, and an owner
 /// replaced in the middle of a pass. Each is drawn from a stream of its own, so that the other
-/// faults of a seed stay as they are, and so does each of these when another changes.
-#[expect(dead_code, unused_variables, reason = "not built yet")]
+/// faults of a seed stay as they are, and so does each of these when another changes. They come
+/// long after the heal, while the objects of dead files are due.
 fn job_faults(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
-    unimplemented!("a window for each of the three faults")
+    let draw = |stream: u64, percent: u64| {
+        let mut rng = Rng::new(derive(seed, stream));
+        let node = *rng.pick(nodes);
+        let start = rng.range(JOB_FAULTS_FROM_MS, JOB_FAULTS_UNTIL_MS);
+        rng.percent(percent).then_some((node, start, rng))
+    };
+    let mut plan = Vec::new();
+    let mut at = |at_ms: u64, action: Action| plan.push(Timed { at_ms, action });
+    if let Some((node, start, mut rng)) = draw(0x6a64_656c, 50) {
+        at(start, Action::FlakyDeletes(node));
+        let end = start + rng.range(45_000, 75_000);
+        at(end.min(JOB_FAULTS_END_MS), Action::SteadyDeletes(node));
+    }
+    if let Some((node, start, _)) = draw(0x6a63_7261, 35) {
+        at(start, Action::CrashAfterDelete(node));
+    }
+    if let Some((node, start, _)) = draw(0x6a72_6570, 35) {
+        at(start, Action::ReplaceInPass(node));
+    }
+    plan
 }
 
 /// One client that every second or so asks for the coordinator of a group, and then commits

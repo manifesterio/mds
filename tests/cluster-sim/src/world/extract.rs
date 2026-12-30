@@ -43,7 +43,7 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
     let registered = applied.iter().zip(&commits).flat_map(|(txn, commit)| {
         let host = records.sent.get(&txn.txn_id).map(|(_, host)| *host);
         commit.writes.iter().filter_map(move |w| match w {
-            Write::Run { run, node } => Some((*run, *node, host?)),
+            Write::Run { run, node, .. } => Some((*run, *node, host?)),
             _ => None,
         })
     });
@@ -78,6 +78,7 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         clock_spread_ms,
         link_faults: records.link_faults.clone(),
         group_link_faults: records.group_link_faults.clone(),
+        old_reads: records.old_reads.clone(),
         group_config: super::group_config(),
         group_retention_interval_ms: super::GROUP_RETENTION_INTERVAL_MS,
         job_times: super::JOB_TIMES,
@@ -85,6 +86,7 @@ pub(super) fn run(cluster: &Cluster<'_>, layout: &Layout) -> Result<Run, String>
         objects: cluster.shared.s3.objects(),
         deletes: cluster.shared.s3.deletes(),
         gates_closed: records.gates_closed.clone(),
+        job_faults: records.job_faults.clone(),
         job_submits: records.job_submits.clone(),
         held_bytes: records.held.clone(),
         request_memory: super::REQUEST_MEMORY,
@@ -279,6 +281,9 @@ fn decode(key: &[u8], value: Option<&[u8]>) -> Write {
             Some(value) => value.ok().map(|v| Write::Run {
                 run,
                 node: NodeId(v.node_id),
+                reserved: v.reserved,
+                collected: v.collected,
+                swept: v.swept_ms.is_some(),
             }),
             None => Some(Write::RunDeleted { run }),
         }
@@ -320,10 +325,11 @@ fn decode(key: &[u8], value: Option<&[u8]>) -> Write {
     } else if let Some(rest) = text.strip_prefix("d/") {
         decode_counter_of_partition(rest, value)
     } else if let (Some(rest), Some(v)) = (text.strip_prefix("f/"), value) {
-        let by = FenceValue::decode(v).ok().map(|f| NodeId(f.by_node));
-        number(rest).zip(by).map(|(run, by)| Write::Fence {
+        let fence = FenceValue::decode(v).ok();
+        number(rest).zip(fence).map(|(run, fence)| Write::Fence {
             run: RunId(run),
-            by,
+            by: NodeId(fence.by_node),
+            fenced_ms: fence.fenced_ms,
         })
     } else {
         None
@@ -450,6 +456,36 @@ mod tests {
         let (num, topic) = (topic, None);
         let mark = decode(&keys::deleted_topic(num), None);
         assert_eq!(mark, Write::Deleted { num, topic });
+    }
+
+    #[test]
+    fn what_the_cleanup_of_a_run_goes_by() {
+        let (run, fenced_ms) = (RUN, 1_764_979_861_000);
+        let mut value = RunValue {
+            node_id: 4,
+            reserved: 128,
+            collected: 64,
+            ..RunValue::default()
+        };
+        let record = |swept| Write::Run {
+            run,
+            node: NodeId(4),
+            reserved: 128,
+            collected: 64,
+            swept,
+        };
+        let key = keys::run(run);
+        assert_eq!(decode(&key, Some(&value.encode_to_vec())), record(false));
+        value.swept_ms = Some(fenced_ms + 60_000);
+        assert_eq!(decode(&key, Some(&value.encode_to_vec())), record(true));
+        let by_node = 2;
+        let value = FenceValue { fenced_ms, by_node }.encode_to_vec();
+        let fence = Write::Fence {
+            run,
+            by: NodeId(by_node),
+            fenced_ms,
+        };
+        assert_eq!(decode(&keys::fence(run), Some(&value)), fence);
     }
 
     #[test]

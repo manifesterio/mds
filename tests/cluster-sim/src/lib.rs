@@ -38,11 +38,15 @@ pub use checks::{
     retention_keeps_what_the_rules_keep, sessions_are_kept, silent_members_are_not_stored,
     stored_leaders_and_instances_are_sound, stored_members_are_the_leaders_sync,
 };
+pub use checks::{
+    deleted_records_stay_deleted, jobs_wait_for_open_gates, log_starts_move_only_as_allowed,
+    no_object_is_leaked, objects_are_deleted_only_when_dead, topic_deletes_complete,
+};
 pub use history::{
     AbortedSubmit, Answer, Commit, CommitOffset, DescribedGroup, Event, Fetch, Fetched,
-    FetchedBatch, FetchedOffset, GateClosed, History, JobTimes, Listed, MembershipChange, Moment,
-    ObjectDelete, Op, PartitionAnswer, RunRecord, Sender, SentBatch, StoredBatch, StoredObject,
-    TopicAnswer, TopicRecord, Violation, Write,
+    FetchedBatch, FetchedOffset, GateClosed, History, JobFault, JobTimes, Listed, MembershipChange,
+    Moment, ObjectDelete, Op, PartitionAnswer, RunRecord, Sender, SentBatch, StoredBatch,
+    StoredObject, TopicAnswer, TopicRecord, Violation, Write,
 };
 pub use world::{
     Action, Assignor, Bugs, Consumer, Ending, Layout, Membership, Planned, Producer, Run, Scripted,

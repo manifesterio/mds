@@ -1,9 +1,11 @@
 //! Planted bugs that alter a Submit or an answer on the way through the proxy.
 use super::super::link::Level;
 use super::super::record::now_ms;
-use super::{Kind, LogRead, Proxy, key, put_of};
+use super::{Kind, LogRead, Proxy, is_put, key, put_of};
 use mds_kafka_broker_storage::producer_ids::BLOCK;
-use mds_kafka_broker_storage::values::{BrokerValue, TopicValue, decode_counter, encode_counter};
+use mds_kafka_broker_storage::values::{
+    BrokerValue, FenceValue, TopicValue, decode_counter, encode_counter,
+};
 use prost::Message as _;
 use pulicat_proto::v1::condition;
 use pulicat_proto::v1::{self as pb, op, submit_response};
@@ -42,6 +44,12 @@ impl Proxy {
             }
             Kind::Delete if bugs.delete_keeps_name => {
                 ops.retain(|o| !key(o).starts_with(b"tn/"));
+            }
+            Kind::Delete if bugs.drop_deleted_topic_marks => {
+                ops.retain(|o| !key(o).starts_with(b"td/"));
+            }
+            Kind::Job if bugs.forget_dead_files => {
+                ops.retain(|o| !(is_put(o) && key(o).starts_with(b"gc/")));
             }
             Kind::Registration(_) if bugs.register_skips_fence => {
                 ops.retain(|o| !key(o).starts_with(b"f/"));
@@ -139,7 +147,7 @@ impl Proxy {
         let mut txn_id = [0; 16];
         txn_id[..8].copy_from_slice(&self.next_u64().to_le_bytes());
         txn_id[8..].copy_from_slice(&self.next_u64().to_le_bytes());
-        self.note_sent(&txn_id);
+        self.note_sent(&txn_id, Kind::FileCommit);
         let request = pb::SubmitRequest {
             txn_id: txn_id.to_vec(),
             ops: ops[1..].to_vec(),
@@ -231,7 +239,7 @@ impl Proxy {
         }
         let until = now_ms().saturating_sub(self.rng_range(300, 3_000));
         let old = self.kept_until(request, until)?;
-        self.bump("proxy.lagged_reads");
+        self.note_old_read();
         R::decode(old.as_slice()).ok()
     }
 
@@ -258,8 +266,54 @@ impl Proxy {
         }
     }
 
-    /// Plants the bug that answers an end one record short of the file records read with it.
-    pub(super) fn plant_in_bounds(&self, states: &mut [pb::KeyState]) {
+    /// Plants the bugs that alter what a read of `keys` finds.
+    pub(super) fn plant_in_states(&self, keys: &[Vec<u8>], states: &mut [pb::KeyState]) {
+        let bugs = self.bugs();
+        for (key, state) in keys.iter().zip(states.iter_mut()) {
+            if bugs.hide_producer_owners && key.starts_with(b"po/") {
+                *state = pb::KeyState::default();
+            }
+            if bugs.fences_look_old
+                && key.starts_with(b"f/")
+                && let Some(found) = state.found.as_mut()
+                && let Ok(mut fence) = FenceValue::decode(found.value.as_slice())
+            {
+                fence.fenced_ms -= 60_000;
+                found.value = fence.encode_to_vec();
+            }
+        }
+        if bugs.rebuild_one_file_short && keys.iter().all(|key| key.starts_with(b"w/")) {
+            let seq = |key: &[u8]| {
+                let number = key.rsplit(|b| *b == b'/').next();
+                number.and_then(|n| std::str::from_utf8(n).ok()?.parse::<u64>().ok())
+            };
+            let found = keys.iter().zip(states).filter(|(_, s)| s.found.is_some());
+            if let Some((_, newest)) = found.max_by_key(|(key, _)| seq(key)) {
+                *newest = pb::KeyState::default();
+            }
+        }
+    }
+
+    /// Plants the bug that shortens `retention.ms` in the topic records a scan answers.
+    pub(super) fn shorten_retention(items: &mut [pb::ScanItem]) {
+        for item in items {
+            if let Ok(mut topic) = TopicValue::decode(item.value.as_slice())
+                && let Some(limit) = topic.configs.get_mut("retention.ms")
+            {
+                "500".clone_into(limit);
+                item.value = topic.encode_to_vec();
+            }
+        }
+    }
+
+    /// Plants the bugs that alter a read of bounds, which are the count of files and then the end
+    /// and the start of each partition: a start that is not told, and an end one record short of
+    /// the file records read with it.
+    pub(super) fn plant_in_bounds(&self, states: &mut [pb::KeyState], level: Level) {
+        if self.bugs().hide_log_starts && level == Level::Stale {
+            let starts = states.iter_mut().skip(2).step_by(2);
+            starts.for_each(|state| *state = pb::KeyState::default());
+        }
         if !self.bugs().bounds_behind_files || !self.chance(20) {
             return;
         }

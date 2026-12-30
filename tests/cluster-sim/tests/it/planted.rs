@@ -679,3 +679,61 @@ fn an_empty_group_that_is_never_deleted_is_caught() {
         "empty_groups_without_offsets_are_deleted",
     );
 }
+
+#[test]
+fn objects_swept_too_early_are_caught() {
+    let bugs = Bugs {
+        fences_look_old: true,
+        ..Bugs::default()
+    };
+    caught("old fences", bugs, "objects_are_deleted_only_when_dead");
+}
+
+#[test]
+fn dead_files_that_no_queue_holds_are_caught() {
+    let bugs = Bugs {
+        forget_dead_files: true,
+        ..Bugs::default()
+    };
+    caught("dead files forgotten", bugs, "no_object_is_leaked");
+}
+
+#[test]
+fn records_that_go_before_their_retention_are_caught() {
+    let bugs = Bugs {
+        short_log_retention: true,
+        ..Bugs::default()
+    };
+    caught(
+        "short retention of records",
+        bugs,
+        "log_starts_move_only_as_allowed",
+    );
+}
+
+#[test]
+fn a_new_log_start_that_other_brokers_never_see_is_caught() {
+    let bugs = Bugs {
+        hide_log_starts: true,
+        ..Bugs::default()
+    };
+    caught("log starts hidden", bugs, "deleted_records_stay_deleted");
+}
+
+#[test]
+fn the_counters_of_a_deleted_topic_that_stay_are_caught() {
+    let bugs = Bugs {
+        drop_deleted_topic_marks: true,
+        ..Bugs::default()
+    };
+    caught("no topic marks", bugs, "topic_deletes_complete");
+}
+
+#[test]
+fn deletes_sent_while_a_gate_is_closed_are_caught() {
+    let bugs = Bugs {
+        repeat_deletes: true,
+        ..Bugs::default()
+    };
+    caught("deletes repeated", bugs, "jobs_wait_for_open_gates");
+}
