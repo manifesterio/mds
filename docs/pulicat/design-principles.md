@@ -719,6 +719,7 @@ These are worked through in the design review that follows. Answers will be reco
 
 **D70. No resource spikes.**
 - The replica state uses rpds persistent maps, with `Arc` keys and values. Copying it is O(1). A write while a copy is held copies only one path. imbl was rejected because it pulls `rand_core` into core.
+- Amended on 2026-12-30: the keys and values are no longer wrapped in an `Arc`. rpds keeps each entry behind a shared pointer of its own, and it never clones a key or a value when it inserts or removes one. So the wrappers added two blocks to every key and nothing to the O(1) copy. A key held six blocks and about 178 bytes beyond its own bytes and its value's. It now holds four blocks and about 130 bytes, and a resource gate checks both.
 - Encoding runs on its own thread, never on the driver task. It hands each part to the uploader only when the uploader asks. So at most 2 parts are in memory, 128 MiB.
 - Uploads are paced by `PULICAT_SNAPSHOT_BYTES_PER_SEC` (default 16 MiB/s).
 - Loading streams the object frame by frame.

@@ -17,7 +17,7 @@ pub(crate) type Groups = QueueSync<(LogPos, Arc<[TxnId]>)>;
 
 /// The keys with their versions and values. Nodes are shared between copies, so cloning the
 /// map copies no entry.
-type KeyMap = RedBlackTreeMapSync<Arc<Key>, Arc<(Version, Value)>>;
+type KeyMap = RedBlackTreeMapSync<Key, (Version, Value)>;
 
 /// The default number of log positions a transaction's outcome is remembered for. A
 /// transaction applied at position `q` is remembered for entries at positions `p` with
@@ -191,11 +191,11 @@ impl KvState {
     }
     /// The version and value of `key`, or `None` if it is absent.
     pub fn get(&self, key: &Key) -> Option<&(Version, Value)> {
-        self.map.get(key).map(|entry| &**entry)
+        self.map.get(key)
     }
     /// Every key in order.
     pub fn iter(&self) -> impl Iterator<Item = (&Key, &(Version, Value))> {
-        self.map.iter().map(|(key, entry)| (&**key, &**entry))
+        self.map.iter()
     }
     /// How many keys the state holds.
     pub fn key_count(&self) -> usize {
@@ -224,7 +224,6 @@ impl KvState {
             None => first.as_ref().map_or(Bound::Unbounded, Bound::Included),
         };
         let mut rest = (self.map.range::<Key, _>((from, Bound::Unbounded)))
-            .map(|(key, entry)| (&**key, &**entry))
             .take_while(|(key, _)| key.as_bytes().starts_with(prefix))
             .peekable();
         let (mut items, mut bytes) = (Vec::new(), 0_usize);
@@ -251,8 +250,7 @@ impl KvState {
         after: Option<&Key>,
     ) -> impl Iterator<Item = (&Key, &(Version, Value))> {
         let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let range = self.map.range::<Key, _>((from, Bound::Unbounded));
-        range.map(|(key, entry)| (&**key, &**entry))
+        self.map.range::<Key, _>((from, Bound::Unbounded))
     }
     /// An empty state that has applied every position below `applied`, to be filled with
     /// `restore_key` and `restore_group`.
@@ -263,8 +261,7 @@ impl KvState {
         }
     }
     pub(crate) fn restore_key(&mut self, key: Key, version: Version, value: Value) {
-        self.map
-            .insert_mut(Arc::new(key), Arc::new((version, value)));
+        self.map.insert_mut(key, (version, value));
     }
     /// Remembers the outcomes of the transactions applied at `pos`; call oldest group first.
     pub(crate) fn restore_group(&mut self, pos: LogPos, group: Vec<(TxnId, TxnOutcome)>) {
@@ -336,8 +333,7 @@ impl KvState {
         for op in txn.ops().iter().take(keep) {
             match op {
                 Op::Put { key, value, .. } => {
-                    self.map
-                        .insert_mut(Arc::new(key.clone()), Arc::new((version, value.clone())));
+                    self.map.insert_mut(key.clone(), (version, value.clone()));
                 }
                 Op::Delete { key, .. } => {
                     self.map.remove_mut(key);
