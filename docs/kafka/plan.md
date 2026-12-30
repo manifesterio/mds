@@ -1077,6 +1077,47 @@ had: storage 570, core 170, server 780.
     seeds of `make check` can miss such a bug.
   - No checker judges the deletes of `w/`, `po/` and `pt/` records, and no seed lasts the 24 hours
     after which a run forgets an idle producer.
+- Found by model checking (specular-lite) on 2026-12-30: two bugs were reproduced, and both stay as
+  known limits. The tests ran the broker's own code against a fake pulicat and an S3 in memory, on
+  simulated time. Nothing ran against a real pulicat or a real S3. The investigation's models, logs
+  and tests are not in the repository.
+  - A commit can apply a second time once its file was collected, because collecting deletes the `w/`
+    record that refused a late copy (K67, issue #61). The log then gains offsets whose object is
+    gone. It needs one copy to be held for longer than the GC delay while the run's heartbeats go on.
+    In a separate test, pulicat's server code in its own simulation held a copy for 11 minutes and
+    then stored it.
+  - Slow clients of the planner stop retention and the deletes from S3 in the whole cluster, because
+    the jobs wait for the gates with no limit (K73, issue #10). With two such clients no file was
+    deleted in 4 simulated hours and all 230 file records were left; without them 224 files were
+    deleted. This one was found by reading the code, and no model covers it.
+  - Seven more findings were not reproduced. No attempt was made, because their harm looks small:
+    - K74 allows a GC delay equal to the producer history, which leaves no margin for clocks that
+      differ: a rebuild may ask for a footer that was just deleted. The model shows it. A test needs
+      two clocks.
+    - A fenced run whose step fails in every pass keeps the fenced runs after it from being cleaned
+      up. No error that lasts was found.
+    - A PUT that reaches S3 after its file was collected leaves an object that nothing deletes. The
+      model shows it. A test needs an S3 that holds a request for over 10 minutes.
+    - A ListOffsets by timestamp that reads an object deleted meanwhile answers KAFKA_STORAGE_ERROR
+      once. A test needs a search that lasts longer than the GC delay.
+    - A run that wakes after its cleanup and takes a producer writes `po/` and `pt/` records that no
+      job deletes. A test needs a run paused until after its cleanup, more than an hour.
+    - While pulicat is slow, it may take a broker longer than the 1 s of K71 to refuse records that
+      another broker deleted. A measurement needs a slow scan of the file records.
+    - `created_ms` is the time of the first send, so a commit sent again for minutes counts as older
+      than it is. A test needs a commit that gets no answer for that long.
+  - Within their bounds (at most 3 files, 2 topics of one partition each, 2 planners and 2 brokers
+    cleaning up after a run) the models ruled these out:
+    - an object deleted while a live file record needs it, when no copy of a commit arrives late;
+    - a log start that moves back or past the end, and a trim that misses a topic or records created
+      during the pass;
+    - harm from two brokers that clean up after one run at once, from a crash between two steps, or
+      from a sweep while a commit is in doubt;
+    - a wrong record, or a live offset called missing, for a reader with old bounds or a replica that
+      is behind;
+    - keys of a cleared topic that come back through a late move of a log start.
+  - Trace validation was not performed: no run of the broker was compared with the models, so the link
+    between the two is by reading.
 - Lines: `kafka` 12,754 of 13,400 (`tools/loc.sh`).
 
 ## E19. Compaction: one split copy, windows, one index object per sealed lane-window

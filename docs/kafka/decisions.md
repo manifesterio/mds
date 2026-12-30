@@ -762,6 +762,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   is given when the commit applies, and a `put_if` value is stored exactly as sent.
 - Amended on 2026-12-29 by K67 and K74: the 5 minutes are the default of a setting, and the count
   down from a run's `reserved` stops at the last number whose `w/` record was deleted.
+- Amended on 2026-12-30: "it applies at most once, and a late copy aborts" holds only until the
+  file is collected and its `w/` record deleted (K67 as amended, issue #61).
 
 **K60. A file record lists slices, and sequences are checked just before the commit. Proposed on
 2026-12-17, confirmed on 2026-12-18.**
@@ -901,6 +903,19 @@ confirmed on 2026-12-18.**
   run is swept. Which of its commits had no definite answer was known only to the process that is
   gone, and the sweep looks only above `collected`. Before that only the sweep raises it, over
   numbers that it found without a `w/` record and whose objects it deleted.
+- Amended on 2026-12-30: the `w/` record does not refuse every copy of a commit. The run knows
+  whether it will send the commit again, but not whether a copy that it already sent can still
+  arrive. Pulicat keeps a transaction whose caller gave up, with no limit on its age. A copy that
+  applies after the file was collected finds no `w/` record, and the file is committed a second time
+  with its object gone. So a late copy aborts, as K59 says, only until its file is collected. Model
+  checking found this, and tests of the broker against a fake pulicat reproduced it. It is a known
+  limit and is not fixed (issue #61). No fix is chosen. What each would cost:
+  - Keep the `w/` record, marked dead, until the run is fenced and swept: one small key for each file
+    of a live run. This held in the model.
+  - Abort a commit whose file number is not above `collected`: not enough alone. `collected` stays
+    below a file whose commit ended in doubt, while later files are collected.
+  - Send all copies of a commit under one transaction ID: not enough for a copy that waits long,
+    because pulicat remembers an ID for 8,192 log positions.
 
 **K68. The cleanup of a fenced run keeps its fence for ever. Decided on 2026-12-29.**
 - The sweep runs once, the orphan sweep delay after `fenced_ms`. It deletes from S3 every number
@@ -967,6 +982,13 @@ Decided on 2026-12-29.**
 - Amended on 2026-12-30: the last two steps go run by run. A broker first collects the queue of its
   own run. Then, for each fenced run it owns, it collects the queue, sweeps and cleans up, because a
   run is forgotten only once its queue is empty.
+- Amended on 2026-12-30: the wait for the gates has no limit. Clients that keep a gate of the planner
+  closed stop its loop while its heartbeats go on, so no other broker takes its place. Retention and
+  the trim (K64) then stop for the whole cluster, and no further file is queued to be deleted, until
+  those clients leave. A test with slow clients of the produce gate reproduced it. It is a known limit
+  and is not fixed (issue #10). No fix is chosen. The wait could end after some time, or one batch
+  could go through in each interval, and either lets a job start while a gate is closed, which K46
+  rules out. Or the time that a request may take to arrive could be limited.
 
 **K74. The producer history is a setting, and the GC delay is never below it. Decided on
 2026-12-29.**

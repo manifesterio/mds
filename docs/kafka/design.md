@@ -272,7 +272,7 @@ One `Submit` per level-0 file (K4, K48):
 
 | op | why |
 |---|---|
-| `Put w/{run}/{seq}` if absent | A retry past pulicat's dedup window (8,192 log positions) cannot apply twice; it also registers the file for cleanup. |
+| `Put w/{run}/{seq}` if absent | A retry past pulicat's dedup window (8,192 log positions) cannot apply twice while the record is there (issue #61 is the case where it is gone); it also registers the file for cleanup. |
 | `Check f/{run}` absent | A fenced run's late commit aborts. |
 | `Check t/{num}` exists, once per topic in the file | A broker with a stale cache cannot write data for a deleted topic (K22). |
 | `Check pt/{run}` unchanged | A commit aborts once another broker has taken one of this run's producers (K59). |
@@ -295,7 +295,8 @@ A commit whose outcome is unknown is sent again until the answer is definite, an
 commits before it (K59).
 
 `Put w/{run}/{seq}` is the first op, so a file that was committed is never committed again, even by a
-new `Submit` that changed the rest. Files are put to S3 side by side, up to 4, and commit one at a
+new `Submit` that changed the rest. This holds until the file is collected and its `w/` record
+deleted: see the known limits (issue #61). Files are put to S3 side by side, up to 4, and commit one at a
 time in the order they were filled (K61). A file S3 does not take for 10 s is given up: its batches
 answer KAFKA_STORAGE_ERROR. S3 may hold such a file all the same, and it holds a file of which no
 batch is to be stored. So before the run commits the next file, it queues that one in
@@ -392,6 +393,20 @@ Known limits of what is built:
 - A run holds `collected` below a file whose commit ended with no definite answer, for the rest of
   its life. The sweep after its fence then sends a DELETE for every later file number that has no
   `w/` record, also for objects that are deleted already.
+- A commit can apply a second time. When pulicat gives no answer, the run sends the commit again. An
+  earlier copy can still apply after the file was trimmed and collected, and then no `w/` record is
+  left to refuse it. The log gains offsets whose object is gone. A fetch of them answers
+  KAFKA_STORAGE_ERROR every time, or gets the deleted records again from the broker that wrote the
+  file and still has it in memory. It is unlikely, because pulicat or the network has to hold that
+  copy for longer than the GC delay while the run's heartbeats go on. Once the run is fenced,
+  `f/{run}` refuses the copy. Here correctness rests on a delay, against layout rule 5. Not fixed
+  (issue #61).
+- Slow clients of the planner can stop retention, the trim and with them the deletes from S3 in the
+  whole cluster. Connections that announce requests of 100 MiB and send a byte every 9 s fill the
+  planner's produce gate, and the loop waits for the gates with no limit. The planner's heartbeats go
+  on, so no other broker takes over. The jobs catch up once those clients leave. It is unlikely,
+  because a client has to announce requests that large and then send them that slowly. Not fixed
+  (issue #10).
 
 | # | state before | event | result |
 |---|---|---|---|
