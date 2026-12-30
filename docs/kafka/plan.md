@@ -56,24 +56,19 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
   (a5e8c75), a replaced static member's session starts when its join is answered (b919a58), and a
   broker judges a peer by whether its record changes, not by its wall clock (4811300, K23 as
   amended). Pulicat has fixes to its log and its loglets (D92 to D94).
-- E18, retention and the background jobs, is on `exp/E18-jobs` and not on `main` yet. Its design is
-  decided (K64 to K78), and C18-0, the types, is done. C18a is done: DeleteRecords (versions 0 to 2)
-  is served, retention moves the log starts, and every Serve row of compatibility.md is advertised;
-  3 conformance cases and 1 kafka-cli test joined the allow-lists, 90 of 91 and 16 of 17 in all.
-  C18b is done: a deleted topic's keys are cleared one GC delay after the delete. C18c is done: the
-  trim of file records, the queues of dead files, the deletes from S3, the sweep and cleanup of a
-  fenced run, and the deletes of idle producers' `po/` records. C18d is done: a pass of the jobs
-  waits for both gates before each batch. Measured on the build VM with one producer of 50,000
-  records a second, three runs of 3 minutes with the jobs idle and three with a pass every second
-  show no cost of the jobs; the gates never closed in them, so the waits are covered by tests on
-  paused time only. C18e is left: the simulation's G1–G4, G7 and R4, the external suites, the
-  compose file and the benchmark. `kafka` has 12,754 lines of 13,400 (`tools/loc.sh`).
+- E18, retention and the background jobs (K64 to K78), is built on `exp/E18-jobs` and not on `main`
+  yet; see its outcome below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
+  of compatibility.md advertised), C18b (the clearing of deleted topics), C18c (the trim, the queues
+  of dead files, the deletes from S3, the sweep and cleanup of a fenced run) and C18d (the jobs give
+  way to produce and fetch) are done. C18e is done too: the simulation judges what the jobs remove
+  (G1–G4, G7 and R4), the external suites ran against the finished broker, and a compose file starts
+  the whole system for a benchmark smoke run.
 - Still off the suites' allow-lists, 9 tests: those that expect `__consumer_offsets` (K14, 3),
   ACLs (1) and compaction (1); franz-go's `TestClient_Produce` (too slow); kafka-java's
-  `testBatchSizeZero` and `testClose` (E15's known difference); and
+  `testBatchSizeZero` and `testClose` (E15's known difference; `testClose` passes in some runs); and
   kafka-cli's broker_api_versions, which expects Fetch from version 0 and cannot pass as written
   (K37). The conformance case api_versions::ranges_equal_the_apis_table cannot pass for the same
-  reason (K76).
+  reason (K76). The runs of 2026-12-30, with retention and the jobs built, changed none of this.
 
 ## Roadmap
 
@@ -86,7 +81,7 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
 | **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | on `main` (37f2304) |
-| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation | C18-0 to C18d done on `exp/E18-jobs`; C18e left |
+| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | built on `exp/E18-jobs`, not on `main` yet |
 | **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
@@ -532,7 +527,9 @@ start from this total; their own estimates are not corrected yet.
   the producer's next batch was refused OUT_OF_ORDER_SEQUENCE_NUMBER and a retry of its newest
   batch would have been stored again. Now time only picks the first file, every later file of the
   producer's own runs is read, and an earlier owner is dropped only from the old end of the list
-  (K59). The simulation cannot reach this: its runs last 80 s and the window is 5 minutes.
+  (K59). The simulation could not reach this then: its runs lasted 80 s and the window was 5
+  minutes. Since E18 they last 220 s with a window of 110 s; whether a seed meets this case was not
+  checked.
 - Not built: a produce request is copied three times before it is stored
   (https://github.com/manifesterio/mds-rs/issues/9).
 - Lines: `kafka` 6,008 of 6,900, `manifester` 503 of 600 (`tools/loc.sh`).
@@ -899,12 +896,12 @@ crashes, ownership changes and failed DELETEs.
   - The settings `MDS_RETENTION_INTERVAL_MS`, `MDS_GC_DELAY_MS`, `MDS_ORPHAN_SWEEP_DELAY_MS`,
     `MDS_GROUP_RETENTION_INTERVAL_MS` (K73) and `MDS_PRODUCER_HISTORY_MS` (K74).
   - Advertising every Serve row: `V1::Planned` is removed from the advertised table (K76).
-  - A local compose file (works with `docker compose` and `podman compose`) that starts, on a
-    laptop, one `manifester` broker role, the pulicat server role on a DynamoDB Local backend, and
+  - A local compose file (works with `docker compose` and `podman compose`) that starts, on one
+    machine, one `manifester` broker role, the pulicat server role on a DynamoDB Local backend, and
     SeaweedFS 4.56 as the S3 endpoint (never MinIO); and an OpenMessaging Benchmark smoke run
     against it (K77). E18 is the first experiment where every API such a run needs exists: topic
-    create and delete, produce, fetch and consumer groups. Nobody has built `deploy/Containerfile`
-    yet: it names Rust 1.94, and the toolchain is 1.98.
+    create and delete, produce, fetch and consumer groups. `deploy/Containerfile`, which nobody had
+    built before, uses Rust 1.98 on Debian bookworm.
 - Out: compaction and windows (E19); a waiting fetch on a deleted topic (issue 11); the commit-path
   model `mds-kafka-sim`, which does not change.
 
@@ -926,18 +923,33 @@ S3: DELETE of `wal/{run}/{seq}`.
 **Allow-list tests it turns on:**
 - Conformance, 3 cases: delete_records (3).
 - kafka-cli, 1 test: delete_records.
-- franz-go, librdkafka and kafka-java: each suite runs against `manifester` at C18e, and every test
-  that passes joins its allow-list.
+- franz-go, librdkafka and kafka-java: none. Each suite ran against `manifester` at C18e, and the
+  names outside its allow-list fail for reasons that E18 does not change (see the outcome).
 - Not turned on: api_versions::ranges_equal_the_apis_table and kafka-cli broker_api_versions. Both
   expect Fetch from version 0, and the broker lists it from version 4 (K37, K76).
 
-**Simulation:** E17's simulation gains the jobs with short settings (K73, K74), a quiet time at the
-end of a seed, clients that call DeleteRecords, and topics with a short `retention.ms` or
-`retention.bytes`. The S3 in memory gains a DELETE that can be refused, late, unanswered or hung,
-and a log of the deletes with their times. New faults, each on its own random stream: a crash
-between an S3 DELETE and its `Submit`, a failed DELETE, and an owner that changes during a pass.
-Three existing checks learn the log start: `Log::of`, `out_of_range_answers_are_true` and the
-checkers of acknowledged records.
+**Simulation:** E17's simulation gains the jobs with short settings (K73, K74): a pass every 5 s,
+and a GC delay, an orphan sweep delay and a producer history of 110 s. One more client creates a
+topic with a short `retention.ms` and one with a small `retention.bytes`, and calls DeleteRecords on
+the topics of every client. The clients stop at 80 s, and this one then deletes every record. A
+quiet part follows until 220 s, in which only its producer goes on, slowly. The S3 in memory gains a
+DELETE that can be refused, late, unanswered or hung, and a log of the deletes with their times.
+
+The jobs get four faults, each on its own random stream. The other faults end with the heal at 40 s.
+These come later, because the first objects fall due at 115 to 172 s:
+- S3 refuses, delays, does without an answer or never answers some DELETEs of one broker (planned in
+  50% of the seeds, from 125 to 175 s on, over by 203 s).
+- A broker crashes between a DELETE and the `Submit` that follows it (35%, from 125 to 175 s on).
+- A broker is replaced in the middle of a pass, and its `Submit` reaches pulicat only after another
+  broker did that work (35%, from 125 to 175 s on).
+- One producer closes the produce gate or the fetch gate of its broker for 4 s, every 8 to 14 s
+  (every seed, from 105 to 115 s on).
+
+Four older checkers learn what can go away: `out_of_range_answers_are_true`,
+`groups_commit_only_what_they_read` and `acknowledged_records_are_fetched` allow for the start of
+the log, and `offsets_are_dense` for the clearing of a deleted topic.
+`produces_are_answered_after_the_heal` skips the produce calls to a broker whose run a fault of the
+jobs ended, until that broker has settled again.
 
 | # | invariant |
 |---|---|
@@ -950,6 +962,28 @@ checkers of acknowledged records.
 
 Each invariant is shown by a bug, planted outside the broker, that its checker catches. (G5, G6 and
 G8 come with compaction in E19.)
+
+How the checkers of `tests/cluster-sim` read them. "Two passes" are two retention intervals, counted
+from the end of the last fault of the jobs when that is later.
+
+- G1, `objects_are_deleted_only_when_dead`: each DELETE is judged against the commits sent before
+  it. No file record names the file. Either the file was queued and is due by the sender's clock, or
+  it was never committed and its run was fenced at least the orphan sweep delay ago.
+- G2, `no_object_is_leaked`: it judges the objects that S3 holds when the seed ends. An object that
+  no record names and no queue holds may stay while its live run can still commit it. One that a
+  fenced run never committed may stay until the orphan sweep delay and two passes after the fence.
+- G3, `log_starts_move_only_as_allowed`: a DeleteRecords that was under way asked for the move, or
+  the move passes only slices that the topic's limits let go. No start passes the end.
+- G4, `deleted_records_stay_deleted`: another broker may go by its old bounds for 2 s after the
+  answer, and longer when a call of it to pulicat met a fault or a replica that was behind.
+- G7, `topic_deletes_complete`: the GC delay and two passes after the delete no key of the topic is
+  left, and none is written again. The keys are its record, its name, its ID, the mark of its delete
+  and the counters of its partitions.
+- R4, `jobs_wait_for_open_gates`: a gate counts as closed while the bytes it holds reach its limit.
+  No DELETEs start then, and at most 8 start at once. A `Submit` may come up to 1 s after a gate
+  closed (20 s until 20 s after the heal), because it waits for its turn at pulicat after the loop
+  looked at the gates. A `Submit` that only moves log starts is not judged, because DeleteRecords
+  sends the same.
 
 **Limits until E19:**
 - Memory: a broker holds about 80 bytes per slice per file until the record is trimmed. At 288
@@ -979,13 +1013,71 @@ G8 come with compaction in E19.)
 - **C18d: job backpressure and settings.** K46 and K73 to K75, with a measurement of the jobs under
   produce load.
 - **C18e: simulation and gates.** The simulation with G1–G4, G7, R4 and their planted bugs; the
-  external suites; the allow-lists grown; the docs updated; the compose file and the OpenMessaging
-  Benchmark smoke run, with its results kept in the checkpoint report.
+  external suites; the docs updated; the compose file and the OpenMessaging Benchmark smoke run,
+  with its results in the outcome below.
 
-**Line budget:** `kafka` goes from 11,800 to 13,400 (K78), about 1,500 lines added to today's
-11,741: storage 570, core 170, server 780.
+**Line budget:** `kafka` goes from 11,800 to 13,400 (K78), about 1,500 lines added to the 11,741 it
+had: storage 570, core 170, server 780.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work.
+
+**Outcome (2026-12-30), on `exp/E18-jobs` and not on `main` yet:**
+- The broker serves DeleteRecords (versions 0 to 2), and with it every Serve row of compatibility.md
+  is advertised. 3 conformance cases and 1 kafka-cli test joined the allow-lists, 90 of 91 and 16 of
+  17 in all. Retention moves the log starts, and the background jobs delete what nothing points at
+  any more; [design.md](design.md#background-jobs) lists them with their known limits. The lines
+  dated 2026-12-30 in decisions.md say where the code differs from a decision's words.
+- The jobs' cost to a producer, measured on the build VM: one producer sent 50,000 records of 1 KiB
+  a second, in three runs of about 3 minutes with the jobs idle and three with a pass every second.
+  The runs show no cost. With three runs a side, a cost below about 10 ms of mean latency would not
+  show. The gates never closed in them. So the waits for the gates are shown by tests on paused time
+  and by the simulation, not by this measurement.
+- The whole-cluster simulation has 62 checkers, 6 of them new. Each new one catches its planted bug
+  within 48 seeds. 600 seeds are clean, no fault of the broker showed, and no broker code changed.
+  Over the 600 seeds, S3 refused, delayed, lost or hung DELETEs of one broker in at least 264, a
+  broker crashed between a DELETE and its `Submit` in 201, and in 200 the `Submit` of a replaced
+  broker arrived after its new owner's: 168 of those were applied and 32 aborted, and no checker saw
+  harm.
+- At C18e the external suites ran against the finished broker. Every name on an allow-list passes,
+  and no list changed: franz-go 145 of 147, librdkafka 75 of 77, kafka-java 113 of 117 and kafka-cli
+  16 of 17. With the default settings the jobs delete almost nothing while a suite runs.
+  So franz-go and kafka-java also ran with a pass every 5 s and a GC delay of 30 s, and every listed
+  name passed while S3 took 182 and 641 DELETEs. DeleteRecords also works with librdkafka and the
+  Java client: the DeleteRecords part of `0081_admin` passed on its own, and so did four Java tests
+  with one line of their set-up changed. These are on no list, because they do not pass as written.
+  Each FINDINGS.md has the runs.
+- `deploy/compose.yaml` starts the whole system, and `tools/benchmark-smoke.sh` runs the
+  OpenMessaging Benchmark against it (K77). Both ran on the build VM (Linux) with podman-compose and
+  once with Docker's compose, and not on macOS. Three runs of 3 measured minutes at 2,000 records of
+  1 KiB a second, each on empty stores:
+
+  | | run 1 | run 2 | run 3 |
+  |---|---|---|---|
+  | written, records a second | 2,002.6 | 2,003.4 | 2,002.2 |
+  | read, records a second | 2,002.6 | 2,003.5 | 2,002.2 |
+  | failed writes | 0 | 0 | 0 |
+  | write, mean ms | 393.0 | 396.4 | 393.0 |
+  | write, p99 ms | 522.7 | 531.7 | 522.6 |
+  | write to read, mean ms | 435.5 | 436.7 | 432.0 |
+  | write to read, p99 ms | 736 | 678 | 662 |
+
+  The VM's CPU was 97% idle, and no higher rate was tried, so these runs do not say how much the
+  system can carry. The write latency is mostly waiting. A file is gathered for 250 ms before it is
+  stored and committed, and a producer with `linger.ms=1` uses up its 5 requests in flight at the
+  start of a file, so its later records wait for the next one. With `linger.ms` at 60 and nothing
+  else changed, the mean was 174 ms, in two pairs of one-minute runs.
+- Changed from the plan: the faults of the jobs come after the heal and not among the other faults,
+  the gates are closed by a producer as a fourth fault, and no name joined the lists of franz-go,
+  librdkafka and kafka-java.
+- Known gaps of the new checkers:
+  - A gate that is closed because a request waits for the last of its room is not seen as closed.
+  - When a fault of the jobs ends in the last 10 s of a seed, G2 judges nothing that a fenced run
+    left uncommitted, and G7 judges nothing, in that seed.
+  - A copy of the broker that counts a failed DELETE as done was caught in 7 of 24 seeds, so the 16
+    seeds of `make check` can miss such a bug.
+  - No checker judges the deletes of `w/`, `po/` and `pt/` records, and no seed lasts the 24 hours
+    after which a run forgets an idle producer.
+- Lines: `kafka` 12,754 of 13,400 (`tools/loc.sh`).
 
 ## E19. Compaction: one split copy, windows, one index object per sealed lane-window
 

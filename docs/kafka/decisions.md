@@ -980,6 +980,9 @@ Decided on 2026-12-29.**
 - Rejected: testing collection only in scenarios with fixed steps, and not in the seeds.
 - Reason: a seed lasts 80 to 105 simulated seconds, so with 5 minutes fixed no seed would reach the
   deletion of an object.
+- Amended on 2026-12-30: the simulation sets the orphan sweep delay to 110 s too, and a seed now
+  lasts 220 simulated seconds. 200 seeds in release take 362 s, and took 214 s with the shorter
+  seeds (measured).
 
 **K75. Background jobs wait for the 48 slots of client calls. Decided on 2026-12-29.**
 - A job makes one call to pulicat at a time, and each call waits for one of the 48 slots of K62.
@@ -1007,6 +1010,13 @@ Decided on 2026-12-29.**
 - Rejected: three brokers, one per zone, in a second profile. A client that names no zone is sent to
   one broker anyway (K58).
 - Rejected: running the benchmark on the host, which needs Java and Maven there.
+- Amended on 2026-12-30: the benchmark's container shares the broker's own network (`--network
+  container:mds-broker`). The broker tells every client to connect to `localhost:9092`, and that
+  address is then right for the benchmark as it is for a client on the host.
+- Amended on 2026-12-30: no service in the compose file waits for another; there is no `depends_on`.
+  Pulicat exits while its tables do not exist, the broker exits when pulicat has not answered for
+  30 s, and both are started again. podman-compose does not start a service when the one it depends
+  on needed a step to finish first.
 
 **K78. E18 raises the `kafka` line budget to 13,400. Decided on 2026-12-29.**
 - The system has 11,741 lines of 11,800. E18 is estimated at about 1,500 more: storage 570, core 170
