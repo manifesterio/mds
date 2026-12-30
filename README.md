@@ -82,7 +82,7 @@ groups, and topic and config administration.
 | **Zone traffic** | Records stay in the client's zone when the client names it | Producers write to leaders in other zones, and replicas copy across zones |
 | **Produce latency** | A batch of up to 250 ms, then an S3 write and a commit | Usually milliseconds |
 | **Metadata** | Metadata store (Pulicat) on DynamoDB, PostgreSQL or S3 | KRaft controllers |
-| **Retention** | Not built yet | Yes |
+| **Retention** | By time or size, counted from when a broker stored the records | Yes |
 | **Transactions, log compaction, TLS, SASL, ACLs** | No | Yes |
 
 ## How it works
@@ -146,8 +146,8 @@ What you trade:
 
 Coming next:
 
-- Retention and `DeleteRecords`. Today nothing deletes old records, so the bucket only grows.
-- File compaction, which merges small files so that old data takes fewer reads.
+- File compaction, which merges small files so that old data takes fewer reads. Until then a file
+  leaves the bucket only once every topic with records in it, or in an older file, has let them go.
 
 The [plan](docs/kafka/plan.md) has the full order of work.
 

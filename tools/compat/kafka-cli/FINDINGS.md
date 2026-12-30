@@ -115,3 +115,15 @@ Why the other 2 fail:
 - Needs DeleteRecords, 1: `delete_records` ("The node does not support DELETE_RECORDS").
 - A broker difference, 1: `broker_api_versions`: the broker lists `Fetch(1): 4 to 17`, where 3.9.1
   lists 0 to 17, because it serves record batches only (K37).
+
+## Against manifester with DeleteRecords (2026-12-30)
+
+The broker now serves DeleteRecords (versions 0 to 2) as well. The 16 scenarios of `tests.allow` ran
+in allow mode on the build VM (Linux, so the tools reach the broker at `localhost:39092`), against
+the broker of b48aaba with pulicat and the broker's files on SeaweedFS: passed 16, failed 0.
+
+`tests.allow` holds the 16: the 15 of before and `delete_records`. `kafka-delete-records.sh` deletes
+the records of a partition before offset 6 and is answered `low_watermark: 6`. A console consumer
+then reads records 7 to 10 of 10, and `kafka-get-offsets.sh --time -2` answers 6.
+
+The other one, `broker_api_versions`, stays off the list for the reason above (K37, K76).

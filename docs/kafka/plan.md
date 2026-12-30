@@ -8,7 +8,7 @@ docs-only one, `make check` runs on the build server, and `make check-all` too w
 touches what only it covers: tests read docs such as compatibility.md. GitHub Actions run
 `make check-all` on every push. Nothing is built on a laptop.
 
-## Where things stand (2026-12-29)
+## Where things stand (2026-12-30)
 
 - Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
@@ -56,11 +56,21 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
   (a5e8c75), a replaced static member's session starts when its join is answered (b919a58), and a
   broker judges a peer by whether its record changes, not by its wall clock (4811300, K23 as
   amended). Pulicat has fixes to its log and its loglets (D92 to D94).
-- E18, retention and the background jobs, has started on `exp/E18-jobs`. Its design is decided (K64
-  to K78), and nothing is built yet.
-- Still off the suites' allow-lists, 10 tests: those that expect `__consumer_offsets` (K14, 3),
-  ACLs (1), compaction (1) and DeleteRecords (1, E18); franz-go's `TestClient_Produce` (too
-  slow); kafka-java's `testBatchSizeZero` and `testClose` (E15's known difference); and
+- E18, retention and the background jobs, is on `exp/E18-jobs` and not on `main` yet. Its design is
+  decided (K64 to K78), and C18-0, the types, is done. C18a is done: DeleteRecords (versions 0 to 2)
+  is served, retention moves the log starts, and every Serve row of compatibility.md is advertised;
+  3 conformance cases and 1 kafka-cli test joined the allow-lists, 90 of 91 and 16 of 17 in all.
+  C18b is done: a deleted topic's keys are cleared one GC delay after the delete. C18c is done: the
+  trim of file records, the queues of dead files, the deletes from S3, the sweep and cleanup of a
+  fenced run, and the deletes of idle producers' `po/` records. C18d is done: a pass of the jobs
+  waits for both gates before each batch. Measured on the build VM with one producer of 50,000
+  records a second, three runs of 3 minutes with the jobs idle and three with a pass every second
+  show no cost of the jobs; the gates never closed in them, so the waits are covered by tests on
+  paused time only. C18e is left: the simulation's G1–G4, G7 and R4, the external suites, the
+  compose file and the benchmark. `kafka` has 12,754 lines of 13,400 (`tools/loc.sh`).
+- Still off the suites' allow-lists, 9 tests: those that expect `__consumer_offsets` (K14, 3),
+  ACLs (1) and compaction (1); franz-go's `TestClient_Produce` (too slow); kafka-java's
+  `testBatchSizeZero` and `testClose` (E15's known difference); and
   kafka-cli's broker_api_versions, which expects Fetch from version 0 and cannot pass as written
   (K37). The conformance case api_versions::ranges_equal_the_apis_table cannot pass for the same
   reason (K76).
@@ -76,7 +86,7 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
 | **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | on `main` (37f2304) |
-| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation | started on `exp/E18-jobs`, nothing built yet |
+| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation | C18-0 to C18d done on `exp/E18-jobs`; C18e left |
 | **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
@@ -859,13 +869,14 @@ crashes, ownership changes and failed DELETEs.
 
 **Scope:**
 - In:
-  - DeleteRecords v0–2: `TransactGet[d/{t}/{p}/l, d/{t}/{p}/s]` (Linearizable), then
-    `Submit[Put d/{t}/{p}/s = o @v]`; on a version mismatch, read again and retry. Offset -1 means
-    the end. An offset below the start writes nothing. The answer is the log start.
-    OFFSET_OUT_OF_RANGE past the high watermark; POLICY_VIOLATION on a topic that is only compacted
-    (K72). The broker that answers holds the new start at once (K71).
-  - The loop (K73): one per run, every 5 min, four steps in order: retention and trim, topic
-    deletes, the queues of dead files, the sweep and cleanup of fenced runs.
+  - DeleteRecords v0–2: `TransactGet[i, d/{t}/{p}/l, d/{t}/{p}/s]` (Linearizable), then
+    `Submit[Check t/{t} exists, Put d/{t}/{p}/s = o @v]`, then the read again, for at most 5 rounds
+    (K71). Offset -1 means the end. An offset below the start writes nothing. The answer is the log
+    start. OFFSET_OUT_OF_RANGE past the high watermark; POLICY_VIOLATION on a topic that is only
+    compacted (K72). The broker that answers holds the new start at once (K71).
+  - The loop (K73): one per run, every 5 min, these steps in order: retention and trim, topic
+    deletes, the queue of the broker's own dead files, then for each fenced run it owns the queue,
+    the sweep and the cleanup.
   - Retention and trim (K64 to K66), on one broker. It brings its file records up to date, reads
     `topics` and `t/`, and reads `i`, `l` and `s` of every partition, Linearizable, 49 partitions a
     call. It moves `s` past the slices that `retention.ms` and `retention.bytes` let go, up to 50
@@ -884,7 +895,7 @@ crashes, ownership changes and failed DELETEs.
   - `po/` records of producers idle for 24 hours (K69).
   - Produce answers the log start the broker holds in memory (K71).
   - Job backpressure (K46): before each batch the loop waits until the produce and fetch gates are
-    open. Its calls to pulicat wait for the client slots (K75).
+    open at the same time. Reads do not wait. Its calls to pulicat wait for the client slots (K75).
   - The settings `MDS_RETENTION_INTERVAL_MS`, `MDS_GC_DELAY_MS`, `MDS_ORPHAN_SWEEP_DELAY_MS`,
     `MDS_GROUP_RETENTION_INTERVAL_MS` (K73) and `MDS_PRODUCER_HISTORY_MS` (K74).
   - Advertising every Serve row: `V1::Planned` is removed from the advertised table (K76).

@@ -9,11 +9,11 @@ for comparison.
 
 | Test suite | Pass on MDS | Pass on Kafka 3.9.1 | Findings |
 |---|--:|--:|---|
-| [MDS conformance suite](../../tests/kafka-conformance) | 87 | 91 | |
+| [MDS conformance suite](../../tests/kafka-conformance) | 90 | 91 | |
 | franz-go 1.22.4 | 145 | 147 | [franz-go](franz-go/FINDINGS.md) |
 | librdkafka 2.16.0 | 75 | 77 | [librdkafka](librdkafka/FINDINGS.md) |
 | Kafka's Java integration tests 3.9.1 | 113 | 117 | [kafka-java](kafka-java/FINDINGS.md) |
-| Kafka's command-line tools 3.9.1 | 15 | 17 | [kafka-cli](kafka-cli/FINDINGS.md) |
+| Kafka's command-line tools 3.9.1 | 16 | 17 | [kafka-cli](kafka-cli/FINDINGS.md) |
 
 122 of the franz-go tests check the client alone and pass without a broker. The findings say what each
 suite covers and why each remaining test fails.

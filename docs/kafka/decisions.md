@@ -821,6 +821,10 @@ confirmed on 2026-12-18.**
 - Reason: a level-0 file holds slices of many partitions. It is dead only when every slice is below
   its partition's log start or belongs to a deleted topic. One owner decides that from memory.
   Owners per partition would need a second step by another broker.
+- Amended on 2026-12-30: the `Submit` that moves log starts also checks that the topic of each start
+  still exists, so it moves at most 50 starts, not 100. Each put may bring a check of its own, and a
+  `Submit` holds 100 ops. Without the check, a late put could bring back a key of a topic whose keys
+  are already cleared (K70).
 
 **K65. Trim removes the oldest file records, in order, up to the first live one. Decided on
 2026-12-29.**
@@ -881,6 +885,22 @@ confirmed on 2026-12-18.**
 - Reason: `w/{run}/{seq}` is what stops a commit from applying twice (K59), and only the run knows
   whether it can still send the commit again. Correctness never rests on a deadline (rule 5 of
   [design.md](design.md)). E19 adds a second queue, for lane files and index objects.
+- Amended on 2026-12-30: the S3 client is built with its bulk delete off, so that one object is one
+  DELETE by its name. With it on, the client sends the request that deletes many objects also for
+  one name.
+- Amended on 2026-12-30: a live run may collect a file once it will send no commit of that file
+  again, also when the commit ended with no definite answer. The trim queues only files that have a
+  file record, so a file it queued was committed.
+- Amended on 2026-12-30: a file that the run committed below `collected` may still be live. A file
+  that the run gave up is collected too, and can raise `collected` past committed files that a
+  partition still needs. This is safe: a file given up waits for the orphan sweep delay, which is
+  never below the producer history (K74), so every file committed before it is older than that
+  history by then, and a rebuild, which reads no file up to `collected`, needs none of them. A
+  committed file is still deleted only once the trim has queued it.
+- Amended on 2026-12-30: collecting the queue of a fenced run does not raise `collected` until the
+  run is swept. Which of its commits had no definite answer was known only to the process that is
+  gone, and the sweep looks only above `collected`. Before that only the sweep raises it, over
+  numbers that it found without a `w/` record and whose objects it deleted.
 
 **K68. The cleanup of a fenced run keeps its fence for ever. Decided on 2026-12-29.**
 - The sweep runs once, the orphan sweep delay after `fenced_ms`. It deletes from S3 every number
@@ -900,6 +920,10 @@ confirmed on 2026-12-18.**
 - This replaces K31's deletion of producer state in the retention pass.
 - Reason: producer state has been in the memory of the producer's owner since K59. `po/{pid}` does
   not say when the producer last sent a batch, so no other broker can tell that it is idle.
+- Amended on 2026-12-30: a live run deletes the record of an idle producer when it forgets the
+  producer in memory. The task that commits files holds that memory, so it does this just before it
+  commits a file, at most once a minute. A run that gets no batches deletes no record; its records
+  go with the run.
 
 **K70. A deleted topic's keys are cleared one GC delay after the delete. Decided on 2026-12-29.**
 - The job of K22 takes a `td/{num}` once it is older than the GC delay. The live broker with the
@@ -917,6 +941,10 @@ Decided on 2026-12-29.**
 - Produce answers the log start that the broker holds in memory, or 0 when it holds none.
 - Rejected: reading the start Linearizable in every fetch. K27 rejected Linearizable reads in Fetch
   for their cost.
+- Amended on 2026-12-30: DeleteRecords reads the starts, moves those short of the offset asked and
+  reads again, for at most 5 rounds. When the fifth read still finds one short, it answers
+  KAFKA_STORAGE_ERROR, which clients retry. Without the limit it could try for as long as a deleted
+  topic's keys are left, because the `Submit` moves no start of a topic that is gone (K64).
 
 **K72. A topic that is only compacted has no retention and refuses DeleteRecords. Decided on
 2026-12-29.**
@@ -936,6 +964,9 @@ Decided on 2026-12-29.**
 - Rejected: an interval per job, which adds three settings.
 - Reason: with one interval an object goes 10 to 15 minutes after its file died: the GC delay, and
   up to one interval more.
+- Amended on 2026-12-30: the last two steps go run by run. A broker first collects the queue of its
+  own run. Then, for each fenced run it owns, it collects the queue, sweeps and cleans up, because a
+  run is forgotten only once its queue is empty.
 
 **K74. The producer history is a setting, and the GC delay is never below it. Decided on
 2026-12-29.**
