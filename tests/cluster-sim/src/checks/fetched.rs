@@ -7,6 +7,7 @@
 //! takes its topic from those a broker keeps, so the topic of an id may be served for
 //! [`TOPIC_KEPT_MS`] after it was deleted.
 use super::load::SETTLE_MS;
+use super::removal::{sent_by, start_after};
 use super::stored::{Entry, Log, TOPIC_KEPT_MS};
 use crate::history::{
     Answer, Event, Fetch, FetchedBatch, History, Listed, Moment, Op, Violation, Write,
@@ -325,9 +326,10 @@ fn alive_at_the_end(history: &History) -> BTreeMap<TopicNum, String> {
 /// Every batch stored for a produce that was answered without an error, in a topic that exists at
 /// the end, is read by a consumer of its partition, as stored, once the consumers had
 /// [`READ_ALL_BY_MS`] since its commit. A partition no consumer fetched from is not judged, and
-/// neither is what was committed too near the last answer a consumer got. A member of a group
-/// reads what the group assigns it and from where its offsets say, which can be late and in
-/// pieces after a rebalance; its fetches are not counted.
+/// neither is what was committed too near the last answer a consumer got, nor a batch that lay
+/// wholly before the start of its log by then. A member of a group reads what the group assigns it
+/// and from where its offsets say, which can be late and in pieces after a rebalance; its fetches
+/// are not counted.
 pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
     let members = group_members(history);
     let mut deadline: BTreeMap<(&str, i32), u64> = BTreeMap::new();
@@ -391,7 +393,8 @@ pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
             entry.batch.crc,
             entry.batch.records,
         ));
-        if !was_read {
+        let end = entry.offset + u64::from(entry.batch.records);
+        if !was_read && end > start_after(history, entry.at, sent_by(history, until)) {
             found.push(Violation::new(
                 FETCHED,
                 format!(
@@ -755,9 +758,9 @@ fn held_by(history: &History, at: TopicPartition, at_ms: u64) -> i64 {
         .map_or(0, |v| i64::try_from(v).unwrap_or(i64::MAX))
 }
 
-/// An `OFFSET_OUT_OF_RANGE` answer is true: the offset was below the start of the log, or past
-/// its end at the moment the call was sent, for one of the topics its name may have meant. A log
-/// only grows, so its end was the lowest then.
+/// An `OFFSET_OUT_OF_RANGE` answer is true: the offset was past the end of the log when the call
+/// was sent, or before its start by the time the call was answered, for one of the topics its name
+/// may have meant. Both only rise, so the end was the lowest and the start the highest then.
 pub fn out_of_range_answers_are_true(history: &History) -> Vec<Violation> {
     let lives = lives(history);
     let mut found = Vec::new();
@@ -766,8 +769,12 @@ pub fn out_of_range_answers_are_true(history: &History) -> Vec<Violation> {
             continue;
         }
         let nums = candidates(&lives, event, ask);
+        let commits = sent_by(history, event.end_ms);
         let true_for = |num: &TopicNum| match place(*num, ask.partition) {
-            Some(at) => ask.offset < 0 || ask.offset > held_by(history, at, event.start_ms),
+            Some(at) => {
+                let start = i64::try_from(start_after(history, at, commits)).unwrap_or(i64::MAX);
+                ask.offset < start || ask.offset > held_by(history, at, event.start_ms)
+            }
             None => true,
         };
         if !nums.is_empty() && !nums.iter().any(true_for) {

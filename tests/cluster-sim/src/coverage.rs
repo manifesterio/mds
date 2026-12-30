@@ -1,6 +1,7 @@
 //! How often a run took each path the checkers depend on, read from its history. The world adds
 //! what its hosts counted as they went.
 mod groups;
+mod removal;
 
 use crate::checks::{
     Judged, dead_checked_calls, fetch_paths, out_of_order_answers, settled_calls,
@@ -155,6 +156,7 @@ pub fn of(history: &History) -> BTreeMap<&'static str, u64> {
         bump(name, count);
     }
     groups::of(history, &mut bump);
+    removal::of(history, &mut bump);
     bump("settled.answers", settled_calls(history));
     bump("dead.checked_answers", dead_checked_calls(history));
     counts

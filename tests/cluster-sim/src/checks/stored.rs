@@ -120,24 +120,34 @@ fn covered(object: Option<&StoredObject>, slice: &Slice) -> Result<Vec<StoredBat
 }
 
 /// After each commit, each partition's high watermark is the number of records its slices hold
-/// so far: offsets are given out without gaps or overlaps.
+/// so far: offsets are given out without gaps or overlaps. It is deleted only once its topic is.
 pub fn offsets_are_dense(history: &History) -> Vec<Violation> {
     let mut stored: BTreeMap<TopicPartition, u64> = BTreeMap::new();
+    let mut deleted: BTreeSet<TopicNum> = BTreeSet::new();
     let mut found = Vec::new();
     for (i, commit) in history.commits.iter().enumerate() {
         let mut added = BTreeSet::new();
         for write in &commit.writes {
-            if let Write::FileRecord { slices, .. } = write {
-                for slice in slices {
-                    *stored.entry(slice.at).or_default() += u64::from(slice.records);
-                    added.insert(slice.at);
+            match write {
+                Write::FileRecord { slices, .. } => {
+                    for slice in slices {
+                        *stored.entry(slice.at).or_default() += u64::from(slice.records);
+                        added.insert(slice.at);
+                    }
                 }
+                Write::Topic { num, topic: None } => {
+                    deleted.insert(*num);
+                }
+                _ => {}
             }
         }
         for write in &commit.writes {
             let Write::HighWatermark { at, value } = write else {
                 continue;
             };
+            if value.is_none() && deleted.contains(&at.topic) {
+                continue;
+            }
             added.remove(at);
             let records = stored.get(at).copied().unwrap_or(0);
             if *value != Some(records) {

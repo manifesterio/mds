@@ -292,6 +292,25 @@ fn the_offsets_checker_refuses_a_counter_one_too_high_or_not_written() {
     refuses(offsets_are_dense, &history, "offsets_are_dense");
 }
 
+/// The high watermark of partition 0 of `t` deleted, and the topic deleted before it if `gone`.
+fn mark_deleted(gone: bool) -> History {
+    let mut history = two_files();
+    history.commits.push(topic_write(1, "t", !gone));
+    let mut clear = topic_write(1, "t", false);
+    clear.writes = vec![Write::HighWatermark {
+        at: tp(1, 0),
+        value: None,
+    }];
+    history.commits.push(clear);
+    history
+}
+
+#[test]
+fn the_offsets_checker_accepts_a_counter_deleted_after_its_topic_and_refuses_it_before() {
+    accepts(offsets_are_dense, &mark_deleted(true));
+    refuses(offsets_are_dense, &mark_deleted(false), "offsets_are_dense");
+}
+
 #[test]
 fn the_twice_checker_accepts_a_plain_batch_stored_twice_and_a_batch_in_a_new_topic() {
     accepts(no_batch_is_stored_twice, &two_files());

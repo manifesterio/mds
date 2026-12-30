@@ -2,12 +2,16 @@
 //!
 //! Faults happen in the first part of a run and end in a heal. Clients work all through it, and
 //! after the heal and the settling of the live set they ask every broker for Metadata and group
-//! owners, so that the settled answers can be compared.
+//! owners, so that the settled answers can be compared. Then a quiet part follows, in which only
+//! one producer goes on, slowly, and the brokers remove what the run left dead.
 mod groups;
+mod removal;
 
 pub use groups::owner_of;
 
-use super::{Action, Consumer, Ending, Layout, Planned, Producer, Scripted, Stall, Timed};
+use super::{
+    Action, Consumer, Ending, JOB_TIMES, Layout, Planned, Producer, Scripted, Stall, Timed,
+};
 use crate::history::{CommitOffset, Op};
 use crate::rng::{Rng, derive};
 use mds_kafka_broker_core::ids::{NodeId, Zone};
@@ -16,9 +20,13 @@ use std::collections::BTreeMap;
 /// When the faults may start, and when they all end.
 const FAULTS_FROM_MS: u64 = 4_000;
 pub const HEAL_MS: u64 = 40_000;
-/// When the clients ask for the settled answers, and how long a run lasts.
+/// When the clients ask for the settled answers, and when they have stopped.
 const SETTLED_FROM_MS: u64 = 68_000;
-pub const RUN_MS: u64 = 80_000;
+const QUIET_FROM_MS: u64 = 80_000;
+/// How long a run lasts. The records deleted as the quiet part begins are trimmed by the next pass
+/// of the jobs, their files go one GC delay after that, and the runs that wrote them with the
+/// files; the rest is room for a pass that is late.
+pub const RUN_MS: u64 = QUIET_FROM_MS + JOB_TIMES.gc_delay_ms + 5 * JOB_TIMES.interval_ms;
 /// When producers stop sending.
 const PRODUCE_UNTIL_MS: u64 = HEAL_MS + 30_000;
 
@@ -85,6 +93,10 @@ pub fn scenario(seed: u64) -> Scenario {
     producers.extend(drawn.producers);
     let mut consumers = consumers(seed, &layout, &nodes);
     consumers.extend(drawn.consumers);
+    let removal = removal::draw(seed, &layout, &nodes);
+    script.extend(removal.script);
+    producers.push(removal.producer);
+    consumers.push(removal.consumer);
     Scenario {
         layout,
         script,
@@ -316,14 +328,6 @@ fn job_faults(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
     unimplemented!("a window for each of the three faults")
 }
 
-/// One client that creates topics with a short `retention.ms` or `retention.bytes`, and now and
-/// then deletes the records of a partition before an offset. Drawn from a stream of its own, so
-/// that the rest of a seed stays as it is.
-#[expect(dead_code, unused_variables, reason = "not built yet")]
-fn removal_calls(seed: u64, nodes: &[NodeId]) -> Vec<Scripted> {
-    unimplemented!("the creates and the deletes of records")
-}
-
 /// One client that every second or so asks for the coordinator of a group, and then commits
 /// offsets of a topic the other clients create, fetches the group's offsets or describes the
 /// group, at the coordinator it was told. Drawn from a stream of its own, so that the rest of a
@@ -332,7 +336,7 @@ fn group_calls(seed: u64, nodes: &[NodeId]) -> Vec<Scripted> {
     let mut rng = Rng::new(derive(seed, 0x6772_7073));
     let mut calls = Vec::new();
     let mut at_ms = rng.range(3_000, 5_000);
-    while at_ms < RUN_MS - 6_000 {
+    while at_ms < QUIET_FROM_MS - 6_000 {
         let group = (*rng.pick(&GROUPS)).to_owned();
         let connect_to = *rng.pick(nodes);
         let topic = (*rng.pick(&NAMES)).to_owned();
@@ -378,7 +382,7 @@ fn group_calls(seed: u64, nodes: &[NodeId]) -> Vec<Scripted> {
 }
 
 /// 2 or 3 consumers, each reading every partition of 1 or 2 of the topics from 2 to 4 s until 2 s
-/// before the end of the run. One in four stops reading its answers once before the heal. Drawn
+/// before the quiet part. One in four stops reading its answers once before the heal. Drawn
 /// from a stream of its own, so that the rest of a seed stays as it is.
 fn consumers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
     let mut rng = Rng::new(derive(seed, 0x636f_6e70));
@@ -407,7 +411,7 @@ fn consumers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
                 topics,
                 stalls,
                 from_ms: rng.range(2_000, 4_000),
-                until_ms: RUN_MS - 2_000,
+                until_ms: QUIET_FROM_MS - 2_000,
                 elsewhere: 10,
                 group: None,
             }
@@ -498,7 +502,7 @@ fn script(rng: &mut Rng, layout: &Layout, nodes: &[NodeId]) -> Vec<Scripted> {
             at_ms += rng.range(300, 2_500);
         }
         let mut at_ms = SETTLED_FROM_MS + rng.range(0, 1_000);
-        while at_ms < RUN_MS - 4_000 {
+        while at_ms < QUIET_FROM_MS - 4_000 {
             let op = if rng.percent(50) {
                 Op::Metadata {
                     topics: None,

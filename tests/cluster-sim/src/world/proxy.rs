@@ -328,7 +328,8 @@ fn kind(ops: &[pb::Op]) -> Kind {
         }
         ([b], Some(first)) if b.starts_with(b"b/") && is_put(first) => Kind::Heartbeat,
         ([t, ..], _) if *t == b"topics" => Kind::Create,
-        ([.., td], _) if td.starts_with(b"td/") => Kind::Delete,
+        // The clear of a deleted topic deletes the mark that its delete put.
+        ([.., td], _) if td.starts_with(b"td/") && ops.last().is_some_and(is_put) => Kind::Delete,
         ([t], _) if t.starts_with(b"t/") => Kind::Grow,
         ([p], _) if *p == b"pid" => Kind::ProducerIds,
         _ => Kind::Other,
@@ -529,5 +530,23 @@ impl Kv for Proxy {
             self.plant_in_scan(&mut answer.items);
         }
         Ok(Response::new(answer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mds_kafka_broker_core::ids::TopicNum;
+    use mds_kafka_broker_storage::keys::{deleted_topic, topic};
+    use mds_kafka_broker_storage::kv::{Cond, delete, put};
+
+    #[test]
+    fn a_topic_is_deleted_by_the_submit_that_puts_its_mark_and_not_by_the_clear() {
+        let num = TopicNum(17);
+        let gone = delete(topic(num), Cond::Unconditional);
+        let mark = put(deleted_topic(num), Vec::new(), Cond::Absent);
+        assert_eq!(kind(&[gone, mark]), Kind::Delete);
+        let clear = delete(deleted_topic(num), Cond::Unconditional);
+        assert_eq!(kind(&[clear]), Kind::Other);
     }
 }

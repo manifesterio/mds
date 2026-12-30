@@ -1435,3 +1435,41 @@ fn an_offset_past_the_records_read_is_refused() {
         "groups_commit_only_what_they_read",
     );
 }
+
+/// The members read offsets 0 to 4 and 8 to 9, the log started at `start` from 220 ms on, and the
+/// group committed 10 at 300 ms.
+fn read_past_a_gap(start: u64) -> History {
+    let mut history = read_then_commit(10);
+    let last = history.events.last_mut().unwrap();
+    if let (Op::Fetch(ask), Answer::Fetched(read)) = (&mut last.op, &mut last.answer) {
+        ask.offset = 8;
+        (read.batches[0].base_offset, read.batches[0].records) = (8, 2);
+    }
+    let moved = Write::LogStart {
+        at: tp(1, 0),
+        value: Some(start),
+    };
+    history.commits.push(commit(2, 220, 7, vec![moved]));
+    history
+}
+
+#[test]
+fn an_offset_past_records_that_were_deleted_unread_is_accepted() {
+    accepts(groups_commit_only_what_they_read, &read_past_a_gap(8));
+}
+
+#[test]
+fn an_offset_past_a_live_record_that_was_not_read_is_refused() {
+    refuses(
+        groups_commit_only_what_they_read,
+        &read_past_a_gap(7),
+        "groups_commit_only_what_they_read",
+    );
+    let mut later = read_past_a_gap(8);
+    later.commits.last_mut().unwrap().sent_ms = 301;
+    refuses(
+        groups_commit_only_what_they_read,
+        &later,
+        "groups_commit_only_what_they_read",
+    );
+}

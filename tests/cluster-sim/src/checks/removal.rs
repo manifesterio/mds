@@ -6,14 +6,29 @@
 //! is due, and when a run was fenced, is by the wall clock of a broker, and two of those differ by
 //! `clock_spread_ms` at most.
 #![expect(unused_variables, reason = "not built yet")]
-use crate::history::{History, Violation};
+use crate::history::{History, Violation, Write};
 use mds_kafka_broker_core::ids::TopicPartition;
 
 /// Where the log of `at` starts once the first `commits` commits of the `cluster` table applied. A
-/// checker that must allow for a start some broker may not have seen asks for two counts.
-#[expect(dead_code, reason = "no checker reads the start of a log yet")]
+/// checker that must allow for a start some broker may not have seen asks for two counts. The clear
+/// of a deleted topic takes its starts away; this still answers the last one written.
 pub(super) fn start_after(history: &History, at: TopicPartition, commits: usize) -> u64 {
-    unimplemented!("the last start written, or 0")
+    let commits = history.commits[..commits].iter().rev();
+    let start = commits.flat_map(|c| &c.writes).find_map(|w| match w {
+        Write::LogStart {
+            at: moved,
+            value: Some(start),
+        } if *moved == at => Some(*start),
+        _ => None,
+    });
+    start.unwrap_or(0)
+}
+
+/// How many commits may have applied by `ms`: those before the first that was sent later, as
+/// commits apply in their order.
+pub(super) fn sent_by(history: &History, ms: u64) -> usize {
+    let commits = history.commits.iter();
+    commits.take_while(|c| c.sent_ms <= ms).count()
 }
 
 /// An object is deleted only when no file record points at it and its time has come. When each

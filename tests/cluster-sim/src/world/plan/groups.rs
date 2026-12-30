@@ -1,7 +1,7 @@
 //! The groups of a run: the topics they read and the producers that fill them, the members of each
 //! group, the requests of one-shot clients, and the faults that matter to groups. All of it is
 //! drawn from streams of its own, so that the rest of a seed stays as it is.
-use super::{FAULTS_FROM_MS, HEAL_MS, PRODUCE_UNTIL_MS, RUN_MS};
+use super::{FAULTS_FROM_MS, HEAL_MS, PRODUCE_UNTIL_MS, QUIET_FROM_MS};
 use crate::history::{CommitOffset, Op};
 use crate::rng::{Rng, derive};
 use crate::world::{
@@ -11,7 +11,7 @@ use mds_kafka_broker_core::cluster::{Broker, LiveBrokers};
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 
 /// The topics the groups read, and the groups.
-const TOPICS: [&str; 2] = ["gt0", "gt1"];
+pub(super) const TOPICS: [&str; 2] = ["gt0", "gt1"];
 const GROUPS: [&str; 2] = ["grp0", "grp1"];
 
 /// The scripted client that creates the topics and sends the one-shot group requests.
@@ -401,7 +401,7 @@ fn closing_requests(
                 groups: vec![last.to_owned()],
             },
         ),
-        (RUN_MS - 8_000, Op::ListGroups { states: Vec::new() }),
+        (QUIET_FROM_MS - 8_000, Op::ListGroups { states: Vec::new() }),
     ];
     for (at_ms, op) in steps {
         script.push(Scripted {

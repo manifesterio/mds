@@ -4,6 +4,16 @@ use manifester_cluster_sim::coverage::REQUIRED;
 use manifester_cluster_sim::{Answer, Bugs, Op, Write, check_all};
 use std::collections::BTreeMap;
 
+/// What every seed removes at the least: log starts moved by a `DeleteRecords` and by retention,
+/// file records trimmed, objects deleted and deleted topics cleared.
+const REMOVED: [(&str, u64); 5] = [
+    ("removal.starts_moved_by_call", 20),
+    ("removal.starts_moved_by_retention", 15),
+    ("removal.records_trimmed", 100),
+    ("removal.objects_deleted", 100),
+    ("removal.topics_cleared", 2),
+];
+
 #[test]
 fn one_seed() {
     let Some(seed) = std::env::var("CLUSTER_SIM_SEED")
@@ -115,6 +125,10 @@ fn every_run_does_real_work() {
         let offsets = written.count();
         let counted = |name: &str| run.counters.get(name).copied().unwrap_or(0);
         let stable = counted("groups.reached_stable");
+        let removed = REMOVED.map(|(name, least)| (name, counted(name), least));
+        let too_few = removed.iter().any(|(_, count, least)| count < least);
+        let fenced = counted("removal.runs_fenced");
+        let cleaned_up = counted("removal.runs_cleaned_up");
         (created < 3
             || listed < 10
             || owners < 5
@@ -123,12 +137,15 @@ fn every_run_does_real_work() {
             || joined < 1
             || synced < 1
             || offsets < 1
-            || stable < 1)
+            || stable < 1
+            || too_few
+            || (fenced > 0 && cleaned_up == 0))
             .then(|| {
                 format!(
                     "{created} creates, {listed} Metadata answers with topics, {owners} owners, \
                  {read} fetches that returned records, {lists} offsets listed, {joined} joins and \
-                 {synced} assignments of groups, {offsets} offsets written and {stable} groups stable"
+                 {synced} assignments of groups, {offsets} offsets written, {stable} groups stable, \
+                 {removed:?} by name, count and floor, and {cleaned_up} of {fenced} fenced runs cleaned up"
                 )
             })
     }) {
