@@ -3,10 +3,6 @@
 //! connection.
 pub mod alter_configs;
 pub mod api_versions;
-pub mod create_partitions;
-pub mod create_topics;
-pub mod delete_records;
-pub mod delete_topics;
 pub mod describe_cluster;
 pub mod describe_configs;
 pub mod fetch;
@@ -16,6 +12,7 @@ pub mod init_producer_id;
 pub mod list_offsets;
 pub mod metadata;
 pub mod produce;
+pub mod topics;
 
 use crate::gate::Held;
 use crate::reader::ReadError;

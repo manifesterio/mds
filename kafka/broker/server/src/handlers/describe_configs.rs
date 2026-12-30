@@ -1,6 +1,6 @@
 //! DescribeConfigs.
-use crate::handlers::create_topics::invalid_name;
 use crate::handlers::store_failure;
+use crate::handlers::topics::create_topics::invalid_name;
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::broker_configs::broker_configs;
 use mds_kafka_broker_core::configs::ConfigKind;

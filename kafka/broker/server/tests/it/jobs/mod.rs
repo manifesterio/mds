@@ -1,10 +1,16 @@
 //! The background jobs of a run, every 5 minutes: which log starts retention moves, which file
 //! records are trimmed then, which deleted topics are cleared 10 minutes after their delete, which
 //! broker does each, how many starts move at once, and a step that fails.
+pub mod backpressure;
+pub mod collect;
+pub mod sweep;
+pub mod trimmed;
+pub mod watermarks;
+
 use crate::common::{Conn, EPOCH_MS, Fake, Serving, broker};
-use crate::delete_records::delete_all;
 use crate::list_offsets::{LATEST, one};
 use crate::produce::request;
+use crate::topics::delete_records::delete_all;
 use crate::topics::{self, create, creates, deletes_by_name, topic, with_configs};
 use mds_kafka_broker_core::cluster::LiveBrokers;
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};

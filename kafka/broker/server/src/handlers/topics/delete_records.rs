@@ -1,5 +1,5 @@
 //! DeleteRecords.
-use super::store_failure;
+use crate::handlers::store_failure;
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::ids::{TopicName, TopicPartition};
 use mds_kafka_broker_core::retention::Retention;

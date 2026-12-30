@@ -2,8 +2,8 @@
 //! when, by whom and how often, a sweep that S3 stops halfway, and the delete of the run's own
 //! records, which leaves its fence and what other runs took from it. The bucket panics when it is
 //! listed, or asked to delete two objects in one call.
-use crate::collect::{code, deletes, name, run};
 use crate::common::{EPOCH_MS, Fake, Fault, Serving, broker, counting};
+use crate::jobs::collect::{code, deletes, name, run};
 use crate::jobs::{FOR_EVER, MINUTE, at, delete_before, with_topics};
 use crate::produce::{request, sending, sequenced};
 use mds_kafka_broker_core::cluster::LiveBrokers;

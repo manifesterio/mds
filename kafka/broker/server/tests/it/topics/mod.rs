@@ -1,5 +1,8 @@
 //! Creating, deleting and growing topics, and the topics of Metadata, over the catalog.
 //! Codes and messages are those a Kafka 3.9.1 broker answered to the same requests.
+pub mod configs;
+pub mod delete_records;
+
 use crate::common::{Conn, Fake, Serving, Step, cluster};
 use mds_kafka_broker_core::configs::config_def;
 use mds_kafka_broker_storage::values::ClusterValue;

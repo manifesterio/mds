@@ -1,9 +1,9 @@
 //! What brokers answer while file records are trimmed under them: the live records as before, on
 //! every broker, and for the others what Kafka 3.9.1 answers for records that were deleted.
 use crate::common::{Conn, Fake, Serving, broker};
-use crate::delete_records::delete;
 use crate::fetch::{self, Limits, ROOM, ROOMY, batches, codes, partitions};
 use crate::list_offsets::{EARLIEST, LARGEST, one, produce};
+use crate::topics::delete_records::delete;
 use crate::topics::{self, create_ok, deletes_by_name};
 use bytes::Bytes;
 use mds_kafka_broker_core::cluster::LiveBrokers;

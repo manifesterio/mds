@@ -1,6 +1,6 @@
 //! IncrementalAlterConfigs, and the checks it shares with AlterConfigs.
-use crate::handlers::create_topics::{TOO_LARGE, invalid_name};
 use crate::handlers::describe_configs::{BROKER, BROKER_LOGGER, TOPIC};
+use crate::handlers::topics::create_topics::{TOO_LARGE, invalid_name};
 use crate::handlers::{repeated, store_failure};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::configs::{ConfigChange, ConfigOverrides};
