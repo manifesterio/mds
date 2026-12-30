@@ -9,7 +9,7 @@ use crate::gate::ReadGate;
 use crate::state::BrokerState;
 use crate::watermarks::Watermarks;
 use crate::writer::Settled;
-use futures::{StreamExt as _, stream};
+use futures::future::join_all;
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicPartition};
 use mds_kafka_broker_core::retention::{Retention, trim_point};
 use mds_kafka_broker_storage::files::Files;
@@ -32,7 +32,6 @@ pub(crate) struct Jobs {
     /// The run: its live brokers, its catalog, its writer and the room of its fetched records.
     pub(crate) state: Arc<BrokerState>,
     /// The room of the requests held.
-    #[expect(dead_code, reason = "no job waits for the gates yet")]
     pub(crate) gate: ReadGate,
     /// The file records held in memory, which retention counts in.
     pub(crate) watermarks: Watermarks,
@@ -118,6 +117,7 @@ impl Jobs {
             logs.insert(read.at, (slices, start));
         }
         for page in moves.chunks(STARTS_AT_ONCE) {
+            self.room().await;
             let done = self.logs.move_starts(page).await?;
             for ((read, new_start), done) in page.iter().zip(done) {
                 if let Some((_, start)) = logs.get_mut(&read.at).filter(|_| done) {
@@ -128,6 +128,8 @@ impl Jobs {
         let logs = logs.values().map(|(slices, start)| (&slices[..], *start));
         let point = trim_point(logs, last);
         loop {
+            self.room().await;
+            // Taken after the wait, which can be long, so that a file is kept for the whole delay.
             let due_ms = self.now_ms().saturating_add(millis(self.gc_delay));
             if !self.garbage.trim(point, due_ms).await? {
                 return Ok(());
@@ -149,7 +151,12 @@ impl Jobs {
             let live = self.state.live();
             let owner = live.topic_owner(num).map(|broker| broker.node_id);
             if owner == Some(self.state.node_id()) {
-                while catalog.clear_deleted(num).await? {}
+                loop {
+                    self.room().await;
+                    if !catalog.clear_deleted(num).await? {
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -191,6 +198,7 @@ impl Jobs {
             let deleted = self.delete(files.collect()).await;
             if deleted > 0 {
                 let done = &due[..deleted];
+                self.room().await;
                 self.garbage.collected(run, done, settled.in_doubt).await?;
             }
             if deleted < due.len() {
@@ -199,19 +207,20 @@ impl Jobs {
         }
     }
 
-    /// Deletes the objects of `files`, [`DELETES_AT_ONCE`] at once, up to the first delete that
-    /// fails. How many of them are deleted, counted from the first.
+    /// Deletes the objects of `files` in groups of [`DELETES_AT_ONCE`], up to the first delete that
+    /// fails: no group follows it. How many of them are deleted, counted from the first.
     async fn delete(&self, files: Vec<FileName>) -> usize {
-        let mut answers = stream::iter(files)
-            .map(|file| async move { (file, self.files.delete(file).await) })
-            .buffered(DELETES_AT_ONCE);
         let mut deleted = 0;
-        while let Some((file, answer)) = answers.next().await {
-            if let Err(error) = answer {
-                tracing::warn!(?error, ?file, "S3 did not delete a file");
-                break;
+        for group in files.chunks(DELETES_AT_ONCE) {
+            self.room().await;
+            let answers = join_all(group.iter().map(|&file| self.files.delete(file))).await;
+            for (file, answer) in group.iter().zip(answers) {
+                if let Err(error) = answer {
+                    tracing::warn!(?error, ?file, "S3 did not delete a file");
+                    return deleted;
+                }
+                deleted += 1;
             }
-            deleted += 1;
         }
         deleted
     }
@@ -230,8 +239,10 @@ impl Jobs {
             return Ok(());
         }
         for page in self.owners.of_run(run).await?.chunks(OWNERS_AT_ONCE) {
+            self.room().await;
             self.owners.forget(page).await?;
         }
+        self.room().await;
         self.garbage.forget_run(run).await
     }
 
@@ -254,18 +265,25 @@ impl Jobs {
             }
             none_left &= orphans.len() == looked_up;
             if none_left {
+                self.room().await;
                 self.garbage.raise_collected(run, next - 1).await?;
             }
         }
+        self.room().await;
         self.garbage.swept(run).await?;
         Ok(true)
     }
 
-    /// Returns once both gates are open at the same time. Every Submit and every group of deletes
-    /// waits here first, so that the jobs stand back while clients fill the broker.
-    #[expect(dead_code, reason = "no job waits for the gates yet")]
+    /// Returns once both gates are open at the same time. Each batch, a Submit or a group of
+    /// deletes, waits here first, so that the jobs stand back while clients fill the broker. A batch
+    /// under way goes on when a gate closes, and reads do not wait.
     async fn room(&self) {
-        unimplemented!("a wait for each gate until neither is closed")
+        let gates = [&self.gate, self.state.fetch_gate()];
+        while gates.iter().any(|gate| gate.closed()) {
+            for gate in gates {
+                gate.wait().await;
+            }
+        }
     }
 }
 

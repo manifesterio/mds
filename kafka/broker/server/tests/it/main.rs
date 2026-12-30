@@ -6,6 +6,7 @@
 )]
 
 pub mod api_versions;
+pub mod backpressure;
 pub mod brokers;
 pub mod collect;
 pub mod common;

@@ -156,52 +156,45 @@ impl Serving {
         Self::running(fake, &groups, &bucket, process.unwrap())
     }
 
-    /// Broker 0 on a new fake that holds at most `request_memory_bytes` of requests, running.
-    pub async fn limited(request_memory_bytes: usize) -> Self {
+    /// Broker 0 on a new fake, with the settings that `change` leaves, running.
+    pub async fn configured(change: impl FnOnce(&mut BrokerConfig)) -> Self {
         let fake = Fake::default();
         let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
         let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
-        config.request_memory_bytes = request_memory_bytes;
+        change(&mut config);
         let groups = Fake::default();
         let process = start_configured(kv, &bucket, &groups, fake.wall(), config).await;
         Self::running(&fake, &groups, &bucket, process.unwrap())
+    }
+
+    /// Broker 0 on a new fake that holds at most `request_memory_bytes` of requests, running.
+    pub async fn limited(request_memory_bytes: usize) -> Self {
+        Self::configured(|config| config.request_memory_bytes = request_memory_bytes).await
     }
 
     /// Broker 0 on a new fake whose groups keep offsets for `retention`, and which looks for those
     /// to delete every `interval`, running.
     pub async fn retaining(retention: Duration, interval: Duration) -> Self {
-        let fake = Fake::default();
-        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
-        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
-        config.group.offsets_retention_ms = u64::try_from(retention.as_millis()).unwrap();
-        config.group_retention_interval = interval;
-        let groups = Fake::default();
-        let process = start_configured(kv, &bucket, &groups, fake.wall(), config).await;
-        Self::running(&fake, &groups, &bucket, process.unwrap())
+        Self::configured(|config| {
+            config.group.offsets_retention_ms = u64::try_from(retention.as_millis()).unwrap();
+            config.group_retention_interval = interval;
+        })
+        .await
     }
 
     /// Broker 0 on a new fake that holds at most `request_memory_bytes` of requests and
     /// `fetch_memory_bytes` of fetched records, running.
     pub async fn with_limits(request_memory_bytes: usize, fetch_memory_bytes: usize) -> Self {
-        let fake = Fake::default();
-        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
-        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
-        config.request_memory_bytes = request_memory_bytes;
-        config.fetch_memory_bytes = fetch_memory_bytes;
-        let groups = Fake::default();
-        let process = start_configured(kv, &bucket, &groups, fake.wall(), config).await;
-        Self::running(&fake, &groups, &bucket, process.unwrap())
+        Self::configured(|config| {
+            config.request_memory_bytes = request_memory_bytes;
+            config.fetch_memory_bytes = fetch_memory_bytes;
+        })
+        .await
     }
 
     /// Broker 0 on a new fake that keeps at most `segment_cache_bytes` of files for reads, running.
     pub async fn caching(segment_cache_bytes: usize) -> Self {
-        let fake = Fake::default();
-        let (kv, bucket) = (fake.kv(RETRY_FOR, counting()), Bucket::default());
-        let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
-        config.segment_cache_bytes = segment_cache_bytes;
-        let groups = Fake::default();
-        let process = start_configured(kv, &bucket, &groups, fake.wall(), config).await;
-        Self::running(&fake, &groups, &bucket, process.unwrap())
+        Self::configured(|config| config.segment_cache_bytes = segment_cache_bytes).await
     }
 
     /// Another broker, `node`, on the same pulicat and bucket, running.

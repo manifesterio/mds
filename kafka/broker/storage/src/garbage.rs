@@ -4,7 +4,8 @@
 //! A file is dead once its record `i/{seq}` is trimmed: it then waits in the queue of the run that
 //! wrote it, `gc/{run}/{due}/{seq}`, until its object is due to be deleted. Its `w/{run}/{seq}`
 //! stays until the object is gone, so that no commit of it sent again can apply. Every call that
-//! writes is one Submit, so that its caller can pause between two.
+//! writes commits one Submit at most, so that its caller can pause between two. A Submit that
+//! aborts wrote nothing, and a change of a run record is then sent again at once.
 use crate::keys::{self, DeadFile};
 use crate::kv::{Cond, Consistency, Kv, StoreError, Submitted, check, corrupt, delete, put};
 use crate::log::file_record;

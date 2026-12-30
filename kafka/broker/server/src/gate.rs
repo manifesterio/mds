@@ -79,8 +79,10 @@ impl ReadGate {
     }
 
     /// Whether [`ReadGate::wait`] would wait now: there is no room, or something waits for it. A
-    /// background job, which must see two gates open at once, asks this after it waited for each.
+    /// background job, which must see two gates open at once, asks this of both.
     pub fn closed(&self) -> bool {
-        unimplemented!("whether the gate has no free unit")
+        // What waits holds the units that were free and gets each one given back, so none is free
+        // while something waits.
+        self.room.available_permits() == 0
     }
 }

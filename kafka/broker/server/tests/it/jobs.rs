@@ -47,7 +47,7 @@ pub async fn produce(conn: &mut Conn, topic: &str, partitions: &[i32], count: i3
 }
 
 /// Deletes the topic `name`.
-async fn delete(conn: &mut Conn, name: &str) {
+pub async fn delete(conn: &mut Conn, name: &str) {
     let deleted = topics::delete(conn, 5, deletes_by_name(&[name], 30_000)).await;
     assert_eq!(deleted[0].2, 0, "{deleted:?}");
 }

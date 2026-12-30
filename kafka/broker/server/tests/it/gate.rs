@@ -6,6 +6,8 @@ use crate::common::{Conn, Serving, api_versions_request, recorder, value};
 use crate::fetch::{Asked, Limits, fetch_request};
 use crate::topics::{create, creates, topic, with_configs};
 use bytes::Bytes;
+use futures::FutureExt as _;
+use mds_kafka_broker_server::gate::ReadGate;
 use mds_kafka_protocol::produce_request::{PartitionProduceData, TopicProduceData};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{FetchResponse, Frame, Header, ProduceRequest, ProduceResponse};
@@ -51,7 +53,7 @@ async fn with_topic(serving: Serving) -> (Serving, Conn) {
 }
 
 /// A produce of one record of `bytes` to partition 0 of `t`, waiting up to `timeout_ms`.
-fn sized(bytes: usize, timeout_ms: i32) -> ProduceRequest {
+pub fn sized(bytes: usize, timeout_ms: i32) -> ProduceRequest {
     let record = Record::builder().value(Some(Bytes::from(vec![b'x'; bytes])));
     let batch = inflated::Batch::builder().record(record).build().unwrap();
     let records = deflated::Frame {
@@ -70,7 +72,7 @@ fn sized(bytes: usize, timeout_ms: i32) -> ProduceRequest {
 }
 
 /// The frame of `request` at version 11.
-fn framed(request: ProduceRequest) -> Bytes {
+pub fn framed(request: ProduceRequest) -> Bytes {
     let header = Header::Request {
         api_key: 0,
         api_version: 11,
@@ -81,7 +83,7 @@ fn framed(request: ProduceRequest) -> Bytes {
 }
 
 /// The code of partition 0 of the answer read from `conn`; `None` when it closed.
-async fn answered(conn: &mut Conn) -> Option<i16> {
+pub async fn answered(conn: &mut Conn) -> Option<i16> {
     let frame = conn.read_frame().await?;
     let frame = Frame::response_from_bytes(frame, 0, 11).unwrap();
     let Ok(answer) = ProduceResponse::try_from(frame.body) else {
@@ -89,6 +91,29 @@ async fn answered(conn: &mut Conn) -> Option<i16> {
     };
     let topics = answer.responses.unwrap_or_default();
     Some(topics[0].partition_responses.clone().unwrap_or_default()[0].error_code)
+}
+
+#[tokio::test]
+async fn a_gate_is_closed_with_no_room_left_and_while_something_waits_for_room() {
+    let gate = ReadGate::new(4 * 1024, "limit", "held");
+    let closed = || {
+        let waits = gate.wait().now_or_never().is_none();
+        assert_eq!(gate.closed(), waits, "closed, and whether a wait waits");
+        waits
+    };
+    assert!(!closed(), "nothing is held");
+    let most = gate.admit(3 * 1024).await;
+    assert!(!closed(), "1 KiB is free");
+    let rest = gate.admit(1024).await;
+    assert!(closed(), "no room is left");
+    drop(rest);
+    assert!(!closed(), "1 KiB is free again");
+    let mut large = Box::pin(gate.admit(2 * 1024));
+    assert!(large.as_mut().now_or_never().is_none());
+    assert!(closed(), "2 KiB wait, though 1 KiB is free");
+    drop(large);
+    assert!(!closed(), "nothing waits any more");
+    drop(most);
 }
 
 /// Reads the gauge `name` every 50 ms until aborted, and keeps the most.
@@ -367,7 +392,7 @@ async fn logged(request_limit: usize, sizes: &[usize]) -> (Serving, Conn) {
 }
 
 /// A fetch of the one batch at `offset`, waiting up to `max_wait_ms` for it.
-fn fetch_frame(offset: i64, max_wait_ms: i32) -> Bytes {
+pub fn fetch_frame(offset: i64, max_wait_ms: i32) -> Bytes {
     let partitions = [(0, offset, 1)];
     let asked = [Asked {
         name: "t",
@@ -390,7 +415,7 @@ fn fetch_frame(offset: i64, max_wait_ms: i32) -> Bytes {
 
 /// The code and the base offsets of the batches of partition 0 of the fetch answer read from
 /// `conn`; `None` when it closed.
-async fn fetched(conn: &mut Conn) -> Option<(i16, Vec<i64>)> {
+pub async fn fetched(conn: &mut Conn) -> Option<(i16, Vec<i64>)> {
     let frame = conn.read_frame().await?;
     let frame = Frame::response_from_bytes(frame, 1, 11).unwrap();
     let Ok(answer) = FetchResponse::try_from(frame.body) else {
