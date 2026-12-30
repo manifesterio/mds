@@ -50,8 +50,7 @@ Never do these, and never offer one as an option.
 - Stop at every checkpoint and at every difference from the plan, even when the next step looks
   obvious. Show the evidence as a command and its output, then wait for an answer.
 - The skills in `.claude/skills/` hold the steps. They are `experiment-plan`, `run-experiment`,
-  `session-handoff`, `bug-hunt-handoff`, `gates-before-code`, `design-session`, `gate-ladder` and
-  `mine-sessions`.
+  `bug-hunt-handoff`, `gates-before-code`, `design-session` and `mine-sessions`.
 
 ## Code
 
