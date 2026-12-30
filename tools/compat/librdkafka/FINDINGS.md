@@ -304,3 +304,37 @@ Why the other 2 fail:
 - A broker difference, 1: `0011_produce_batch` expects records with no key on a compacted topic
   to be refused with INVALID_RECORD; compaction is not built (K13), as before.
 - A broker difference, 1: `0081_admin` fails at CreateAcls; ACLs are never served.
+
+## Against manifester with retention and DeleteRecords (2026-12-30)
+
+The broker now serves DeleteRecords (versions 0 to 2) as well, applies `retention.ms` and
+`retention.bytes`, and deletes the files that no partition needs from S3 in background jobs. Nothing
+changes for this suite: `tests.allow` keeps its 75 names, and the other 2 fail for the reasons in the
+section above.
+
+The broker of 8bf9a54 ran on the build VM (Linux, x86_64, 10 CPUs, 4.4 GB of memory), started as in
+the section above with `MDS_NUM_PARTITIONS=4`. Runs, each on a fresh cluster:
+
+1. `MODE=ceiling`: all 77 names of `reference.pass`; passed 75, no result 2 (1,329 s, with the clone
+   and the build).
+2. The 75 in allow mode: passed 75 (1,232 s).
+
+SeaweedFS counted no deletes in either run, so this suite says nothing about the deletes from S3. The
+runs of franz-go and kafka-java with short job settings do.
+
+`0011_produce_batch` ("invalid_record_fail_cnt == 10", compaction, K13) and `0081_admin` (CreateAcls,
+`_UNSUPPORTED_FEATURE`) count as "no result" and not as failed. After the failed assertion the runner
+finds 3 threads of the library still active and aborts, before it prints the table that `run.sh`
+reads.
+
+**DeleteRecords works with librdkafka.** `0081_admin` has a DeleteRecords part, but the test stops at
+CreateAcls before it. That part was run on its own, on the broker of run 1:
+
+```
+TESTS=0081 SUBTESTS=do_test_DeleteRecords ./test-runner -p1 -L    # in target/compat/librdkafka/src/tests
+```
+
+It passed all 4 times that the test calls it. It deletes to the end and to offset 50 of 100, and asks
+for two offsets out of range, which are answered OFFSET_OUT_OF_RANGE. It then reads the low and the
+high watermark of each partition. The name `0081_admin` stays off the list, because the whole test
+cannot pass without ACLs.

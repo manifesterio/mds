@@ -127,3 +127,7 @@ the records of a partition before offset 6 and is answered `low_watermark: 6`. A
 then reads records 7 to 10 of 10, and `kafka-get-offsets.sh --time -2` answers 6.
 
 The other one, `broker_api_versions`, stays off the list for the reason above (K37, K76).
+
+The same day every scenario ran once more against the broker of 8bf9a54, with the background jobs
+built (MODE=reference, from a copy of this folder): passed 16, failed 1 (112 s). The 1 is
+`broker_api_versions`. The 16 then passed in allow mode (111 s).

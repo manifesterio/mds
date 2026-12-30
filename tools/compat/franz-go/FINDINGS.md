@@ -257,3 +257,26 @@ Why the other 2 fail:
 - A broker difference, 1: `TestConsumeRegex` expects `__consumer_offsets` in Metadata ("topic
   __consumer_offsets is not in metadata"); the broker never creates it (K14).
 - Too slow, 1: `TestClient_Produce`, as before. It timed out at 120 s.
+
+## Against manifester with retention and DeleteRecords (2026-12-30)
+
+The broker now serves DeleteRecords (versions 0 to 2) as well, applies `retention.ms` and
+`retention.bytes`, and deletes the files that no partition needs from S3 in background jobs. Nothing
+changes for this suite: `tests.allow` keeps its 145 names, and the other 2 fail for the reasons in the
+section above.
+
+The broker of 8bf9a54 ran on the build VM (Linux, x86_64, 10 CPUs, 4.4 GB of memory), started as in
+the section above with the listener on `[::]:39092`. Runs, each on a fresh cluster:
+
+1. `MODE=ceiling`, with the default timeout of 5 minutes: all 147 names of `reference.pass`; passed
+   145, failed 2 (574 s, with the clone and the first build).
+2. The 145 in allow mode: passed 145 (201 s).
+3. The 145 in allow mode with short job settings: passed 145 (202 s). SeaweedFS counted 182 deletes.
+   The settings were `MDS_RETENTION_INTERVAL_MS=5000`, `MDS_PRODUCER_HISTORY_MS=30000`,
+   `MDS_GC_DELAY_MS=30000` and `MDS_ORPHAN_SWEEP_DELAY_MS=60000`. With the default settings a file is
+   deleted 10 minutes or more after it is no longer needed, which is longer than run 2.
+
+- `TestConsumeRegex` fails with "topic __consumer_offsets is not in metadata" (K14).
+- `TestClient_Produce` reaches the 5 minute timeout, as before.
+
+No test of `pkg/kgo` sends DeleteRecords.
