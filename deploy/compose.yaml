@@ -1,0 +1,94 @@
+# The whole system on one machine: DynamoDB Local, SeaweedFS (S3), a step that creates the DynamoDB
+# tables, the metadata store (pulicat) and one broker, which clients reach at localhost:9092.
+#   podman compose -f deploy/compose.yaml up -d --build    starts it
+#   podman compose -f deploy/compose.yaml down             stops it and keeps its data
+#   podman compose -f deploy/compose.yaml down -v          stops it and deletes its data
+# `docker compose` works the same. The keys are dummies, and nothing here talks to AWS.
+#
+# The broker tells every client to connect to localhost:9092. A client in a container finds it there
+# when it shares the broker's network (`--network container:mds-broker`), as tools/benchmark-smoke.sh
+# does.
+#
+# No service waits for another. Pulicat exits while its tables do not exist, the broker exits when
+# pulicat has not answered for 30 s, and both are started again. So errors in the first seconds are
+# normal. `depends_on` is left out because podman-compose 1.6.0 and older do not start a service when
+# the one it depends on needed a step to finish first.
+name: mds
+
+# podman-compose puts the containers in a pod, whose network no container outside it may share.
+x-podman:
+  in_pod: false
+
+services:
+  dynamodb:
+    image: docker.io/amazon/dynamodb-local:3.3.2
+    command: -Xmx300m -jar DynamoDBLocal.jar -sharedDb -dbPath /data -disableTelemetry
+    user: root # the volume belongs to root
+    volumes: ["dynamodb-data:/data"]
+    mem_limit: 500m
+
+  s3:
+    image: docker.io/chrislusf/seaweedfs:4.56
+    command: mini -dir=/data -bucket=mds -master.telemetry=false
+    environment:
+      GOMEMLIMIT: 600MiB
+    volumes: ["s3-data:/data"]
+    mem_limit: 800m
+
+  # Creates the tables and ends. A table that exists already is left as it is.
+  tables:
+    image: docker.io/amazon/dynamodb-local:3.3.2 # it has curl
+    entrypoint: ["bash", "-ec"]
+    command:
+      - |
+        # The log tables come first, because pulicat starts once it finds the meta tables. Every try is
+        # a new curl: one that tries again by itself remembers for 30 s that a name was not found.
+        for table in cluster-log groups-log cluster-meta groups-meta; do
+          until curl -sS http://dynamodb:8000 \
+            -H 'Content-Type: application/x-amz-json-1.0' \
+            -H 'X-Amz-Target: DynamoDB_20120810.CreateTable' \
+            -H 'Authorization: AWS4-HMAC-SHA256 Credential=dummy/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=0' \
+            -d '{"TableName": "'"$$table"'", "BillingMode": "PAY_PER_REQUEST",
+                 "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"},
+                                          {"AttributeName": "sk", "AttributeType": "S"}],
+                 "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"},
+                               {"AttributeName": "sk", "KeyType": "RANGE"}]}'
+          do sleep 1; done
+        done
+
+  pulicat:
+    image: localhost/manifester:local
+    build:
+      context: ..
+      dockerfile: deploy/Containerfile
+    command: serve --roles=pulicat
+    environment:
+      PULICAT_BACKEND: dynamo
+      PULICAT_DYNAMO_ENDPOINT: http://dynamodb:8000
+      PULICAT_STATIC_ACCESS_KEY: dummy
+      PULICAT_STATIC_SECRET_KEY: dummysecret
+      PULICAT_CLUSTER_META_TABLE: cluster-meta
+      PULICAT_CLUSTER_LOGLET_TABLE: cluster-log
+      PULICAT_GROUPS_META_TABLE: groups-meta
+      PULICAT_GROUPS_LOGLET_TABLE: groups-log
+    restart: on-failure
+    mem_limit: 300m
+
+  broker:
+    image: localhost/manifester:local # built for pulicat above
+    container_name: mds-broker
+    command: serve --roles=broker
+    ports: ["127.0.0.1:9092:9092"]
+    environment:
+      MDS_CLUSTER_ADDR: pulicat:50051
+      MDS_GROUPS_ADDR: pulicat:50053
+      MDS_S3_BUCKET: mds
+      MDS_S3_ENDPOINT: http://s3:8333
+      MDS_STATIC_ACCESS_KEY: dummy
+      MDS_STATIC_SECRET_KEY: dummysecret
+    restart: on-failure
+    mem_limit: 1g # the broker sizes its cache and its limits by this
+
+volumes:
+  dynamodb-data:
+  s3-data:

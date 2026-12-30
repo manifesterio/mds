@@ -63,6 +63,35 @@ bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic logs \
 
 To clean up, stop MDS with Ctrl-C and run `podman rm -f mds-s3`.
 
+## Run everything in containers
+
+You need Docker, or Podman with `docker-compose` or with `podman-compose` 1.2 or newer, and 4 GB of
+memory for them. This command builds MDS and starts one broker, the metadata store on DynamoDB Local,
+and a local S3 server:
+
+```sh
+podman compose -f deploy/compose.yaml up -d --build
+```
+
+The first build takes several minutes. The broker then serves clients at `localhost:9092`. The quick
+start uses the same port, so stop it first. In the first seconds the logs show errors, because the
+metadata store restarts until its tables exist.
+
+To put a load on the running broker, run the
+[OpenMessaging Benchmark](https://github.com/openmessaging/benchmark). The script needs Python 3:
+
+```sh
+tools/benchmark-smoke.sh
+```
+
+For four minutes, one producer writes 2,000 records of 1 KiB a second to 4 partitions and one
+consumer reads them. The script then prints the rates and the latencies. It fails if a write failed
+or if the system did not keep up. The run shows that the system carries this load, not how much it
+can carry.
+
+To stop everything and delete its data, run `podman compose -f deploy/compose.yaml down -v`. With
+Docker, use `docker compose` and `ENGINE=docker tools/benchmark-smoke.sh`.
+
 ## Kafka compatibility
 
 MDS speaks the Kafka 3.9.1 wire protocol: produce, fetch, idempotent producers, classic consumer
