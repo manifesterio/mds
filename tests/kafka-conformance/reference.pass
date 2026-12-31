@@ -89,3 +89,7 @@ rebalance::two_members_joining_at_once_end_in_one_generation
 sync_group::bad_generation_or_member_is_refused
 sync_group::each_member_gets_the_assignment_the_leader_gave_it
 sync_group::one_member_lifecycle
+tls::a_plaintext_request_gets_no_answer_and_the_connection_closes
+tls::api_versions_after_the_handshake
+tls::metadata_names_a_broker_that_serves_tls
+tls::produce_then_fetch_returns_the_same_records

@@ -1,0 +1,2 @@
+# Scenarios that the manifester broker is expected to pass over TLS. One name per line, sorted.
+# Each name must also be in reference.tls.pass.

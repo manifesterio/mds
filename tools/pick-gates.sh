@@ -9,7 +9,8 @@
 set -euo pipefail
 
 gates=(check check-all sim-pulicat-sm sim-pulicat sim-kafka
-    compat-reference compat-franz-go compat-kafka-cli compat-librdkafka compat-kafka-java)
+    compat-reference compat-franz-go compat-kafka-cli compat-kafka-cli-tls compat-librdkafka
+    compat-kafka-java)
 
 if [[ "${1:-}" == all ]]; then
     printf 'run %s: every gate runs\n' "${gates[@]}"
@@ -21,7 +22,7 @@ lists="" sm="" pulicat="" kafka="" compat=""
 while IFS= read -r file; do
     # An allow list counts for `check`, whatever else it counts for below.
     case "$file" in
-        tests/kafka-conformance/manifester.allow | tools/compat/*/tests.allow | tools/check-allow-lists.sh)
+        tests/kafka-conformance/manifester.allow | tools/compat/*/tests.allow | tools/compat/*/tests.tls.allow | tools/check-allow-lists.sh)
             lists="${lists:-$file}" ;;
     esac
     case "$file" in

@@ -113,8 +113,9 @@ jobs:
       matrix:
         gate: ${{ fromJSON(needs.start.outputs.gates) }}
     env:
-      # These four need a broker at localhost:19092. It is the reference broker, Apache Kafka.
-      BROKER: ${{ contains(fromJSON('["compat-franz-go", "compat-kafka-cli", "compat-librdkafka", "compat-kafka-java"]'), matrix.gate) }}
+      # These five need a broker at localhost:19092. It is the reference broker, Apache Kafka.
+      # compat-kafka-cli-tls reaches it at its TLS listener, localhost:19093.
+      BROKER: ${{ contains(fromJSON('["compat-franz-go", "compat-kafka-cli", "compat-kafka-cli-tls", "compat-librdkafka", "compat-kafka-java"]'), matrix.gate) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,6 +138,7 @@ jobs:
         run: tools/kafka-reference.sh stop && tools/kafka-reference.sh start
         env:
           KAFKA_NUM_PARTITIONS: ${{ matrix.gate == 'compat-librdkafka' && '4' || '' }}
+          KAFKA_REF_TLS_PORT: ${{ matrix.gate == 'compat-kafka-cli-tls' && '19093' || '' }}
       - run: BASE_REF="$(git merge-base HEAD origin/main)" mise exec -- make ${{ matrix.gate }}
       - name: Stop the reference broker
         if: always() && env.BROKER == 'true'
@@ -159,4 +161,4 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: >-
           gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f context="All gates" -f state="$STATE"
-          -f description="$(jq length <<<"$GATES") of 10 gates needed: $STATE" -f target_url="$RUN_URL" --silent
+          -f description="$(jq length <<<"$GATES") of 11 gates needed: $STATE" -f target_url="$RUN_URL" --silent

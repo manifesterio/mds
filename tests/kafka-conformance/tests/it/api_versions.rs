@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use mds_kafka_broker_core::advertised::APIS;
-use mds_kafka_conformance::{Case, Ctx, Failure, case};
+use mds_kafka_conformance::{Case, Client, Ctx, Failure, case};
 use mds_kafka_protocol::{ApiVersionsRequest, ErrorCode};
 
 use crate::common::{connect, expect_code, expect_eq, send};
@@ -32,16 +32,15 @@ pub fn cases() -> Vec<Case> {
 }
 
 /// The keys of an answer, with their ranges.
-async fn advertised_keys(
-    ctx: &Ctx,
+pub async fn advertised_keys(
+    client: &mut Client,
     step: &'static str,
     version: i16,
 ) -> Result<BTreeMap<i16, (i16, i16)>, Failure> {
-    let mut client = connect(ctx).await?;
     let mut request = ApiVersionsRequest::default();
     request.client_software_name = Some("conformance".to_owned());
     request.client_software_version = Some("1".to_owned());
-    let answer = send(&mut client, step, version, request).await?;
+    let answer = send(client, step, version, request).await?;
     expect_code(step, ErrorCode::None, answer.error_code)?;
     let keys = answer.api_keys.unwrap_or_default();
     Ok(keys
@@ -52,7 +51,8 @@ async fn advertised_keys(
 
 async fn ranges_equal_the_apis_table(ctx: Ctx) -> Result<(), Failure> {
     for &(step, version) in VERSIONS {
-        for (key, (min, max)) in advertised_keys(&ctx, step, version).await? {
+        let mut client = connect(&ctx).await?;
+        for (key, (min, max)) in advertised_keys(&mut client, step, version).await? {
             let Some(api) = APIS.iter().find(|api| api.key == key) else {
                 return Err(Failure::new(
                     step,

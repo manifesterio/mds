@@ -36,6 +36,26 @@ about member assignments beyond DescribeGroups).
 
 Failures on the reference: none.
 
+## Over TLS
+
+```
+KAFKA_REF_TLS_PORT=19093 tools/kafka-reference.sh start
+TLS=1 MODE=reference tools/compat/kafka-cli/run.sh   # rewrites reference.tls.pass
+make compat-kafka-cli-tls                            # only the names in tests.tls.allow
+tools/kafka-reference.sh stop
+```
+
+With `TLS=1` every tool reads a client configuration file with `security.protocol=SSL` and a PEM
+trust store (`TLS_CA`, default: the certificate the reference made). Its option is
+`--producer.config` for the console producer, `--consumer.config` for the console consumer and
+`--command-config` for the others. The certificate names `localhost` and `127.0.0.1`, so the tools
+must reach the broker by one of those.
+
+On the reference, 2026-12-31, on a Linux build VM: 17 passed, 0 failed, 93 s, against 83 s for the
+plaintext run on the same broker. `reference.tls.pass` holds the same 17 names as `reference.pass`.
+Five runs over TLS that day, each against a fresh Kafka 3.9.1, passed the same 17. Given a
+certificate that did not sign the broker's, `broker_api_versions` fails.
+
 ## Notes on assertions
 
 - Topic delete and group list are polled for up to 30 s, because deletion settles asynchronously.

@@ -5,6 +5,8 @@
 //! - `KAFKA_TARGET=manifester`, the default, runs the cases named in `manifester.allow` and
 //!   reports the others as ignored. Without `KAFKA_BOOTSTRAP` it runs them on a broker and a
 //!   pulicat server it starts itself (`common::local`).
+//! - `KAFKA_TLS_BOOTSTRAP` and `KAFKA_TLS_CA` name the target's TLS listener and the certificate to
+//!   trust. The run of `common::local` starts its own.
 //! - `CONFORMANCE_REPORT=1` also runs the other cases on `manifester`, prints the ones that pass
 //!   but are not allow-listed, and never fails because of them.
 //! - `CONFORMANCE_SEED` repeats the random names of an earlier run.
@@ -45,6 +47,7 @@ pub mod offset_fetch;
 pub mod produce;
 pub mod rebalance;
 pub mod sync_group;
+pub mod tls;
 
 use std::{
     env, process,
@@ -89,6 +92,7 @@ fn files() -> Vec<(&'static str, Vec<Case>)> {
         ("offset_fetch", offset_fetch::cases()),
         ("rebalance", rebalance::cases()),
         ("sync_group", sync_group::cases()),
+        ("tls", tls::cases()),
     ]
 }
 
@@ -169,6 +173,7 @@ fn main() {
         let local = common::local::start(&runtime)
             .unwrap_or_else(|e| fail(&format!("cannot start a broker and pulicat: {e}")));
         target.bootstrap.clone_from(&local.bootstrap);
+        target.tls.clone_from(&local.tls);
         local
     });
 

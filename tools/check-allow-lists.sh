@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fails when a change removes a name from an allow-list: tests/kafka-conformance/manifester.allow and
-# tools/compat/*/tests.allow. Adding names is fine. A name is the first word of a line that is not
+# tools/compat/*/tests.allow and tests.tls.allow. Adding names is fine. A name is the first word of a line that is not
 # blank and does not start with #.
 #   tools/check-allow-lists.sh [base-ref]
 # The working tree is compared with the base ref: the argument, else $BASE_REF, else the merge base of
@@ -30,7 +30,7 @@ names() { { grep -Ev '^[[:space:]]*(#|$)' || true; } | awk '{print $1}' | LC_ALL
 
 removed=0
 files="$(git ls-tree -r --name-only "$base" tests tools |
-    grep -E '^(tests/kafka-conformance/manifester\.allow|tools/compat/[^/]+/tests\.allow)$' || true)"
+    grep -E '^(tests/kafka-conformance/manifester\.allow|tools/compat/[^/]+/tests(\.tls)?\.allow)$' || true)"
 while IFS= read -r file; do
     [[ -n "$file" ]] || continue
     now=""

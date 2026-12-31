@@ -9,7 +9,7 @@ for comparison.
 
 | Test suite | Pass on MDS | Pass on Kafka 3.9.1 | Findings |
 |---|--:|--:|---|
-| [MDS conformance suite](../../tests/kafka-conformance) | 90 | 91 | |
+| [MDS conformance suite](../../tests/kafka-conformance) | 90 | 95 | |
 | franz-go 1.22.4 | 145 | 147 | [franz-go](franz-go/FINDINGS.md) |
 | librdkafka 2.16.0 | 75 | 77 | [librdkafka](librdkafka/FINDINGS.md) |
 | Kafka's Java integration tests 3.9.1 | 113 | 117 | [kafka-java](kafka-java/FINDINGS.md) |
@@ -55,6 +55,26 @@ To run every suite against Apache Kafka 3.9.1 instead, use `make compat-referenc
 - `tests.allow` lists those that also pass on MDS. For the conformance suite it is
   `manifester.allow`.
 - `make check` fails if a change removes a name from any allow-list.
+
+## Over TLS
+
+The reference serves TLS as well when `KAFKA_REF_TLS_PORT` is set. It asks for no client certificate
+and makes a new self-signed certificate at each start:
+
+```sh
+KAFKA_REF_TLS_PORT=19093 tools/kafka-reference.sh start
+tools/conformance-reference.sh      # the cases, the TLS ones included
+make compat-kafka-cli-tls           # Kafka's command-line tools with security.protocol=SSL
+tools/kafka-reference.sh stop
+```
+
+The TLS run of the command-line tools has files of its own in [kafka-cli](kafka-cli):
+`reference.tls.pass` lists the scenarios that pass on Apache Kafka 3.9.1 over TLS, and
+`tests.tls.allow` those that also pass on MDS. MDS does not serve TLS yet, so that list is empty
+and `make compat-kafka-cli-tls` runs no scenario.
+
+A conformance case reaches a TLS listener at `KAFKA_TLS_BOOTSTRAP` and trusts the PEM file at
+`KAFKA_TLS_CA`, an absolute path. A run without `KAFKA_BOOTSTRAP` starts a TLS broker of its own.
 
 ## Beyond compatibility
 
