@@ -4,7 +4,7 @@ use bytes::Bytes;
 use mds_kafka_broker_core::advertised::advertised;
 use mds_kafka_broker_core::cluster::Broker;
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
-use mds_kafka_broker_server::config::BrokerConfig;
+use mds_kafka_broker_server::config::{BrokerConfig, TlsFiles};
 use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle::{Process, StartError, start};
 use mds_kafka_broker_server::listener::Accepted;
@@ -13,14 +13,20 @@ use mds_kafka_broker_storage::values::BrokerValue;
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, ApiVersionsResponse, Frame, Header, Request};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use prost::Message as _;
+use rustls::pki_types::{CertificateDer, ServerName};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
 
 // The storage crate's helpers that only its own tests call are unused here.
@@ -80,7 +86,7 @@ pub async fn start_with(
 }
 
 /// Starts a broker of `config` on `kv`, `bucket` and the `groups` table with the wall clock `wall`.
-async fn start_configured(
+pub async fn start_configured(
     kv: Kv,
     bucket: &Bucket,
     groups: &Fake,
@@ -243,16 +249,21 @@ impl Serving {
 
     /// A new connection to the broker.
     pub async fn connect(&self) -> Conn {
-        self.connect_with(false).await
+        self.connect_with(false, 64 * 1024).await
+    }
+
+    /// A new connection that holds at most `buffer` bytes in each direction.
+    pub async fn connect_buffered(&self, buffer: usize) -> Conn {
+        self.connect_with(false, buffer).await
     }
 
     /// A new connection whose broker end panics when the broker reads it.
     pub async fn connect_panicking(&self) -> Conn {
-        self.connect_with(true).await
+        self.connect_with(true, 64 * 1024).await
     }
 
-    async fn connect_with(&self, panics: bool) -> Conn {
-        let (client, io) = tokio::io::duplex(64 * 1024);
+    async fn connect_with(&self, panics: bool, buffer: usize) -> Conn {
+        let (client, io) = tokio::io::duplex(buffer);
         let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let server = ServerEnd { io, panics };
         self.feed
@@ -309,11 +320,12 @@ impl AsyncWrite for ServerEnd {
 
 /// The client end of a connection.
 #[derive(Debug)]
-pub struct Conn(pub DuplexStream);
+pub struct Conn<Io = DuplexStream>(pub Io);
 
-impl Conn {
+impl<Io: AsyncRead + AsyncWrite + Unpin> Conn<Io> {
     pub async fn send(&mut self, bytes: &[u8]) {
         self.0.write_all(bytes).await.unwrap();
+        self.0.flush().await.unwrap();
     }
 
     /// One whole frame, size prefix included; `None` when the broker closed the connection.
@@ -369,6 +381,96 @@ impl Conn {
             .await
             .expect("an answer, not a closed connection");
         decode_answer(frame, version)
+    }
+}
+
+/// A self-signed certificate for `localhost` and its key, in a temporary folder of their own that
+/// is removed on drop.
+#[derive(Debug)]
+pub struct Certified {
+    folder: PathBuf,
+    /// The certificate and the key, each in a file of its own.
+    pub files: TlsFiles,
+    pub cert_pem: String,
+    pub key_pem: String,
+    der: CertificateDer<'static>,
+}
+
+impl Certified {
+    pub fn localhost() -> Self {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let name = format!(
+            "mds-tls-{}-{}",
+            std::process::id(),
+            MADE.fetch_add(1, SeqCst)
+        );
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let files = TlsFiles {
+            cert: folder.join("cert.pem"),
+            key: folder.join("key.pem"),
+        };
+        let (cert_pem, key_pem) = (made.cert.pem(), made.key_pair.serialize_pem());
+        std::fs::write(&files.cert, &cert_pem).unwrap();
+        std::fs::write(&files.key, &key_pem).unwrap();
+        Self {
+            folder,
+            files,
+            cert_pem,
+            key_pem,
+            der: made.cert.der().clone(),
+        }
+    }
+
+    /// The path of `name` in the folder, which nothing has written.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.folder.join(name)
+    }
+
+    /// A file `name` in the folder that holds `content`.
+    pub fn file(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.path(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// A broker on a new fake that serves TLS with this certificate, running.
+    pub async fn serving(&self) -> Serving {
+        let files = self.files.clone();
+        Serving::configured(|config| config.tls = Some(files)).await
+    }
+
+    /// The TLS handshake of a client that trusts only this certificate. A failure hands back the
+    /// connection under it.
+    pub async fn handshake(
+        &self,
+        conn: Conn,
+    ) -> Result<Conn<TlsStream<DuplexStream>>, (io::Error, DuplexStream)> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from("localhost").unwrap();
+        let connecting = TlsConnector::from(Arc::new(config)).connect(name, conn.0);
+        connecting.into_fallible().await.map(Conn)
+    }
+
+    /// A TLS connection to `serving`.
+    pub async fn connect(&self, serving: &Serving) -> Conn<TlsStream<DuplexStream>> {
+        let conn = serving.connect().await;
+        let handshake = self.handshake(conn).await;
+        handshake.unwrap_or_else(|(error, _)| panic!("expected a TLS handshake, got {error}"))
+    }
+}
+
+impl Drop for Certified {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
 

@@ -17,4 +17,5 @@ pub mod lifecycle;
 pub mod list_offsets;
 pub mod listener;
 pub mod produce;
+pub mod tls;
 pub mod topics;

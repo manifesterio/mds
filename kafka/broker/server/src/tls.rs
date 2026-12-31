@@ -1,22 +1,25 @@
 //! TLS for the listener: the certificate and key it is given, and the handshake of a connection.
 use crate::config::TlsFiles;
+use rustls::ServerConfig;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 /// How long a client may take over the handshake, so that one that stops in the middle of it does
 /// not hold its connection for ever.
-#[expect(dead_code, reason = "the handshake is not built yet")]
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// What the listener needs to accept a TLS connection.
 #[derive(Clone)]
 pub struct Tls {
-    #[expect(dead_code, reason = "the handshake is not built yet")]
     acceptor: TlsAcceptor,
 }
 
@@ -44,19 +47,100 @@ impl Tls {
     ///
     /// # Errors
     /// The files cannot be used; see [`TlsError`].
+    ///
+    /// # Panics
+    /// Never: the provider it names has cipher suites for TLS 1.2 and 1.3.
     pub fn load(files: &TlsFiles) -> Result<Tls, TlsError> {
-        unimplemented!("loading the certificate and key files is not built")
+        // The key first: the older form of a key with a passphrase is not readable PEM, so the
+        // certificates of a file that holds both cannot be read before it is refused.
+        let key = private_key(&files.key)?;
+        let chain = certificates(&files.cert)?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the provider has cipher suites for TLS 1.2 and 1.3")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|source| TlsError::KeyMismatch {
+                cert: files.cert.clone(),
+                key: files.key.clone(),
+                source,
+            })?;
+        Ok(Tls {
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+        })
     }
 
     /// Completes the handshake on `io`, or `None` when it fails or takes longer than
     /// [`HANDSHAKE`].
-    #[expect(dead_code, reason = "the listener does not serve TLS yet")]
     pub(crate) async fn accept<Io>(&self, io: Io) -> Option<TlsStream<Io>>
     where
         Io: AsyncRead + AsyncWrite + Unpin,
     {
-        unimplemented!("the TLS handshake is not built")
+        match timeout(HANDSHAKE, self.acceptor.accept(io)).await {
+            Ok(Ok(stream)) => return Some(stream),
+            Ok(Err(error)) if only_closed(&error) => {
+                tracing::debug!(%error, "a client closed during the TLS handshake");
+            }
+            Ok(Err(error)) => tracing::warn!(
+                %error,
+                "the TLS handshake failed: the client is plaintext or does not trust the certificate"
+            ),
+            Err(_) => tracing::debug!("a client did not complete the TLS handshake in time"),
+        }
+        None
     }
+}
+
+/// Whether a handshake failed only because the peer went away.
+fn only_closed(error: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
+}
+
+/// The private key in the PEM file `path`, which must have no passphrase.
+fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
+    let text = read(path)?;
+    // rustls passes over the label of an encrypted key, and takes the header of the older form
+    // for damaged PEM.
+    let encrypted = text.split(|&byte| byte == b'\n').any(|line| {
+        line.trim_ascii() == b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+            || line.starts_with(b"Proc-Type: 4,ENCRYPTED")
+    });
+    let path = path.to_owned();
+    if encrypted {
+        return Err(TlsError::EncryptedKey { path });
+    }
+    PrivateKeyDer::from_pem_slice(&text).map_err(|error| match error {
+        pem::Error::NoItemsFound => TlsError::NoPrivateKey { path },
+        error => damaged(path, &error),
+    })
+}
+
+/// The certificates in the PEM file `path`, in the order it holds them.
+fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let text = read(path)?;
+    let chain: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(&text).collect();
+    let chain = chain.map_err(|error| damaged(path.to_owned(), &error))?;
+    if chain.is_empty() {
+        return Err(TlsError::NoCertificate {
+            path: path.to_owned(),
+        });
+    }
+    Ok(chain)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, TlsError> {
+    std::fs::read(path).map_err(|source| TlsError::Unreadable {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// A file whose PEM is damaged is one that cannot be read.
+fn damaged(path: PathBuf, error: &pem::Error) -> TlsError {
+    let source = io::Error::new(io::ErrorKind::InvalidData, error.to_string());
+    TlsError::Unreadable { path, source }
 }
 
 /// Prints nothing of the acceptor, which holds the private key.

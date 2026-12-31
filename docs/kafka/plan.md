@@ -1325,6 +1325,23 @@ another kind is a weak guide.
   is stopped while the build VM is up, so pushes wait until it is started again.
 - Not objected to, so they stand: the names of the two settings, the 10 s handshake limit, and a
   `make` target and an allow-list file of their own for the kafka-cli TLS run.
+- Settled on 2026-12-31, at the start of C20b: loading the certificate and the key, and the tests
+  for files that cannot be used, are built in C20b and not in C20c. Reason: the handshake tests need
+  a loaded certificate, and they then take the same path as a broker that starts. C20c keeps the
+  binary's two settings, DescribeConfigs and the allow-lists. The other way was a public constructor
+  from a rustls configuration, which is what solace-nisshi has.
+- Settled on 2026-12-31, while C20b ran: C20c also takes `--tls-cert=` and `--tls-key=` on the
+  command line, and a flag overrides its variable (K79, amended). The `manifester` system has 29
+  lines left in its budget, so C20c stops and asks if the flags do not fit.
+- Settled on 2026-12-31, while C20b ran: a key with a passphrase is accepted (K79, amended), which
+  takes "A key with a passphrase" out of the Out list above. It is a checkpoint of its own, C20b2,
+  after C20b: its types first, then tests that fail, then the code. C20b is built as briefed and
+  refuses such a key until then. Cost: about 110 more lines in `kafka`, by the size of the same code
+  in solace-nisshi, so the system gains about 310 lines and not 200; the budget of 13,400 is not
+  raised. It needs a crate for encrypted PKCS#8, `pkcs8` in solace-nisshi, and what that crate needs;
+  the list is shown at C20b2 before it is committed.
+- Settled on 2026-12-31, at C20-0: a damaged PEM file is reported as a file that cannot be read.
+  Reason: Kafka 3.9.1 reports every unusable key store with one message and its cause.
 
 ## Open questions
 

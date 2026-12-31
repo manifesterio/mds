@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["rt", "macros", "time", "test-util", "io-ut
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 prost = "0.14"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [lints]
 workspace = true

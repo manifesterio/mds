@@ -1064,3 +1064,19 @@ Decided on 2026-12-29.**
 - Reason: a client outside a private network needs encryption. One listener keeps the broker
   record, Metadata and the same-zone answer as they are (K53, K54). Kafka 3.9.1 can serve several
   listeners at once; this broker serves one.
+- Amended on 2026-12-31: the command line can name the same two files, with `--tls-cert=` and
+  `--tls-key=` on `manifester serve`. A flag overrides its variable, as `--roles=` overrides
+  `MANIFESTER_ROLES`. The rule of both or neither holds for what is left after that, so one file may
+  come from a flag and the other from a variable. Reason: the owner asked for it. solace-nisshi
+  takes `--cert` and `--key`, and Kafka 3.9.1 takes `--override ssl.keystore.location=...` over its
+  properties file.
+- Amended on 2026-12-31: a key with a passphrase is accepted. This replaces "A key with a
+  passphrase is refused" above. The passphrase is read from a file, named by
+  `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` or `--tls-key-passphrase-file=`; a trailing newline is not part
+  of it. Only an encrypted PKCS#8 key (`ENCRYPTED PRIVATE KEY`) is accepted. The older form
+  (`Proc-Type: 4,ENCRYPTED`) is refused with a message that says how to convert it. An encrypted
+  key with no passphrase, a wrong passphrase, or a passphrase file that cannot be read stops the
+  broker. Reason: the owner asked for it, because Kafka 3.9.1 accepts such a key (`ssl.key.password`,
+  PKCS#8 for a PEM key store) and solace-nisshi does (`--key-passphrase-file`). The passphrase comes
+  from a file, as in solace-nisshi, and not from a variable's value, so that it is not in the
+  process's environment.
