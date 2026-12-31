@@ -22,6 +22,7 @@ pub enum Record {
     IngestCounter,
     CommittedFile,
     File,
+    DeadFile,
     ProducerOwner,
     Taken,
     HighWatermark,
@@ -68,6 +69,7 @@ impl Record {
             ["f", n] if int(n) => Self::Fence,
             ["i", n] if int(n) => Self::CommittedFile,
             ["w", run, seq] if int(run) && int(seq) => Self::File,
+            ["gc", run, due, seq] if int(run) && int(due) && int(seq) => Self::DeadFile,
             ["po", n] if int(n) => Self::ProducerOwner,
             ["pt", n] if int(n) => Self::Taken,
             ["d", t, p, "l"] if int(t) && int(p) => Self::HighWatermark,
@@ -100,6 +102,7 @@ impl Record {
             Self::IngestCounter => "files committed",
             Self::CommittedFile => "file record",
             Self::File => "file in S3 (run/seq)",
+            Self::DeadFile => "dead file, due for deletion (run/due/seq)",
             Self::ProducerOwner => "producer owner",
             Self::Taken => "producer taken from run",
             Self::HighWatermark => "high watermark",
@@ -143,7 +146,7 @@ impl Record {
             | Self::LogStart
             | Self::GroupCounter => decode_counter(value)
                 .map_or_else(|e| format!("{} ({e})", raw(value)), |n| n.to_string()),
-            Self::TopicName | Self::TopicId | Self::GroupName => raw(value),
+            Self::TopicName | Self::TopicId | Self::GroupName | Self::DeadFile => raw(value),
         }
     }
 }
@@ -203,6 +206,10 @@ mod tests {
             run: RunId(4),
             seq: 2,
         };
+        let dead = keys::DeadFile {
+            file,
+            due_ms: 1_800_000_000_000,
+        };
         vec![
             ("cluster", keys::cluster(), Record::Cluster),
             ("topics", keys::topics(), Record::TopicCounter),
@@ -230,6 +237,7 @@ mod tests {
                 Record::CommittedFile,
             ),
             ("file", keys::file(file), Record::File),
+            ("dead_file", keys::dead_file(dead), Record::DeadFile),
             (
                 "producer_owner",
                 keys::producer_owner(ProducerId(1000)),
@@ -269,12 +277,17 @@ mod tests {
         ]
     }
 
-    /// The functions of `keys` that build a prefix to scan, not a key that holds a value.
+    /// The functions of `keys` that build a prefix or a bound of a scan, not a key that holds a
+    /// value.
     const PREFIXES: &[&str] = &[
         "entries",
         "group_members",
         "generation_members",
         "group_offsets",
+        "topic_data",
+        "files",
+        "dead_files",
+        "dead_files_end",
     ];
 
     #[test]
@@ -317,6 +330,8 @@ mod tests {
             "d/1/2",
             "d/1/2/l/x",
             "w/1",
+            "gc/1/2",
+            "gc/1/x/2",
             "gm/1/2",
             "nope",
         ] {
