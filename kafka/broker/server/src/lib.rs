@@ -7,7 +7,7 @@
 //! share, `writer` gathers produced batches into files, keeps them in `segments` and commits them,
 //! `topics` keeps the topics produce requests name, `reader` finds the stored bytes of an offset
 //! with `segments`, the files kept in memory, and `watermarks`, the ends of the logs, and `gate` is
-//! the room the requests a broker holds may take.
+//! the room the requests a broker holds may take, and `tls` is what the listener needs for TLS.
 //!
 //! The library installs no `tracing` subscriber; the host process does.
 #![forbid(unsafe_code)]
@@ -30,6 +30,7 @@ pub mod listener;
 pub mod reader;
 pub mod segments;
 pub mod state;
+pub mod tls;
 pub mod topics;
 pub mod watermarks;
 pub mod writer;

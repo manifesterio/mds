@@ -1,7 +1,15 @@
 //! What one broker process is told to be.
 use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
+use std::path::PathBuf;
 use std::time::Duration;
+
+/// The certificate chain and the private key, as PEM files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
 
 /// The settings of one broker process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,6 +18,8 @@ pub struct BrokerConfig {
     /// The host and port that clients are told to connect to.
     pub advertised_host: String,
     pub advertised_port: u16,
+    /// With `None` the listener is plaintext; with `Some` it serves TLS only.
+    pub tls: Option<TlsFiles>,
     /// The zone this broker is in, if it has one.
     pub zone: Option<Zone>,
     /// The partition count of an auto-created topic. Only the first broker to start sets it for
@@ -57,6 +67,7 @@ impl BrokerConfig {
             node_id,
             advertised_host,
             advertised_port,
+            tls: None,
             zone: None,
             num_partitions: 1,
             auto_create_topics: true,

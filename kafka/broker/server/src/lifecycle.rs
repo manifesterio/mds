@@ -10,6 +10,7 @@ use crate::listener::{Accepted, serve};
 use crate::reader::Reader;
 use crate::segments::Segments;
 use crate::state::BrokerState;
+use crate::tls::{Tls, TlsError};
 use crate::topics::ProduceTopics;
 use crate::watermarks::Watermarks;
 use crate::writer::{Tools, Writer};
@@ -64,6 +65,7 @@ pub struct Process {
     clients: Kv,
     cluster: Cluster,
     env: Env,
+    tls: Option<Tls>,
     gate: ReadGate,
     fetch_gate: ReadGate,
 }
@@ -79,6 +81,8 @@ pub enum StartError {
     /// Pulicat did not answer within the ready timeout, which is given.
     NotReady(Duration),
     Store(StoreError),
+    /// The certificate and key files cannot be used.
+    Tls(TlsError),
 }
 
 /// Opens the cluster record, writing it from the configuration if this is the first broker, and
@@ -90,7 +94,7 @@ pub enum StartError {
 ///
 /// # Errors
 /// `NotReady` when pulicat did not answer in time; `Store` when it refused or the record is
-/// corrupt.
+/// corrupt; `Tls` when the certificate and key files cannot be used.
 pub async fn start(
     config: BrokerConfig,
     cluster: Kv,
@@ -98,6 +102,8 @@ pub async fn start(
     store: Arc<dyn ObjectStore>,
     env: Env,
 ) -> Result<Process, StartError> {
+    let tls = config.tls.as_ref().map(Tls::load).transpose();
+    let tls = tls.map_err(StartError::Tls)?;
     let clients = cluster.sharing(CLIENT_CALLS);
     let commits = Commits::new(cluster.clone());
     let registry = Registry::new(cluster.clone());
@@ -149,6 +155,7 @@ pub async fn start(
         registry,
         cluster: opened,
         env,
+        tls,
     })
 }
 
@@ -267,6 +274,7 @@ impl Process {
             cluster,
             this,
             wall,
+            self.tls.clone(),
         )
     }
 
@@ -449,6 +457,7 @@ impl fmt::Display for StartError {
         match self {
             Self::NotReady(waited) => write!(f, "pulicat did not answer within {waited:?}"),
             Self::Store(e) => write!(f, "could not open the cluster: {e}"),
+            Self::Tls(e) => write!(f, "could not set up TLS: {e}"),
         }
     }
 }
