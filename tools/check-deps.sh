@@ -10,6 +10,7 @@
 #   pulicat-server                : must not depend on pulicat-sim
 #   pulicat-proto                 : depends on no other pulicat crate
 #   pulicat-cli                   : no crate depends on it
+#   mds-inspect                   : no crate depends on it (a debugging tool, never shipped)
 #   pulicat-server-sim            : only manifester-cluster-sim may depend on it, and
 #                                   mds-kafka-conformance as a dev-dependency
 #   tracing-subscriber            : only the binary packages listed in log_installers may have it
@@ -156,6 +157,9 @@ while read -r pkg dep kind pkg_folder dep_folder; do
     fi
     if [[ "$dep" == "pulicat-cli" ]]; then
         fail "$pkg must not depend on pulicat-cli ($kind)"
+    fi
+    if [[ "$dep" == "mds-inspect" ]]; then
+        fail "$pkg must not depend on mds-inspect ($kind)"
     fi
     if [[ "$dep" == "pulicat-server-sim" && "$pkg" != "manifester-cluster-sim" ]] && ! conformance_dev "$pkg" "$dep" "$kind"; then
         fail "$pkg must not depend on pulicat-server-sim ($kind)"

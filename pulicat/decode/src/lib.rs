@@ -1,4 +1,6 @@
-//! Turns stored values (hex text) into readable JSON, one line per value.
+//! Turns stored values into readable JSON: the chain record and log entries of a virtual table,
+//! from their bytes or from hex text, one line per value. `pulicat decode` and the `mds-inspect`
+//! debugging tool use it.
 use pulicat_core::{
     Chain, Condition, DataEntry, Entry, EntryV, Garbage, GarbageItem, LogletConfig, Op,
     SealedSegment, SnapshotLocation, SnapshotManifest, Txn, decode_chain, decode_entry,
@@ -14,6 +16,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// `chain` or `entry`; `None` for any other name.
+    #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "chain" => Some(Self::Chain),
@@ -25,6 +29,7 @@ impl Kind {
 
 /// A byte string as JSON: text when it is valid UTF-8 without control characters, else
 /// `{"hex":"…"}`.
+#[must_use]
 pub fn bytes_json(bytes: &[u8]) -> Value {
     match std::str::from_utf8(bytes) {
         Ok(text) if !text.chars().any(char::is_control) => Value::String(text.to_string()),
@@ -41,6 +46,9 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Parses one hex line: whitespace trimmed, optional `\x` or `0x` prefix, either case.
+///
+/// # Errors
+/// The line has an odd number of digits or a character that is not a hex digit.
 pub fn parse_hex(line: &str) -> Result<Vec<u8>, String> {
     let trimmed = line.trim();
     let digits = trimmed
@@ -64,6 +72,8 @@ pub fn parse_hex(line: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// Where a loglet lives, as JSON.
+#[must_use]
 pub fn config_json(config: &LogletConfig) -> Value {
     match config {
         LogletConfig::S3 { bucket, prefix } => {
@@ -135,6 +145,8 @@ fn garbage_json(g: &Garbage) -> Value {
     })
 }
 
+/// A chain record as JSON: its sealed and open segments, snapshot and garbage.
+#[must_use]
 pub fn chain_json(chain: &Chain) -> Value {
     let tail = chain.tail();
     json!({
@@ -233,6 +245,8 @@ fn data_entry_json(entry: &DataEntry) -> Value {
     })
 }
 
+/// A log entry as JSON: the batch and every transaction's ops, or the seal marker.
+#[must_use]
 pub fn entry_json(entry: &EntryV) -> Value {
     match entry {
         EntryV::V1(Entry::Data(data)) => data_entry_json(data),
@@ -240,7 +254,10 @@ pub fn entry_json(entry: &EntryV) -> Value {
     }
 }
 
-/// One input line to one output value; a line that fails gives `{"error":…}` and `Err`.
+/// One input line to one output value.
+///
+/// # Errors
+/// A line that is not hex or does not decode as `kind` gives `{"error":…}`.
 pub fn line_json(kind: Kind, line: &str) -> Result<Value, Value> {
     let fail = |message: String| json!({ "error": message });
     let bytes = parse_hex(line).map_err(fail)?;
@@ -256,6 +273,9 @@ pub fn line_json(kind: Kind, line: &str) -> Result<Value, Value> {
 
 /// Decodes every non-empty line of `input` to a line of JSON on `output`. Returns whether every
 /// line decoded.
+///
+/// # Errors
+/// Reading `input` or writing `output` failed.
 pub fn run<R: BufRead, W: Write>(kind: Kind, input: R, mut output: W) -> std::io::Result<bool> {
     let mut all_ok = true;
     for line in input.lines() {
