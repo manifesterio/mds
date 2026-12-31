@@ -8,7 +8,7 @@ docs-only one, `make check` runs on the build server, and `make check-all` too w
 touches what only it covers: tests read docs such as compatibility.md. GitHub Actions run
 `make check-all` on every push. Nothing is built on a laptop.
 
-## Where things stand (2026-12-30)
+## Where things stand (2026-12-31)
 
 - Pulicat is done through E13b on `main` (6eadb5c): the replicated KV store on DynamoDB, Postgres
   and S3, snapshots and trim, whole-server simulation, Append and prefix Scan, and Append's extra
@@ -56,8 +56,8 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
   (a5e8c75), a replaced static member's session starts when its join is answered (b919a58), and a
   broker judges a peer by whether its record changes, not by its wall clock (4811300, K23 as
   amended). Pulicat has fixes to its log and its loglets (D92 to D94).
-- E18, retention and the background jobs (K64 to K78), is built on `exp/E18-jobs` and not on `main`
-  yet; see its outcome below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
+- E18, retention and the background jobs (K64 to K78), is on `main` (3a2dba6); see its outcome
+  below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
   of compatibility.md advertised), C18b (the clearing of deleted topics), C18c (the trim, the queues
   of dead files, the deletes from S3, the sweep and cleanup of a fenced run) and C18d (the jobs give
   way to produce and fetch) are done. C18e is done too: the simulation judges what the jobs remove
@@ -81,7 +81,7 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
 | **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | on `main` (37f2304) |
-| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | built on `exp/E18-jobs`, not on `main` yet |
+| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | on `main` (3a2dba6) |
 | **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
@@ -1025,7 +1025,7 @@ had: storage 570, core 170, server 780.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work.
 
-**Outcome (2026-12-30), on `exp/E18-jobs` and not on `main` yet:**
+**Outcome (2026-12-30), on `main` since 2026-12-31 (3a2dba6):**
 - The broker serves DeleteRecords (versions 0 to 2), and with it every Serve row of compatibility.md
   is advertised. 3 conformance cases and 1 kafka-cli test joined the allow-lists, 90 of 91 and 16 of
   17 in all. Retention moves the log starts, and the background jobs delete what nothing points at
