@@ -1,6 +1,6 @@
 //! Who owns a producer: owners read a hundred at a time, and producers taken from other runs,
 //! each `po/` checked against the version read and `pt/` of the run it is taken from written
-//! beside it.
+//! beside it. Then the producers one run owns, and the delete of their owners.
 use crate::common::{Bucket, EPOCH_MS, Fake, Step, counting};
 use mds_kafka_broker_core::ids::{ProducerId, RunId};
 use mds_kafka_broker_storage::files::Files;
@@ -15,9 +15,14 @@ const RETRY_FOR: Duration = Duration::from_secs(1);
 
 const MINUTE_MS: u64 = 60 * 1000;
 
+/// The owners, with a producer history of 5 minutes.
 fn owners(fake: &Fake) -> Owners {
+    owners_with(fake, Duration::from_mins(5))
+}
+
+fn owners_with(fake: &Fake, history: Duration) -> Owners {
     let files = Files::new(Bucket::default().store(), "c1");
-    Owners::new(fake.kv(RETRY_FOR, counting()), files)
+    Owners::new(fake.kv(RETRY_FOR, counting()), files, history)
 }
 
 fn owned(run: u64, earlier: &[(u64, u64)]) -> Vec<u8> {
@@ -213,4 +218,75 @@ async fn a_take_keeps_every_earlier_owner_from_the_first_replaced_in_the_last_5_
         owner_of(&fake, 1),
         (9, vec![(2, edge + 200), (5, edge - 150), (3, now_ms)])
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shorter_producer_history_keeps_fewer_earlier_owners() {
+    let fake = Fake::default();
+    sleep(Duration::from_mins(10)).await;
+    let now_ms = EPOCH_MS + 10 * MINUTE_MS;
+    let (two, one) = (now_ms - 2 * MINUTE_MS, now_ms - MINUTE_MS);
+    fake.put(&po(1), &owned(3, &[(1, two), (2, one)]));
+    let owners = owners_with(&fake, Duration::from_mins(1));
+    let read = owners.read(&[ProducerId(1)]).await.unwrap();
+    let taken = owners.take(RunId(9), vec![(ProducerId(1), read[0].clone())]);
+    let taken = taken.await.unwrap();
+    assert_eq!(taken, [(ProducerId(1), vec![RunId(2), RunId(3)])]);
+    assert_eq!(owner_of(&fake, 1), (9, vec![(2, one), (3, now_ms)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_producers_of_a_run_are_all_found_among_those_of_others() {
+    let fake = Fake::default();
+    // More of them than a page of a scan holds.
+    for producer in 0..2_500 {
+        let run = if producer % 2 == 0 { 7 } else { 77 };
+        fake.put(&po(producer), &owned(run, &[(3, 500)]));
+    }
+    let mut found = owners(&fake).of_run(RunId(7)).await.unwrap();
+    found.sort_by_key(|(producer, _)| *producer);
+    let expected = (0..2_500).step_by(2).map(|producer| {
+        let owner = Owner {
+            run: RunId(7),
+            earlier: vec![(RunId(3), 500)],
+            version: fake.version(&po(producer)).unwrap(),
+        };
+        (ProducerId(producer), owner)
+    });
+    assert_eq!(found, expected.collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn owners_are_deleted_and_a_producer_taken_since_keeps_its_owner() {
+    let fake = Fake::default();
+    for producer in 0..100 {
+        fake.put(&po(producer), &owned(7, &[]));
+    }
+    let owners = owners(&fake);
+    let read = owners.of_run(RunId(7)).await.unwrap();
+    for producer in [3, 99] {
+        fake.put(&po(producer), &owned(9, &[(7, 500)]));
+    }
+    // The run took this one back meanwhile: it is not the one that was read.
+    fake.put(&po(50), &owned(7, &[(9, 600)]));
+    owners.forget(&read).await.unwrap();
+    assert_eq!(fake.keys(b"po/"), [po(3), po(50), po(99)]);
+    owners.forget(&read).await.unwrap();
+    assert_eq!(fake.keys(b"po/").len(), 3, "safe to repeat");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_of_owners_ends_only_once_pulicat_answered() {
+    let fake = Fake::default();
+    fake.put(&po(1), &owned(7, &[]));
+    let owners = owners(&fake);
+    let read = owners.of_run(RunId(7)).await.unwrap();
+    fake.cut_off(true);
+    let away = fake.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_mins(3)).await;
+        away.cut_off(false);
+    });
+    owners.forget(&read).await.unwrap();
+    assert_eq!(fake.keys(b"po/").len(), 0);
 }

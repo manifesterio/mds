@@ -16,6 +16,11 @@
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
 //! | `MDS_AUTO_CREATE_TOPICS` | broker role: `true` or `false`, if this broker opens the cluster first | `true`     |
 //! | `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS` | broker role: how long the broker waits for more members before the first rebalance of a new group completes, in milliseconds; Kafka's `group.initial.rebalance.delay.ms` | `3000` |
+//! | `MDS_GROUP_RETENTION_INTERVAL_MS` | broker role: how often the committed offsets of the groups are looked at for those to delete, in milliseconds | `600000` |
+//! | `MDS_RETENTION_INTERVAL_MS` | broker role: the time between two passes of the broker's background jobs, in milliseconds: retention, and the cleanup of dead files, deleted topics and brokers that are gone | `300000` |
+//! | `MDS_GC_DELAY_MS`        | broker role: how long the object of a file is kept once no partition needs it, and the data of a topic once it is deleted, in milliseconds; not below `MDS_PRODUCER_HISTORY_MS` | `600000` |
+//! | `MDS_ORPHAN_SWEEP_DELAY_MS` | broker role: how long after a broker is gone, or gives a file up, the objects it never committed are deleted, in milliseconds; not below `MDS_PRODUCER_HISTORY_MS` | `3600000` |
+//! | `MDS_PRODUCER_HISTORY_MS` | broker role: how far back the files of an idempotent producer are read when another broker takes it over, in milliseconds; at least as long as producers retry | `300000` |
 //! | `MDS_REQUEST_MEMORY_BYTES` | broker role: the most bytes of requests the broker holds; past them it reads no request and accepts no connection until some are answered | an eighth of the memory the process may use: cgroup v2 `memory.max`, else cgroup v1 `memory.limit_in_bytes`, no more than `MemTotal` of `/proc/meminfo`; 1 GiB when none is known |
 //! | `MDS_FETCH_MEMORY_BYTES` | broker role: the most bytes of fetched records the broker holds in answers not yet sent; past them a connection that has fetched reads no request until some are sent | an eighth of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
 //! | `MDS_SEGMENT_CACHE_BYTES` | broker role: the most bytes of files the broker keeps in memory for reads; past them the least recently used file is dropped | a quarter of the memory the process may use, found as for `MDS_REQUEST_MEMORY_BYTES` |
@@ -31,6 +36,7 @@ use pulicat_adapters::{S3Endpoint, StaticCredentials};
 use pulicat_server::config::{Config as PulicatConfig, Listen};
 use std::fmt::Display;
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -174,6 +180,16 @@ where
         .transpose()
 }
 
+/// The milliseconds of `variable`, at least 1, or `default` when it is not set.
+fn millis(
+    get: &impl Fn(&str) -> Option<String>,
+    variable: &str,
+    default: Duration,
+) -> Result<Duration, ConfigError> {
+    let set: Option<NonZeroU64> = parsed(get, variable)?;
+    Ok(set.map_or(default, |ms| Duration::from_millis(ms.get())))
+}
+
 fn broker(
     get: &impl Fn(&str) -> Option<String>,
     with_pulicat: bool,
@@ -203,6 +219,27 @@ fn broker(
         parsed(get, "MDS_AUTO_CREATE_TOPICS")?.unwrap_or(broker.auto_create_topics);
     broker.group.initial_rebalance_delay_ms = parsed(get, "MDS_GROUP_INITIAL_REBALANCE_DELAY_MS")?
         .unwrap_or(broker.group.initial_rebalance_delay_ms);
+    for (variable, setting) in [
+        (
+            "MDS_GROUP_RETENTION_INTERVAL_MS",
+            &mut broker.group_retention_interval,
+        ),
+        ("MDS_RETENTION_INTERVAL_MS", &mut broker.retention_interval),
+        ("MDS_GC_DELAY_MS", &mut broker.gc_delay),
+        ("MDS_ORPHAN_SWEEP_DELAY_MS", &mut broker.orphan_sweep_delay),
+        ("MDS_PRODUCER_HISTORY_MS", &mut broker.producer_history),
+    ] {
+        *setting = millis(get, variable, *setting)?;
+    }
+    for (variable, delay) in [
+        ("MDS_GC_DELAY_MS", broker.gc_delay),
+        ("MDS_ORPHAN_SWEEP_DELAY_MS", broker.orphan_sweep_delay),
+    ] {
+        if delay < broker.producer_history {
+            let problem = "must not be below MDS_PRODUCER_HISTORY_MS";
+            return Err(error(variable, problem));
+        }
+    }
     broker.request_memory_bytes = match parsed(get, "MDS_REQUEST_MEMORY_BYTES")? {
         Some(bytes) => bytes,
         None => memory_share(read_file, REQUEST_SHARE),
@@ -536,6 +573,56 @@ mod tests {
         assert_eq!(default, 3_000);
         let err = with_pulicat(&[("MDS_GROUP_INITIAL_REBALANCE_DELAY_MS", "soon")]).unwrap_err();
         assert_eq!(err.variable, "MDS_GROUP_INITIAL_REBALANCE_DELAY_MS");
+    }
+
+    #[test]
+    fn the_times_of_the_background_jobs_are_read_in_milliseconds_and_have_defaults() {
+        let times = |vars: &[(&str, &str)]| {
+            let broker = with_pulicat(vars).unwrap().broker.unwrap().broker;
+            [
+                broker.group_retention_interval,
+                broker.retention_interval,
+                broker.gc_delay,
+                broker.orphan_sweep_delay,
+                broker.producer_history,
+            ]
+            .map(|time| time.as_millis())
+        };
+        assert_eq!(times(&[]), [600_000, 300_000, 600_000, 3_600_000, 300_000]);
+        let set = [
+            ("MDS_GROUP_RETENTION_INTERVAL_MS", "1"),
+            ("MDS_RETENTION_INTERVAL_MS", "20000"),
+            ("MDS_GC_DELAY_MS", "110000"),
+            ("MDS_ORPHAN_SWEEP_DELAY_MS", "120000"),
+            ("MDS_PRODUCER_HISTORY_MS", "110000"),
+        ];
+        assert_eq!(times(&set), [1, 20_000, 110_000, 120_000, 110_000]);
+        for (name, _) in set {
+            for value in ["0", "-1", "5s"] {
+                let err = with_pulicat(&[(name, value)]).unwrap_err();
+                assert_eq!(err.variable, name, "for {name}={value}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_delay_below_the_producer_history_is_refused() {
+        let (gc, sweep) = ("MDS_GC_DELAY_MS", "MDS_ORPHAN_SWEEP_DELAY_MS");
+        let long = [("MDS_PRODUCER_HISTORY_MS", "600001")];
+        let longer = [(gc, "3600001"), ("MDS_PRODUCER_HISTORY_MS", "3600001")];
+        for (vars, short) in [
+            (&[(gc, "299999")][..], gc),
+            (&long, gc),
+            (&[(sweep, "299999")], sweep),
+            (&longer, sweep),
+        ] {
+            let err = with_pulicat(vars).unwrap_err();
+            assert_eq!(err.variable, short, "for {vars:?}: {err}");
+        }
+        for delay in [gc, sweep] {
+            let equal = with_pulicat(&[(delay, "300000")]);
+            assert!(equal.is_ok(), "{equal:?}");
+        }
     }
 
     #[test]

@@ -116,7 +116,7 @@ async fn one_submit_puts_the_file_checks_the_fence_takes_and_topics_and_appends_
         check(b"t/18".to_vec(), Cond::Exists),
         append(
             b"i".to_vec(),
-            FileRecordValue::from_slices(FILE, &file().slices).encode_to_vec(),
+            FileRecordValue::from_slices(FILE, EPOCH_MS, &file().slices).encode_to_vec(),
             also,
             claims,
         ),

@@ -31,11 +31,27 @@ pub struct BrokerConfig {
     pub group: group::Config,
     /// How often the offsets of the groups this broker owns are looked at for those to delete.
     pub group_retention_interval: Duration,
+    /// How long the broker waits between two passes of its background jobs.
+    pub retention_interval: Duration,
+    /// How long the object of a file is kept once nothing points at it, and the data of a topic
+    /// once it is deleted, for reads that have started. Never below `producer_history`: the
+    /// footers of files that old are read to rebuild producers.
+    pub gc_delay: Duration,
+    /// How long after a run is fenced, or gives a file up, the objects it never committed are
+    /// deleted. Never below `producer_history`: `collected` in the run record may pass every file
+    /// the run committed before them, and a rebuild reads no file up to it.
+    pub orphan_sweep_delay: Duration,
+    /// How far back the files of a producer are read to rebuild it on another broker: at least as
+    /// long as a producer retries.
+    pub producer_history: Duration,
 }
 
 impl BrokerConfig {
     /// A broker with one partition per auto-created topic, auto-creation on, 30 seconds to reach
-    /// pulicat, 128 MiB of requests, 128 MiB of fetched records, 128 MiB of files kept for reads, Kafka's defaults for groups and a look at their offsets every 10 minutes.
+    /// pulicat, 128 MiB of requests, 128 MiB of fetched records, 128 MiB of files kept for reads,
+    /// Kafka's defaults for groups, a look at their offsets every 10 minutes, a pass of the
+    /// background jobs every 5 minutes, 10 minutes before a dead file is deleted, 1 hour before a
+    /// fenced run is swept, and 5 minutes of producer history.
     pub fn new(node_id: NodeId, advertised_host: String, advertised_port: u16) -> Self {
         Self {
             node_id,
@@ -50,6 +66,10 @@ impl BrokerConfig {
             segment_cache_bytes: 128 * 1024 * 1024,
             group: group::Config::default(),
             group_retention_interval: Duration::from_secs(600),
+            retention_interval: Duration::from_mins(5),
+            gc_delay: Duration::from_mins(10),
+            orphan_sweep_delay: Duration::from_hours(1),
+            producer_history: Duration::from_mins(5),
         }
     }
 }

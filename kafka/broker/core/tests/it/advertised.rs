@@ -19,13 +19,13 @@ fn advertised_yields_only_served_rows() {
     assert_eq!(
         actual,
         [
-            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 32, 33, 37, 42, 44, 47,
-            60
+            0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 32, 33, 37, 42, 44,
+            47, 60
         ],
         "Produce, Fetch, ListOffsets, Metadata, OffsetCommit, OffsetFetch, FindCoordinator, \
          JoinGroup, Heartbeat, LeaveGroup, SyncGroup, DescribeGroups, ListGroups, ApiVersions, \
-         CreateTopics, DeleteTopics, InitProducerId, DescribeConfigs, AlterConfigs, CreatePartitions, \
-         DeleteGroups, IncrementalAlterConfigs, OffsetDelete and DescribeCluster are served so far"
+         CreateTopics, DeleteTopics, DeleteRecords, InitProducerId, DescribeConfigs, AlterConfigs, \
+         CreatePartitions, DeleteGroups, IncrementalAlterConfigs, OffsetDelete and DescribeCluster"
     );
 }
 

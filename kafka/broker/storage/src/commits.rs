@@ -2,8 +2,7 @@
 use crate::files::Slice;
 use crate::keys;
 use crate::kv::{AbortKind, Cond, Kv, StoreError, Submitted, append, check, corrupt, put};
-use crate::owners::owned_by;
-use crate::values::{FileRecordValue, FileValue};
+use crate::values::{FileRecordValue, FileValue, OwnerValue};
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, ProducerId, TopicNum, TopicPartition};
 use prost::Message as _;
 use pulicat_proto::v1::Version;
@@ -84,9 +83,10 @@ impl Commits {
             *counts.entry(slice.at).or_default() += u64::from(slice.records);
         }
         let topics: BTreeSet<TopicNum> = counts.keys().map(|at| at.topic).collect();
+        let created_ms = self.kv.now_ms();
         let written = FileValue {
             bytes: file.bytes,
-            created_ms: self.kv.now_ms(),
+            created_ms,
             dead_ms: None,
             refused: file.refused.clone(),
         };
@@ -101,9 +101,13 @@ impl Commits {
                 .iter()
                 .map(|&num| check(keys::topic(num), Cond::Exists)),
         );
-        let record = FileRecordValue::from_slices(file.file, &file.slices);
+        let record = FileRecordValue::from_slices(file.file, created_ms, &file.slices);
         let also = counts.iter().map(|(&at, &n)| (keys::high_watermark(at), n));
-        let claimed = owned_by(run, None, 0).encode_to_vec();
+        let claimed = OwnerValue {
+            run: run.0,
+            earlier: Vec::new(),
+        }
+        .encode_to_vec();
         let claims = file.claims.iter().map(|&producer| {
             let key = keys::producer_owner(producer);
             (key, claimed.clone(), Cond::Absent)

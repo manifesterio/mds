@@ -1,0 +1,22 @@
+# The Kafka driver of the OpenMessaging Benchmark, for the broker of deploy/compose.yaml. The client
+# settings are those of the benchmark's own kafka-latency.yaml. The producer is idempotent, which is
+# the client's default. There is one broker, so a topic has one replica.
+name: mds
+driverClass: io.openmessaging.benchmark.driver.kafka.KafkaBenchmarkDriver
+
+replicationFactor: 1
+topicConfig: |
+  min.insync.replicas=1
+
+commonConfig: |
+  bootstrap.servers=localhost:9092
+
+producerConfig: |
+  acks=all
+  linger.ms=1
+  batch.size=131072
+
+consumerConfig: |
+  auto.offset.reset=earliest
+  enable.auto.commit=false
+  max.partition.fetch.bytes=10485760

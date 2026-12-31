@@ -1,5 +1,5 @@
 //! Brokers, the live set, and which broker answers a client.
-use crate::ids::{NodeId, RunId, Zone};
+use crate::ids::{NodeId, RunId, TopicNum, Zone};
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
@@ -100,7 +100,29 @@ impl LiveBrokers {
     /// ids. Every broker that sees the same live set names the same owner. `None` when no broker
     /// is alive.
     pub fn group_owner(&self, group: &str) -> Option<&Broker> {
-        rendezvous(self.brokers.iter(), group.as_bytes())
+        self.owner(group.as_bytes())
+    }
+
+    /// The broker that moves the log starts by retention and finds the files that are dead, for
+    /// all topics. `None` when no broker is alive.
+    pub fn planner(&self) -> Option<&Broker> {
+        self.owner(b"planner")
+    }
+
+    /// The broker that clears the data of the deleted topic `num`.
+    pub fn topic_owner(&self, num: TopicNum) -> Option<&Broker> {
+        self.owner(&num.0.to_be_bytes())
+    }
+
+    /// The broker that deletes the files of the fenced run `run` and clears what it left.
+    pub fn run_owner(&self, run: RunId) -> Option<&Broker> {
+        self.owner(&run.0.to_be_bytes())
+    }
+
+    /// The live broker that `key` is placed on: the highest rendezvous hash of the key and the
+    /// node ids. Everything that belongs to one broker of all is placed here.
+    fn owner(&self, key: &[u8]) -> Option<&Broker> {
+        rendezvous(self.brokers.iter(), key)
     }
 
     /// How many zones the live brokers are in. A broker without a zone is in none.
@@ -121,7 +143,7 @@ impl LiveBrokers {
         let client_id = client.client_id.as_deref();
         let key = format!("{}\0{}", client_id.unwrap_or_default(), client.address);
         let Some(zone) = client_zone(client_id) else {
-            return rendezvous(self.brokers.iter(), key.as_bytes()).map(Route::AnyZone);
+            return self.owner(key.as_bytes()).map(Route::AnyZone);
         };
         let in_zone = self
             .brokers

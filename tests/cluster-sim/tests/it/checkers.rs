@@ -22,6 +22,7 @@ fn record(name: &str, id: [u8; 16], partitions: u32) -> TopicRecord {
         name: name.to_owned(),
         topic_id: id,
         partitions,
+        retention: None,
     }
 }
 
@@ -257,6 +258,7 @@ fn the_create_checker_accepts_one_winner_of_a_race() {
     let create_a = || Op::Create {
         name: "a".to_owned(),
         partitions: 1,
+        retention: None,
     };
     let commits = vec![commit(2, 100, 110, create(1, "a", A, 1))];
     let events = vec![
@@ -285,6 +287,7 @@ fn the_create_checker_refuses_two_winners_and_a_false_exists() {
     let op = || Op::Create {
         name: "a".to_owned(),
         partitions: 1,
+        retention: None,
     };
     let commits = vec![commit(2, 100, 110, create(1, "a", A, 1))];
     let twice = vec![
@@ -315,6 +318,7 @@ fn the_create_checker_accepts_a_topic_made_by_a_call_that_may_have_made_it() {
     let op = || Op::Create {
         name: "a".to_owned(),
         partitions: 1,
+        retention: None,
     };
     let commits = vec![commit(2, 100, 110, create(1, "a", A, 1))];
     let unanswered = Answer::None("timed out".to_owned());
@@ -347,6 +351,7 @@ fn the_create_checker_refuses_a_topic_made_under_a_refusal() {
     let op = Op::Create {
         name: "a".to_owned(),
         partitions: 1,
+        retention: None,
     };
     let commits = vec![commit(2, 100, 110, create(1, "a", A, 1))];
     let refused = vec![topic_call(0, 90, 130, op, -1, [0; 16])];
@@ -504,6 +509,7 @@ fn answered(error_code: i16) -> Vec<Event> {
     let create = Op::Create {
         name: "a".to_owned(),
         partitions: 1,
+        retention: None,
     };
     let mut topic = unknown("b");
     topic.error_code = error_code;
@@ -575,6 +581,9 @@ fn register(run: u64, node: i32, heartbeat_ms: u64, fences: Option<u64>) -> Vec<
         Write::Run {
             run: RunId(run),
             node: NodeId(node),
+            reserved: 0,
+            collected: 0,
+            swept: false,
         },
         beat(run, node, heartbeat_ms)[0].clone(),
     ];
@@ -582,6 +591,7 @@ fn register(run: u64, node: i32, heartbeat_ms: u64, fences: Option<u64>) -> Vec<
         writes.push(Write::Fence {
             run: RunId(old),
             by: NodeId(node),
+            fenced_ms: heartbeat_ms,
         });
     }
     writes
@@ -599,6 +609,7 @@ fn fence_by(run: u64, node: i32, by: i32) -> Vec<Write> {
         Write::Fence {
             run: RunId(run),
             by: NodeId(by),
+            fenced_ms: 0,
         },
         Write::Broker {
             node: NodeId(node),

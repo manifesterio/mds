@@ -1,7 +1,7 @@
 //! The groups of a run: the topics they read and the producers that fill them, the members of each
 //! group, the requests of one-shot clients, and the faults that matter to groups. All of it is
 //! drawn from streams of its own, so that the rest of a seed stays as it is.
-use super::{FAULTS_FROM_MS, HEAL_MS, PRODUCE_UNTIL_MS, RUN_MS};
+use super::{FAULTS_FROM_MS, HEAL_MS, PRODUCE_UNTIL_MS, QUIET_FROM_MS};
 use crate::history::{CommitOffset, Op};
 use crate::rng::{Rng, derive};
 use crate::world::{
@@ -11,7 +11,7 @@ use mds_kafka_broker_core::cluster::{Broker, LiveBrokers};
 use mds_kafka_broker_core::ids::{NodeId, RunId, Zone};
 
 /// The topics the groups read, and the groups.
-const TOPICS: [&str; 2] = ["gt0", "gt1"];
+pub(super) const TOPICS: [&str; 2] = ["gt0", "gt1"];
 const GROUPS: [&str; 2] = ["grp0", "grp1"];
 
 /// The scripted client that creates the topics and sends the one-shot group requests.
@@ -21,10 +21,12 @@ const CLIENT: usize = 7;
 const FIRST_MEMBER: usize = 4;
 const FIRST_PRODUCER: usize = 4;
 
-/// When the members that leave do so, and when those that go away do: the first lets the group be
-/// empty with time for its offsets to expire within the run.
-const LEAVE_FROM_MS: u64 = 44_000;
-const AWAY_FROM_MS: u64 = 38_000;
+/// When the members that leave do so, and when those that go away do: long after the heal, so that
+/// a group whose owner was down until then still works for a while.
+const LEAVE_FROM_MS: u64 = HEAL_MS + 24_000;
+const AWAY_FROM_MS: u64 = HEAL_MS + 18_000;
+/// When the one-shot client starts to delete the groups, once their members are gone.
+const CLOSE_FROM_MS: u64 = HEAL_MS + 40_000;
 
 /// Everything the groups add to a scenario.
 pub(super) struct Drawn {
@@ -306,12 +308,13 @@ fn requests(rng: &mut Rng, topics: &[String], groups: &[&str], nodes: &[NodeId])
             let create = Op::Create {
                 name: topic.clone(),
                 partitions,
+                retention: None,
             };
             step(rng, again + 100 * k as u64, create);
         }
     }
     let mut at_ms = rng.range(5_000, 6_000);
-    while at_ms < 58_000 {
+    while at_ms < CLOSE_FROM_MS - 2_000 {
         let group = (*rng.pick(groups)).to_owned();
         let simple = format!("sc{}", rng.below(2));
         let topic = rng.pick(topics).clone();
@@ -378,29 +381,29 @@ fn closing_requests(
         group: group.to_owned(),
     };
     let steps = [
-        (60_000, find(first)),
+        (CLOSE_FROM_MS, find(first)),
         (
-            60_200,
+            CLOSE_FROM_MS + 200,
             Op::OffsetDelete {
                 group: first.to_owned(),
                 partitions: vec![(topics[0].clone(), 0)],
             },
         ),
-        (64_000, find(last)),
+        (CLOSE_FROM_MS + 4_000, find(last)),
         (
-            64_200,
+            CLOSE_FROM_MS + 4_200,
             Op::DeleteGroups {
                 groups: vec![last.to_owned()],
             },
         ),
-        (66_000, find(last)),
+        (CLOSE_FROM_MS + 6_000, find(last)),
         (
-            66_200,
+            CLOSE_FROM_MS + 6_200,
             Op::DescribeGroups {
                 groups: vec![last.to_owned()],
             },
         ),
-        (RUN_MS - 8_000, Op::ListGroups { states: Vec::new() }),
+        (QUIET_FROM_MS - 8_000, Op::ListGroups { states: Vec::new() }),
     ];
     for (at_ms, op) in steps {
         script.push(Scripted {

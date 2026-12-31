@@ -1,6 +1,7 @@
 //! How often a run took each path the checkers depend on, read from its history. The world adds
 //! what its hosts counted as they went.
 mod groups;
+mod removal;
 
 use crate::checks::{
     Judged, dead_checked_calls, fetch_paths, out_of_order_answers, settled_calls,
@@ -66,6 +67,14 @@ pub const REQUIRED: &[&str] = &[
     "s3.late_gets",
     "replica.lags",
     "proxy.lagged_reads",
+    "jobs.crashed_after_delete",
+    "jobs.late_submit_applied",
+    "s3.refused_deletes",
+    "s3.hung_deletes",
+    "s3.late_deletes",
+    "s3.unanswered_deletes",
+    "produce.filled_the_produce_gate",
+    "produce.filled_the_fetch_gate",
     "groups.cutoffs",
     "groups.holds",
     "groups.replica_crashes",
@@ -104,7 +113,7 @@ pub fn of(history: &History) -> BTreeMap<&'static str, u64> {
     for commit in &history.commits {
         let registers = commit.writes.iter().any(|w| matches!(w, Write::Run { .. }));
         for write in &commit.writes {
-            if let Write::Fence { run, by } = write
+            if let Write::Fence { run, by, .. } = write
                 && !registers
                 && lives.get(run).and_then(|l| l.node) != Some(*by)
             {
@@ -155,6 +164,7 @@ pub fn of(history: &History) -> BTreeMap<&'static str, u64> {
         bump(name, count);
     }
     groups::of(history, &mut bump);
+    removal::of(history, &mut bump);
     bump("settled.answers", settled_calls(history));
     bump("dead.checked_answers", dead_checked_calls(history));
     counts

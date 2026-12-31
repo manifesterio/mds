@@ -12,8 +12,6 @@ pub struct Versions {
 pub enum V1 {
     /// Served in this range, and advertised.
     Serve(Versions),
-    /// Will be served in this range; not advertised until a broker serves it.
-    Planned(Versions),
     /// Not served and not advertised.
     Never,
 }
@@ -28,10 +26,7 @@ pub struct ApiSupport {
 }
 
 /// One row per API that Kafka 3.9.1 advertises, sorted by key. Equal to Table 1 of
-/// `docs/kafka/compatibility.md`.
-///
-/// A document row `Serve M–N` is `V1::Planned` until a broker serves it. Rows marked No are
-/// `V1::Never`.
+/// `docs/kafka/compatibility.md`, where `V1::Never` is written No.
 pub const APIS: &[ApiSupport] = &[
     api(0, "Produce", 0, 11, V1::Serve(v(3, 11))),
     api(1, "Fetch", 0, 17, V1::Serve(v(4, 17))),
@@ -50,7 +45,7 @@ pub const APIS: &[ApiSupport] = &[
     api(18, "ApiVersions", 0, 4, V1::Serve(v(0, 4))),
     api(19, "CreateTopics", 0, 7, V1::Serve(v(0, 7))),
     api(20, "DeleteTopics", 0, 6, V1::Serve(v(0, 6))),
-    api(21, "DeleteRecords", 0, 2, V1::Planned(v(0, 2))),
+    api(21, "DeleteRecords", 0, 2, V1::Serve(v(0, 2))),
     api(22, "InitProducerId", 0, 5, V1::Serve(v(0, 5))),
     api(23, "OffsetForLeaderEpoch", 0, 4, V1::Never),
     api(24, "AddPartitionsToTxn", 0, 5, V1::Never),
@@ -122,7 +117,7 @@ const OFFSET_FETCH: i16 = 9;
 pub fn served() -> impl Iterator<Item = (i16, Versions)> {
     APIS.iter().filter_map(|api| match api.v1 {
         V1::Serve(versions) => Some((api.key, versions)),
-        V1::Planned(_) | V1::Never => None,
+        V1::Never => None,
     })
 }
 

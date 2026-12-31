@@ -11,9 +11,9 @@ use mds_kafka_protocol::list_offsets_response::ListOffsetsPartitionResponse;
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use mds_kafka_protocol::{BatchAttribute, Compression, ErrorCode, ListOffsetsRequest};
 
-const EARLIEST: i64 = -2;
+pub const EARLIEST: i64 = -2;
 pub const LATEST: i64 = -1;
-const LARGEST: i64 = -3;
+pub const LARGEST: i64 = -3;
 const EARLIEST_LOCAL: i64 = -4;
 const LATEST_TIERED: i64 = -5;
 
@@ -118,7 +118,7 @@ async fn produce_at(
 }
 
 /// Produces one batch of records at `times` to partition 0 of `t`.
-async fn produce(conn: &mut Conn, times: &[i64]) -> i64 {
+pub async fn produce(conn: &mut Conn, times: &[i64]) -> i64 {
     produce_at(conn, 0, times, BatchAttribute::default()).await
 }
 

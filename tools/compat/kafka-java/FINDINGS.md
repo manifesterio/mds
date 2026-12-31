@@ -390,3 +390,41 @@ Why the other 4 of `reference.pass` fail:
 - The known difference in Produce, 2: `PlaintextProducerSendTest.testBatchSizeZero` ("expected:
   <0> but was: <7>") and `testClose` ("Should have offset 100 ... but was: <11>"), as in the
   section on Produce.
+
+## Against manifester with retention and DeleteRecords (2026-12-30)
+
+The broker now serves DeleteRecords (versions 0 to 2) as well, applies `retention.ms` and
+`retention.bytes`, and deletes the files that no partition needs from S3 in background jobs. Nothing
+changes for this suite: `tests.allow` keeps its 113 names.
+
+The broker of 8bf9a54 ran on the build VM (Linux, x86_64, 10 CPUs, 4.4 GB of memory), started as in
+the section above with `MDS_GROUP_INITIAL_REBALANCE_DELAY_MS=0`. The Gradle heap was 1g. Runs, each on
+a fresh cluster:
+
+1. `MODE=ceiling`: the 15 classes of `reference.pass` (975 s, 197 s of it the first build). 114 of its
+   117 names passed: the 113 and `PlaintextProducerSendTest.testClose`. The two names outside
+   `reference.pass` that passed on 2026-12-23 passed again.
+2. The 113 in allow mode: all passed (750 s). `testClose` passed too.
+3. The 113 in allow mode with short job settings (see franz-go's FINDINGS.md): all passed (810 s).
+   `testClose` failed. SeaweedFS counted 641 deletes. In run 1, with the default settings, it counted
+   1: the jobs run every 5 minutes and delete a file 10 minutes or more after they find it dead, so
+   nearly none was due before the run ended.
+
+Why the other 4 of `reference.pass` are not on the list:
+
+- A broker difference, 2: `PlaintextConsumerTest.testListTopics` ("expected: <5> but was: <4>") and
+  `ProducerFailureHandlingTest.testCannotSendToInternalTopic` expect `__consumer_offsets` (K14).
+- The known difference in Produce, 2. `PlaintextProducerSendTest.testBatchSizeZero` failed in every
+  run ("expected: <0> but was: <7>"). `testClose` passes in some runs only: it passed in runs 1 and 2
+  and failed in run 3 ("Should have offset 100 ... but was: <10>"). It runs right after a test that
+  produced to the same topic name, and the broker still keeps a topic it looked up for 2 s. So the
+  cause is most likely the one in the section on Produce, but it was not traced for this test.
+
+**DeleteRecords works with the Java client.** The Java tests of DeleteRecords are in
+`PlaintextAdminIntegrationTest`. No method of that class is in `reference.pass`, because its set-up
+asks the first embedded broker for its id. With that id replaced by `"0"` in the clone, these
+four methods passed once on this broker and once on Kafka 3.9.1: `testSeekAfterDeleteRecords`,
+`testOffsetsForTimesAfterDeleteRecords`, `testConsumeAfterDeleteRecords` and
+`testDeleteRecordsWithException`. Its other DeleteRecords tests stop, restart or look inside the
+embedded brokers, so they cannot run against an external one. The change is not in `harness.patch`,
+so these names stay off both lists.

@@ -19,10 +19,11 @@ use tokio::time::{Instant, timeout_at};
 /// to 250 ms before it is even put.
 const LEAST_WAIT: Duration = Duration::from_secs(5);
 
-/// A partition's answer, or the way to wait for it with the time a `LogAppendTime` topic stamped.
+/// A partition's answer, or the way to wait for it, with the time a `LogAppendTime` topic stamped
+/// and where the log started, as the broker held it, when the batch was queued.
 enum Pending {
     Now(Refused),
-    Queued(oneshot::Receiver<Stored>, Option<i64>),
+    Queued(oneshot::Receiver<Stored>, Option<i64>, u64),
 }
 
 /// Reads the topics of the request together, then checks each partition's batch and queues the
@@ -144,7 +145,8 @@ fn queue(
                 Ok(batch) => {
                     let stamped = batch.log_append_ms;
                     let held = ctx.held.clone();
-                    Pending::Queued(state.writer().append(at, batch, held), stamped)
+                    let start = state.reader().start_held(at);
+                    Pending::Queued(state.writer().append(at, batch, held), stamped, start)
                 }
                 Err(refused) => Pending::Now(refused),
             };
@@ -166,18 +168,18 @@ fn answer(pending: Vec<(String, Vec<(i32, Pending)>)>, deadline: Instant) -> Lat
         for (name, partitions) in pending {
             let mut answered = Vec::with_capacity(partitions.len());
             for (index, pending) in partitions {
-                let (stored, stamped) = match pending {
-                    Pending::Now(refused) => (Err(refused), None),
-                    Pending::Queued(stored, stamped) => {
+                let (stored, stamped, start) = match pending {
+                    Pending::Now(refused) => (Err(refused), None, 0),
+                    Pending::Queued(stored, stamped, start) => {
                         let stored = match timeout_at(deadline, stored).await {
                             Ok(Ok(stored)) => stored.map_err(Refused::from),
                             Ok(Err(_)) => Err(ErrorCode::NotLeaderOrFollower.into()),
                             Err(_) => Err(ErrorCode::RequestTimedOut.into()),
                         };
-                        (stored, stamped)
+                        (stored, stamped, start)
                     }
                 };
-                answered.push(partition_answer(index, stored, stamped));
+                answered.push(partition_answer(index, stored, stamped, start));
             }
             let topic = TopicProduceResponse::default()
                 .name(name)
@@ -192,11 +194,13 @@ fn answer(pending: Vec<(String, Vec<(i32, Pending)>)>, deadline: Instant) -> Lat
     })
 }
 
-/// A partition's answer. `stamped` is the time a `LogAppendTime` topic stamped its batch.
+/// A partition's answer. `stamped` is the time a `LogAppendTime` topic stamped its batch, and
+/// `start` is where its log starts.
 fn partition_answer(
     index: i32,
     stored: Result<i64, Refused>,
     stamped: Option<i64>,
+    start: u64,
 ) -> PartitionProduceResponse {
     let answer = PartitionProduceResponse::default().index(index);
     let refused = match stored {
@@ -205,7 +209,7 @@ fn partition_answer(
                 .error_code(ErrorCode::None.into())
                 .base_offset(base_offset)
                 .log_append_time_ms(Some(stamped.unwrap_or(-1)))
-                .log_start_offset(Some(0))
+                .log_start_offset(Some(i64::try_from(start).unwrap_or(i64::MAX)))
                 .record_errors(Some(Vec::new()));
         }
         Err(refused) => refused,

@@ -36,13 +36,13 @@ pub struct Limits {
     pub max_bytes: i32,
 }
 
-const ROOMY: Limits = Limits {
+pub const ROOMY: Limits = Limits {
     max_wait_ms: 0,
     min_bytes: 1,
     max_bytes: 1 << 20,
 };
 
-const ROOM: i32 = 1 << 20;
+pub const ROOM: i32 = 1 << 20;
 
 pub fn fetch_request(topics: &[Asked<'_>], limits: Limits, isolation: i8) -> FetchRequest {
     let topics = topics.iter().map(|asked| {
@@ -77,7 +77,7 @@ pub fn fetch_request(topics: &[Asked<'_>], limits: Limits, isolation: i8) -> Fet
 }
 
 /// A fetch of one topic at `version`, as a consumer sends it.
-async fn fetch(
+pub async fn fetch(
     conn: &mut Conn,
     version: i16,
     topic: (&str, [u8; 16]),
@@ -95,13 +95,13 @@ async fn fetch(
 }
 
 /// The partitions of an answer, in its order.
-fn partitions(answer: &FetchResponse) -> Vec<&PartitionData> {
+pub fn partitions(answer: &FetchResponse) -> Vec<&PartitionData> {
     let topics = answer.responses.iter().flatten();
     topics.flat_map(|t| t.partitions.iter().flatten()).collect()
 }
 
 /// The partition indexes and codes of an answer.
-fn codes(answer: &FetchResponse) -> Vec<(i32, i16)> {
+pub fn codes(answer: &FetchResponse) -> Vec<(i32, i16)> {
     let found = partitions(answer);
     found
         .iter()
@@ -109,7 +109,7 @@ fn codes(answer: &FetchResponse) -> Vec<(i32, i16)> {
         .collect()
 }
 
-fn batches(partition: &PartitionData) -> &[deflated::Batch] {
+pub fn batches(partition: &PartitionData) -> &[deflated::Batch] {
     partition.records.as_ref().map_or(&[], |r| &r.batches)
 }
 
@@ -131,7 +131,7 @@ fn as_sent(batch: &deflated::Batch) -> Bytes {
 
 /// Produces `count` records to `partition` of `topic`, and returns their base offset and the bytes
 /// of the batch sent.
-async fn produce(conn: &mut Conn, topic: &str, partition: i32, count: i32) -> (i64, Bytes) {
+pub async fn produce(conn: &mut Conn, topic: &str, partition: i32, count: i32) -> (i64, Bytes) {
     let produced = request(1, topic, &[partition], count);
     let data = produced.topic_data.as_ref().unwrap()[0]
         .partition_data
@@ -145,7 +145,7 @@ async fn produce(conn: &mut Conn, topic: &str, partition: i32, count: i32) -> (i
 }
 
 /// A topic `t` of one partition on a new broker, with the connection to it.
-async fn with_topic() -> (Serving, Conn, [u8; 16]) {
+pub async fn with_topic() -> (Serving, Conn, [u8; 16]) {
     let serving = Serving::start().await;
     let mut conn = serving.connect().await;
     let id = create_ok(&mut conn, &["t"], 1).await[0];
@@ -358,7 +358,7 @@ async fn only_the_first_partition_with_data_may_pass_the_limits_and_only_with_it
 }
 
 /// How long `wait` takes on the paused clock.
-async fn timed<T>(wait: impl Future<Output = T>) -> (T, Duration) {
+pub async fn timed<T>(wait: impl Future<Output = T>) -> (T, Duration) {
     let started = Instant::now();
     let answered = wait.await;
     (answered, started.elapsed())

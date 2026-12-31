@@ -85,7 +85,7 @@ pub fn one_unfenced_run_per_node(history: &History) -> Vec<Violation> {
 fn is_fence_by_other(writes: &[Write], run: RunId, node: Option<NodeId>) -> bool {
     let fence = writes
         .iter()
-        .any(|w| matches!(w, Write::Fence { run: r, by } if *r == run && Some(*by) != node));
+        .any(|w| matches!(w, Write::Fence { run: r, by, .. } if *r == run && Some(*by) != node));
     let removal = writes
         .iter()
         .any(|w| matches!(w, Write::Broker { node: n, held: None } if Some(*n) == node));
@@ -100,7 +100,7 @@ fn table_rules(history: &History) -> Vec<Violation> {
     for (i, commit) in history.commits.iter().enumerate() {
         for write in &commit.writes {
             match write {
-                Write::Run { run, node } => {
+                Write::Run { run, node, .. } => {
                     registered.insert(*run, *node);
                 }
                 Write::Fence { run, .. } => {

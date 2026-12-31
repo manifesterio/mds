@@ -1,14 +1,29 @@
-FROM docker.io/library/rust:1.94-slim AS builder
+# The `manifester` binary in a small image. Build it from the root of the repository:
+#   podman build -f deploy/Containerfile -t manifester .
+# Both stages are Debian bookworm: a binary linked to a newer C library than the one it finds at run
+# time does not start.
+FROM docker.io/library/rust:1.98-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config build-essential && rm -rf /var/lib/apt/lists/*
+# How many crates compile at once. More is faster and takes more memory.
+ARG JOBS=2
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p manifester
+# The cache mounts keep downloaded crates and compiled dependencies between builds. Touching the
+# sources makes cargo rebuild the workspace crates, so that an older tree is never taken for built.
+# RUSTUP_TOOLCHAIN names the image's own toolchain, so that rustup does not download another one for
+# rust-toolchain.toml.
+RUN --mount=type=cache,id=manifester-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=manifester-target,target=/src/target \
+    find . -path ./target -prune -o -type f -exec touch {} + \
+ && RUSTUP_TOOLCHAIN="$RUST_VERSION" CARGO_BUILD_JOBS="$JOBS" cargo build --release --locked -p manifester \
+ && cp target/release/manifester /usr/local/bin/manifester
 
 FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home --shell /usr/sbin/nologin manifester
-COPY --from=builder /src/target/release/manifester /usr/local/bin/manifester
+COPY --from=builder /usr/local/bin/manifester /usr/local/bin/manifester
 USER manifester
 ENV MANIFESTER_METRICS_LISTEN=0.0.0.0:9464
 EXPOSE 9092 9464

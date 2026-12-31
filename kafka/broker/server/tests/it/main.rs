@@ -8,11 +8,11 @@
 pub mod api_versions;
 pub mod brokers;
 pub mod common;
-pub mod configs;
 pub mod declared;
 pub mod fetch;
 pub mod gate;
 pub mod groups;
+pub mod jobs;
 pub mod lifecycle;
 pub mod list_offsets;
 pub mod listener;

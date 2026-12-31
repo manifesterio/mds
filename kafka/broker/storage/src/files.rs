@@ -1,4 +1,4 @@
-//! The objects brokers write to S3: how a file is laid out, and how it is put.
+//! The objects brokers write to S3: how a file is laid out, and how it is put, read and deleted.
 use crate::values::{FileRecordValue, FooterBatch, FooterPart, FooterValue, SliceValue};
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
@@ -22,8 +22,8 @@ const PUT_PAUSE: Duration = Duration::from_millis(200);
 /// How long a file is put again before it is given up.
 const PUT_GIVE_UP: Duration = Duration::from_secs(10);
 
-/// How long one read may take before it counts as failed.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one read or delete may take before it counts as failed.
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How much of the end of a file is read first to find its footer.
 const FOOTER_READ: u64 = 16 * 1024;
@@ -66,12 +66,13 @@ impl SliceValue {
 }
 
 impl FileRecordValue {
-    /// The record of `file`, whose batches are stored in `slices`.
-    pub fn from_slices(file: FileName, slices: &[Slice]) -> Self {
+    /// The record of `file`, committed at `created_ms`, whose batches are stored in `slices`.
+    pub fn from_slices(file: FileName, created_ms: u64, slices: &[Slice]) -> Self {
         Self {
             run: file.run.0,
             file: file.seq,
             slices: slices.iter().map(SliceValue::from_slice).collect(),
+            created_ms,
         }
     }
 
@@ -218,8 +219,8 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
-/// The bucket, for the files of one cluster. Cheap to clone. Objects are put and read by exact
-/// name; nothing is listed.
+/// The bucket, for the files of one cluster. Cheap to clone. Objects are put, read and deleted by
+/// exact name; nothing is listed.
 #[derive(Clone, Debug)]
 pub struct Files {
     store: Arc<dyn ObjectStore>,
@@ -281,7 +282,7 @@ impl Files {
             let result = self.store.get(&name).await?;
             result.bytes().await
         };
-        within_read_timeout(got).await
+        within_timeout(got).await
     }
 
     /// The bytes `range` of `{cluster id}/{object}`, in one GET: the object of an entry.
@@ -290,8 +291,25 @@ impl Files {
         self.read(&name, range).await
     }
 
+    /// Deletes the object of `file`, in one DELETE by its exact name. An object that is not there
+    /// counts as deleted, so a delete whose answer was lost is safe to send again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one delete of an object, by its exact name"
+    )]
+    pub async fn delete(&self, file: FileName) -> Result<(), FileError> {
+        let name = self.path(file);
+        let deleted = async {
+            match self.store.delete(&name).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(()),
+                answer => answer,
+            }
+        };
+        within_timeout(deleted).await
+    }
+
     async fn read(&self, name: &Path, range: Range<u64>) -> Result<Bytes, FileError> {
-        within_read_timeout(self.store.get_range(name, range)).await
+        within_timeout(self.store.get_range(name, range)).await
     }
 
     fn path(&self, file: FileName) -> Path {
@@ -302,15 +320,15 @@ impl Files {
     }
 }
 
-/// What `read` returns, or `Unavailable` when it fails or takes 5 s.
-async fn within_read_timeout<T>(
-    read: impl Future<Output = object_store::Result<T>>,
+/// What `call` returns, or `Unavailable` when it fails or takes 5 s.
+async fn within_timeout<T>(
+    call: impl Future<Output = object_store::Result<T>>,
 ) -> Result<T, FileError> {
-    match timeout(READ_TIMEOUT, read).await {
-        Ok(Ok(bytes)) => Ok(bytes),
+    match timeout(CALL_TIMEOUT, call).await {
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(error)) => Err(FileError::Unavailable(error.to_string())),
         Err(_) => Err(FileError::Unavailable(format!(
-            "no answer in {READ_TIMEOUT:?}"
+            "no answer in {CALL_TIMEOUT:?}"
         ))),
     }
 }

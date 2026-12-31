@@ -1,0 +1,26 @@
+# The OpenMessaging Benchmark with only its Kafka driver, on kafka-clients 3.9.1.
+FROM docker.io/library/maven:3.9.16-eclipse-temurin-17-noble AS builder
+ARG COMMIT=5b1fa70951a323da26bd587174b58bb2c65b0b5c
+WORKDIR /src
+RUN curl -fsSL "https://codeload.github.com/openmessaging/benchmark/tar.gz/$COMMIT" | tar -xz --strip-components=1
+# Three changes to the source:
+# - The framework depends on the drivers of every system but uses none of them. Keep Kafka's.
+# - The Kafka driver asks for kafka-clients 3.6.1.
+# - A thread the Kafka driver leaves behind keeps the process alive after the run. Exit instead.
+RUN perl -0pi -e 's|<dependency>\s*<groupId>\$\{project.groupId\}</groupId>\s*<artifactId>driver-(?!api<)(?!kafka<).*?</dependency>||sg' \
+        benchmark-framework/pom.xml \
+ && perl -pi -e 's|<version>3\.6\.1<|<version>3.9.1<|' driver-kafka/pom.xml \
+ && perl -pi -e 's|worker\.close\(\);|worker.close(); System.exit(0);|' \
+        benchmark-framework/src/main/java/io/openmessaging/benchmark/Benchmark.java
+RUN --mount=type=cache,id=mds-benchmark-m2,target=/root/.m2 \
+    mvn -B -ntp -pl benchmark-framework -am \
+        -Dmaven.test.skip=true -Dcheckstyle.skip -Dlicense.skip -Djacoco.skip -DincludeScope=runtime \
+        package org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies \
+ && ls benchmark-framework/target/dependency | grep -x kafka-clients-3.9.1.jar
+
+FROM docker.io/library/eclipse-temurin:17-jre-noble
+COPY --from=builder /src/benchmark-framework/target/dependency \
+    /src/benchmark-framework/target/benchmark-framework-0.0.1-SNAPSHOT.jar /benchmark/
+ENV CLASSPATH=/benchmark/*
+# The benchmark writes its log and its result to the working directory.
+WORKDIR /results

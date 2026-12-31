@@ -39,6 +39,10 @@ pub struct Faults {
     pub crash_after_commit: AtomicBool,
     /// Lose every heartbeat, and send file commits late.
     pub lose_heartbeats: AtomicBool,
+    /// Crash the broker instead of sending the next Submit that takes files off a queue.
+    pub crash_after_delete: AtomicBool,
+    /// Replace the broker as its jobs send their next Submit.
+    pub replace_in_pass: AtomicBool,
 }
 
 /// The pulicat replicas that answer some reads of the logs with what they held a while ago.

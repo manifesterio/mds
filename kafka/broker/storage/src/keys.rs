@@ -1,13 +1,24 @@
 //! The keys of the `cluster` and `groups` tables. Numbers are plain decimal, except the 20-digit
-//! place of a file record. Every scan prefix ends with `/`.
+//! place of a file record and the 20-digit time a dead file is due. Every scan prefix ends with
+//! `/`.
 use crate::values::{decode_counter, encode_counter};
 use mds_kafka_broker_core::ids::{
     FileName, GroupNum, IngestSeq, MemberId, NodeId, ProducerId, RunId, TopicId, TopicName,
     TopicNum, TopicPartition,
 };
+use std::str::FromStr;
 
 /// The prefix of every topic record, for listing all topics.
 pub const TOPICS_PREFIX: &[u8] = b"t/";
+
+/// The prefix of every deleted topic's record, for finding the topics whose data is left to clear.
+pub const DELETED_TOPICS_PREFIX: &[u8] = b"td/";
+
+/// The prefix of every run record, for finding the fenced runs that are left to clean up.
+pub const RUNS_PREFIX: &[u8] = b"r/";
+
+/// The prefix of every producer's owner, for finding the producers that a fenced run still owns.
+pub const PRODUCER_OWNERS_PREFIX: &[u8] = b"po/";
 
 /// The prefix of every broker record, for listing the registered brokers.
 pub const BROKERS_PREFIX: &[u8] = b"b/";
@@ -20,6 +31,20 @@ pub const GROUPS_PREFIX: &[u8] = b"g/";
 
 /// The prefix of every deleted group's mark, for finding the groups whose data is left to clear.
 pub const DELETED_GROUPS_PREFIX: &[u8] = b"gd/";
+
+/// A file in the queue of the run that wrote it: all that its key says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeadFile {
+    pub file: FileName,
+    /// When its object may be deleted, by the wall clock.
+    pub due_ms: u64,
+}
+
+/// The number after `prefix` in a key that is nothing but the two; `None` when the key is not one.
+fn numbered<T: FromStr>(key: &[u8], prefix: &[u8]) -> Option<T> {
+    let number = std::str::from_utf8(key.strip_prefix(prefix)?).ok()?;
+    number.parse().ok()
+}
 
 /// The cluster-wide settings.
 pub fn cluster() -> Vec<u8> {
@@ -38,8 +63,7 @@ pub fn topic(num: TopicNum) -> Vec<u8> {
 
 /// The number in the key of a topic record; `None` when the key is not one.
 pub fn topic_num(key: &[u8]) -> Option<TopicNum> {
-    let num = std::str::from_utf8(key.strip_prefix(TOPICS_PREFIX)?).ok()?;
-    num.parse().ok().map(TopicNum)
+    numbered(key, TOPICS_PREFIX).map(TopicNum)
 }
 
 /// The number of the topic with this name.
@@ -57,6 +81,16 @@ pub fn deleted_topic(num: TopicNum) -> Vec<u8> {
     format!("td/{}", num.0).into_bytes()
 }
 
+/// The number in the key of a deleted topic; `None` when the key is not one.
+pub fn deleted_topic_num(key: &[u8]) -> Option<TopicNum> {
+    numbered(key, DELETED_TOPICS_PREFIX).map(TopicNum)
+}
+
+/// The prefix of everything kept of a topic's partitions: their counters, starts and entries.
+pub fn topic_data(num: TopicNum) -> Vec<u8> {
+    format!("d/{}/", num.0).into_bytes()
+}
+
 /// The last run number given out, as a 20-digit counter.
 pub fn runs() -> Vec<u8> {
     b"runs".to_vec()
@@ -67,6 +101,11 @@ pub fn run(run: RunId) -> Vec<u8> {
     format!("r/{}", run.0).into_bytes()
 }
 
+/// The run in the key of a run record; `None` when the key is not one.
+pub fn run_id(key: &[u8]) -> Option<RunId> {
+    numbered(key, RUNS_PREFIX).map(RunId)
+}
+
 /// The run that currently holds a node id, with its last heartbeat.
 pub fn broker(node: NodeId) -> Vec<u8> {
     format!("b/{}", node.0).into_bytes()
@@ -74,8 +113,7 @@ pub fn broker(node: NodeId) -> Vec<u8> {
 
 /// The node id in the key of a broker record; `None` when the key is not one.
 pub fn broker_node(key: &[u8]) -> Option<NodeId> {
-    let id = std::str::from_utf8(key.strip_prefix(BROKERS_PREFIX)?).ok()?;
-    id.parse().ok().map(NodeId)
+    numbered(key, BROKERS_PREFIX).map(NodeId)
 }
 
 /// Present once a run is fenced.
@@ -109,9 +147,51 @@ pub fn file(file: FileName) -> Vec<u8> {
     format!("w/{}/{}", file.run.0, file.seq).into_bytes()
 }
 
+/// The prefix of the committed files of a run whose objects are not deleted yet.
+pub fn files(run: RunId) -> Vec<u8> {
+    format!("w/{}/", run.0).into_bytes()
+}
+
+/// A dead file in the queue of the run that wrote it, at the time its object is due to be deleted.
+/// The key says everything: its value is empty.
+pub fn dead_file(dead: DeadFile) -> Vec<u8> {
+    let DeadFile { file, due_ms } = dead;
+    format!("gc/{}/{due_ms:020}/{}", file.run.0, file.seq).into_bytes()
+}
+
+/// The dead file of a key in a run's queue; `None` when the key is not one.
+pub fn dead_file_at(key: &[u8]) -> Option<DeadFile> {
+    let rest = std::str::from_utf8(key.strip_prefix(b"gc/")?).ok()?;
+    let mut parts = rest.split('/');
+    let (run, due, seq) = (parts.next()?, parts.next()?, parts.next()?);
+    let file = FileName {
+        run: RunId(run.parse().ok()?),
+        seq: seq.parse().ok()?,
+    };
+    let due_ms = decode_counter(due.as_bytes()).ok()?;
+    parts.next().is_none().then_some(DeadFile { file, due_ms })
+}
+
+/// The prefix of the queue of a run's dead files, which a scan returns in the order they are due.
+pub fn dead_files(run: RunId) -> Vec<u8> {
+    format!("gc/{}/", run.0).into_bytes()
+}
+
+/// Where the files of a run that are due at `now_ms` end in its queue: their keys are before this
+/// one, and the keys of the files due later are after it.
+pub fn dead_files_end(run: RunId, now_ms: u64) -> Vec<u8> {
+    // `0` is the byte after `/`.
+    format!("gc/{}/{now_ms:020}0", run.0).into_bytes()
+}
+
 /// The run that owns a producer, and the runs that owned it shortly before.
 pub fn producer_owner(producer: ProducerId) -> Vec<u8> {
     format!("po/{}", producer.0).into_bytes()
+}
+
+/// The producer in the key of its owner; `None` when the key is not one.
+pub fn owned_producer(key: &[u8]) -> Option<ProducerId> {
+    numbered(key, PRODUCER_OWNERS_PREFIX).map(ProducerId)
 }
 
 /// Written each time a producer is taken from the run, so that its commits see it.
@@ -169,8 +249,7 @@ pub fn group(num: GroupNum) -> Vec<u8> {
 
 /// The number in the key of a group record; `None` when the key is not one.
 pub fn group_num(key: &[u8]) -> Option<GroupNum> {
-    let num = std::str::from_utf8(key.strip_prefix(GROUPS_PREFIX)?).ok()?;
-    num.parse().ok().map(GroupNum)
+    numbered(key, GROUPS_PREFIX).map(GroupNum)
 }
 
 /// Who owns the group and since when. Every write of the group checks it first.
@@ -234,8 +313,7 @@ pub fn deleted_group(num: GroupNum) -> Vec<u8> {
 
 /// The number in the key of a deleted group's mark; `None` when the key is not one.
 pub fn deleted_group_num(key: &[u8]) -> Option<GroupNum> {
-    let num = std::str::from_utf8(key.strip_prefix(DELETED_GROUPS_PREFIX)?).ok()?;
-    num.parse().ok().map(GroupNum)
+    numbered(key, DELETED_GROUPS_PREFIX).map(GroupNum)
 }
 
 #[cfg(test)]
@@ -286,6 +364,110 @@ mod tests {
         assert_eq!(high_watermark(at), b"d/17/3/l");
         assert_eq!(producer_owner(ProducerId(48_000)), b"po/48000");
         assert_eq!(taken(RunId(9)), b"pt/9");
+    }
+
+    #[test]
+    fn the_keys_of_the_jobs() {
+        let (run, topic) = (RunId(9), TopicNum(17));
+        let at = TopicPartition {
+            topic,
+            partition: 3,
+        };
+        let file = FileName { run, seq: 120 };
+        let dead = DeadFile {
+            file,
+            due_ms: 1_764_979_861_000,
+        };
+        assert_eq!(dead_file(dead), b"gc/9/00000001764979861000/120");
+        assert!(dead_file(dead).starts_with(&dead_files(run)));
+        assert_eq!(super::files(run), b"w/9/");
+        assert!(super::file(file).starts_with(&super::files(run)));
+        assert_eq!(topic_data(topic), b"d/17/");
+        for key in [high_watermark(at), log_start(at), entry(at, 1250)] {
+            assert!(key.starts_with(&topic_data(topic)), "{key:?}");
+        }
+        assert!(super::run(run).starts_with(RUNS_PREFIX));
+        assert!(deleted_topic(topic).starts_with(DELETED_TOPICS_PREFIX));
+        assert!(producer_owner(ProducerId(7)).starts_with(PRODUCER_OWNERS_PREFIX));
+    }
+
+    #[test]
+    fn a_run_or_topic_number_is_not_the_prefix_of_another() {
+        assert!(!dead_files(RunId(90)).starts_with(&dead_files(RunId(9))));
+        assert!(!super::files(RunId(90)).starts_with(&super::files(RunId(9))));
+        assert!(!topic_data(TopicNum(170)).starts_with(&topic_data(TopicNum(17))));
+    }
+
+    #[test]
+    fn the_files_due_now_are_before_the_bound_and_those_due_later_after_it() {
+        let run = RunId(9);
+        let key = |due_ms, seq| {
+            let file = FileName { run, seq };
+            dead_file(DeadFile { file, due_ms })
+        };
+        for now_ms in [0, 9, 10, 1_764_979_861_000] {
+            let bound = dead_files_end(run, now_ms);
+            for seq in [1, 10, u64::MAX] {
+                assert!(key(now_ms, seq) < bound, "due now, at {now_ms}");
+                assert!(key(now_ms + 1, seq) > bound, "due later than {now_ms}");
+            }
+        }
+        assert!(key(u64::MAX, u64::MAX) < dead_files_end(run, u64::MAX));
+        assert!(key(9, 1) < key(10, 1), "the time due is in number order");
+    }
+
+    #[test]
+    fn a_key_of_a_queue_gives_its_dead_file_and_other_keys_give_none() {
+        for (run, seq, due_ms) in [
+            (0, 0, 0),
+            (9, 120, 1_764_979_861_000),
+            (u64::MAX, 1, u64::MAX),
+        ] {
+            let file = FileName {
+                run: RunId(run),
+                seq,
+            };
+            let dead = DeadFile { file, due_ms };
+            assert_eq!(dead_file_at(&dead_file(dead)), Some(dead));
+        }
+        for key in [
+            &b"gc/9/"[..],
+            b"gc/9/00000001764979861000",
+            b"gc/9/00000001764979861000/",
+            b"gc/9/00000001764979861000/x",
+            b"gc/9/1764979861000/120",
+            b"gc/x/00000001764979861000/120",
+            b"gc/9/00000001764979861000/120/1",
+            b"w/9/00000001764979861000/120",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(dead_file_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn the_keys_the_jobs_scan_give_their_number_and_other_keys_give_none() {
+        for num in [0, 1, 9, u64::MAX] {
+            let topic = TopicNum(num);
+            assert_eq!(deleted_topic_num(&deleted_topic(topic)), Some(topic));
+            assert_eq!(run_id(&super::run(RunId(num))), Some(RunId(num)));
+        }
+        for producer in [0, 48_000, i64::MAX] {
+            let producer = ProducerId(producer);
+            assert_eq!(owned_producer(&producer_owner(producer)), Some(producer));
+        }
+        for key in [&b"td/"[..], b"td/x", b"t/9", b"td/9/1"] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(deleted_topic_num(key), None, "{shown:?}");
+        }
+        for key in [&b"r/"[..], b"r/x", b"runs", b"r/9/1"] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(run_id(key), None, "{shown:?}");
+        }
+        for key in [&b"po/"[..], b"po/x", b"pt/9", b"po/9/1"] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(owned_producer(key), None, "{shown:?}");
+        }
     }
 
     #[test]

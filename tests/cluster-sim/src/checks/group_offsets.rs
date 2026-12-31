@@ -1,6 +1,7 @@
 //! The offsets of groups: what retention may delete, what an `OffsetFetch` may show, and what a group
 //! may commit.
 use super::groups::{Groups, NONE, answered, ended_ms, names, numbers_of, topic_names};
+use super::removal::{sent_by, start_after};
 use crate::history::{Answer, Event, History, Op, Violation, Write};
 use crate::table::Timeline;
 use mds_kafka_broker_core::ids::{GroupNum, RunId, TopicNum, TopicPartition};
@@ -365,9 +366,10 @@ fn members_of(history: &History) -> BTreeMap<&str, BTreeSet<usize>> {
 /// A group never commits past a record that none of its members read.
 ///
 /// Reads each offset written for a group that has members, and the Fetch answers its members got
-/// before the commit was sent. Every offset from the lowest one a member asked for up to the
-/// committed one must lie in a batch that some member was answered. It does not judge a group that
-/// has no members, whose offsets a client sets by hand.
+/// before the commit was sent. Every offset from the lowest one a member asked for, or from the
+/// start of the log by then when that is later, up to the committed one must lie in a batch that
+/// some member was answered. It does not judge a group that has no members, whose offsets a client
+/// sets by hand.
 pub fn groups_commit_only_what_they_read(history: &History) -> Vec<Violation> {
     let mut found = Vec::new();
     let (names, topics, members) = (names(history), topic_names(history), members_of(history));
@@ -418,7 +420,8 @@ pub fn groups_commit_only_what_they_read(history: &History) -> Vec<Violation> {
                 })
                 .collect();
             covered.sort_unstable();
-            let mut reached = start;
+            let log_start = start_after(history, *at, sent_by(history, commit.sent_ms));
+            let mut reached = start.max(i64::try_from(log_start).unwrap_or(i64::MAX));
             for (from, to) in covered {
                 if from <= reached {
                     reached = reached.max(to);

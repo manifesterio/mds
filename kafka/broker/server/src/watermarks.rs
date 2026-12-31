@@ -1,5 +1,6 @@
 //! What a broker keeps of the logs' ends, and the one task that refreshes it.
 use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};
+use mds_kafka_broker_core::retention::LogSlice;
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
 use mds_kafka_broker_storage::log::{Bounds, Logs};
 use mds_kafka_broker_storage::recent::{Lookup, Recent};
@@ -159,12 +160,24 @@ impl Watermarks {
             .logs
             .bounds(&[at], Consistency::Linearizable)
             .await?;
-        self.lock().hold(at, read[0], Instant::now());
+        self.hold(at, read[0]);
         Ok(read[0])
     }
 
-    /// Reads the file records until the one numbered `upto` is held, from a replica of pulicat
-    /// first, and from its newest state if the replica is behind.
+    /// Holds the bounds of `at` just read at the newest state of pulicat, when they are the latest
+    /// read, so that the next fetches go by them.
+    pub fn hold(&self, at: TopicPartition, read: Bounds) {
+        self.lock().hold(at, read, Instant::now());
+    }
+
+    /// Where the log of `at` starts by the bounds held, and 0 when none are. Reads nothing.
+    pub fn start_held(&self, at: TopicPartition) -> u64 {
+        let held = self.lock();
+        held.ends.get(&at).map_or(0, |kept| kept.bounds.start)
+    }
+
+    /// Reads the file records until the one numbered `upto` is held, or is known to be trimmed,
+    /// from a replica of pulicat first, and from its newest state if the replica is behind.
     ///
     /// # Errors
     /// Pulicat could not be read.
@@ -178,9 +191,14 @@ impl Watermarks {
             let records = self.shared.logs.records_after(through, consistency).await?;
             let mut held = self.lock();
             for record in records {
-                // A record that another call added meanwhile is held already.
-                let _ = held.recent.push(record);
+                held.recent.follow(record);
             }
+        }
+        let mut held = self.lock();
+        if held.recent.through() < upto {
+            // The newest state has no record after those held, so `upto` was trimmed, and with it
+            // every record before it.
+            held.recent.drop_before(IngestSeq(upto.0 + 1));
         }
         Ok(())
     }
@@ -220,6 +238,25 @@ impl Watermarks {
     /// Where `offset` of `at` lies among the file records followed.
     pub fn find(&self, at: TopicPartition, offset: u64, bounds: Bounds) -> Lookup {
         self.lock().recent.find(at, offset, bounds)
+    }
+
+    /// The slices of `at` among the file records followed, up to the record `bounds.as_of`, oldest
+    /// first. Those records are to be read first, with [`Watermarks::catch_up`].
+    pub fn slices(&self, at: TopicPartition, bounds: Bounds) -> Vec<LogSlice> {
+        self.lock().recent.slices(at, bounds)
+    }
+
+    /// Drops the file records that were trimmed: those before the first that still exists, or all
+    /// of them when none does.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn drop_trimmed(&self) -> Result<(), StoreError> {
+        // What is held now is gone when no record exists; one read meanwhile is not.
+        let next = IngestSeq(self.lock().recent.through().0 + 1);
+        let first = self.shared.logs.first_record().await?;
+        self.lock().recent.drop_before(first.unwrap_or(next));
+        Ok(())
     }
 
     /// Reads, every 50 ms, the partitions fetches reached the end of since the last read.

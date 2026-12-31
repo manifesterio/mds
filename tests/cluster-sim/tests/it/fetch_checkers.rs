@@ -1,13 +1,13 @@
 //! Small hand-made histories of fetches and `ListOffsets` calls that each checker must accept or
 //! refuse.
 use crate::produce_checkers::{
-    Put, accepts, crc_of, idempotent, produce, produced, refuses, topic_write, two_files,
+    Put, accepts, crc_of, idempotent, produce, produced, refuses, topic_write, tp, two_files,
 };
 use manifester_cluster_sim::checks::{
     COMMIT_TO_FETCH_MS, READ_ALL_BY_MS, SETTLE_MS, STORAGE_ERROR_LOOKBACK_MS, WAIT_SLACK_MS,
 };
 use manifester_cluster_sim::{
-    Answer, Event, Fetch, Fetched, FetchedBatch, History, Listed, Moment, Op,
+    Answer, Commit, Event, Fetch, Fetched, FetchedBatch, History, Listed, Moment, Op, Write,
     acknowledged_records_are_fetched, fetched_batches_are_the_stored_ones,
     fetches_stay_below_the_high_watermark, held_fetch_bytes_stay_within_the_limit,
     latest_offsets_cover_answered_produces, latest_offsets_never_fall, no_unknown_server_errors,
@@ -119,6 +119,22 @@ fn list(start_ms: u64, end_ms: u64, partition: i32, offset: i64) -> Event {
 /// The log with the calls `events`.
 fn with(events: Vec<Event>) -> History {
     History { events, ..log() }
+}
+
+/// `history` with a commit sent at `at_ms` that moves the start of partition 0 to `start`.
+fn starting_at(start: u64, at_ms: u64, mut history: History) -> History {
+    let moved = Write::LogStart {
+        at: tp(1, 0),
+        value: Some(start),
+    };
+    history.commits.push(Commit {
+        pos: 4,
+        sent_ms: at_ms,
+        seen_ms: Some(at_ms + 5),
+        writes: vec![moved],
+        sender: None,
+    });
+    history
 }
 
 /// Every batch of partition 0 read in two fetches, the second after the last file committed.
@@ -393,6 +409,32 @@ fn the_completeness_checker_accepts_records_of_a_topic_that_is_gone_and_unwatche
     let mut history = with(events);
     history.commits.push(topic_write(1, "t", false));
     accepts(acknowledged_records_are_fetched, &history);
+}
+
+/// The log with the first two batches of partition 0 read and the third, of offsets 5 to 8, not.
+/// The last answer comes at 20.5 s.
+fn third_never_read() -> History {
+    let read = answer(NONE, 9, vec![batch(0, first()), batch(2, second())]);
+    with(vec![
+        produce(200, "t", 0, third(), produced(NONE, 5)),
+        fetch(3_000, 3_100, asked(0, 100), read),
+        fetch(20_000, 20_500, asked(5, 500), answer(NONE, 9, Vec::new())),
+    ])
+}
+
+#[test]
+fn the_completeness_checker_accepts_a_batch_deleted_before_the_last_answer() {
+    let history = starting_at(9, 15_000, third_never_read());
+    accepts(acknowledged_records_are_fetched, &history);
+}
+
+#[test]
+fn the_completeness_checker_refuses_a_batch_half_deleted_or_deleted_after_the_last_answer() {
+    let name = "acknowledged_records_are_fetched";
+    let half = starting_at(8, 15_000, third_never_read());
+    refuses(acknowledged_records_are_fetched, &half, name);
+    let late = starting_at(9, 20_501, third_never_read());
+    refuses(acknowledged_records_are_fetched, &late, name);
 }
 
 #[test]
@@ -716,6 +758,31 @@ fn the_out_of_range_checker_refuses_an_offset_the_log_held_all_through_the_call(
         &with(vec![out_of_range(4, 1_100, 1_200)]),
         name,
     );
+}
+
+#[test]
+fn the_out_of_range_checker_accepts_an_offset_before_a_start_that_moved_by_the_answer() {
+    let before = with(vec![out_of_range(4, 3_000, 3_100)]);
+    accepts(
+        out_of_range_answers_are_true,
+        &starting_at(5, 2_500, before),
+    );
+    let during = with(vec![out_of_range(4, 3_000, 3_100)]);
+    accepts(
+        out_of_range_answers_are_true,
+        &starting_at(5, 3_050, during),
+    );
+}
+
+#[test]
+fn the_out_of_range_checker_refuses_an_offset_at_the_start_or_before_one_that_moved_later() {
+    let name = "out_of_range_answers_are_true";
+    let at_the_start = with(vec![out_of_range(5, 3_000, 3_100)]);
+    let history = starting_at(5, 2_500, at_the_start);
+    refuses(out_of_range_answers_are_true, &history, name);
+    let too_early = with(vec![out_of_range(4, 3_000, 3_100)]);
+    let history = starting_at(5, 3_101, too_early);
+    refuses(out_of_range_answers_are_true, &history, name);
 }
 
 #[test]

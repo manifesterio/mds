@@ -120,6 +120,15 @@ pub struct RunValue {
     /// How many segment numbers the run may have used.
     #[prost(uint64, tag = "5")]
     pub reserved: u64,
+    /// The highest file number whose object and `w/` record are deleted; 0 when none are. Every
+    /// file before it that the run committed is older than the producer history, so a rebuild of
+    /// a producer reads none of them; the objects of some may be there still.
+    #[prost(uint64, tag = "6")]
+    pub collected: u64,
+    /// When the objects that the run left in S3 without committing them were deleted; absent
+    /// until then, and never set while the run is not fenced.
+    #[prost(uint64, optional, tag = "7")]
+    pub swept_ms: Option<u64>,
 }
 
 /// An `f/{run}` record.
@@ -142,6 +151,10 @@ pub struct FileRecordValue {
     /// In file order. A partition may be listed more than once; its offsets run on.
     #[prost(message, repeated, tag = "3")]
     pub slices: Vec<SliceValue>,
+    /// When the file was committed, by the clock of the broker that committed it. 0 in a record
+    /// written before the field was added, which makes the file older than any retention.
+    #[prost(uint64, tag = "4")]
+    pub created_ms: u64,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -229,7 +242,7 @@ pub struct OwnerValue {
     /// The run that owns the producer.
     #[prost(uint64, tag = "1")]
     pub run: u64,
-    /// The runs that owned it in the last 5 minutes, oldest first.
+    /// The runs that owned it within the producer history, oldest first.
     #[prost(message, repeated, tag = "2")]
     pub earlier: Vec<EarlierOwner>,
 }
@@ -622,6 +635,55 @@ mod tests {
             heartbeat_ms: 0,
         };
         assert!(value.into_broker(NodeId(1)).is_err());
+    }
+
+    #[test]
+    fn a_file_record_without_a_time_reads_as_created_at_0() {
+        let slice = SliceValue {
+            topic: 17,
+            partition: 3,
+            start: 0,
+            len: 20_480,
+            records: 50,
+        };
+        let old = b"\x08\x09\x10\x78\x1a\x0a\x08\x11\x10\x03\x20\x80\xa0\x01\x28\x32";
+        let untimed = FileRecordValue {
+            run: 9,
+            file: 120,
+            slices: vec![slice],
+            created_ms: 0,
+        };
+        assert_eq!(FileRecordValue::decode(&old[..]), Ok(untimed.clone()));
+        let timed = FileRecordValue {
+            created_ms: 300,
+            ..untimed
+        };
+        let bytes = [&old[..], b"\x20\xac\x02"].concat();
+        assert_eq!(timed.encode_to_vec(), bytes);
+        assert_eq!(FileRecordValue::decode(bytes.as_slice()), Ok(timed));
+    }
+
+    #[test]
+    fn a_run_record_without_the_fields_of_cleanup_reads_as_not_collected_and_not_swept() {
+        let old = b"\x08\x03\x12\x01h\x18\x84\x47\x20\x09\x28\x40";
+        let started = RunValue {
+            node_id: 3,
+            host: "h".to_owned(),
+            port: 9092,
+            started_ms: 9,
+            reserved: 64,
+            collected: 0,
+            swept_ms: None,
+        };
+        assert_eq!(RunValue::decode(&old[..]), Ok(started.clone()));
+        let cleaned = RunValue {
+            collected: 60,
+            swept_ms: Some(300),
+            ..started
+        };
+        let bytes = [&old[..], b"\x30\x3c\x38\xac\x02"].concat();
+        assert_eq!(cleaned.encode_to_vec(), bytes);
+        assert_eq!(RunValue::decode(bytes.as_slice()), Ok(cleaned));
     }
 
     #[test]

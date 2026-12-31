@@ -32,7 +32,9 @@ pub fn held_bytes_stay_within_the_limit(history: &History) -> Vec<Violation> {
 
 /// Once the heal has settled, every produce that waits for an answer gets one within its timeout,
 /// and it is neither `REQUEST_TIMED_OUT` nor `KAFKA_STORAGE_ERROR`. Only a call that could not
-/// connect goes unanswered.
+/// connect goes unanswered. A fault of the background jobs that ends the run of a broker comes after
+/// the heal: the calls to that broker which it met, or which came before it settled again, are not
+/// judged.
 pub fn produces_are_answered_after_the_heal(history: &History) -> Vec<Violation> {
     let Some(settled) = history.healed_ms.map(|at| at + SETTLE_MS) else {
         return Vec::new();
@@ -42,7 +44,13 @@ pub fn produces_are_answered_after_the_heal(history: &History) -> Vec<Violation>
         let Op::Produce { acks, batch, .. } = &event.op else {
             continue;
         };
-        if *acks == 0 || event.start_ms < settled {
+        let run_ended = history.job_faults.iter().any(|fault| {
+            fault.ended_its_run
+                && fault.node == event.broker
+                && fault.from_ms <= event.end_ms
+                && (fault.until_ms).is_none_or(|at| event.start_ms < at + SETTLE_MS)
+        });
+        if *acks == 0 || event.start_ms < settled || run_ended {
             continue;
         }
         let late = match &event.answer {

@@ -728,3 +728,85 @@ async fn an_alter_past_64_kib_or_on_a_corrupt_record_is_refused_before_any_submi
     };
     assert_eq!(fake.submits().len(), 1, "only the create");
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_deleted_topics_are_those_whose_marks_were_put_before_the_time_asked() {
+    let (fake, kv) = start(RETRY_FOR);
+    let catalog = Catalog::new(kv);
+    let topics = create_all(&catalog, (1..=3).map(|n| format!("t{n}"))).await;
+    for topic in &topics[..2] {
+        catalog.delete(topic.num).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    for (before_ms, expected) in [
+        (EPOCH_MS, vec![]),
+        (EPOCH_MS + 1, vec![TopicNum(1)]),
+        (EPOCH_MS + 5_000, vec![TopicNum(1)]),
+        (u64::MAX, vec![TopicNum(1), TopicNum(2)]),
+    ] {
+        let found = catalog.deleted(before_ms).await.unwrap();
+        assert_eq!(found, expected, "before {before_ms}");
+    }
+    fake.put(b"td/2", b"\xff not a record");
+    let found = catalog.deleted(u64::MAX).await;
+    let Err(StoreError::Corrupt { .. }) = found else {
+        panic!("expected a corrupt mark, got {found:?}");
+    };
+}
+
+/// A fake with topic 1 deleted, `partitions` of its partitions with an end and a start each and
+/// one with an entry, and a key of topic 10 and of topic 2.
+async fn with_deleted(partitions: u32) -> (Fake, Catalog) {
+    let (fake, kv) = start(RETRY_FOR);
+    let catalog = Catalog::new(kv);
+    let topic = created(catalog.create(new_topic("orders", partitions), false).await);
+    for partition in 0..partitions {
+        for counter in ["l", "s"] {
+            let key = format!("d/1/{partition}/{counter}");
+            fake.put(key.as_bytes(), &encode_counter(7));
+        }
+    }
+    for key in [
+        &b"d/1/0/l/00000000000000000007"[..],
+        b"d/10/0/l",
+        b"d/2/0/l",
+    ] {
+        fake.put(key, b"x");
+    }
+    catalog.delete(topic.num).await.unwrap();
+    (fake, catalog)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deleted_topic_is_cleared_100_keys_at_a_time_and_its_mark_goes_last() {
+    let (fake, catalog) = with_deleted(120).await;
+    for left in [141, 41, 0] {
+        assert!(catalog.clear_deleted(TopicNum(1)).await.unwrap());
+        assert_eq!(fake.keys(b"d/1/").len(), left);
+        assert!(fake.value(b"td/1").is_some(), "{left} keys left");
+    }
+    let left = catalog.clear_deleted(TopicNum(1)).await.unwrap();
+    assert_eq!((left, fake.value(b"td/1")), (false, None));
+    let others = [b"d/10/0/l".to_vec(), b"d/2/0/l".to_vec()];
+    assert_eq!(fake.keys(b"d/"), others, "the keys of other topics stay");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_stopped_between_two_pages_is_finished_by_another_broker() {
+    let (fake, catalog) = with_deleted(120).await;
+    assert!(catalog.clear_deleted(TopicNum(1)).await.unwrap());
+    let next = fake.keys(b"d/1/").swap_remove(0);
+    fake.lose_writes_of(Some(&next));
+    let stopped = catalog.clear_deleted(TopicNum(1)).await;
+    let Err(StoreError::OutcomeUnknown) = stopped else {
+        panic!("expected OutcomeUnknown, got {stopped:?}");
+    };
+    assert_eq!(catalog.deleted(u64::MAX).await.unwrap(), [TopicNum(1)]);
+    fake.lose_writes_of(None);
+    let other = another(&fake);
+    while other.clear_deleted(TopicNum(1)).await.unwrap() {}
+    assert_eq!(fake.keys(b"d/1/"), Vec::<Vec<u8>>::new());
+    assert_eq!(fake.value(b"td/1"), None);
+    // The first broker still thinks the topic is there to clear.
+    assert!(!catalog.clear_deleted(TopicNum(1)).await.unwrap());
+}

@@ -2,15 +2,21 @@
 //! into other objects, and the files committed.
 use crate::files::Slice;
 use crate::keys;
-use crate::kv::{Consistency, Entry, Kv, StoreError, corrupt};
-use crate::values::{EntryValue, FileRecordValue, decode_counter};
+use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, check, corrupt, put};
+use crate::values::{EntryValue, FileRecordValue, decode_counter, encode_counter};
 use futures::future::try_join_all;
-use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicPartition};
+use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicNum, TopicPartition};
 use prost::Message as _;
+use pulicat_proto::v1::Version;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// The most partitions read in one `TransactGet`: `i` and two keys of each, at most 100 keys.
 const PARTITIONS_AT_ONCE: usize = 49;
+
+/// The most log starts moved in one Submit: a put of each and at most as many checks of topics, of
+/// the 100 ops it holds.
+pub const STARTS_AT_ONCE: usize = 50;
 
 /// A partition's log as one read saw it: it holds the offsets `start..end`, and `end` is where it
 /// ended just after the file record `as_of`.
@@ -21,11 +27,22 @@ pub struct Bounds {
     pub as_of: IngestSeq,
 }
 
+/// A partition's bounds read so that its start can be moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogStart {
+    pub at: TopicPartition,
+    pub bounds: Bounds,
+    /// The version of the start's key; `None` while the key is absent, which means a start of 0.
+    pub version: Option<Version>,
+}
+
 /// One committed file, as its record lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileRecord {
     pub seq: IngestSeq,
     pub file: FileName,
+    /// When it was committed; 0 when the record holds no time.
+    pub created_ms: u64,
     pub slices: Vec<Slice>,
 }
 
@@ -60,35 +77,38 @@ impl Logs {
     ) -> Result<Vec<Bounds>, StoreError> {
         let reads = partitions
             .chunks(PARTITIONS_AT_ONCE)
-            .map(|chunk| self.bounds_of(chunk, consistency));
-        Ok(try_join_all(reads).await?.concat())
+            .map(|chunk| self.starts_of(chunk, consistency));
+        let read = try_join_all(reads).await?.concat();
+        Ok(read.into_iter().map(|start| start.bounds).collect())
     }
 
-    async fn bounds_of(
+    /// One `TransactGet`, of at most 49 partitions.
+    async fn starts_of(
         &self,
         partitions: &[TopicPartition],
         consistency: Consistency,
-    ) -> Result<Vec<Bounds>, StoreError> {
+    ) -> Result<Vec<LogStart>, StoreError> {
         let counters = partitions
             .iter()
             .flat_map(|&at| [keys::high_watermark(at), keys::log_start(at)]);
         let wanted: Vec<Vec<u8>> = std::iter::once(keys::ingest()).chain(counters).collect();
         let read = self.kv.transact_get(&wanted, consistency).await?;
-        let counter = |key: &[u8], found: &Option<Entry>| match found {
-            Some(entry) => decode_counter(&entry.value).map_err(|e| corrupt(key, e)),
-            None => Ok(0),
-        };
-        let as_of = IngestSeq(counter(&wanted[0], &read[0])?);
-        (0..partitions.len())
-            .map(|n| {
-                let (end, start) = (1 + 2 * n, 2 + 2 * n);
-                Ok(Bounds {
-                    start: counter(&wanted[start], &read[start])?,
-                    end: counter(&wanted[end], &read[end])?,
-                    as_of,
-                })
+        let as_of = IngestSeq(counter(read[0].as_ref())?);
+        let starts = partitions.iter().enumerate().map(|(n, &at)| {
+            let (end, start) = (1 + 2 * n, 2 + 2 * n);
+            let bounds = Bounds {
+                start: counter(read[start].as_ref())?,
+                end: counter(read[end].as_ref())?,
+                as_of,
+            };
+            let version = read[start].as_ref().map(|entry| entry.version);
+            Ok(LogStart {
+                at,
+                bounds,
+                version,
             })
-            .collect()
+        });
+        starts.collect()
     }
 
     /// The first entry of `at` that ends past `offset`, if any. It may begin past `offset` too.
@@ -119,6 +139,74 @@ impl Logs {
             .await?;
         found.iter().map(file_record).collect()
     }
+
+    /// The first file record that still exists, at the newest state; `None` when all of them were
+    /// trimmed. Records are trimmed in order, so every record before it is gone.
+    pub async fn first_record(&self) -> Result<Option<IngestSeq>, StoreError> {
+        let newest = Consistency::Linearizable;
+        let found = self.kv.first(keys::INGEST_PREFIX, 1, newest).await?;
+        found.first().map(ingest_seq).transpose()
+    }
+
+    /// The last file record committed, at the newest state, whether it still exists or not.
+    pub async fn last_record(&self) -> Result<IngestSeq, StoreError> {
+        let newest = Consistency::Linearizable;
+        let found = self.kv.get(&keys::ingest(), newest).await?;
+        counter(found.as_ref()).map(IngestSeq)
+    }
+
+    /// Whether the topic exists, at the newest state.
+    pub async fn topic_exists(&self, num: TopicNum) -> Result<bool, StoreError> {
+        let newest = Consistency::Linearizable;
+        Ok(self.kv.get(&keys::topic(num), newest).await?.is_some())
+    }
+
+    /// Each partition's bounds at the newest state, in the order asked, with the version that
+    /// [`Logs::move_starts`] checks. Up to 49 partitions are read in one call, and one call is
+    /// made after another, as the background jobs must.
+    pub async fn starts(&self, partitions: &[TopicPartition]) -> Result<Vec<LogStart>, StoreError> {
+        let mut starts = Vec::with_capacity(partitions.len());
+        for chunk in partitions.chunks(PARTITIONS_AT_ONCE) {
+            starts.extend(self.starts_of(chunk, Consistency::Linearizable).await?);
+        }
+        Ok(starts)
+    }
+
+    /// Moves the start of up to [`STARTS_AT_ONCE`] partitions, each read by [`Logs::starts`] and
+    /// given with its new start, in one Submit that checks each at the version read. It checks too
+    /// that each topic still exists, so that no start comes back once a deleted topic is cleared.
+    /// A partition whose start another broker moved since, and every partition of a topic that is
+    /// gone, is left as it is, and the others are moved without it, in a Submit of their own.
+    /// Whether each was moved, in the order given.
+    pub async fn move_starts(&self, moves: &[(LogStart, u64)]) -> Result<Vec<bool>, StoreError> {
+        let mut done = vec![true; moves.len()];
+        loop {
+            let left: Vec<usize> = (0..moves.len()).filter(|&n| done[n]).collect();
+            if left.is_empty() {
+                return Ok(done);
+            }
+            let topics: BTreeSet<TopicNum> = left.iter().map(|&n| moves[n].0.at.topic).collect();
+            let exist = topics
+                .iter()
+                .map(|&num| check(keys::topic(num), Cond::Exists));
+            let puts = left.iter().map(|&n| {
+                let (read, start) = &moves[n];
+                let cond = read.version.map_or(Cond::Absent, Cond::Version);
+                put(keys::log_start(read.at), encode_counter(*start), cond)
+            });
+            match self.kv.submit(exist.chain(puts).collect()).await? {
+                Submitted::Committed { .. } => return Ok(done),
+                Submitted::Aborted { failed_op, .. } => match topics.iter().nth(failed_op) {
+                    Some(&gone) => {
+                        for n in left {
+                            done[n] = moves[n].0.at.topic != gone;
+                        }
+                    }
+                    None => done[left[failed_op - topics.len()]] = false,
+                },
+            }
+        }
+    }
 }
 
 fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
@@ -141,10 +229,29 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
     })
 }
 
-fn file_record(entry: &Entry) -> Result<FileRecord, StoreError> {
+/// The counter read at a key, 0 while the key is absent.
+fn counter(found: Option<&Entry>) -> Result<u64, StoreError> {
+    found.map_or(Ok(0), |entry| {
+        decode_counter(&entry.value).map_err(|e| corrupt(&entry.key, e))
+    })
+}
+
+fn ingest_seq(entry: &Entry) -> Result<IngestSeq, StoreError> {
+    let seq = keys::ingest_seq(&entry.key);
+    seq.ok_or_else(|| corrupt(&entry.key, "not the key of a file record"))
+}
+
+/// The file record read at a key under `i/`.
+pub(crate) fn file_record(entry: &Entry) -> Result<FileRecord, StoreError> {
     let key = &entry.key;
-    let seq = keys::ingest_seq(key).ok_or_else(|| corrupt(key, "not the key of a file record"))?;
+    let seq = ingest_seq(entry)?;
     let value = FileRecordValue::decode(entry.value.as_slice()).map_err(|e| corrupt(key, e))?;
+    let created_ms = value.created_ms;
     let (file, slices) = value.into_slices();
-    Ok(FileRecord { seq, file, slices })
+    Ok(FileRecord {
+        seq,
+        file,
+        created_ms,
+        slices,
+    })
 }

@@ -13,12 +13,7 @@ settings.
 In the v1 column:
 
 - **Serve M–N**: v1 serves the API in this range, which is the full range that Kafka 3.9.1
-  advertises unless the notes say otherwise. Nothing is advertised until the broker serves it;
-  so far the broker serves Produce, Fetch, ListOffsets, ApiVersions, Metadata, FindCoordinator,
-  DescribeCluster, CreateTopics, DeleteTopics, CreatePartitions, DescribeConfigs, AlterConfigs,
-  IncrementalAlterConfigs, InitProducerId and the classic group APIs: JoinGroup, SyncGroup,
-  Heartbeat, LeaveGroup, DescribeGroups, ListGroups, DeleteGroups, OffsetCommit, OffsetFetch and
-  OffsetDelete.
+  advertises unless the notes say otherwise. The broker serves and advertises every API marked so.
 - **No**: v1 does not serve the API and never advertises it.
 
 A client that sends a request for an API the broker did not advertise gets its connection closed,
@@ -45,7 +40,7 @@ as with Kafka.
 | ApiVersions | 18 | 0–4 | Serve 0–4 |  |
 | CreateTopics | 19 | 0–7 | Serve 0–7 | Applies the topic configs in Table 3. |
 | DeleteTopics | 20 | 0–6 | Serve 0–6 |  |
-| DeleteRecords | 21 | 0–2 | Serve 0–2 | Moves the start offset of the log (K2). |
+| DeleteRecords | 21 | 0–2 | Serve 0–2 | Moves the start of the log up to the offset asked, or to the end for −1, and answers the start afterwards; an offset below the start changes nothing (K2). Checked in this order, as in 3.9.1: UNKNOWN_TOPIC_OR_PARTITION for a partition that does not exist, POLICY_VIOLATION for a topic whose `cleanup.policy` does not hold `delete` (K72), OFFSET_OUT_OF_RANGE for an offset past the end or below −1. While pulicat does not answer, or when a start still does not move after 5 tries, every partition not refused already answers KAFKA_STORAGE_ERROR, which clients retry. `timeout_ms` is not acted on. |
 | InitProducerId | 22 | 0–5 | Serve 0–5 | A non-null transactional_id answers TRANSACTIONAL_ID_AUTHORIZATION_FAILED (K11). |
 | OffsetForLeaderEpoch | 23 | 0–4 | No | Metadata reports leader epoch −1, so clients never call it. |
 | AddPartitionsToTxn | 24 | 0–5 | No | Transactions are out (K11). |
@@ -145,7 +140,7 @@ there is.
 
 | Config | 3.9.1 default | v1 class | Notes |
 | --- | --- | --- | --- |
-| `cleanup.policy` | `delete` | Applied | `delete` is applied. `compact` is accepted and applied when compaction is built; until then it has no effect, and a record with no key is stored where 3.9.1 answers INVALID_RECORD. |
+| `cleanup.policy` | `delete` | Applied | `delete` is applied, also in `compact,delete`. A topic whose policy is `compact` alone gets no retention and refuses DeleteRecords with POLICY_VIOLATION, as in 3.9.1 (K72). `compact` is accepted and applied when compaction is built; until then a topic that is only compacted keeps every record, and a record with no key is stored where 3.9.1 answers INVALID_RECORD. |
 | `compression.gzip.level` | `-1` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
 | `compression.lz4.level` | `9` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
 | `compression.type` | `producer` | Accepted, no effect | Stored and described. Batches are stored as the producer sent them. |
@@ -174,8 +169,8 @@ there is.
 | `remote.log.copy.disable` | `false` | Accepted, no effect | Stored and described. |
 | `remote.log.delete.on.disable` | `false` | Accepted, no effect | Stored and described. |
 | `remote.storage.enable` | `false` | Accepted, no effect | Stored and described. `true` answers INVALID_CONFIG, as 3.9.1 does with tiered storage off. |
-| `retention.bytes` | `-1` | Applied | Applied as Kafka 3.9.1 applies it. |
-| `retention.ms` | `604800000` | Applied | Applied as Kafka 3.9.1 applies it. |
+| `retention.bytes` | `-1` | Applied | The oldest records go while at least this many bytes stay, as in Kafka 3.9.1. They go in units of the partition's part of one file, where 3.9.1 removes whole segments (K66). |
+| `retention.ms` | `604800000` | Applied | Counts from the time a broker commits the records, in units of the partition's part of one file (K66). Kafka 3.9.1 counts from the largest record timestamp of a segment. |
 | `segment.bytes` | `1073741824` | Accepted, no effect | Stored and described. |
 | `segment.index.bytes` | `10485760` | Accepted, no effect | Stored and described. |
 | `segment.jitter.ms` | `0` | Accepted, no effect | Stored and described. |
@@ -206,8 +201,8 @@ there is.
 - **A retry found in another broker's files has no offset (K59).** A producer's state lives in the
   broker that owns the producer. Another broker that takes the producer over, or the same broker
   after a commit whose answer was lost, rebuilds the state from the files written in the last 5
-  minutes, which do not hold offsets. A retry of a batch found that way answers
-  DUPLICATE_SEQUENCE_NUMBER (46) with base offset -1, which the Java client, librdkafka and
+  minutes (`MDS_PRODUCER_HISTORY_MS`), which do not hold offsets. A retry of a batch found that way
+  answers DUPLICATE_SEQUENCE_NUMBER (46) with base offset -1, which the Java client, librdkafka and
   franz-go count as a success without an offset. 3.9.1 answers NONE with the batch's offset,
   because a new leader has the producer state. A producer that moves after 5 minutes without a
   batch on a partition is unknown there, so any sequence is accepted, as 3.9.1 does for a producer
@@ -251,6 +246,12 @@ there is.
   the request's `timeout_ms` later, but never sooner than 5 s, whatever `timeout_ms` says: a batch
   waits up to 250 ms for its file to be written, so a request that allows 0 ms would otherwise
   never succeed. Partitions still waiting then answer REQUEST_TIMED_OUT.
+- **A new log start takes about 1 s to reach every broker (K71).** The broker that answers
+  DeleteRecords refuses a fetch below the new start at once, with OFFSET_OUT_OF_RANGE. Another
+  broker may still return the deleted records until the bounds it holds are 1 s old and it has read
+  them again, and for longer while the pulicat replica it reads is behind. A start that retention
+  moves reaches every broker the same way. Produce answers the log start that the broker holds in
+  memory, or 0 when it holds none. In 3.9.1 the partition's leader knows its start at once.
 - **CreatePartitions grows a topic (K12).** Versions 0 to 3. It writes the new partition count in
   one version-checked write, and the count can only grow, otherwise INVALID_PARTITIONS.
   `validate_only` works. Explicit replica assignments are accepted and ignored.

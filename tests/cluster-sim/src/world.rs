@@ -15,7 +15,7 @@ mod s3;
 
 pub use record::Ending;
 
-use crate::history::{History, Op};
+use crate::history::{History, JobTimes, Op};
 use crate::rng::{Rng, derive};
 use broker::{BrokerHost, Held, Measured, Shared};
 use group_replicas::GroupReplicas;
@@ -96,6 +96,20 @@ pub enum Action {
     /// until [`Action::SteadyPuts`].
     FlakyPuts(NodeId),
     SteadyPuts(NodeId),
+    /// S3 answers some DELETEs of a broker late, refuses some, does some without answering, and
+    /// never answers some, until [`Action::SteadyDeletes`].
+    FlakyDeletes(NodeId),
+    SteadyDeletes(NodeId),
+    /// Crashes a broker once S3 has deleted the next objects its jobs ask it to, before the Submit
+    /// that takes their files off the queue reaches pulicat.
+    CrashAfterDelete(NodeId),
+    /// Replaces a broker in the middle of a pass of its jobs: once they send their next Submit, its
+    /// heartbeats and registrations are lost, and that Submit reaches pulicat only after another
+    /// broker has taken over what the jobs owned.
+    ReplaceInPass(NodeId),
+    /// Gives up each [`Action::CrashAfterDelete`] and [`Action::ReplaceInPass`] that no job has
+    /// met.
+    GiveUpJobFaults,
     /// S3 holds every put of a broker until [`Action::ReleasePuts`], then stores it.
     HoldPuts(NodeId),
     ReleasePuts(NodeId),
@@ -308,6 +322,23 @@ pub struct Bugs {
     pub drop_a_stored_member: bool,
     /// The proxy answers a Submit that deletes a group as committed, without sending it.
     pub ignore_group_deletes: bool,
+    /// The proxy answers every read of a run's fence with a time a minute before the fence, so that
+    /// the objects the run never committed are deleted too early.
+    pub fences_look_old: bool,
+    /// The proxy leaves the files out of the queues of their runs in the Submits that trim their
+    /// records.
+    pub forget_dead_files: bool,
+    /// The proxy answers every list of the topics with a `retention.ms` of half a second for those
+    /// that have one.
+    pub short_log_retention: bool,
+    /// The proxy answers every read of a partition's bounds that may be old as if its log started
+    /// at 0.
+    pub hide_log_starts: bool,
+    /// The proxy drops the mark of a topic that a delete leaves for the job that clears its keys.
+    pub drop_deleted_topic_marks: bool,
+    /// The S3 client of every broker sends each DELETE again 3 s later, whatever the gates of the
+    /// broker say then.
+    pub repeat_deletes: bool,
 }
 
 /// A producer client: the batches it makes, and how it sends them.
@@ -344,13 +375,21 @@ pub struct Planned {
     pub value_bytes: u32,
 }
 
-/// How a producer misbehaves for 12 s, longer than a broker waits for it.
+/// How a producer misbehaves: for 12 s, longer than a broker waits for it, or as a variant says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stall {
     /// It sends the first half of a request and nothing more.
     MidRequest,
     /// It reads none of its answers.
     Unread,
+    /// Over another connection to each broker it sends the size of a request as large as all that
+    /// the broker may hold, and drops that connection 4 s later. So the produce gates are closed
+    /// for that time.
+    FillProduceGate,
+    /// The same with fetches of the batch it stored last, whose answers it does not read. When that
+    /// batch is as large as all the records that a broker may hold, the fetch gates are closed for
+    /// that time.
+    FillFetchGate,
 }
 
 /// The bytes of requests each broker may hold.
@@ -457,9 +496,10 @@ pub struct Run {
 /// milliseconds.
 pub const GROUP_RETENTION_INTERVAL_MS: u64 = 2_000;
 
-/// The settings every broker runs its groups with: Kafka's, with the times cut to fit a run of 80
-/// seconds. A group with no generation yet waits half a second for more members, a member may ask
-/// for a session of a second, and an offset is kept for 28 seconds after its group stops using it.
+/// The settings every broker runs its groups with: Kafka's, with the times cut to fit the 60
+/// seconds or so that its members work in a run. A group with no generation yet waits half a
+/// second for more members, a member may ask for a session of a second, and an offset is kept for
+/// 28 seconds after its group stops using it.
 pub fn group_config() -> group::Config {
     group::Config {
         min_session_ms: 1_000,
@@ -469,6 +509,17 @@ pub fn group_config() -> group::Config {
     }
 }
 
+/// How far back the brokers read the files of a producer to rebuild it.
+pub const PRODUCER_HISTORY_MS: u64 = 110_000;
+
+/// The times every broker runs its background jobs by, cut to fit a run. Both delays are as long as
+/// a rebuild may read the footers of files: a broker does not start with a shorter one.
+pub const JOB_TIMES: JobTimes = JobTimes {
+    interval_ms: 5_000,
+    gc_delay_ms: PRODUCER_HISTORY_MS,
+    orphan_sweep_delay_ms: PRODUCER_HISTORY_MS,
+};
+
 /// How far a broker's wall clock may be from true time.
 pub const MAX_SKEW_MS: u64 = 250;
 
@@ -476,10 +527,11 @@ const REPLICAS: [&str; 5] = ["r0", "r1", "r2", "r3", "r4"];
 const GROUP_REPLICAS: [&str; 5] = ["g0", "g1", "g2", "g3", "g4"];
 const BROKERS: [&str; 9] = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"];
 const DUPLICATES: [&str; 9] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
-const CLIENTS: [&str; 8] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"];
-const PRODUCERS: [&str; 6] = ["p0", "p1", "p2", "p3", "p4", "p5"];
-const CONSUMERS: [&str; 12] = [
-    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11",
+const CLIENTS: [&str; 9] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"];
+const PRODUCERS: [&str; 7] = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+const CONSUMERS: [&str; 18] = [
+    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12", "k13", "k14",
+    "k15", "k16", "k17",
 ];
 
 /// The host a node's broker runs on.
@@ -498,8 +550,9 @@ impl World {
 
     /// Starts the pulicat replicas and the brokers, runs the clients' script under the plan, and
     /// returns what happened. The simulation runs `run_ms` of simulated time, and a little more
-    /// for calls still waiting for an answer. The plan should end with an [`Action::Heal`]; its
-    /// time is `healed_ms` in the returned [`History`].
+    /// for calls still waiting for an answer. The plan should end every fault but those of the
+    /// background jobs with an [`Action::Heal`]; its time is `healed_ms` in the returned
+    /// [`History`].
     pub fn run(
         &self,
         script: &[Scripted],
@@ -627,6 +680,7 @@ impl Cluster<'_> {
         self.hosts.insert(host, Arc::clone(&broker));
         let shared = self.shared.clone();
         let held = Held {
+            host,
             node,
             limit: request_memory(self.shared.bugs, node),
             fetch_limit: fetch_memory(self.shared.bugs, node),
@@ -697,6 +751,7 @@ impl Cluster<'_> {
     }
 
     fn crash(&mut self, host: &'static str) {
+        self.process_ends(host);
         if let Some(broker) = self.hosts.get(host) {
             let started = broker.started_ms.load(Ordering::SeqCst);
             let now = self.now_ms();
@@ -712,7 +767,18 @@ impl Cluster<'_> {
         }
     }
 
+    /// Notes that the gates of the process on `host` are gone with it.
+    fn process_ends(&self, host: &'static str) {
+        let now = self.now_ms();
+        let mut records = self.shared.recorder.lock();
+        let gates = records.gates_closed.iter_mut().filter(|g| g.host == host);
+        gates.for_each(|gate| {
+            gate.until_ms.get_or_insert(now);
+        });
+    }
+
     fn restart(&mut self, host: &'static str) {
+        self.process_ends(host);
         if let Some(broker) = self.hosts.get(host) {
             broker.closing.begin();
             self.harness.sim_bounce(host);
@@ -880,6 +946,43 @@ impl Cluster<'_> {
                 self.shared.group_lag.set(replica, true);
             }
             Action::CatchUpGroups(replica) => self.shared.group_lag.set(replica, false),
+            _ => self.apply_job_fault(action),
+        }
+    }
+
+    /// Does an action of the faults of the background jobs.
+    fn apply_job_fault(&mut self, action: Action) {
+        let (recorder, now) = (&self.shared.recorder, self.now_ms());
+        match action {
+            Action::FlakyDeletes(node) => {
+                self.bump("jobs.flaky_deletes");
+                self.shared.s3.flaky_deletes(broker_host(node), true);
+                recorder.job_fault(node, now, false);
+            }
+            Action::SteadyDeletes(node) => {
+                self.shared.s3.flaky_deletes(broker_host(node), false);
+                recorder.job_fault_over(node, now, false);
+            }
+            Action::CrashAfterDelete(node) => {
+                if let Some(broker) = self.host(node) {
+                    self.bump("jobs.crash_armed");
+                    let faults = &broker.faults;
+                    faults.crash_after_delete.store(true, Ordering::SeqCst);
+                }
+            }
+            Action::ReplaceInPass(node) => {
+                if let Some(broker) = self.host(node) {
+                    self.bump("jobs.replace_armed");
+                    broker.faults.replace_in_pass.store(true, Ordering::SeqCst);
+                }
+            }
+            Action::GiveUpJobFaults => {
+                for broker in self.hosts.values() {
+                    let faults = &broker.faults;
+                    faults.crash_after_delete.store(false, Ordering::SeqCst);
+                    faults.replace_in_pass.store(false, Ordering::SeqCst);
+                }
+            }
             _ => {}
         }
     }
@@ -936,7 +1039,13 @@ impl Cluster<'_> {
                 .faults
                 .crash_after_commit
                 .store(false, Ordering::SeqCst);
-            broker.faults.lose_heartbeats.store(false, Ordering::SeqCst);
+            for fault in [
+                &broker.faults.lose_heartbeats,
+                &broker.faults.crash_after_delete,
+                &broker.faults.replace_in_pass,
+            ] {
+                fault.store(false, Ordering::SeqCst);
+            }
             *broker
                 .faults
                 .armed

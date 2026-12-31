@@ -395,3 +395,44 @@ async fn a_file_or_range_that_cannot_be_read_is_unavailable() {
         panic!("expected Unavailable for a file never put, got {missing:?}");
     };
 }
+
+/// The names of the deletes sent, in order.
+fn deleted(bucket: &Bucket) -> Vec<String> {
+    bucket.deletes().into_iter().map(|(name, _)| name).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_is_deleted_by_its_name_and_one_that_is_gone_counts_as_deleted() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), "c1");
+    let next = FileName { seq: 4, ..NAME };
+    for file in [NAME, next] {
+        files.put(file, &FileBody::of(&batches())).await.unwrap();
+    }
+    assert_eq!(files.delete(NAME).await, Ok(()));
+    assert_eq!(deleted(&bucket), ["c1/wal/9/3"], "one call");
+    assert_eq!(bucket.object("c1/wal/9/3").await, None);
+    assert!(bucket.object("c1/wal/9/4").await.is_some(), "the next file");
+    assert_eq!(files.delete(NAME).await, Ok(()), "sent again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_fails_or_takes_5_s_is_not_done_and_is_sent_once() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), "c1");
+    files.put(NAME, &FileBody::of(&batches())).await.unwrap();
+    bucket.undeletable("c1/wal/9/3", true);
+    let refused = files.delete(NAME).await;
+    let Err(FileError::Unavailable(_)) = refused else {
+        panic!("expected Unavailable, got {refused:?}");
+    };
+    bucket.undeletable("c1/wal/9/3", false);
+    bucket.slow_deletes(Duration::from_secs(60));
+    let started = Instant::now();
+    let hung = files.delete(NAME).await;
+    let Err(FileError::Unavailable(_)) = hung else {
+        panic!("expected Unavailable, got {hung:?}");
+    };
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    assert_eq!(deleted(&bucket).len(), 2, "the caller tries again, later");
+}

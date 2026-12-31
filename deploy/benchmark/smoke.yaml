@@ -1,0 +1,18 @@
+# A short run at a low, fixed rate, to see that the whole system works. It does not look for a limit.
+name: smoke
+
+topics: 1
+partitionsPerTopic: 4
+producersPerTopic: 1
+subscriptionsPerTopic: 1
+consumerPerSubscription: 1
+
+messageSize: 1024
+# 100 different payloads of random bytes, so that no payload file is needed.
+useRandomizedPayloads: true
+randomBytesRatio: 1.0
+randomizedPayloadPoolSize: 100
+
+producerRate: 2000 # messages a second
+warmupDurationMinutes: 1
+testDurationMinutes: 3

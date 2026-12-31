@@ -1,6 +1,6 @@
 //! ListOffsets.
 use super::{read_failure, repeated, store_failure};
-use crate::reader::Reader;
+use crate::reader::{ReadError, Reader};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::fetch::{Hit, first_since, largest_above};
 use mds_kafka_broker_core::ids::{TopicName, TopicPartition};
@@ -235,16 +235,23 @@ fn old_offsets(want: Want, bounds: Bounds, now_ms: i64, room: usize) -> Vec<i64>
 }
 
 /// The record `want` asks for, found by reading the partition from its start, a stretch at a
-/// time.
+/// time. When the log's start passes the search, it goes on from the new start.
 async fn search(
     reader: &Reader,
     at: TopicPartition,
-    bounds: Bounds,
+    mut bounds: Bounds,
     want: Want,
 ) -> Result<Option<Hit>, ErrorCode> {
     let (mut found, mut next) = (None, bounds.start);
     while next < bounds.end {
-        let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
+        let stretch = match reader.read(at, next, bounds).await {
+            Err(ReadError::Trimmed(now)) => {
+                // What was found lies before `next`, so it is gone too.
+                (bounds, found, next) = (now, None, now.start);
+                continue;
+            }
+            read => read.map_err(read_failure)?,
+        };
         let hit = if let Want::Since(time) = want {
             first_since(&stretch.bytes, stretch.base, next, time)
         } else {

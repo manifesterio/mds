@@ -165,7 +165,7 @@ async fn a_produce_that_takes_a_deleted_topic_is_refused_stores_nothing_and_its_
 }
 
 /// A batch of 2 records of the idempotent producer `producer`, from sequence `sequence`.
-fn sequenced(producer: i64, sequence: i32) -> deflated::Frame {
+pub fn sequenced(producer: i64, sequence: i32) -> deflated::Frame {
     let mut frame = records(2);
     let batch = &mut frame.batches[0];
     (batch.producer_id, batch.producer_epoch) = (producer, 0);

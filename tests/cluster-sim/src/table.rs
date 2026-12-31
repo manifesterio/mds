@@ -179,7 +179,7 @@ pub fn run_lives(commits: &[Commit]) -> BTreeMap<RunId, RunLife> {
     for (i, commit) in commits.iter().enumerate() {
         for write in &commit.writes {
             match write {
-                Write::Run { run, node } => {
+                Write::Run { run, node, .. } => {
                     let life = lives.entry(*run).or_default();
                     life.node = Some(*node);
                     life.registered.get_or_insert(i);

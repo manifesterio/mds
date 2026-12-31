@@ -6,9 +6,9 @@ use crate::handlers::groups::{
 use crate::handlers::groups::{find_coordinator, heartbeat, join_group, leave_group, sync_group};
 use crate::handlers::list_offsets;
 use crate::handlers::produce;
+use crate::handlers::topics::{create_partitions, create_topics, delete_records, delete_topics};
 use crate::handlers::{Answer, fetch, incremental_alter_configs, init_producer_id, metadata};
-use crate::handlers::{alter_configs, api_versions, create_partitions, create_topics};
-use crate::handlers::{delete_topics, describe_cluster, describe_configs};
+use crate::handlers::{alter_configs, api_versions, describe_cluster, describe_configs};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, Body, ErrorCode};
 
@@ -22,6 +22,7 @@ pub async fn dispatch(state: &BrokerState, ctx: &RequestContext, body: Body) -> 
         Body::DescribeClusterRequest(r) => describe_cluster::handle(state, ctx, r).await.into(),
         Body::CreateTopicsRequest(r) => create_topics::handle(state, ctx, r).await.into(),
         Body::DeleteTopicsRequest(r) => delete_topics::handle(state, ctx, r).await.into(),
+        Body::DeleteRecordsRequest(r) => delete_records::handle(state, ctx, r).await.into(),
         Body::CreatePartitionsRequest(r) => create_partitions::handle(state, ctx, r).await.into(),
         Body::DescribeConfigsRequest(r) => describe_configs::handle(state, ctx, r).await.into(),
         Body::AlterConfigsRequest(r) => alter_configs::handle(state, ctx, r).await.into(),

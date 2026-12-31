@@ -14,7 +14,6 @@ use mds_kafka_protocol::{CreateTopicsRequest, ProduceRequest};
 use object_store::path::Path;
 use object_store::{GetOptions, ObjectStore as _};
 use prost::Message as _;
-use pulicat_adapters::{S3Endpoint, StaticCredentials};
 use pulicat_proto::v1::kv_client::KvClient;
 use std::time::Duration;
 use tonic::transport::Endpoint;
@@ -103,17 +102,8 @@ async fn a_produced_batch_is_stored_as_sent_in_a_file_named_in_pulicat() {
 
     let cluster_id = &running.cluster().unwrap().cluster_id;
     let name = format!("{cluster_id}/wal/{}/{}", file.run.0, file.seq);
-    let s3 = S3Endpoint {
-        endpoint_url: Some(s3_url),
-        region: "us-east-1".to_owned(),
-        request_timeout: Duration::from_secs(10),
-        static_credentials: Some(StaticCredentials {
-            access_key: "dummy".to_owned(),
-            secret_key: "dummysecret".to_owned(),
-        }),
-    };
     let bucket_name = std::env::var("S3_BUCKET").unwrap_or_else(|_| "pulicat".to_owned());
-    let store = bucket(&bucket_name, &s3).unwrap();
+    let store = bucket(&bucket_name, &common::s3(s3_url)).unwrap();
     let path = Path::from(name.as_str());
     let got = store.get_opts(&path, GetOptions::default()).await;
     let object = got.unwrap().bytes().await.unwrap();

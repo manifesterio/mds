@@ -1,7 +1,7 @@
 //! Small hand-made histories of produced batches that each checker must accept or refuse.
 use manifester_cluster_sim::{
-    Answer, Commit, Event, History, Op, SentBatch, StoredBatch, StoredObject, TopicRecord,
-    Violation, Write, acknowledged_batches_are_stored, deleted_topics_take_no_batches,
+    Answer, Commit, Event, History, JobFault, Op, SentBatch, StoredBatch, StoredObject,
+    TopicRecord, Violation, Write, acknowledged_batches_are_stored, deleted_topics_take_no_batches,
     fenced_runs_commit_nothing, files_commit_once, held_bytes_stay_within_the_limit,
     high_watermarks_never_fall, no_batch_is_stored_twice, offsets_are_dense,
     out_of_order_refusals_are_true, producers_find_their_batches_in_order,
@@ -127,6 +127,7 @@ pub(crate) fn file_commit(
         Write::FileRecord {
             ingest: IngestSeq(pos),
             file,
+            created_ms: pos * 10,
             slices,
         },
     ];
@@ -148,6 +149,7 @@ pub(crate) fn topic_write(num: u64, name: &str, alive: bool) -> Commit {
         name: name.to_owned(),
         topic_id: [u8::try_from(num).unwrap(); 16],
         partitions: 2,
+        retention: None,
     };
     Commit {
         pos: 0,
@@ -290,6 +292,25 @@ fn the_offsets_checker_refuses_a_counter_one_too_high_or_not_written() {
     refuses(offsets_are_dense, &history, "offsets_are_dense");
 }
 
+/// The high watermark of partition 0 of `t` deleted, and the topic deleted before it if `gone`.
+fn mark_deleted(gone: bool) -> History {
+    let mut history = two_files();
+    history.commits.push(topic_write(1, "t", !gone));
+    let mut clear = topic_write(1, "t", false);
+    clear.writes = vec![Write::HighWatermark {
+        at: tp(1, 0),
+        value: None,
+    }];
+    history.commits.push(clear);
+    history
+}
+
+#[test]
+fn the_offsets_checker_accepts_a_counter_deleted_after_its_topic_and_refuses_it_before() {
+    accepts(offsets_are_dense, &mark_deleted(true));
+    refuses(offsets_are_dense, &mark_deleted(false), "offsets_are_dense");
+}
+
 #[test]
 fn the_twice_checker_accepts_a_plain_batch_stored_twice_and_a_batch_in_a_new_topic() {
     accepts(no_batch_is_stored_twice, &two_files());
@@ -430,6 +451,7 @@ fn fence(run: u64) -> Commit {
         writes: vec![Write::Fence {
             run: RunId(run),
             by: NodeId(2),
+            fenced_ms: 0,
         }],
         sender: None,
     }
@@ -643,6 +665,39 @@ fn the_heal_checker_refuses_a_timeout_a_storage_error_and_no_answer_once_settled
             &history,
             "produces_are_answered_after_the_heal",
         );
+    }
+}
+
+#[test]
+fn the_heal_checker_does_not_judge_calls_to_a_broker_whose_run_a_later_fault_ended() {
+    let unanswered = |node, start_ms| {
+        let answer = Answer::None("connection: reset".to_owned());
+        let mut history = two_files();
+        // It lasts 100 ms.
+        let event = produce(start_ms, "t", 0, plain(1, 50), answer);
+        let broker = NodeId(node);
+        history.events = vec![Event { broker, ..event }];
+        history.job_faults = vec![JobFault {
+            node: NodeId(1),
+            from_ms: 120_000,
+            until_ms: Some(130_000),
+            ended_its_run: true,
+        }];
+        history
+    };
+    let settled_ms = 130_000 + SETTLED_MS - HEALED_MS;
+    let rule = "produces_are_answered_after_the_heal";
+    for start_ms in [119_900, 125_000, settled_ms - 1] {
+        accepts(
+            produces_are_answered_after_the_heal,
+            &unanswered(1, start_ms),
+        );
+        let other = unanswered(2, start_ms);
+        refuses(produces_are_answered_after_the_heal, &other, rule);
+    }
+    for start_ms in [119_899, settled_ms] {
+        let judged = unanswered(1, start_ms);
+        refuses(produces_are_answered_after_the_heal, &judged, rule);
     }
 }
 

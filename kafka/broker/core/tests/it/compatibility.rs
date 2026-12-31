@@ -9,12 +9,11 @@ fn versions((min, max): (i16, i16)) -> Versions {
     Versions { min, max }
 }
 
-/// What the document's v1 cell means in code: a served API, which `from_code` shows as planned
-/// whether a broker serves it yet or not, and No is never.
+/// What the document's v1 cell means in code: a served API, or No for never.
 #[track_caller]
 fn v1_from_doc(cell: &str) -> V1 {
     match cell.strip_prefix("Serve ") {
-        Some(r) => V1::Planned(versions(range(r))),
+        Some(r) => V1::Serve(versions(range(r))),
         None if cell == "No" => V1::Never,
         None => panic!("v1 cell must be `Serve 0–N` or `No`, got `{cell}`"),
     }
@@ -31,10 +30,7 @@ fn from_code(api: &ApiSupport) -> Row {
     Row {
         name: api.name.to_owned(),
         kafka: api.kafka,
-        v1: match api.v1 {
-            V1::Serve(range) => V1::Planned(range),
-            other => other,
-        },
+        v1: api.v1,
     }
 }
 

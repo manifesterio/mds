@@ -7,8 +7,10 @@ use crate::history::{
     Answer, CommitOffset, DescribedGroup, Event, FetchedOffset, Op, PartitionAnswer, TopicAnswer,
 };
 use mds_kafka_broker_core::ids::{NodeId, RunId};
+use mds_kafka_broker_core::retention::Retention;
 use mds_kafka_protocol::create_partitions_request::CreatePartitionsTopic;
-use mds_kafka_protocol::create_topics_request::CreatableTopic;
+use mds_kafka_protocol::create_topics_request::{CreatableTopic, CreatableTopicConfig};
+use mds_kafka_protocol::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
 use mds_kafka_protocol::delete_topics_request::DeleteTopicState;
 use mds_kafka_protocol::metadata_request::MetadataRequestTopic;
 use mds_kafka_protocol::offset_commit_request::{
@@ -19,10 +21,11 @@ use mds_kafka_protocol::offset_delete_request::{
 };
 use mds_kafka_protocol::offset_fetch_request::{OffsetFetchRequestGroup, OffsetFetchRequestTopics};
 use mds_kafka_protocol::{
-    ApiKey, CreatePartitionsRequest, CreateTopicsRequest, DeleteGroupsRequest, DeleteTopicsRequest,
-    DescribeClusterRequest, DescribeGroupsRequest, FindCoordinatorRequest, Frame, Header,
-    InitProducerIdRequest, ListGroupsRequest, MetadataRequest, MetadataResponse,
-    OffsetCommitRequest, OffsetDeleteRequest, OffsetFetchRequest, Request,
+    ApiKey, CreatePartitionsRequest, CreateTopicsRequest, DeleteGroupsRequest,
+    DeleteRecordsRequest, DeleteTopicsRequest, DescribeClusterRequest, DescribeGroupsRequest,
+    FindCoordinatorRequest, Frame, Header, InitProducerIdRequest, ListGroupsRequest,
+    MetadataRequest, MetadataResponse, OffsetCommitRequest, OffsetDeleteRequest,
+    OffsetFetchRequest, Request,
 };
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -187,13 +190,17 @@ impl Client {
 
     async fn exchange(&mut self, broker: NodeId, client_id: &str, op: &Op) -> Answer {
         let answer = match op {
-            Op::Create { name, partitions } => {
+            Op::Create {
+                name,
+                partitions,
+                retention,
+            } => {
                 let topic = CreatableTopic::default()
                     .name(name.clone())
                     .num_partitions(i32::try_from(*partitions).unwrap_or(1))
                     .replication_factor(-1)
                     .assignments(Some(Vec::new()))
-                    .configs(Some(Vec::new()));
+                    .configs(Some(limits(*retention)));
                 let request = CreateTopicsRequest::default()
                     .topics(Some(vec![topic]))
                     .timeout_ms(REQUEST_TIMEOUT_MS)
@@ -272,6 +279,7 @@ impl Client {
                     })
             }
             Op::InitProducerId => self.init_producer_id(broker, client_id).await,
+            Op::DeleteRecords { .. } => self.delete_records(broker, client_id, op).await,
             _ => Err(OWN.to_owned()),
         };
         answer.unwrap_or_else(Answer::None)
@@ -422,6 +430,40 @@ impl Client {
         }
     }
 
+    /// Deletes the records of one partition before an offset.
+    async fn delete_records(
+        &mut self,
+        broker: NodeId,
+        client_id: &str,
+        op: &Op,
+    ) -> Result<Answer, String> {
+        let Op::DeleteRecords {
+            topic,
+            partition,
+            offset,
+        } = op
+        else {
+            return Err(OWN.to_owned());
+        };
+        let asked = DeleteRecordsPartition::default()
+            .partition_index(*partition)
+            .offset(*offset);
+        let topic = DeleteRecordsTopic::default()
+            .name(topic.clone())
+            .partitions(Some(vec![asked]));
+        let request = DeleteRecordsRequest::default()
+            .topics(Some(vec![topic]))
+            .timeout_ms(REQUEST_TIMEOUT_MS);
+        let answer = self.send(broker, client_id, 2, request).await?;
+        let topics = answer.topics.unwrap_or_default().into_iter();
+        let mut partitions = topics.flat_map(|t| t.partitions.unwrap_or_default());
+        let deleted = partitions.next().ok_or("no partition in the answer")?;
+        Ok(Answer::RecordsDeleted {
+            error_code: deleted.error_code,
+            low_watermark: deleted.low_watermark,
+        })
+    }
+
     /// An `InitProducerId` without a transactional id.
     async fn init_producer_id(
         &mut self,
@@ -474,6 +516,21 @@ impl Client {
             .map_err(|e| format!("decode: {e}"))?;
         Q::Response::try_from(answer.body).map_err(|_| "another kind of answer".to_owned())
     }
+}
+
+/// The configs of a create that sets these limits.
+fn limits(retention: Option<Retention>) -> Vec<CreatableTopicConfig> {
+    let mut configs = Vec::new();
+    let Some(Retention { ms, bytes }) = retention else {
+        return configs;
+    };
+    for (name, limit) in [("retention.ms", ms), ("retention.bytes", bytes)] {
+        if let Some(limit) = limit {
+            let config = CreatableTopicConfig::default().name(name.to_owned());
+            configs.push(config.value(Some(limit.to_string())));
+        }
+    }
+    configs
 }
 
 /// The topics of an `OffsetCommit`: each run of offsets of one topic is one topic of the request,

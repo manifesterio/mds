@@ -106,7 +106,7 @@ jobs:
     needs: start
     if: needs.start.outputs.gates != '[]'
     runs-on: [self-hosted, mds]
-    timeout-minutes: 60
+    timeout-minutes: 90 # the 1,000 seeds of sim-kafka take about 46 minutes on 10 CPUs and 83 on 4
     strategy:
       fail-fast: false
       max-parallel: 1

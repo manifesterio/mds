@@ -6,7 +6,9 @@
 //! arrive, so a topic deleted before such a fetch was sent is never served for it. A fetch by id
 //! takes its topic from those a broker keeps, so the topic of an id may be served for
 //! [`TOPIC_KEPT_MS`] after it was deleted.
+use super::MOST;
 use super::load::SETTLE_MS;
+use super::removal::{sent_by, start_after};
 use super::stored::{Entry, Log, TOPIC_KEPT_MS};
 use crate::history::{
     Answer, Event, Fetch, FetchedBatch, History, Listed, Moment, Op, Violation, Write,
@@ -44,10 +46,6 @@ const NONE: i16 = 0;
 const OFFSET_OUT_OF_RANGE: i16 = 1;
 const KAFKA_STORAGE_ERROR: i16 = 56;
 const DUPLICATE_SEQUENCE_NUMBER: i16 = 46;
-
-/// The most violations one checker reports of one kind: a run that breaks one thing breaks it
-/// again and again.
-const MOST: usize = 5;
 
 /// One topic number, its name and id, and when it may have existed.
 struct Life {
@@ -325,10 +323,27 @@ fn alive_at_the_end(history: &History) -> BTreeMap<TopicNum, String> {
 /// Every batch stored for a produce that was answered without an error, in a topic that exists at
 /// the end, is read by a consumer of its partition, as stored, once the consumers had
 /// [`READ_ALL_BY_MS`] since its commit. A partition no consumer fetched from is not judged, and
-/// neither is what was committed too near the last answer a consumer got. A member of a group
-/// reads what the group assigns it and from where its offsets say, which can be late and in
-/// pieces after a rebalance; its fetches are not counted.
+/// neither is what was committed too near the last answer a consumer got, nor a batch that lay
+/// wholly before the start of its log by then. A member of a group reads what the group assigns it
+/// and from where its offsets say, which can be late and in pieces after a rebalance; its fetches
+/// are not counted.
 pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
+    let unread = completeness(history).unread.into_iter().take(MOST);
+    unread.map(|why| Violation::new(FETCHED, why)).collect()
+}
+
+/// What [`acknowledged_records_are_fetched`] makes of the batches stored for a produce that was
+/// answered without an error.
+struct Completeness {
+    /// How many there are.
+    acknowledged: u64,
+    /// How many of them it judges: those a consumer should have read.
+    judged: u64,
+    /// Those it judges that no consumer read, each in words.
+    unread: Vec<String>,
+}
+
+fn completeness(history: &History) -> Completeness {
     let members = group_members(history);
     let mut deadline: BTreeMap<(&str, i32), u64> = BTreeMap::new();
     let mut read: BTreeSet<(&str, i32, i64, u32, u32)> = BTreeSet::new();
@@ -347,9 +362,6 @@ pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
             }
         }
     }
-    if deadline.is_empty() {
-        return Vec::new();
-    }
     let acknowledged: BTreeSet<u64> = history
         .events
         .iter()
@@ -366,10 +378,18 @@ pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
         .collect();
     let alive = alive_at_the_end(history);
     let log = Log::of(history);
-    let mut found = Vec::new();
+    let mut starts = BTreeMap::new();
+    let mut found = Completeness {
+        acknowledged: 0,
+        judged: 0,
+        unread: Vec::new(),
+    };
     for entry in &log.entries {
-        let (Some(tag), Some(name), Ok(partition)) = (
-            entry.batch.tag,
+        let Some(tag) = entry.batch.tag.filter(|tag| acknowledged.contains(tag)) else {
+            continue;
+        };
+        found.acknowledged += 1;
+        let (Some(name), Ok(partition)) = (
             alive.get(&entry.at.topic),
             i32::try_from(entry.at.partition),
         ) else {
@@ -380,9 +400,15 @@ pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
         };
         let commit = &history.commits[entry.commit];
         let committed = commit.seen_ms.unwrap_or(commit.sent_ms);
-        if !acknowledged.contains(&tag) || committed + READ_ALL_BY_MS > until {
+        if committed + READ_ALL_BY_MS > until {
             continue;
         }
+        let start = *(starts.entry(entry.at))
+            .or_insert_with(|| start_after(history, entry.at, sent_by(history, until)));
+        if entry.offset + u64::from(entry.batch.records) <= start {
+            continue;
+        }
+        found.judged += 1;
         let offset = i64::try_from(entry.offset).unwrap_or(i64::MAX);
         let was_read = read.contains(&(
             name.as_str(),
@@ -392,17 +418,11 @@ pub fn acknowledged_records_are_fetched(history: &History) -> Vec<Violation> {
             entry.batch.records,
         ));
         if !was_read {
-            found.push(Violation::new(
-                FETCHED,
-                format!(
-                    "the batch {tag:#x} of {} records at {offset} of {name}/{partition}, \
-                     committed by {committed} ms, was not read by {until} ms",
-                    entry.batch.records
-                ),
+            found.unread.push(format!(
+                "the batch {tag:#x} of {} records at {offset} of {name}/{partition}, \
+                 committed by {committed} ms, was not read by {until} ms",
+                entry.batch.records
             ));
-        }
-        if found.len() >= MOST {
-            break;
         }
     }
     found
@@ -755,9 +775,9 @@ fn held_by(history: &History, at: TopicPartition, at_ms: u64) -> i64 {
         .map_or(0, |v| i64::try_from(v).unwrap_or(i64::MAX))
 }
 
-/// An `OFFSET_OUT_OF_RANGE` answer is true: the offset was below the start of the log, or past
-/// its end at the moment the call was sent, for one of the topics its name may have meant. A log
-/// only grows, so its end was the lowest then.
+/// An `OFFSET_OUT_OF_RANGE` answer is true: the offset was past the end of the log when the call
+/// was sent, or before its start by the time the call was answered, for one of the topics its name
+/// may have meant. Both only rise, so the end was the lowest and the start the highest then.
 pub fn out_of_range_answers_are_true(history: &History) -> Vec<Violation> {
     let lives = lives(history);
     let mut found = Vec::new();
@@ -766,8 +786,12 @@ pub fn out_of_range_answers_are_true(history: &History) -> Vec<Violation> {
             continue;
         }
         let nums = candidates(&lives, event, ask);
+        let commits = sent_by(history, event.end_ms);
         let true_for = |num: &TopicNum| match place(*num, ask.partition) {
-            Some(at) => ask.offset < 0 || ask.offset > held_by(history, at, event.start_ms),
+            Some(at) => {
+                let start = i64::try_from(start_after(history, at, commits)).unwrap_or(i64::MAX);
+                ask.offset < start || ask.offset > held_by(history, at, event.start_ms)
+            }
             None => true,
         };
         if !nums.is_empty() && !nums.iter().any(true_for) {
@@ -795,8 +819,8 @@ pub fn out_of_range_answers_are_true(history: &History) -> Vec<Violation> {
 
 /// How often each path of reading shows in the history: fetches that returned records, that
 /// waited for a commit, that returned a file another broker wrote, that were answered
-/// `KAFKA_STORAGE_ERROR` after a failed read, or `OFFSET_OUT_OF_RANGE`, and `ListOffsets` calls by
-/// time.
+/// `KAFKA_STORAGE_ERROR` after a failed read, or `OFFSET_OUT_OF_RANGE`, `ListOffsets` calls by
+/// time, and the acknowledged batches with those that consumers are judged to have read.
 pub(crate) fn paths(history: &History) -> BTreeMap<&'static str, u64> {
     let lives = lives(history);
     let log = Log::of(history);
@@ -854,5 +878,8 @@ pub(crate) fn paths(history: &History) -> BTreeMap<&'static str, u64> {
             _ => {}
         }
     }
+    let batches = completeness(history);
+    counts.insert("fetch.batches_acknowledged", batches.acknowledged);
+    counts.insert("fetch.batches_judged", batches.judged);
     counts
 }

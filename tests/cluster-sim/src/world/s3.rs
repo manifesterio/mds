@@ -1,22 +1,24 @@
 //! The S3 of one world: a bucket in memory that every broker shares, with the faults the plan puts
-//! on it. It keeps each object it stored, for the checkers. Brokers only put and get objects by
-//! exact name, so every other call panics: a list can never go unseen.
+//! on it. It keeps each object it stored, for the checkers. Brokers only put, get and delete
+//! objects by exact name, one in a call, so every other call panics: a list can never go unseen.
 use super::Bugs;
 use super::record::{Recorder, now_ms};
 use crate::checks::SETTLE_MS;
-use crate::history::{StoredBatch, StoredObject};
+use crate::history::{ObjectDelete, StoredBatch, StoredObject};
 use crate::rng::{Rng, derive};
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures::StreamExt as _;
+use futures::stream::{self, BoxStream};
 use mds_kafka_broker_core::batch::Sequenced;
 use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId};
 use mds_kafka_broker_storage::files::FileBody;
+use mds_kafka_broker_storage::kv::WallClock;
 use mds_kafka_protocol::record::{Record, deflated};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Extensions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -46,10 +48,12 @@ pub struct S3 {
 #[derive(Debug)]
 struct State {
     rng: Rng,
-    /// Every put is refused.
+    /// Every put and every DELETE is refused.
     refusing: bool,
-    /// The hosts whose puts are late, refused or unanswered now and then.
+    /// The hosts whose puts and DELETEs are late, refused or unanswered now and then.
     flaky: BTreeSet<&'static str>,
+    /// The hosts whose DELETEs alone are.
+    flaky_deletes: BTreeSet<&'static str>,
     /// The hosts whose puts wait.
     holding: BTreeSet<&'static str>,
     healed_ms: Option<u64>,
@@ -59,6 +63,10 @@ struct State {
     tried: BTreeSet<String>,
     /// Every object stored: who put it, when, and its bytes.
     stored: BTreeMap<String, (&'static str, u64, Bytes)>,
+    /// Every DELETE sent, in order.
+    deletes: Vec<ObjectDelete>,
+    /// The random choices of DELETEs, apart from those of puts.
+    deleting: Rng,
     /// The random choices of GETs, apart from those of puts.
     gets: Rng,
     /// Every GET is refused.
@@ -69,17 +77,18 @@ struct State {
     slow_gets: BTreeSet<&'static str>,
 }
 
-/// What becomes of one put.
+/// What becomes of one put, or of one DELETE. Both change the bucket, so either can be done while
+/// its sender is told nothing. Only a put can be answered and not done.
 enum Fate {
-    Store,
+    Done,
     Refuse,
-    /// Stored after a while.
+    /// Done after a while.
     Late(Duration),
-    /// Stored, but the answer is lost.
+    /// Done, but the answer is lost.
     Unanswered,
-    /// Answered as stored, but not stored.
+    /// Answered as done, but not done.
     Dropped,
-    /// Never answered, nor stored.
+    /// Never answered, nor done.
     Hung,
 }
 
@@ -96,17 +105,26 @@ enum GetFate {
 /// The bytes of a GET take this long to come, and this much longer at most.
 const GET_MS: (u64, u64) = (2, 30);
 
+/// The same for the answer to a DELETE.
+const DELETE_MS: (u64, u64) = (2, 30);
+
+/// How long after a DELETE the bug that repeats it sends it again.
+const REPEATED_AFTER: Duration = Duration::from_secs(3);
+
 impl S3 {
     pub fn new(seed: u64, bugs: Bugs, recorder: Recorder) -> Self {
         let state = State {
             rng: Rng::new(seed),
             refusing: false,
             flaky: BTreeSet::new(),
+            flaky_deletes: BTreeSet::new(),
             holding: BTreeSet::new(),
             healed_ms: None,
             hung: BTreeSet::new(),
             tried: BTreeSet::new(),
             stored: BTreeMap::new(),
+            deletes: Vec::new(),
+            deleting: Rng::new(derive(seed, 0x6465_6c65)),
             gets: Rng::new(derive(seed, 0x6765_7473)),
             refusing_gets: false,
             flaky_gets: BTreeSet::new(),
@@ -138,6 +156,15 @@ impl S3 {
             self.recorder.bump("s3.flaky");
         } else {
             state.flaky.remove(host);
+        }
+    }
+
+    pub fn flaky_deletes(&self, host: &'static str, flaky: bool) {
+        let mut state = self.lock();
+        if flaky {
+            state.flaky_deletes.insert(host);
+        } else {
+            state.flaky_deletes.remove(host);
         }
     }
 
@@ -183,6 +210,7 @@ impl S3 {
         let mut state = self.lock();
         state.refusing = false;
         state.flaky.clear();
+        state.flaky_deletes.clear();
         state.holding.clear();
         state.refusing_gets = false;
         state.flaky_gets.clear();
@@ -287,12 +315,29 @@ impl S3 {
                 0..15 => Fate::Refuse,
                 15..30 => Fate::Unanswered,
                 30..55 => Fate::Late(Duration::from_millis(state.rng.range(1_000, 7_000))),
-                _ => Fate::Store,
+                _ => Fate::Done,
             }
         } else if self.bugs.lose_puts && state.rng.percent(5) {
             Fate::Dropped
         } else {
-            Fate::Store
+            Fate::Done
+        }
+    }
+
+    fn delete_fate(&self, host: &'static str) -> Fate {
+        let mut state = self.lock();
+        if state.refusing {
+            Fate::Refuse
+        } else if state.flaky.contains(host) || state.flaky_deletes.contains(host) {
+            match state.deleting.below(100) {
+                0..15 => Fate::Refuse,
+                15..30 => Fate::Unanswered,
+                30..50 => Fate::Late(Duration::from_millis(state.deleting.range(1_000, 7_000))),
+                50..60 => Fate::Hung,
+                _ => Fate::Done,
+            }
+        } else {
+            Fate::Done
         }
     }
 
@@ -330,7 +375,7 @@ impl S3 {
                     extensions: Extensions::default(),
                 });
             }
-            Fate::Store | Fate::Unanswered => {}
+            Fate::Done | Fate::Unanswered => {}
         }
         let mut bytes = Bytes::from(payload);
         if self.bugs.swap_batches {
@@ -350,6 +395,61 @@ impl S3 {
             return Err(failed("the connection was reset"));
         }
         Ok(put)
+    }
+
+    /// One DELETE of `host`, whose wall clock says `wall_ms`. It is noted as sent, and then has the
+    /// [`Fate`] drawn for it from a stream apart from those of puts and GETs. Once it is done no GET
+    /// finds the object, and the time is noted. An object that is not there counts as deleted.
+    #[expect(clippy::disallowed_methods, reason = "this is the bucket itself")]
+    async fn delete(
+        &self,
+        host: &'static str,
+        wall_ms: u64,
+        location: &Path,
+    ) -> object_store::Result<()> {
+        let Some(file) = file_name(location.as_ref()) else {
+            panic!("a broker deleted {location}, which is not a file");
+        };
+        let sent = {
+            let mut state = self.lock();
+            state.deletes.push(ObjectDelete {
+                file,
+                host,
+                sent_ms: now_ms(),
+                sent_wall_ms: wall_ms,
+                removed_ms: None,
+            });
+            state.deletes.len() - 1
+        };
+        self.recorder.bump("s3.deletes");
+        let fate = self.delete_fate(host);
+        match fate {
+            Fate::Refuse => {
+                self.recorder.bump("s3.refused_deletes");
+                return Err(failed("S3 refused the DELETE"));
+            }
+            Fate::Hung => {
+                self.recorder.bump("s3.hung_deletes");
+                std::future::pending::<()>().await;
+            }
+            Fate::Late(wait) => {
+                self.recorder.bump("s3.late_deletes");
+                sleep(wait).await;
+            }
+            Fate::Done | Fate::Unanswered | Fate::Dropped => {}
+        }
+        let wait = self.lock().deleting.range(DELETE_MS.0, DELETE_MS.1);
+        sleep(Duration::from_millis(wait)).await;
+        match self.objects.delete(location).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        self.lock().deletes[sent].removed_ms = Some(now_ms());
+        if matches!(fate, Fate::Unanswered) {
+            self.recorder.bump("s3.unanswered_deletes");
+            return Err(failed("the connection was reset"));
+        }
+        Ok(())
     }
 
     /// With the bugs that damage a file, stores the damaged copies a GET may answer with.
@@ -379,7 +479,7 @@ impl S3 {
             .await;
     }
 
-    /// Every file S3 holds, as the checkers read it.
+    /// Every file S3 stored, as the checkers read it, those deleted since too.
     pub fn objects(&self) -> BTreeMap<FileName, StoredObject> {
         let state = self.lock();
         let files = state
@@ -387,6 +487,11 @@ impl S3 {
             .iter()
             .filter_map(|(name, (_, _, bytes))| Some((file_name(name)?, stored_object(bytes))));
         files.collect()
+    }
+
+    /// Every DELETE sent, in order.
+    pub fn deletes(&self) -> Vec<ObjectDelete> {
+        self.lock().deletes.clone()
     }
 
     /// Every file stored, with the host that put it and when.
@@ -525,16 +630,18 @@ fn swapped(bytes: Bytes) -> Bytes {
     bytes
 }
 
-/// One broker host's way to the bucket.
+/// One broker host's way to the bucket, with the wall clock of its process.
 #[derive(Debug)]
 pub struct Bucket {
     s3: Arc<S3>,
     host: &'static str,
+    wall: WallClock,
 }
 
 impl Bucket {
-    pub fn new(s3: Arc<S3>, host: &'static str) -> Self {
-        Self { s3, host }
+    pub fn new(s3: Arc<S3>, host: &'static str, wall: &WallClock) -> Self {
+        let wall = wall.clone();
+        Self { s3, host, wall }
     }
 }
 
@@ -577,9 +684,29 @@ impl ObjectStore for Bucket {
 
     fn delete_stream(
         &self,
-        _: BoxStream<'static, object_store::Result<Path>>,
+        mut names: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        never("deleted")
+        let (s3, host, wall_ms) = (Arc::clone(&self.s3), self.host, self.wall.now_ms());
+        let deleted = async move {
+            let Some(name) = names.next().await else {
+                never("sent a delete without")
+            };
+            let name = name?;
+            if names.next().await.is_some() {
+                never::<()>("sent one delete for more than");
+            }
+            if s3.bugs.repeat_deletes {
+                let (s3, name) = (Arc::clone(&s3), name.clone());
+                tokio::spawn(async move {
+                    sleep(REPEATED_AFTER).await;
+                    let wall_ms = wall_ms + 3_000;
+                    let _ = s3.delete(host, wall_ms, &name).await;
+                });
+            }
+            s3.delete(host, wall_ms, &name).await?;
+            Ok(name)
+        };
+        stream::once(deleted).boxed()
     }
 
     fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {

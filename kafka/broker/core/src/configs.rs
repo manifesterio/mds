@@ -331,6 +331,12 @@ impl ConfigOverrides {
         self.0.get(name).map(String::as_str)
     }
 
+    /// The value that applies: the override, else the default, without the blanks around it.
+    pub(crate) fn value(&self, name: &str) -> &str {
+        let default = || config_def(name).map(|def| def.default);
+        self.get(name).or_else(default).unwrap_or_default().trim()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .iter()

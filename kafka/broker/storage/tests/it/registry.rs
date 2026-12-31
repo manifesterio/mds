@@ -100,7 +100,7 @@ fn run_value(started_ms: u64) -> Vec<u8> {
         host: HOST.to_owned(),
         port: 9092,
         started_ms,
-        reserved: 0,
+        ..RunValue::default()
     }
     .encode_to_vec()
 }
@@ -507,7 +507,8 @@ async fn brokers_lists_every_record_with_its_version() {
     };
 }
 
-/// A run record of run 9 that has reserved `reserved` file numbers.
+/// A run record of run 9 that has reserved `reserved` file numbers and whose first two files were
+/// collected.
 fn run_record(reserved: u64) -> Vec<u8> {
     let record = RunValue {
         node_id: 3,
@@ -515,6 +516,8 @@ fn run_record(reserved: u64) -> Vec<u8> {
         port: 9092,
         started_ms: 5,
         reserved,
+        collected: 2,
+        swept_ms: None,
     };
     record.encode_to_vec()
 }

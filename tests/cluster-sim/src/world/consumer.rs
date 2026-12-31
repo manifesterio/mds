@@ -41,10 +41,10 @@ const STALL: Duration = Duration::from_secs(25);
 
 /// How many fetches a consumer that reads no answer sends at most: more than the answers a
 /// connection takes without being read, so that the broker's writes wait.
-const UNREAD_FETCHES: usize = 80;
+pub(super) const UNREAD_FETCHES: usize = 80;
 
 /// The bytes each of those fetches asks for: more than a broker holds of answers.
-const UNREAD_BYTES: i32 = 40 * 1024;
+pub(super) const UNREAD_BYTES: i32 = 40 * 1024;
 
 /// How long one of those requests may take to be written.
 const SEND_TIMEOUT: Duration = Duration::from_millis(500);
@@ -714,7 +714,7 @@ impl Session {
 }
 
 /// The request for one partition of a topic, by its id from version 13 and by its name before.
-fn fetch_request(asked: &Fetch) -> FetchRequest {
+pub(super) fn fetch_request(asked: &Fetch) -> FetchRequest {
     let mut partition = FetchPartition::default();
     partition.partition = asked.partition;
     partition.current_leader_epoch = Some(-1);

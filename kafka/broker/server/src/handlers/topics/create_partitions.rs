@@ -1,5 +1,5 @@
 //! CreatePartitions.
-use crate::handlers::create_topics::{MAX_PER_REQUEST, TOO_MANY_PARTITIONS};
+use crate::handlers::topics::create_topics::{MAX_PER_REQUEST, TOO_MANY_PARTITIONS};
 use crate::handlers::{once, store_failure};
 use crate::state::{BrokerState, RequestContext};
 use mds_kafka_broker_core::ids::TopicName;

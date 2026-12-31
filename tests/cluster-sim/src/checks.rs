@@ -16,6 +16,7 @@ mod groups;
 mod load;
 mod producer_ids;
 mod registry;
+mod removal;
 mod routing;
 mod stored;
 
@@ -54,6 +55,12 @@ pub use groups::{
 pub use load::{SETTLE_MS, held_bytes_stay_within_the_limit, produces_are_answered_after_the_heal};
 pub use producer_ids::producer_ids_are_unique;
 pub use registry::one_unfenced_run_per_node;
+pub use removal::{
+    FAULTY_SUBMIT_WAITS_MS, OLD_BOUNDS_MS, SUBMIT_WAITS_MS, deleted_records_stay_deleted,
+    jobs_wait_for_open_gates, log_starts_move_only_as_allowed, no_object_is_leaked,
+    objects_are_deleted_only_when_dead, topic_deletes_complete,
+};
+pub(crate) use removal::{deleting, done_by, ended_ms, starts_listed_after_a_delete};
 pub use routing::{
     dead_brokers_are_left_out, dead_checked_calls, metadata_answers_the_clients_zone, settled_calls,
 };
@@ -69,11 +76,15 @@ use crate::history::{Answer, Event, History};
 use mds_kafka_protocol::ErrorCode;
 use std::fmt::Write as _;
 
+/// The most violations one checker reports of one kind: a run that breaks one thing breaks it
+/// again and again.
+const MOST: usize = 5;
+
 /// A checker: every violation it finds in a history.
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;
 
-/// Every checker, by name.
-pub const ALL: [(&str, Checker); 56] = [
+/// Every checker that has a body, by name.
+pub const ALL: [(&str, Checker); 62] = [
     ("catalog_consistent", catalog_consistent),
     ("topic_numbers_never_reused", topic_numbers_never_reused),
     ("one_create_wins", one_create_wins),
@@ -232,6 +243,18 @@ pub const ALL: [(&str, Checker); 56] = [
         "groups_commit_only_what_they_read",
         groups_commit_only_what_they_read,
     ),
+    (
+        "objects_are_deleted_only_when_dead",
+        objects_are_deleted_only_when_dead,
+    ),
+    ("no_object_is_leaked", no_object_is_leaked),
+    (
+        "log_starts_move_only_as_allowed",
+        log_starts_move_only_as_allowed,
+    ),
+    ("deleted_records_stay_deleted", deleted_records_stay_deleted),
+    ("topic_deletes_complete", topic_deletes_complete),
+    ("jobs_wait_for_open_gates", jobs_wait_for_open_gates),
 ];
 
 /// Every violation every checker finds.

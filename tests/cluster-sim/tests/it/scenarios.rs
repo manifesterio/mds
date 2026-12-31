@@ -6,6 +6,7 @@ use manifester_cluster_sim::{
     Producer, Run, Scripted, Timed, World, Write, check_all,
 };
 use mds_kafka_broker_core::ids::{GroupNum, NodeId, TopicNum, TopicPartition, Zone};
+use mds_kafka_broker_core::retention::Retention;
 
 const SEED: u64 = 7;
 const DUPLICATE: i16 = 46;
@@ -38,6 +39,7 @@ fn script(names: &[&str], deletes: &[(u64, &str)]) -> Vec<Scripted> {
         let op = Op::Create {
             name: (*name).to_owned(),
             partitions: 2,
+            retention: None,
         };
         step(1_000, op)
     });
@@ -682,6 +684,30 @@ pub fn fence_owners(run: &Run) -> Vec<NodeId> {
     let mut owners: Vec<NodeId> = fences.collect();
     owners.dedup();
     owners
+}
+
+#[test]
+fn the_limits_of_a_create_are_in_the_record_of_the_topic_and_of_its_delete() {
+    let (ms, bytes) = (Some(9_000), Some(4_096));
+    let retention = Some(Retention { ms, bytes });
+    let name = "short".to_owned();
+    let create = Op::Create {
+        name: name.clone(),
+        partitions: 1,
+        retention,
+    };
+    let steps = [
+        step(0, NodeId(1), 1_000, create),
+        step(0, NodeId(1), 3_000, Op::Delete { name }),
+    ];
+    let run = clean(layout(&[1]), &steps, &[], &[at(4_000, Action::Heal)], 6_000);
+    let writes = run.history.commits.iter().flat_map(|c| &c.writes);
+    let topics = writes.filter_map(|w| match w {
+        Write::Topic { topic, .. } | Write::Deleted { topic, .. } => topic.as_ref(),
+        _ => None,
+    });
+    let limits: Vec<Option<Retention>> = topics.map(|t| t.retention).collect();
+    assert_eq!(limits, [retention, retention]);
 }
 
 #[test]
