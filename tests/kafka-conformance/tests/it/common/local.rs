@@ -113,6 +113,7 @@ fn certificate() -> Result<TlsFiles, BoxError> {
     let files = TlsFiles {
         cert: folder.join("cert.pem"),
         key: folder.join("key.pem"),
+        key_passphrase: None,
     };
     fs::write(&files.cert, made.cert.pem())?;
     fs::write(&files.key, made.key_pair.serialize_pem())?;

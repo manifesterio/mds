@@ -32,7 +32,11 @@ async fn start_with_files(cert: PathBuf, key: PathBuf) -> Result<Process, StartE
     let fake = Fake::default();
     let kv = fake.kv(Duration::from_secs(1), counting());
     let mut config = BrokerConfig::new(NodeId(0), "host-0".to_owned(), 9092);
-    config.tls = Some(TlsFiles { cert, key });
+    config.tls = Some(TlsFiles {
+        cert,
+        key,
+        key_passphrase: None,
+    });
     let (bucket, groups) = (Bucket::default(), Fake::default());
     start_configured(kv, &bucket, &groups, fake.wall(), config).await
 }
@@ -63,6 +67,7 @@ async fn a_chain_and_key_in_one_file_serve_tls() {
     certified.files = TlsFiles {
         cert: both.clone(),
         key: both,
+        key_passphrase: None,
     };
     let serving = certified.serving().await;
     let mut conn = certified.connect(&serving).await;
@@ -93,7 +98,7 @@ async fn the_key_of_another_certificate_stops_the_start_and_both_files_are_named
 async fn a_file_that_does_not_exist_stops_the_start_and_is_named() {
     let certified = Certified::localhost();
     let absent = certified.path("absent.pem");
-    let TlsFiles { cert, key } = certified.files.clone();
+    let TlsFiles { cert, key, .. } = certified.files.clone();
     for (cert, key) in [(absent.clone(), key), (cert, absent.clone())] {
         let error = refusal(cert, key).await;
         let TlsError::Unreadable { path, .. } = error else {

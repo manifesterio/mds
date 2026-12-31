@@ -9,6 +9,8 @@ use std::time::Duration;
 pub struct TlsFiles {
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// The file that holds the passphrase of the key, `None` for a key that has none.
+    pub key_passphrase: Option<PathBuf>,
 }
 
 /// The settings of one broker process.

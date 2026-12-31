@@ -410,6 +410,7 @@ impl Certified {
         let files = TlsFiles {
             cert: folder.join("cert.pem"),
             key: folder.join("key.pem"),
+            key_passphrase: None,
         };
         let (cert_pem, key_pem) = (made.cert.pem(), made.key_pair.serialize_pem());
         std::fs::write(&files.cert, &cert_pem).unwrap();

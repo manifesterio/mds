@@ -32,8 +32,13 @@ pub enum TlsError {
     NoCertificate { path: PathBuf },
     /// The key file holds no private key.
     NoPrivateKey { path: PathBuf },
-    /// The private key has a passphrase.
+    /// The private key has a passphrase and no passphrase was given.
     EncryptedKey { path: PathBuf },
+    /// The passphrase in the file `passphrase` does not open the private key.
+    WrongPassphrase { key: PathBuf, passphrase: PathBuf },
+    /// The private key is encrypted in a way the broker does not read, such as the older
+    /// `Proc-Type: 4,ENCRYPTED` form or an algorithm the decrypting code lacks.
+    UnsupportedKeyEncryption { path: PathBuf, reason: String },
     /// The private key does not match the certificate.
     KeyMismatch {
         cert: PathBuf,
@@ -49,11 +54,12 @@ impl Tls {
     /// The files cannot be used; see [`TlsError`].
     ///
     /// # Panics
-    /// Never: the provider it names has cipher suites for TLS 1.2 and 1.3.
+    /// The key is encrypted PKCS #8 and `files.key_passphrase` is set: opening it is not built.
+    /// The provider it names does not panic: it has cipher suites for TLS 1.2 and 1.3.
     pub fn load(files: &TlsFiles) -> Result<Tls, TlsError> {
         // The key first: the older form of a key with a passphrase is not readable PEM, so the
         // certificates of a file that holds both cannot be read before it is refused.
-        let key = private_key(&files.key)?;
+        let key = private_key(&files.key, files.key_passphrase.as_deref())?;
         let chain = certificates(&files.cert)?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
@@ -98,17 +104,20 @@ fn only_closed(error: &io::Error) -> bool {
     matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
 }
 
-/// The private key in the PEM file `path`, which must have no passphrase.
-fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
+/// The private key in the PEM file `path`, which must have no passphrase. `passphrase` is the file
+/// that holds one.
+fn private_key(path: &Path, passphrase: Option<&Path>) -> Result<PrivateKeyDer<'static>, TlsError> {
     let text = read(path)?;
     // rustls passes over the label of an encrypted key, and takes the header of the older form
     // for damaged PEM.
-    let encrypted = text.split(|&byte| byte == b'\n').any(|line| {
-        line.trim_ascii() == b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
-            || line.starts_with(b"Proc-Type: 4,ENCRYPTED")
-    });
+    let lines = || text.split(|&byte| byte == b'\n');
+    let pkcs8 = lines().any(|line| line.trim_ascii() == b"-----BEGIN ENCRYPTED PRIVATE KEY-----");
+    if pkcs8 && passphrase.is_some() {
+        unimplemented!("opening a key with a passphrase is not built");
+    }
+    let older = lines().any(|line| line.starts_with(b"Proc-Type: 4,ENCRYPTED"));
     let path = path.to_owned();
-    if encrypted {
+    if pkcs8 || older {
         return Err(TlsError::EncryptedKey { path });
     }
     PrivateKeyDer::from_pem_slice(&text).map_err(|error| match error {
@@ -158,9 +167,24 @@ impl fmt::Display for TlsError {
             }
             Self::NoCertificate { path } => write!(f, "no certificate in {}", path.display()),
             Self::NoPrivateKey { path } => write!(f, "no private key in {}", path.display()),
-            Self::EncryptedKey { path } => {
-                write!(f, "the key in {} has a passphrase", path.display())
-            }
+            Self::EncryptedKey { path } => write!(
+                f,
+                "the key in {} has a passphrase and no passphrase was given",
+                path.display()
+            ),
+            Self::WrongPassphrase { key, passphrase } => write!(
+                f,
+                "the passphrase in {} does not open the key in {}",
+                passphrase.display(),
+                key.display()
+            ),
+            Self::UnsupportedKeyEncryption { path, reason } => write!(
+                f,
+                "the key in {path} is encrypted in a way the broker does not read: {reason}. \
+                 Convert it with: openssl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 \
+                 -in '{path}' -out '{path}.pkcs8'",
+                path = path.display()
+            ),
             Self::KeyMismatch { cert, key, source } => write!(
                 f,
                 "the key in {} cannot be used with the certificate in {}: {source}",
