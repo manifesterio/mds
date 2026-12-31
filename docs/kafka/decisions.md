@@ -1044,3 +1044,23 @@ Decided on 2026-12-29.**
 - The system has 11,741 lines of 11,800. E18 is estimated at about 1,500 more: storage 570, core 170
   and server 780. The kill signal stays at 14,950 lines.
 - Reason: plan.md gave E18 a budget of 11,500 and assumed a start from 10,400 lines.
+
+**K79. The Kafka listener serves TLS when it is given a certificate. Decided on 2026-12-31.**
+- With `MDS_KAFKA_TLS_CERT` and `MDS_KAFKA_TLS_KEY` both set, the broker's one listener is TLS
+  only: a client completes a TLS handshake before the broker reads any Kafka request, and a
+  plaintext client is closed. With neither set, the listener is plaintext as before.
+- TLS gives encryption and the broker's identity, and nothing else. The broker asks for no client
+  certificate, as a Kafka 3.9.1 SSL listener with `ssl.client.auth=none`. Every client stays
+  anonymous, and SASL and ACLs stay out.
+- The certificate chain and the private key are PEM files, read once when the broker starts. With
+  one setting and not the other, a file that cannot be read, or a key that does not match the
+  certificate, the broker does not start. It never falls back to plaintext. A key with a passphrase
+  is refused. A new certificate takes a restart.
+- Every broker of a cluster has the same setting. A broker record holds one host and one port, and
+  Metadata answers them, so a cluster with TLS on some brokers and not on others sends clients to
+  brokers they cannot talk to. Turning TLS on changes every broker and every client together.
+- The broker's connections to pulicat and pulicat's connections to its stores do not change (D21,
+  D58).
+- Reason: a client outside a private network needs encryption. One listener keeps the broker
+  record, Metadata and the same-zone answer as they are (K53, K54). Kafka 3.9.1 can serve several
+  listeners at once; this broker serves one.

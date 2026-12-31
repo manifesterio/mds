@@ -83,6 +83,8 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
 | **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | on `main` (37f2304) |
 | **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | on `main` (3a2dba6) |
 | **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
+| **E20** | TLS on the Kafka listener (K79) | 4 conformance cases on the allow-list and proven on a Kafka 3.9.1 SSL listener; the kafka-cli suite passing over TLS | approved on 2026-12-31, C20-0 to C20d, not started |
+| **E21** | Client certificates on the TLS listener | | one line only |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
 done before E15. Broker slices start when E12 and E13 are done.
@@ -1226,6 +1228,103 @@ additions 100.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.
+
+## E20. TLS on the Kafka listener
+
+**Goal.** A Kafka client with `security.protocol=SSL` produces to and fetches from a broker that
+was started with a certificate and a key. A plaintext client of that broker is closed.
+
+**Scope.**
+- In:
+  - The settings `MDS_KAFKA_TLS_CERT` and `MDS_KAFKA_TLS_KEY`, both or neither (K79). PEM files,
+    read once at startup. A bad file or a key that does not match stops the broker.
+  - The handshake on each accepted connection, in that connection's own task, with a limit of
+    10 s. TLS 1.2 and 1.3, as Kafka 3.9.1's default `ssl.enabled.protocols`.
+  - A flush after each answer, and a TLS close when the broker closes a connection.
+  - DescribeConfigs answers `advertised.listeners` as `SSL://host:port` when TLS is on.
+  - An SSL listener on the Kafka 3.9.1 reference (`tools/kafka-reference.sh`), a TLS connection
+    in the conformance client, and a TLS run of the kafka-cli suite.
+  - compatibility.md and the README say that TLS is served. The playground and the compose file
+    get the two settings.
+- Out:
+  - Client certificates. That is E21.
+  - SASL, ACLs and quotas. Every client stays anonymous.
+  - A plaintext listener beside the TLS one. A cluster is all TLS or all plaintext (K79).
+  - A key with a passphrase, and a new certificate without a restart.
+  - TLS between the broker and pulicat, and to Postgres (D21, D58).
+  - TLS runs of the librdkafka, franz-go and kafka-java suites. librdkafka is built with
+    `--disable-ssl`, and the kafka-java TLS tests also need SASL.
+  - A limit on the number of handshakes in progress. The 10 s limit bounds each one.
+
+**What decides it is right.**
+- Four new conformance cases in `tests/kafka-conformance/tests/it/tls.rs`. Their expected results
+  come from a Kafka 3.9.1 SSL listener with `ssl.client.auth=none`, and they join `reference.pass`
+  before any broker code:
+  - `tls::api_versions_after_the_handshake`
+  - `tls::a_plaintext_request_gets_no_answer_and_the_connection_closes`
+  - `tls::produce_then_fetch_returns_the_same_records`
+  - `tls::metadata_names_a_broker_that_serves_tls`
+- The kafka-cli suite, run over TLS with a client configuration file. The names that pass on
+  3.9.1 over TLS are the judge. No such run exists yet, so C20a builds it.
+- Listener tests in `kafka/broker/server/tests/it/listener.rs`, over a connection in memory. They
+  cover the handshake limit, the flush and the close, which a client suite cannot time.
+- Every existing test and allow-list, unchanged, with the two settings unset.
+
+**Rules that must hold.**
+1. With TLS on, the broker answers no Kafka request on a connection whose handshake is not
+   complete. Shown to fail by serving the plain connection when the handshake fails.
+2. A client that sends one request and then waits receives the whole answer. Shown to fail by
+   removing the flush, on a connection whose buffer is smaller than the answer.
+3. A peer that never completes the handshake is closed after 10 s, and other connections are
+   accepted and answered meanwhile. Shown to fail by running the handshake in the accept loop.
+4. A broker that cannot use its certificate or key does not start. Shown to fail by falling back
+   to plaintext when the files do not load.
+5. With the two settings unset, the broker behaves as before. Shown by the existing tests and
+   allow-lists, with no name removed.
+
+**Ask-first limits.**
+- The `kafka` system gains more than 260 lines, which is 130% of the budget below.
+- The `manifester` system would pass its budget of 600 lines. It has 571.
+- A crate other than `rustls`, `tokio-rustls` and `rustls-pki-types`, or `rcgen` for tests, would
+  have to be added. The first three are in `Cargo.lock` already.
+- The kafka-cli suite over TLS takes more than twice the time of its plaintext run.
+- A decision other than K79 would have to change, or a test would have to be loosened.
+- A benchmark run over TLS has less than half the throughput of the plaintext run.
+
+**Checkpoints.** Each ends with `make check` on the build VM. GitHub Actions run `make check-all` on
+every push.
+- **Docs.** K79 and this section.
+- **C20-0. Interfaces and worked examples.** No logic. The signatures: a `tls` module in
+  `kafka/broker/server` with one function from the two paths to an acceptor and one error type,
+  `serve` with an optional acceptor, and the two fields in the binary's configuration. A table of
+  worked examples: each pair of settings and what startup does, and each kind of client and what
+  it gets back.
+- **C20a. The gates.** The reference serves an SSL listener. The conformance client connects over
+  TLS. The four cases and the kafka-cli TLS run pass on Kafka 3.9.1 and fail on this broker.
+- **C20b. The handshake.** The listener tests for rules 1, 2 and 3 go red, then green.
+- **C20c. Settings and startup.** The startup tests for rule 4 and the DescribeConfigs test go red,
+  then green. The four cases and the kafka-cli TLS names join the allow-lists.
+- **C20d. Documents, tools and one measurement.** compatibility.md, the README, the playground and
+  the compose file. One benchmark smoke run over TLS beside one in plaintext, with what limits
+  each number.
+
+**Size budget.** `kafka` 200 lines added, from 12,755 to about 12,955 of 13,400: C20b 90, C20c
+110. `manifester` 20 lines, from 571 to about 591 of 600. `kafka-gates` 200 lines in C20a, from
+6,888 to about 7,090 of 8,000. No budget is raised. E18 was planned at about 1,500 lines and took
+1,014, a ratio of 0.68. The counts here are kept at a ratio of 1.0, because one experiment of
+another kind is a weak guide.
+
+**Settled on 2026-12-31.**
+- K79 stands as written: one TLS-only listener, no client certificate, PEM files read at startup,
+  no key with a passphrase and no reload. Reason: it is the smallest change that encrypts client
+  traffic, and it adds no crate.
+- A cluster that turns TLS on changes every broker and every client together. Reason: two
+  listeners would change the broker record and Metadata (K53, K54).
+- E20 runs before E19. Reason: it is small, and it touches the listener and not the storage.
+- Builds and tests run on a build VM on the home server, and nothing runs on a laptop. The CI VM
+  is stopped while the build VM is up, so pushes wait until it is started again.
+- Not objected to, so they stand: the names of the two settings, the 10 s handshake limit, and a
+  `make` target and an allow-list file of their own for the kafka-cli TLS run.
 
 ## Open questions
 
