@@ -1,6 +1,6 @@
 //! One seed decides everything: a run replays to the same history and hash, in this process and
 //! in another one.
-use crate::common::{clean, first, run, seeds};
+use crate::common::{KEPT, clean, first, run, seeds};
 use manifester_cluster_sim::Bugs;
 use std::process::Command;
 
@@ -17,7 +17,7 @@ fn hash_of(seed: u64) -> u64 {
 
 #[test]
 fn a_seed_replays_to_the_same_history_in_one_process() {
-    for seed in first()..first() + seeds().min(8) {
+    for seed in first()..first() + seeds().min(KEPT) {
         let again = run(seed, Bugs::default()).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let Ok(earlier) = &*clean(seed) else {
             panic!("seed {seed}: the first run failed");

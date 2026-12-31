@@ -125,19 +125,20 @@ librdkafka). Each suite's findings are in `tools/compat/<suite>/FINDINGS.md`.
 
 ### What the whole-cluster simulation does
 
-A seed lasts 220 simulated seconds. The clients work until 80 s, through faults that end at 40 s.
+A seed lasts 425 simulated seconds. The clients work until 100 s, through faults that end at 40 s.
 Then only one producer goes on, slowly, while the brokers remove what is dead. Their background jobs
 make a pass every 5 s, and the GC delay, the orphan sweep delay and the producer history are 110 s.
 The tables `cluster` and `groups` have three pulicat replicas each, and S3 is in memory.
 
 - **Clients in three zones.** Scripted clients create, grow and delete topics and ask for Metadata.
   Producers, most of them idempotent, send a batch again through another broker. Consumers fetch by
-  topic name and by topic ID and list offsets. One or two consumer groups of two to four members,
-  static or not, with a range or a cooperative-sticky assignor, join, sync, heartbeat, fetch,
-  commit, crash, hang, restart and leave.
+  topic name and by topic ID and list offsets. From 40 s on, each topic has a consumer of its own
+  too. One or two consumer groups of two to four members, static or not, with a range or a
+  cooperative-sticky assignor, join, sync, heartbeat, fetch, commit, crash, hang, restart and leave.
 - **A client that removes records.** It creates one topic that keeps its records for 3 to 10 s and
-  one that keeps 4 to 16 KiB. Every 0.5 to 2 s it sends DeleteRecords for a topic of any client. At
-  80 s it deletes every record, so that every file so far is dead.
+  one that keeps 4 to 16 KiB. Every 0.5 to 2 s it sends DeleteRecords, until 70 s for a topic of any
+  client and then for one of its own. At 100 s and at 275 s it deletes every record, so that every
+  file so far is dead.
 - **Faults of brokers and pulicat.** Brokers crash, restart, bounce and stop, crash right after a
   commit, and crash or stop while the outcome of their registration is unknown. A second process
   starts with a running node's id. Brokers are cut off from pulicat, messages are held, delayed and
@@ -147,19 +148,27 @@ The tables `cluster` and `groups` have three pulicat replicas each, and S3 is in
   link to `cluster`, and group owners crash while a group is Stable or in the middle of a rebalance.
 - **Faults of S3.** Puts are refused, held, late, or stored without an answer. GETs are slow, fail,
   hang or are refused. The file cache of a broker is 64 KiB, so that files are read again.
-- **Faults of the background jobs, from 125 s on, each in some seeds.** S3 refuses, delays or never
+- **Faults of the background jobs, from 145 s on, each in some seeds.** S3 refuses, delays or never
   answers DELETEs of one broker, or does them without an answer. A broker crashes between a DELETE
   and the `Submit` that follows it. A broker is replaced in the middle of a pass, and its `Submit`
-  arrives after another broker did that work.
-- **Closed gates, in every seed.** Every 8 to 14 s, the first time between 105 and 115 s, one
-  producer closes the produce gate or the fetch gate of its broker for 4 s, while objects fall due.
+  arrives after another broker did that work. The faults are over before every record is deleted
+  once more at 275 s, so that the runs they ended are cleaned up within the seed too.
+- **Closed gates, in every seed.** Every 8 to 11 s, the first time between 101 and 106 s, one
+  producer closes the produce gate or the fetch gate of every broker for 4 s, while objects fall
+  due.
 
 The checkers cover the invariants T1–T5, B1–B3, O1–O6, P1–P3, R1–R4, F1–F5, G1–G4 and G7 of
 [plan.md](plan.md), I1–I19 of [groups.md](groups.md#5-invariants-for-the-simulation), and more. The
 bugs are planted outside the broker: in the proxy between a broker and pulicat, in S3, or in a
 broker's settings. The five checkers without a planted bug judge only what a group's owner answers
-its members. Every seed must also move log starts, trim file records, delete at least 100 objects
-and clear deleted topics, and every fenced run that there was time to clean up must be gone.
+its members.
+
+A seed also fails when it did too little for the checkers to judge. In each one, at least 2 joins of
+a group succeed, and of the batches answered as stored a consumer must have read at least 10 in 100.
+Log starts move, file records are trimmed, at least 100 objects are deleted, and deleted topics are
+cleared. Every fenced run is cleaned up, and none is fenced, and no topic deleted, too near the end
+to be judged. A closed gate holds a batch of the jobs back at least twice, and a log start is listed
+after a DeleteRecords at least 20 times.
 
 ## Not built
 

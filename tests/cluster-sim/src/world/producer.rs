@@ -12,6 +12,7 @@ use super::{Planned, Producer, REQUEST_MEMORY, Stall, broker_host};
 use crate::history::{Answer, Event, Fetch, Op, SentBatch};
 use crate::rng::Rng;
 use bytes::Bytes;
+use futures::future::join_all;
 use mds_kafka_broker_core::batch::Sequenced;
 use mds_kafka_broker_core::ids::{NodeId, ProducerId};
 use mds_kafka_protocol::metadata_request::MetadataRequestTopic;
@@ -59,7 +60,7 @@ const METADATA_EVERY_MS: u64 = 500;
 /// How long a producer misbehaves: longer than a broker waits for a request or an answer.
 const STALL: Duration = Duration::from_secs(12);
 
-/// How long it keeps a gate of its broker closed: less than the other requests that the
+/// How long it keeps a gate of the brokers closed: less than the other requests that the
 /// broker gets meanwhile wait for an answer.
 const FILLED: Duration = Duration::from_secs(4);
 
@@ -842,12 +843,9 @@ impl Client {
         self.known.leader = leader.or(self.known.leader);
     }
 
-    /// Closes a gate of the broker it is connected to for [`FILLED`], over a connection that
-    /// nothing is read from meanwhile.
-    async fn fill(&mut self, gate: Stall) {
-        let Some(broker) = self.conn.as_ref().map(|conn| conn.broker) else {
-            return;
-        };
+    /// Closes a gate of every broker for [`FILLED`], over a connection to each that nothing is
+    /// read from meanwhile.
+    async fn fill(&self, gate: Stall) {
         let bytes = match gate {
             Stall::FillFetchGate => self.fetch_the_last_stored().repeat(UNREAD_FETCHES),
             _ => i32::try_from(REQUEST_MEMORY)
@@ -855,15 +853,19 @@ impl Client {
                 .to_be_bytes()
                 .to_vec(),
         };
-        let connect = TcpStream::connect((broker_host(broker), KAFKA_PORT));
-        if let Ok(Ok(mut stream)) = timeout(CONNECT_TIMEOUT, connect).await {
-            let _ = stream.write_all(&bytes).await;
-            sleep(FILLED).await;
-            // A broker does not notice at once that a connection it writes to is gone, so the
-            // answers are read in the end.
-            let (mut answers, silence) = (vec![0; 64 * 1024], Duration::from_millis(BACKOFF_MS));
-            while let Ok(Ok(1..)) = timeout(silence, stream.read(&mut answers)).await {}
-        }
+        let fills = self.plan.bootstrap.iter().map(async |broker| {
+            let connect = TcpStream::connect((broker_host(*broker), KAFKA_PORT));
+            if let Ok(Ok(mut stream)) = timeout(CONNECT_TIMEOUT, connect).await {
+                let _ = stream.write_all(&bytes).await;
+                sleep(FILLED).await;
+                // A broker does not notice at once that a connection it writes to is gone, so the
+                // answers are read in the end.
+                let mut answers = vec![0; 64 * 1024];
+                let silence = Duration::from_millis(BACKOFF_MS);
+                while let Ok(Ok(1..)) = timeout(silence, stream.read(&mut answers)).await {}
+            }
+        });
+        join_all(fills).await;
     }
 
     /// The bytes of a fetch of the batch it stored last; none when it has stored none.

@@ -528,7 +528,7 @@ start from this total; their own estimates are not corrected yet.
   batch would have been stored again. Now time only picks the first file, every later file of the
   producer's own runs is read, and an earlier owner is dropped only from the old end of the list
   (K59). The simulation could not reach this then: its runs lasted 80 s and the window was 5
-  minutes. Since E18 they last 220 s with a window of 110 s; whether a seed meets this case was not
+  minutes. Since E18 they last 425 s with a window of 110 s; whether a seed meets this case was not
   checked.
 - Not built: a produce request is copied three times before it is stored
   (https://github.com/manifesterio/mds-rs/issues/9).
@@ -931,19 +931,23 @@ S3: DELETE of `wal/{run}/{seq}`.
 **Simulation:** E17's simulation gains the jobs with short settings (K73, K74): a pass every 5 s,
 and a GC delay, an orphan sweep delay and a producer history of 110 s. One more client creates a
 topic with a short `retention.ms` and one with a small `retention.bytes`, and calls DeleteRecords on
-the topics of every client. The clients stop at 80 s, and this one then deletes every record. A
-quiet part follows until 220 s, in which only its producer goes on, slowly. The S3 in memory gains a
-DELETE that can be refused, late, unanswered or hung, and a log of the deletes with their times.
+the topics of every client, and from 70 s on only on its own. The clients stop at 100 s, and this
+one then deletes every record. A quiet part follows until 425 s, in which only its producer goes on,
+slowly. At 275 s, when the faults of the jobs are over, it deletes every record once more. Each
+topic of the clients and the groups has a consumer of its own from the heal at 40 s until the quiet
+part. The S3 in memory gains a DELETE that can be refused, late, unanswered or hung, and a log of
+the deletes with their times.
 
 The jobs get four faults, each on its own random stream. The other faults end with the heal at 40 s.
-These come later, because the first objects fall due at 115 to 172 s:
+These come later, because the first objects are deleted at 113 to 144 s:
 - S3 refuses, delays, does without an answer or never answers some DELETEs of one broker (planned in
-  50% of the seeds, from 125 to 175 s on, over by 203 s).
-- A broker crashes between a DELETE and the `Submit` that follows it (35%, from 125 to 175 s on).
+  50% of the seeds, from 145 to 195 s on, over by 240 s).
+- A broker crashes between a DELETE and the `Submit` that follows it (35%, from 145 to 195 s on).
 - A broker is replaced in the middle of a pass, and its `Submit` reaches pulicat only after another
-  broker did that work (35%, from 125 to 175 s on).
-- One producer closes the produce gate or the fetch gate of its broker for 4 s, every 8 to 14 s
-  (every seed, from 105 to 115 s on).
+  broker did that work (35%, from 145 to 195 s on). This fault and the one before it wait for what a
+  job does next, and are given up at 245 s.
+- One producer closes the produce gate or the fetch gate of every broker for 4 s, every 8 to 11 s
+  (every seed, from 101 to 106 s on).
 
 Four older checkers learn what can go away: `out_of_range_answers_are_true`,
 `groups_commit_only_what_they_read` and `acknowledged_records_are_fetched` allow for the start of
@@ -1034,10 +1038,12 @@ had: storage 570, core 170, server 780.
   and by the simulation, not by this measurement.
 - The whole-cluster simulation has 62 checkers, 6 of them new. Each new one catches its planted bug
   within 48 seeds. 600 seeds are clean, no fault of the broker showed, and no broker code changed.
-  Over the 600 seeds, S3 refused, delayed, lost or hung DELETEs of one broker in at least 264, a
-  broker crashed between a DELETE and its `Submit` in 201, and in 200 the `Submit` of a replaced
-  broker arrived after its new owner's: 168 of those were applied and 32 aborted, and no checker saw
+  Over the 600 seeds, S3 refused, delayed, lost or hung DELETEs of one broker in at least 281, a
+  broker crashed between a DELETE and its `Submit` in 200, and in 193 the `Submit` of a replaced
+  broker arrived after its new owner's: 164 of those were applied and 29 aborted, and no checker saw
   harm.
+- Ten copies of the broker, each broken in one way in its jobs or its gates, are each caught by at
+  least 6 of the 16 seeds of `make check`.
 - At C18e the external suites ran against the finished broker. Every name on an allow-list passes,
   and no list changed: franz-go 145 of 147, librdkafka 75 of 77, kafka-java 113 of 117 and kafka-cli
   16 of 17. With the default settings the jobs delete almost nothing while a suite runs.
@@ -1071,10 +1077,6 @@ had: storage 570, core 170, server 780.
   librdkafka and kafka-java.
 - Known gaps of the new checkers:
   - A gate that is closed because a request waits for the last of its room is not seen as closed.
-  - When a fault of the jobs ends in the last 10 s of a seed, G2 judges nothing that a fenced run
-    left uncommitted, and G7 judges nothing, in that seed.
-  - A copy of the broker that counts a failed DELETE as done was caught in 7 of 24 seeds, so the 16
-    seeds of `make check` can miss such a bug.
   - No checker judges the deletes of `w/`, `po/` and `pt/` records, and no seed lasts the 24 hours
     after which a run forgets an idle producer.
 - Found by model checking (specular-lite) on 2026-12-30: two bugs were reproduced, and both stay as

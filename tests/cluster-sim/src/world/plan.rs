@@ -23,24 +23,33 @@ const FAULTS_FROM_MS: u64 = 4_000;
 pub const HEAL_MS: u64 = 40_000;
 /// When the clients ask for the settled answers, and when they have stopped.
 const SETTLED_FROM_MS: u64 = 68_000;
-const QUIET_FROM_MS: u64 = 80_000;
-/// How long a run lasts. The records deleted as the quiet part begins are trimmed by the next pass
-/// of the jobs, their files go one GC delay after that, and the runs that wrote them with the
-/// files; the rest is room to make up for the faults of the jobs.
-pub const RUN_MS: u64 = QUIET_FROM_MS + JOB_TIMES.gc_delay_ms + 6 * JOB_TIMES.interval_ms;
+const QUIET_FROM_MS: u64 = 100_000;
 /// When the faults of the background jobs may start, and when S3 answers DELETEs well again. The
-/// first objects fall due at 115 to 172 s, and most of a run's at 190 to 200 s.
-const JOB_FAULTS_FROM_MS: u64 = 125_000;
-const JOB_FAULTS_UNTIL_MS: u64 = 175_000;
-const JOB_FAULTS_END_MS: u64 = 203_000;
+/// first objects are deleted at 113 to 144 s, and most of a run's fall due at 210 to 220 s.
+const JOB_FAULTS_FROM_MS: u64 = 145_000;
+const JOB_FAULTS_UNTIL_MS: u64 = 195_000;
+const JOB_FAULTS_END_MS: u64 = 240_000;
+/// When a fault that waits for what a job does next is given up.
+const JOB_FAULTS_OFF_MS: u64 = 245_000;
+/// When every record is deleted once more, so that the files of the runs that these faults ended
+/// are dead too. All the faults are over by then: a broker that is replaced is kept out for 25 s at
+/// most.
+const DELETE_AGAIN_MS: u64 = 275_000;
+/// How long a run lasts. The records deleted at last are trimmed by the next pass of the jobs,
+/// their files go one GC delay after that, and the runs that wrote them with the files; the rest is
+/// a margin for the gates that hold the jobs back.
+pub const RUN_MS: u64 = DELETE_AGAIN_MS + JOB_TIMES.gc_delay_ms + 8 * JOB_TIMES.interval_ms;
 /// When producers stop sending.
-const PRODUCE_UNTIL_MS: u64 = HEAL_MS + 30_000;
+const PRODUCE_UNTIL_MS: u64 = HEAL_MS + 50_000;
 
 const NAMES: [&str; 4] = ["t0", "t1", "t2", "t3"];
 const GROUPS: [&str; 4] = ["g0", "g1", "g2", "g3"];
 
 /// The scripted client that sends the group requests.
 const GROUP_CLIENT: usize = 6;
+
+/// The first index of the consumers that read one topic each.
+const FIRST_READER: usize = 12;
 
 /// Everything one seed decides.
 #[derive(Clone, Debug)]
@@ -99,6 +108,7 @@ pub fn scenario(seed: u64) -> Scenario {
     script.sort_by_key(|s| (s.client, s.at_ms));
     producers.extend(drawn.producers);
     let mut consumers = consumers(seed, &layout, &nodes);
+    consumers.extend(readers(seed, &layout, &nodes));
     consumers.extend(drawn.consumers);
     let removal = removal::draw(seed, &layout, &nodes);
     script.extend(removal.script);
@@ -330,7 +340,8 @@ fn group_faults(seed: u64, nodes: &[NodeId], replicas: usize) -> Vec<Timed> {
 /// wrongly or not at all, a crash between a DELETE and the Submit that follows it, and an owner
 /// replaced in the middle of a pass. Each is drawn from a stream of its own, so that the other
 /// faults of a seed stay as they are, and so does each of these when another changes. They come
-/// long after the heal, while the objects of dead files are due.
+/// long after the heal, while the objects of dead files are due. All are over long before the run
+/// ends, so that what they left undone is done by then, and judged.
 fn job_faults(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
     let draw = |stream: u64, percent: u64| {
         let mut rng = Rng::new(derive(seed, stream));
@@ -351,6 +362,7 @@ fn job_faults(seed: u64, nodes: &[NodeId]) -> Vec<Timed> {
     if let Some((node, start, _)) = draw(0x6a72_6570, 35) {
         at(start, Action::ReplaceInPass(node));
     }
+    at(JOB_FAULTS_OFF_MS, Action::GiveUpJobFaults);
     plan
 }
 
@@ -445,8 +457,34 @@ fn consumers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
         .collect()
 }
 
+/// One more consumer for each topic of the clients and of the groups, from the heal until 2 s
+/// before the quiet part. The others leave some topics out, and a batch that no consumer looks for
+/// is not missed when it is lost. With one topic to read, none is long behind.
+fn readers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Consumer> {
+    let mut rng = Rng::new(derive(seed, 0x7265_6164));
+    let zones: Vec<Zone> = layout.zones.iter().map(|(z, _)| z.clone()).collect();
+    (FIRST_READER..)
+        .zip(NAMES.iter().chain(&groups::TOPICS))
+        .map(|(index, topic)| {
+            let mut bootstrap = nodes.to_vec();
+            bootstrap.rotate_left(index % nodes.len());
+            Consumer {
+                index,
+                zone: Some(rng.pick(&zones).clone()),
+                bootstrap,
+                topics: vec![(*topic).to_owned()],
+                stalls: Vec::new(),
+                from_ms: HEAL_MS,
+                until_ms: QUIET_FROM_MS - 2_000,
+                elsewhere: 10,
+                group: None,
+            }
+        })
+        .collect()
+}
+
 /// 2 to 4 producers, most of them idempotent, each sending a batch every 100 to 400 ms from 2 to
-/// 4 s until 30 s after the heal, to the topics the clients create and delete. One in five
+/// 4 s until 50 s after the heal, to the topics the clients create and delete. One in five
 /// misbehaves once before the heal. Drawn from a stream of its own, so that the rest of a seed
 /// stays as it is.
 fn producers(seed: u64, layout: &Layout, nodes: &[NodeId]) -> Vec<Producer> {

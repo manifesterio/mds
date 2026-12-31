@@ -60,7 +60,7 @@ pub use removal::{
     jobs_wait_for_open_gates, log_starts_move_only_as_allowed, no_object_is_leaked,
     objects_are_deleted_only_when_dead, topic_deletes_complete,
 };
-pub(crate) use removal::{deleting, done_by, ended_ms};
+pub(crate) use removal::{deleting, done_by, ended_ms, starts_listed_after_a_delete};
 pub use routing::{
     dead_brokers_are_left_out, dead_checked_calls, metadata_answers_the_clients_zone, settled_calls,
 };
@@ -75,6 +75,10 @@ pub use stored::{
 use crate::history::{Answer, Event, History};
 use mds_kafka_protocol::ErrorCode;
 use std::fmt::Write as _;
+
+/// The most violations one checker reports of one kind: a run that breaks one thing breaks it
+/// again and again.
+const MOST: usize = 5;
 
 /// A checker: every violation it finds in a history.
 pub type Checker = fn(&History) -> Vec<crate::history::Violation>;

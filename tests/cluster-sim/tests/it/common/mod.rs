@@ -30,15 +30,15 @@ pub fn replay(seed: u64) -> String {
 }
 
 /// At most this many simulations run at once in the whole test binary.
+fn at_once() -> u64 {
+    let cores = || std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+    env("CLUSTER_SIM_THREADS").unwrap_or_else(cores).max(1)
+}
+
+/// How many more simulations may start now.
 fn slots() -> &'static (Mutex<u64>, Condvar) {
     static SLOTS: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
-    SLOTS.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
-        (
-            Mutex::new(env("CLUSTER_SIM_THREADS").unwrap_or(cores)),
-            Condvar::new(),
-        )
-    })
+    SLOTS.get_or_init(|| (Mutex::new(at_once()), Condvar::new()))
 }
 
 /// Runs `seed` with `bugs` once a slot is free.
@@ -69,9 +69,16 @@ pub fn run(seed: u64, bugs: Bugs) -> Result<Run, String> {
 
 type Cell = Arc<OnceLock<Arc<Result<Run, String>>>>;
 
-/// The run of `seed` with no bug planted, made once.
+/// How many runs of the sweep are kept, for the tests that run a seed again. A thousand of them do
+/// not fit in memory.
+pub const KEPT: u64 = 8;
+
+/// The run of `seed` with no bug planted. That of one of the first [`KEPT`] seeds is made once.
 pub fn clean(seed: u64) -> Arc<Result<Run, String>> {
     static RUNS: OnceLock<Mutex<BTreeMap<u64, Cell>>> = OnceLock::new();
+    if seed >= first() + KEPT {
+        return Arc::new(run(seed, Bugs::default()));
+    }
     let cell = {
         let mut runs = RUNS
             .get_or_init(Mutex::default)
@@ -86,10 +93,9 @@ pub fn clean(seed: u64) -> Arc<Result<Run, String>> {
 pub fn sweep<T: Send>(each: impl Fn(u64) -> T + Sync) -> Vec<(u64, T)> {
     let (first, count) = (first(), seeds());
     let next = AtomicU64::new(first);
-    let threads = slots().0.lock().map_or(1, |n| (*n).max(1));
     let found = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..threads {
+        for _ in 0..at_once() {
             scope.spawn(|| {
                 loop {
                     let seed = next.fetch_add(1, Ordering::SeqCst);

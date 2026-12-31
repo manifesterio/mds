@@ -107,6 +107,9 @@ pub enum Action {
     /// heartbeats and registrations are lost, and that Submit reaches pulicat only after another
     /// broker has taken over what the jobs owned.
     ReplaceInPass(NodeId),
+    /// Gives up each [`Action::CrashAfterDelete`] and [`Action::ReplaceInPass`] that no job has
+    /// met.
+    GiveUpJobFaults,
     /// S3 holds every put of a broker until [`Action::ReleasePuts`], then stores it.
     HoldPuts(NodeId),
     ReleasePuts(NodeId),
@@ -379,11 +382,12 @@ pub enum Stall {
     MidRequest,
     /// It reads none of its answers.
     Unread,
-    /// Over another connection it sends the size of a request as large as all that the broker may
-    /// hold, and drops that connection 4 s later. So the produce gate is closed for that time.
+    /// Over another connection to each broker it sends the size of a request as large as all that
+    /// the broker may hold, and drops that connection 4 s later. So the produce gates are closed
+    /// for that time.
     FillProduceGate,
     /// The same with fetches of the batch it stored last, whose answers it does not read. When that
-    /// batch is as large as all the records that the broker may hold, the fetch gate is closed for
+    /// batch is as large as all the records that a broker may hold, the fetch gates are closed for
     /// that time.
     FillFetchGate,
 }
@@ -492,10 +496,10 @@ pub struct Run {
 /// milliseconds.
 pub const GROUP_RETENTION_INTERVAL_MS: u64 = 2_000;
 
-/// The settings every broker runs its groups with: Kafka's, with the times cut to fit the 80
-/// seconds that its members work in a run. A group with no generation yet waits half a second for
-/// more members, a member may ask for a session of a second, and an offset is kept for 28 seconds
-/// after its group stops using it.
+/// The settings every broker runs its groups with: Kafka's, with the times cut to fit the 60
+/// seconds or so that its members work in a run. A group with no generation yet waits half a
+/// second for more members, a member may ask for a session of a second, and an offset is kept for
+/// 28 seconds after its group stops using it.
 pub fn group_config() -> group::Config {
     group::Config {
         min_session_ms: 1_000,
@@ -525,8 +529,9 @@ const BROKERS: [&str; 9] = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"
 const DUPLICATES: [&str; 9] = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8"];
 const CLIENTS: [&str; 9] = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"];
 const PRODUCERS: [&str; 7] = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
-const CONSUMERS: [&str; 12] = [
-    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11",
+const CONSUMERS: [&str; 18] = [
+    "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "k10", "k11", "k12", "k13", "k14",
+    "k15", "k16", "k17",
 ];
 
 /// The host a node's broker runs on.
@@ -969,6 +974,13 @@ impl Cluster<'_> {
                 if let Some(broker) = self.host(node) {
                     self.bump("jobs.replace_armed");
                     broker.faults.replace_in_pass.store(true, Ordering::SeqCst);
+                }
+            }
+            Action::GiveUpJobFaults => {
+                for broker in self.hosts.values() {
+                    let faults = &broker.faults;
+                    faults.crash_after_delete.store(false, Ordering::SeqCst);
+                    faults.replace_in_pass.store(false, Ordering::SeqCst);
                 }
             }
             _ => {}

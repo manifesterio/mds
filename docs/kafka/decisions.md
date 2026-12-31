@@ -1003,8 +1003,8 @@ Decided on 2026-12-29.**
 - Reason: a seed lasts 80 to 105 simulated seconds, so with 5 minutes fixed no seed would reach the
   deletion of an object.
 - Amended on 2026-12-30: the simulation sets the orphan sweep delay to 110 s too, and a seed now
-  lasts 220 simulated seconds. 200 seeds in release take 362 s, and took 214 s with the shorter
-  seeds (measured).
+  lasts 425 simulated seconds. The 1,000 seeds of `make sim-kafka` take 2,733 s on 10 CPUs and
+  4,987 s on 4 (measured); with the seeds of 80 s they took 1,307 s on 4.
 
 **K75. Background jobs wait for the 48 slots of client calls. Decided on 2026-12-29.**
 - A job makes one call to pulicat at a time, and each call waits for one of the 48 slots of K62.

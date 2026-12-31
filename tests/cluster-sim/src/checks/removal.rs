@@ -5,9 +5,8 @@
 //! applies it. When a commit or a call was sent is in simulated time. When a file was committed or
 //! is due, and when a run was fenced, is by the wall clock of a broker, and two of those differ by
 //! `clock_spread_ms` at most.
-use super::fetched::MOST;
 use super::load::SETTLE_MS;
-use super::short;
+use super::{MOST, short};
 use crate::history::{
     Answer, Commit, Event, Fetched, GateClosed, History, Listed, Moment, Op, TopicRecord,
     Violation, Write,
@@ -418,6 +417,31 @@ fn meant(
         .then_some(TopicPartition { topic, partition })
 }
 
+/// Each `DeleteRecords` that was answered without an error: its partition, the call, and the start
+/// it was answered.
+fn answered_deletes<'a>(
+    history: &'a History,
+    timeline: &Timeline,
+) -> Vec<(TopicPartition, &'a Event, i64)> {
+    let answered = history.events.iter().filter_map(|event| {
+        let (
+            Op::DeleteRecords {
+                topic, partition, ..
+            },
+            Answer::RecordsDeleted {
+                error_code: NONE,
+                low_watermark,
+            },
+        ) = (&event.op, &event.answer)
+        else {
+            return None;
+        };
+        let at = meant(timeline, event, *partition, |c| c.names.get(topic).copied())?;
+        Some((at, event, *low_watermark))
+    });
+    answered.collect()
+}
+
 /// Whether the broker of `event`, a fetch, may go by bounds read before `answered_ms`: they were
 /// not yet old when it was sent, or a call of the broker met a fault or found a replica behind.
 fn may_hold_old_bounds(history: &History, event: &Event, answered_ms: u64) -> bool {
@@ -441,22 +465,7 @@ pub fn deleted_records_stay_deleted(history: &History) -> Vec<Violation> {
     let by_name = |event: &Event, topic: &str, partition| {
         meant(&timeline, event, partition, |c| c.names.get(topic).copied())
     };
-    let answered = history.events.iter().filter_map(|event| {
-        let (
-            Op::DeleteRecords {
-                topic, partition, ..
-            },
-            Answer::RecordsDeleted {
-                error_code: NONE,
-                low_watermark,
-            },
-        ) = (&event.op, &event.answer)
-        else {
-            return None;
-        };
-        Some((by_name(event, topic, *partition)?, event, *low_watermark))
-    });
-    let answered: Vec<(TopicPartition, &Event, i64)> = answered.collect();
+    let answered = answered_deletes(history, &timeline);
     let mut found = Vec::new();
     for event in &history.events {
         // The offset of a record the call was given, or where it was told that the log starts.
@@ -519,6 +528,37 @@ pub fn deleted_records_stay_deleted(history: &History) -> Vec<Violation> {
         }
     }
     found
+}
+
+/// How many answers to a `ListOffsets` for the earliest offset [`deleted_records_stay_deleted`]
+/// judges: those that came after a `DeleteRecords` for the partition was answered.
+pub(crate) fn starts_listed_after_a_delete(history: &History) -> usize {
+    let timeline = Timeline::new(&history.commits);
+    let answered = answered_deletes(history, &timeline);
+    let listed = history.events.iter().filter(|event| {
+        let (
+            Op::ListOffsets {
+                topic,
+                partition,
+                moment: Moment::Earliest,
+                ..
+            },
+            Answer::Listed(Listed {
+                error_code: NONE, ..
+            }),
+        ) = (&event.op, &event.answer)
+        else {
+            return false;
+        };
+        let at = meant(&timeline, event, *partition, |c| {
+            c.names.get(topic).copied()
+        });
+        let mut earlier = answered
+            .iter()
+            .filter(|(_, by, _)| by.end_ms < event.start_ms);
+        earlier.any(|(deleted, ..)| Some(*deleted) == at)
+    });
+    listed.count()
 }
 
 /// The keys the table holds of topics, those of deleted topics too.
