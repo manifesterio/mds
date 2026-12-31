@@ -13,6 +13,7 @@ use mds_kafka_broker_storage::values::BrokerValue;
 use mds_kafka_protocol::{ApiKey, ApiVersionsRequest, ApiVersionsResponse, Frame, Header, Request};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use prost::Message as _;
+use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -398,8 +399,14 @@ pub struct Certified {
 
 impl Certified {
     pub fn localhost() -> Self {
-        static MADE: AtomicU32 = AtomicU32::new(0);
         let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        Self::of(made.cert.pem(), made.key_pair.serialize_pem())
+    }
+
+    /// This certificate for `localhost` and this key, each written to a file.
+    pub fn of(cert_pem: String, key_pem: String) -> Self {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         let name = format!(
             "mds-tls-{}-{}",
             std::process::id(),
@@ -412,7 +419,6 @@ impl Certified {
             key: folder.join("key.pem"),
             key_passphrase: None,
         };
-        let (cert_pem, key_pem) = (made.cert.pem(), made.key_pair.serialize_pem());
         std::fs::write(&files.cert, &cert_pem).unwrap();
         std::fs::write(&files.key, &key_pem).unwrap();
         Self {
@@ -420,7 +426,7 @@ impl Certified {
             files,
             cert_pem,
             key_pem,
-            der: made.cert.der().clone(),
+            der,
         }
     }
 
@@ -448,11 +454,20 @@ impl Certified {
         &self,
         conn: Conn,
     ) -> Result<Conn<TlsStream<DuplexStream>>, (io::Error, DuplexStream)> {
+        self.handshake_with(rustls::DEFAULT_VERSIONS, conn).await
+    }
+
+    /// The same handshake by a client that speaks only the TLS `versions`.
+    pub async fn handshake_with(
+        &self,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        conn: Conn,
+    ) -> Result<Conn<TlsStream<DuplexStream>>, (io::Error, DuplexStream)> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.der.clone()).unwrap();
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();

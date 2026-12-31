@@ -1340,6 +1340,12 @@ another kind is a weak guide.
   in solace-nisshi, so the system gains about 310 lines and not 200; the budget of 13,400 is not
   raised. It needs a crate for encrypted PKCS#8, `pkcs8` in solace-nisshi, and what that crate needs;
   the list is shown at C20b2 before it is committed.
+- Settled on 2026-12-31, at the types of C20b2: the `pkcs8` crate and its 21 packages are accepted.
+  A key that uses HMAC-SHA1 or Triple DES is refused with the message that says how to convert it;
+  solace-nisshi accepts Triple DES and refuses SHA-1. A passphrase given for a key that has none is
+  ignored with a warning, as in solace-nisshi, so that one mounted secret serves every broker;
+  Kafka 3.9.1 refuses that pair. An empty passphrase file means no passphrase. C20b2 also adds a
+  test for a client that speaks TLS 1.2 alone.
 - Settled on 2026-12-31, at C20-0: a damaged PEM file is reported as a file that cannot be read.
   Reason: Kafka 3.9.1 reports every unusable key store with one message and its cause.
 

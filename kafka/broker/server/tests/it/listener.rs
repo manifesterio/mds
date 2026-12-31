@@ -240,6 +240,21 @@ async fn a_tls_client_gets_the_ranges_a_plaintext_broker_gives() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_client_of_tls_1_2_alone_and_one_of_tls_1_3_alone_are_answered() {
+    let certified = Certified::localhost();
+    let serving = certified.serving().await;
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let conn = serving.connect().await;
+        let handshake = certified.handshake_with(&[version], conn).await;
+        let mut conn =
+            handshake.unwrap_or_else(|(error, _)| panic!("{version:?}: no handshake: {error}"));
+        let spoken = conn.0.get_ref().1.protocol_version();
+        assert_eq!(spoken, Some(version.version));
+        assert_eq!(conn.api_versions(3, 1).await.0, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_plaintext_client_of_a_tls_broker_gets_no_kafka_answer_and_is_closed() {
     let certified = Certified::localhost();
     let serving = certified.serving().await;
