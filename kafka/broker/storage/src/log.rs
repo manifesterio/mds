@@ -230,7 +230,7 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
 }
 
 /// The counter read at a key, 0 while the key is absent.
-fn counter(found: Option<&Entry>) -> Result<u64, StoreError> {
+pub(crate) fn counter(found: Option<&Entry>) -> Result<u64, StoreError> {
     found.map_or(Ok(0), |entry| {
         decode_counter(&entry.value).map_err(|e| corrupt(&entry.key, e))
     })

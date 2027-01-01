@@ -332,6 +332,11 @@ pub fn watermark() -> Vec<u8> {
     b"pl/wm".to_vec()
 }
 
+/// The window of the last file record that is split, as a 20-digit counter.
+pub fn watermark_window() -> Vec<u8> {
+    b"pl/w".to_vec()
+}
+
 /// The last job number given out, as a 20-digit counter.
 pub fn jobs() -> Vec<u8> {
     b"jobs".to_vec()
@@ -389,6 +394,20 @@ pub fn lane_file(lane: Lane, window: Window, job: JobId, number: u32) -> String 
     format!("ln/{lane}/{}/{}/{number}", window.0, job.0)
 }
 
+/// The lane, window, job and number in the name of a lane file; `None` when the name is not
+/// one.
+pub fn lane_file_at(name: &str) -> Option<(Lane, Window, JobId, u32)> {
+    let mut parts = name.strip_prefix("ln/")?.split('/');
+    let lane = parts.next()?.parse().ok()?;
+    let window = Window(parts.next()?.parse().ok()?);
+    let job = JobId(parts.next()?.parse().ok()?);
+    let number = parts.next()?.parse().ok()?;
+    parts
+        .next()
+        .is_none()
+        .then_some((lane, window, job, number))
+}
+
 /// The name of an index object, below the cluster id.
 pub fn index_object(lane: Lane, window: Window, job: JobId) -> String {
     format!("ix/{lane}/{}/{}", window.0, job.0)
@@ -412,6 +431,7 @@ mod tests {
         };
         let (window, id) = (Window(5907), JobId(812));
         assert_eq!(watermark(), b"pl/wm");
+        assert_eq!(watermark_window(), b"pl/w");
         assert_eq!(jobs(), b"jobs");
         assert_eq!(job(id), b"jb/812");
         assert!(job(id).starts_with(JOBS_PREFIX));
@@ -800,6 +820,27 @@ mod tests {
         ] {
             let shown = String::from_utf8_lossy(key);
             assert_eq!(group_offset_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_file_name_is_read_back_and_other_names_are_not_one() {
+        let lane = "bf9".parse().unwrap();
+        let name = lane_file(lane, Window(5907), JobId(812), 3);
+        assert_eq!(name, "ln/bf9/5907/812/3");
+        let read = lane_file_at(&name);
+        assert_eq!(read, Some((lane, Window(5907), JobId(812), 3)));
+        for other in [
+            "ix/bf9/5907/812",
+            "wal/42/19",
+            "ln/bf9/5907/812",
+            "ln/bf9/5907/812/3/4",
+            "ln/xx9/5907/812/3",
+            "ln/bf9/x/812/3",
+            "ln/bf9/5907/x/3",
+            "ln/bf9/5907/812/x",
+        ] {
+            assert_eq!(lane_file_at(other), None, "{other}");
         }
     }
 }

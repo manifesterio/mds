@@ -5,8 +5,8 @@ use mds_kafka_broker_server::env::Env;
 use mds_kafka_broker_server::lifecycle;
 use mds_kafka_broker_server::listener;
 use mds_kafka_broker_storage::kv::Kv;
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
-use object_store::{ClientOptions, ObjectStore, RetryConfig};
+use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
+use object_store::{ClientOptions, RetryConfig};
 use pulicat_adapters::S3Endpoint;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_server::run::{Bound, Connections, serve};
@@ -103,7 +103,8 @@ async fn start_broker(
         Ok(Kv::new(KvClient::new(channel), random, wall, RETRY_FOR))
     };
     let (cluster_kv, groups_kv) = (client(&cluster_address)?, client(&groups_address)?);
-    let process = lifecycle::start(config, cluster_kv, groups_kv, store, env)
+    let parts = store.clone();
+    let process = lifecycle::start(config, cluster_kv, groups_kv, store, parts, env)
         .await
         .map_err(|e| {
             format!("the broker could not open the cluster at pulicat {cluster_address}: {e}")
@@ -129,7 +130,7 @@ async fn start_broker(
 /// conditional puts, and no retries of the client's own, since the broker sends a put again
 /// itself. An object is deleted with a request of its own, by its name, never with the one that
 /// deletes many. No request is made until the first put.
-pub fn bucket(name: &str, s3: &S3Endpoint) -> Result<Arc<dyn ObjectStore>, BoxError> {
+pub fn bucket(name: &str, s3: &S3Endpoint) -> Result<Arc<AmazonS3>, BoxError> {
     let mut builder = match &s3.static_credentials {
         Some(fixed) => AmazonS3Builder::new()
             .with_access_key_id(&fixed.access_key)

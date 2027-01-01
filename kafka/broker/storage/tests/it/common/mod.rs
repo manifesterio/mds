@@ -1,7 +1,7 @@
 //! A fake `Kv` service over in-process connections: an in-memory map with pulicat's conditions,
-//! Appends and its limits of 100 keys per transactional read, 100 ops per submit and 1 MiB per page
-//! of a scan, a submit applied at most once per transaction id while the fake remembers it, scripted
-//! failures, answers that arrive late, slow commits, a fault of every write of one key, a switch
+//! Appends and its limits of 100 keys per transactional read, 100 ops per submit, each on a key of
+//! its own, and 1 MiB per page of a scan, a submit applied at most once per transaction id while
+//! the fake remembers it, scripted failures, answers that arrive late, slow commits, a fault of every write of one key, a switch
 //! that cuts every caller off, a connection closed by an HTTP/2 GOAWAY, and a record of what it was
 //! sent. Beside it, an in-memory bucket whose puts and deletes can fail or take time.
 //! The broker server's tests use them too.
@@ -10,9 +10,10 @@ use futures::stream::BoxStream;
 use mds_kafka_broker_storage::kv::{Kv, RandomBytes, WallClock};
 use mds_kafka_broker_storage::values::{decode_counter, encode_counter};
 use object_store::memory::InMemory;
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    GetOptions, GetResult, ListResult, MultipartId, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use prost::Message as _;
@@ -27,7 +28,7 @@ use pulicat_proto::v1::{
     ScanResponse, SubmitRequest, SubmitResponse, TransactGetRequest, TransactGetResponse, Version,
     VersionMismatch, op, scan_request, submit_response,
 };
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -206,6 +207,35 @@ fn aborted(index: usize, reason: Reason) -> submit_response::Outcome {
             reason: Some(reason),
         }),
     })
+}
+
+/// Whether `operation` writes a value that is longer than pulicat holds.
+fn too_long(operation: &Op) -> bool {
+    let long = |value: &[u8]| value.len() > 64 * 1024;
+    match &operation.op {
+        Some(op::Op::Put(put)) => long(&put.value),
+        Some(op::Op::Append(append)) => {
+            long(&append.value) || append.put_if.iter().any(|put| long(&put.value))
+        }
+        _ => false,
+    }
+}
+
+/// Whether two of `ops` name one key, an Append's `also` and `put_if` keys among them, which
+/// pulicat refuses.
+fn named_twice(ops: &[Op]) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut named = ops.iter().flat_map(|operation| match &operation.op {
+        Some(op::Op::Put(put)) => vec![&put.key],
+        Some(op::Op::Delete(delete)) => vec![&delete.key],
+        Some(op::Op::Check(check)) => vec![&check.key],
+        Some(op::Op::Append(append)) => std::iter::once(&append.key)
+            .chain(append.also.iter().map(|also| &also.key))
+            .chain(append.put_if.iter().map(|put| &put.key))
+            .collect(),
+        None => Vec::new(),
+    });
+    !named.all(|key| seen.insert(key))
 }
 
 /// The key that a put or a delete writes; `None` for the other ops.
@@ -465,6 +495,12 @@ impl KvService for Fake {
         if !(1..=100).contains(&request.ops.len()) {
             return Err(Status::invalid_argument("a submit holds 1 to 100 ops"));
         }
+        if request.ops.iter().any(too_long) {
+            return Err(Status::invalid_argument("a key or value is too long"));
+        }
+        if named_twice(&request.ops) {
+            return Err(Status::invalid_argument("a submit names a key once"));
+        }
         let faulty = self.lock().faulty.clone();
         let faulty =
             faulty.filter(|(key, _)| request.ops.iter().any(|op| written(op) == Some(key)));
@@ -610,14 +646,18 @@ pub fn start(retry_for: Duration) -> (Fake, Kv) {
 struct BucketState {
     down: bool,
     unreadable: bool,
-    broken: std::collections::BTreeSet<String>,
+    broken: BTreeSet<String>,
     read_wait: Duration,
     reads: Vec<(String, std::ops::Range<u64>)>,
     waits: VecDeque<Duration>,
-    undeletable: std::collections::BTreeSet<String>,
+    undeletable: BTreeSet<String>,
     delete_wait: Duration,
     deletes: Vec<(String, Instant)>,
     attempts: Vec<String>,
+    /// The ids of the uploads neither completed nor aborted.
+    uploads: BTreeSet<MultipartId>,
+    /// How many parts were sent, answered or not.
+    parts_put: usize,
     under_way: usize,
     most_under_way: usize,
 }
@@ -643,6 +683,39 @@ impl Drop for UnderWay {
 impl Bucket {
     pub fn store(&self) -> Arc<dyn ObjectStore> {
         Arc::new(self.clone())
+    }
+
+    /// The bucket as the client of its multipart uploads.
+    pub fn parts(&self) -> Arc<dyn MultipartStore> {
+        Arc::new(self.clone())
+    }
+
+    /// How many uploads are neither completed nor aborted.
+    #[allow(dead_code, reason = "the server's tests call it")]
+    pub fn open_uploads(&self) -> usize {
+        self.state.lock().unwrap().uploads.len()
+    }
+
+    /// How many parts were sent.
+    #[allow(dead_code, reason = "the server's tests call it")]
+    pub fn parts_put(&self) -> usize {
+        self.state.lock().unwrap().parts_put
+    }
+
+    /// Fails as S3 does for an upload it does not have, and forgets it when `ends`.
+    fn upload(&self, path: &Path, id: &MultipartId, ends: bool) -> object_store::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let known = if ends {
+            state.uploads.remove(id)
+        } else {
+            state.uploads.contains(id)
+        };
+        known
+            .then_some(())
+            .ok_or_else(|| object_store::Error::NotFound {
+                path: path.to_string(),
+                source: "no such upload".into(),
+            })
     }
 
     /// While `down` is set, every put fails when it is served.
@@ -750,6 +823,48 @@ impl Bucket {
 impl fmt::Display for Bucket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Bucket")
+    }
+}
+
+/// Parts may be of any size here; a part waits as a put does.
+#[async_trait::async_trait]
+impl MultipartStore for Bucket {
+    async fn create_multipart(&self, path: &Path) -> object_store::Result<MultipartId> {
+        let id = self.objects.create_multipart(path).await?;
+        self.state.lock().unwrap().uploads.insert(id.clone());
+        Ok(id)
+    }
+
+    async fn put_part(
+        &self,
+        path: &Path,
+        id: &MultipartId,
+        part_idx: usize,
+        data: PutPayload,
+    ) -> object_store::Result<PartId> {
+        let wait = {
+            let mut state = self.state.lock().unwrap();
+            state.parts_put += 1;
+            state.waits.pop_front()
+        };
+        sleep(wait.unwrap_or_default()).await;
+        self.upload(path, id, false)?;
+        self.objects.put_part(path, id, part_idx, data).await
+    }
+
+    async fn complete_multipart(
+        &self,
+        path: &Path,
+        id: &MultipartId,
+        parts: Vec<PartId>,
+    ) -> object_store::Result<PutResult> {
+        self.upload(path, id, true)?;
+        self.objects.complete_multipart(path, id, parts).await
+    }
+
+    async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> object_store::Result<()> {
+        self.upload(path, id, true)?;
+        self.objects.abort_multipart(path, id).await
     }
 }
 

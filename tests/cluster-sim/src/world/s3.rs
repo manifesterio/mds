@@ -15,10 +15,12 @@ use mds_kafka_broker_storage::files::FileBody;
 use mds_kafka_broker_storage::kv::WallClock;
 use mds_kafka_protocol::record::{Record, deflated};
 use object_store::memory::InMemory;
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, Extensions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, Extensions, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
+    ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -653,6 +655,36 @@ impl fmt::Display for Bucket {
 
 fn never<T>(what: &str) -> T {
     panic!("a broker {what} an object of S3")
+}
+
+#[async_trait::async_trait]
+impl MultipartStore for Bucket {
+    async fn create_multipart(&self, _: &Path) -> object_store::Result<MultipartId> {
+        never("wrote in parts")
+    }
+
+    async fn put_part(
+        &self,
+        _: &Path,
+        _: &MultipartId,
+        _: usize,
+        _: PutPayload,
+    ) -> object_store::Result<PartId> {
+        never("wrote in parts")
+    }
+
+    async fn complete_multipart(
+        &self,
+        _: &Path,
+        _: &MultipartId,
+        _: Vec<PartId>,
+    ) -> object_store::Result<PutResult> {
+        never("wrote in parts")
+    }
+
+    async fn abort_multipart(&self, _: &Path, _: &MultipartId) -> object_store::Result<()> {
+        never("wrote in parts")
+    }
 }
 
 #[async_trait::async_trait]

@@ -1,18 +1,33 @@
 //! The planner of compaction and the workers that split, close out and seal, retention over
 //! windows, the lane step and the deletion of dead lane files and index objects.
-use crate::segments::Segments;
-use crate::state::BrokerState;
-use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};
-use mds_kafka_broker_core::lanes::{Knobs, Window};
+mod planner;
+mod split;
+mod throttle;
+
+pub use throttle::Throttle;
+
+use crate::gate::{ReadGate, room};
+use mds_kafka_broker_core::cluster::LiveBrokers;
+use mds_kafka_broker_core::ids::{IngestSeq, NodeId, TopicPartition};
+use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, Window};
+use mds_kafka_broker_storage::catalog::Catalog;
 use mds_kafka_broker_storage::compaction::{Compaction, Job};
 use mds_kafka_broker_storage::files::{FileError, Files};
-use mds_kafka_broker_storage::kv::StoreError;
+use mds_kafka_broker_storage::kv::{StoreError, WallClock};
 use mds_kafka_broker_storage::log::Logs;
+use pulicat_proto::v1::Version;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// How many times a split finds a level-0 file missing or unfit before it leaves it in place.
+const READ_ATTEMPTS: u32 = 3;
 
 /// What the planner counts between two plans. All of it may be lost: a planner that did not
-/// count a whole window changes no partition's rate class at the next window's start.
+/// count a whole window changes no partition's rate class at the next window's start, and one
+/// that has seen no job waits a whole lease before it takes one.
 #[derive(Debug, Default)]
 pub struct Planner {
     /// Each partition's bytes in the window being counted.
@@ -20,8 +35,25 @@ pub struct Planner {
     pub window: Window,
     /// The last file record counted.
     pub through: IngestSeq,
+    /// The window of the last record of the splits planned.
+    pub planned: Window,
+    /// The partitions whose rate class changes, with the bytes a second that decided it and the
+    /// first file record of the window after, until their lane records say so.
+    pub rates: BTreeMap<TopicPartition, (RateClass, u64, IngestSeq)>,
+    /// The version of each open job's record, and when this planner first saw it.
+    pub seen: BTreeMap<JobId, (Version, Instant)>,
     /// Whether the count began at or before the window's first file.
     pub whole: bool,
+}
+
+/// Whether the split of `job` leaves the file of record `seq` where it lies.
+fn left_in_place(job: &Job, seq: IngestSeq) -> bool {
+    let mut unread = job.unread.iter();
+    unread.any(|&(unread, attempts)| unread == seq && attempts >= READ_ATTEMPTS)
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Why a job stopped.
@@ -33,38 +65,64 @@ pub enum JobError {
     Taken,
 }
 
+impl From<StoreError> for JobError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<FileError> for JobError {
+    fn from(error: FileError) -> Self {
+        Self::File(error)
+    }
+}
+
+/// What the planner and the workers of one run work with.
+#[derive(Debug)]
+pub struct Tools {
+    /// The node of this broker.
+    pub node: NodeId,
+    /// The live brokers as last read.
+    pub live: watch::Receiver<Arc<LiveBrokers>>,
+    pub catalog: Catalog,
+    pub wall: WallClock,
+    pub compaction: Compaction,
+    pub logs: Logs,
+    pub files: Files,
+    /// The room of the requests held.
+    pub gate: ReadGate,
+    /// The room of the fetched records of answers not yet sent.
+    pub fetch_gate: ReadGate,
+    /// How long after it died a file is deleted.
+    pub gc_delay: Duration,
+    pub knobs: Knobs,
+}
+
 /// The planner and the workers of one run.
 #[derive(Debug)]
-#[expect(dead_code, reason = "the jobs that use them are not built yet")]
 pub struct Compactor {
-    state: Arc<BrokerState>,
-    compaction: Compaction,
-    logs: Logs,
-    files: Files,
-    segments: Segments,
-    knobs: Knobs,
+    tools: Tools,
+    throttle: Throttle,
 }
 
 impl Compactor {
-    /// One plan, on the planner: reads the watermark, the file records after it and the jobs,
-    /// measures each partition's rate and sets its lane, chooses the next jobs and reassigns
-    /// expired leases. Finishes the done splits in the order of the ingest sequence: moves the
-    /// watermark, queues their level-0 files and lists their lane files in the lane-windows.
-    ///
-    /// # Errors
-    /// A call to pulicat failed.
-    pub async fn plan(&self, planner: &mut Planner) -> Result<(), StoreError> {
-        unimplemented!("plan the next jobs and finish the done splits")
+    pub fn new(tools: Tools) -> Self {
+        let throttle = Throttle::new(tools.knobs.nic_bytes_per_sec);
+        Self { tools, throttle }
     }
 
-    /// Reads each level-0 file of the split once, regroups it by partition, writes one lane file
-    /// per lane and window, and then the entries. A file that cannot be read in three attempts is
-    /// left in place.
-    ///
-    /// # Errors
-    /// A call to pulicat or to S3 failed, or another broker holds the job now.
-    pub async fn split(&self, job: Job) -> Result<(), JobError> {
-        unimplemented!("split a run of level-0 files into lane files and entries")
+    fn now_ms(&self) -> u64 {
+        self.tools.wall.now_ms()
+    }
+
+    /// Returns once there is room for the next write of a plan or of a split.
+    async fn room(&self) {
+        room([&self.tools.gate, &self.tools.fetch_gate]).await;
+    }
+
+    /// When a lease taken or renewed now ends.
+    fn lease_until_ms(&self) -> u64 {
+        self.now_ms().saturating_add(millis(self.tools.knobs.lease))
     }
 
     /// Merges the files of a slow lane's closed window into one, each partition's ranges joined,

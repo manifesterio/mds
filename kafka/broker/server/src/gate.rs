@@ -86,3 +86,14 @@ impl ReadGate {
         self.room.available_permits() == 0
     }
 }
+
+/// Returns once both gates are open at the same time. Each batch of a background job, a Submit or
+/// a group of deletes, waits here first, so that the jobs stand back while clients fill the broker.
+/// A batch under way goes on when a gate closes, and reads do not wait.
+pub(crate) async fn room(gates: [&ReadGate; 2]) {
+    while gates.iter().any(|gate| gate.closed()) {
+        for gate in gates {
+            gate.wait().await;
+        }
+    }
+}

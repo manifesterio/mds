@@ -5,7 +5,7 @@
 //! reads from the tables what is left to do. So a pass that fails is made up for by the next, and a
 //! broker that takes over a job goes on where the last one stopped. Which broker does what is asked
 //! of the live brokers at each step; two that both think a job is theirs for a while do no harm.
-use crate::gate::ReadGate;
+use crate::gate::{ReadGate, room};
 use crate::state::BrokerState;
 use crate::watermarks::Watermarks;
 use crate::writer::Settled;
@@ -274,16 +274,9 @@ impl Jobs {
         Ok(true)
     }
 
-    /// Returns once both gates are open at the same time. Each batch, a Submit or a group of
-    /// deletes, waits here first, so that the jobs stand back while clients fill the broker. A batch
-    /// under way goes on when a gate closes, and reads do not wait.
+    /// Returns once there is room for the next batch.
     async fn room(&self) {
-        let gates = [&self.gate, self.state.fetch_gate()];
-        while gates.iter().any(|gate| gate.closed()) {
-            for gate in gates {
-                gate.wait().await;
-            }
-        }
+        room([&self.gate, self.state.fetch_gate()]).await;
     }
 }
 

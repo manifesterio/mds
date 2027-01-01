@@ -1067,6 +1067,7 @@ Decided on 2026-12-29.**
 - The system has 11,741 lines of 11,800. E18 is estimated at about 1,500 more: storage 570, core 170
   and server 780. The kill signal stays at 14,950 lines.
 - Reason: plan.md gave E18 a budget of 11,500 and assumed a start from 10,400 lines.
+- Amended on 2027-01-01 by K108: for E19 the kill signal is 16,350 lines.
 
 K79 is the decision on TLS, on `exp/E20-tls` until that branch is merged.
 
@@ -1348,6 +1349,15 @@ files. Decided on 2027-01-01.**
 - Rejected: retrying for ever with an alarm (at the benchmark the file records grow by 24 rows a
   second, and a way to skip the file by hand would still be needed). Dropping the file's slices,
   which loses data with no error to the consumer and breaks the rule of no gaps.
+- Amended on 2027-01-01: the three attempts are spaced. The split waits 5 seconds after the first
+  and 30 seconds after the second, and keeps its lease meanwhile, so an outage of S3 shorter than
+  about 35 seconds leaves no file in place. Three attempts in a row would leave healthy files in
+  place for a person to remove.
+- Amended again on 2027-01-01: an attempt counts only when S3 answers that the object does not
+  exist, or when its bytes do not fit the file record. When S3 does not answer, or answers another
+  error, nothing is counted: the split waits 30 seconds, keeps its lease and reads again, and the
+  watermark waits behind it. Otherwise an outage of S3 longer than 35 seconds would leave one
+  healthy file in place every 35 seconds for each worker, and no job deletes such a file.
 
 **K94. Old data has a cache of its own. Decided on 2027-01-01.**
 - The ranges of lane files and the parts of index objects that Fetch and ListOffsets read are kept
@@ -1363,6 +1373,10 @@ files. Decided on 2027-01-01.**
   read, and each is then fetched again from S3 as a whole file.
 - Rejected: sharing the level-0 cache.
 - Amends K42 and K52, which had brokers keep every index object for ever.
+- Amended on 2027-01-01: a split always reads its level-0 files from S3 and keeps none. Reading
+  from the cache without changing its order needed a second list of the kept files, which the
+  write path had to keep in step. design.md's formula for compaction's bandwidth counts every
+  byte as read from S3 already.
 
 **K95. Fetch does not read ahead in E19, and the broker counts what old data costs to read. Decided
 on 2027-01-01.**
@@ -1463,6 +1477,7 @@ Decided on 2027-01-01. Designed now and built after E19 (K81).**
   less what it removed (the tier merges). E18 was estimated at 1,500 and took 1,014.
 - Rejected: a budget at E18's ratio, about 1,000 lines. A kill signal of 16,510.
 - `tools/loc-budget.txt` changes with C19-0, not before.
+- Amended on 2027-01-01 by K108: the budget is 15,750 lines and the kill signal 16,350.
 
 **K101. A partition's rate is its bytes in the last closed window, and it changes lane only at a
 window's start. Decided on 2027-01-01.**
@@ -1486,6 +1501,16 @@ window's start. Decided on 2027-01-01.**
   which keeps nothing in memory but switches one window later, and later still when a seal is
   late. No half bound.
 - Amends K83 and K85.
+- Amended on 2027-01-01: the `la/` records of new partitions are put, each if absent, in
+  `Submit`s before the one that creates the split, so they are safe to repeat. A first split can
+  hold more than the 98 new partitions that fit beside the job in one `Submit`, and the
+  benchmark has 288.
+- Amended again on 2027-01-01: `la/{t}/{p}` also holds the lane before and the first file record
+  that the lane applies to. A worker picks each file's lane by its place in the ingest sequence.
+  So a partition's lanes never interleave when a split is replaced after a change, and a change
+  of rate lands at the first file of the window that started, or at the first record of the split
+  it is written with when that file is planned already. The planner does not change a
+  partition's lane again while a split that starts before that record is still open.
 
 **K102. The split does not write a level-0 file's `w/` record again. Decided on 2027-01-01.**
 - The files that a split has copied are queued in `gc/{run}/{due}/{seq}`, as the trim of K65
@@ -1523,6 +1548,12 @@ window's start. Decided on 2027-01-01.**
   in every Plan. Job numbers from the clock, which two planners with different clocks can give
   twice.
 - Amends K51 and K89, and design.md's keys.
+- Amended on 2027-01-01: a job that is replaced is not deleted at once. The `Submit` that creates
+  its successor marks it abandoned, a fourth state. The planner then queues its names in
+  `gc/{due}/{object}`, over as many `Submit`s as they need, and deletes it with the last. So the
+  outputs of a job have no limit. With the old names queued in the replacing `Submit`, a split
+  could write at most 97 lane files, and one level-0 file can hold partitions of more lanes than
+  that: the split would be refused every time and the watermark would stop.
 
 **K104. The planner finishes a split that is done, in the order of the ingest sequence. Decided on
 2027-01-01.**
@@ -1543,6 +1574,19 @@ window's start. Decided on 2027-01-01.**
   have to wait for the splits before it, or leave the step to a planner after a crash anyway.
 - Amends K50 and design.md's rows of the plan and the split. `lw/` gains the state merged, for a
   slow lane's window after its closeout.
+- Amended on 2027-01-01: the last op of the finish is `Delete jb/{job} @v`, with no `Check` of
+  the job beside it, because pulicat refuses a `Submit` that names one key twice. A finish that
+  lists more lane-windows than fit puts their `lw/` records in earlier `Submit`s, which skip a
+  file that is listed already. A split is planned over at most 97 lane-windows, so that
+  replacing it (K103) takes one `Submit`.
+- Amended again on 2027-01-01: a split is not cut at 97 lane-windows any more, because replacing a
+  job no longer queues its names in one `Submit` (K103 as amended). It is cut at 120, which is
+  what one level-0 file can touch at most, so that a job's record with its names and upload ids
+  stays under pulicat's 64 KiB value.
+- Amended on 2027-01-01, after the review of C19a: the `Submit` that creates a split checks
+  `pl/wm` at the version read, so a planner cannot plan records that another planner has just
+  finished. A split starts at the record after the last one planned, whether that record still
+  exists or not. A file that a finish queued twice is named once when its run collects it.
 
 **K105. A file's window is that of the newest commit time up to it in the ingest sequence.
 Decided on 2027-01-01.**
@@ -1557,6 +1601,19 @@ Decided on 2027-01-01.**
   window that is sealed already, and a sealed lane-window never changes (K52).
 - Rejected: a margin for the clocks before a window is sealed, which needs a bound on how far
   clocks differ.
+- Amended on 2027-01-01: the window of the last file that the watermark passed is stored in
+  `pl/w`, in the `Submit` that moves `pl/wm`. A planner with no open job takes its floor from it;
+  without it, a new planner forgot the window and a file could count in one that had closed.
+- Amended again on 2027-01-01: a file counts no later than the window of the planner's own clock
+  when it plans the split. The job carries that window as its ceiling, so the worker gives each
+  file the same window as the planner. Without it, one file from a broker whose clock is hours
+  ahead puts every later file of every broker in that future window until real time catches up:
+  no window closes, each lane-window's record grows by a file a split, and after about 5.6 hours
+  it passes pulicat's 64 KiB value and the watermark stops. The gauge `kafka_window_ahead_ms`
+  shows how far `pl/w` is ahead of the planner's clock, for an alarm: the planner's own clock
+  can still be wrong.
+- `pl/w` is a window's number, so the length of a window must not change on a cluster that has
+  data. A known limit.
 
 **K106. A job's lease is 30 seconds, and the NIC's rate is a setting. Decided on 2027-01-01.**
 - A job's holder renews its lease while it works, with a write of `jb/{job}`. The planner takes a
@@ -1566,6 +1623,12 @@ Decided on 2027-01-01.**
 - Reason: design.md's knobs had no length for a lease and no rate for the NIC. A closeout of a
   large window takes minutes, so a lease that is not renewed would end while the job still works.
 - Rejected: one long lease with no renewal, which leaves a crashed job unnoticed for its length.
+- Amended on 2027-01-01: the planner judges a lease by its own clock, as K23 judges a broker. A
+  job is taken when its record has not changed for the length of a lease; the holder's renewals
+  change the record. A new planner waits one lease before it takes a job. The time in the record
+  is compared with no clock: a planner whose wall clock ran 15 seconds ahead of a holder's would
+  replace jobs that are alive. The holder renews once when it takes a job up, and then whenever
+  half a lease has passed on its own clock.
 
 **K107. An entry may leave its base offset out. Decided on 2027-01-01.**
 - The row at `d/{t}/{p}/l/{end}` holds its base offset (K87). An entry without one holds a record
@@ -1577,3 +1640,23 @@ Decided on 2027-01-01.**
 - Reason: E16's tests write entries with a record count and no base, and their assertions stay as
   they are.
 - Rejected: a base in every entry, which changes the fixtures of E16's tests.
+
+**K108. E19 may add about 2,980 lines to `kafka`, and its kill signal is 16,350. Decided on
+2027-01-01.**
+- Measured: the types took 515 lines where K100 planned 120, and the first two pieces of C19a
+  took 438 where 230 were planned. E19 had added 953 lines, `kafka` stood at 13,708, and about a
+  quarter of the logic was built.
+- Estimated piece by piece, 2,025 lines are left: 805 for the rest of C19a, 570 for C19b, 300 for
+  C19c, 230 for C19d and 120 for C19e. plan.md has the table.
+- The budget is 15,750 lines. At the budget the work stops for a question, and at 16,350 it
+  stops: that is 130% of what was left, above 13,708.
+- The size is reported against the pieces of that table at every checkpoint.
+- Reason: 1,242 lines were left below K78's 14,950, and the planner, the split, the closeout and
+  the seal alone need about 1,375. Dropping the closeout, the file left in place or multipart
+  uploads saves about 340 together, which does not close the gap.
+- Rejected: cutting E19 after the seal, which puts a write path on `main` that no broker starts
+  and that the simulation does not judge until the second half lands; no half of E19 can run by
+  itself, because retention over windows needs sealed windows and a fetch after a seal needs the
+  read path. A pass to shrink what is written first (100 to 150 lines, by estimate). A design
+  session on what to drop.
+- Amends K100 and K78. `tools/loc-budget.txt` changes with C19a.

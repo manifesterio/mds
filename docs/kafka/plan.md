@@ -1152,8 +1152,7 @@ worker crashes, lease expiry, two planners and a restarted broker.
   - The planner (K51): the plan, leases and epochs, reassigning expired leases, the
     complete-sequence watermark, each topic's retention class (K80, K85, K96), each partition's
     rate, and `la/`.
-  - The split (K50): reading each level-0 file once, from the worker's own cache without changing
-    it or from S3 without keeping it (K94); lane files by multipart upload; each batch's base
+  - The split (K50): reading each level-0 file once, from S3 without keeping it (K94 as amended); lane files by multipart upload; each batch's base
     offset written into its header (K87); ranges of at most 16 MiB and the footer (K88); entries
     in several `Submit`s, the last advancing the watermark and queuing the level-0 files in E18's
     queue `gc/{run}/{due}/{seq}`, which each file's own run collects (K67). E18 does not write a
@@ -1241,6 +1240,7 @@ restarted broker's cache miss.
 - Any LIST needed.
 - Any cross-zone byte.
 - The `kafka` system reaches its budget (K100): a question. It passes 14,950 lines (K78): stop.
+  Amended on 2027-01-01 by K108: a question at 15,750 lines, and a stop at 16,350.
 - A name would have to leave an allow-list, or a test would have to be loosened.
 - Any K- or D-decision other than those amended on 2027-01-01 would have to change.
 - A measurement contradicts a number that K80, K83 or K91 calculated.
@@ -1263,6 +1263,11 @@ restarted broker's cache miss.
 - **C19d: retention by window, the lane step and GC.** The read grace, the reservation TTL,
   aborting multipart uploads, and the removal of E18's retention over file records and its trim
   point. Red, then green: R1, R2 and R5, and a held window that does not stop the step.
+- **Left for C19e by the review of C19a (2027-01-01):** a split reads one file and puts one part
+  at a time, which is calculated to be too slow for the benchmark; a failed S3 write call is not
+  tried again, so its split is copied again; a split holds its level-0 files in memory, up to
+  `split_bytes`, with no cap from the broker's memory (K46); and choosing the next split costs
+  much with very many partitions. Each is measured at C19e before it is changed.
 - **C19e: simulation, benchmark and gates.** The simulation with the rules above and their planted
   bugs; a benchmark-load measurement on SeaweedFS on the Air; with E18's compose setup, a sustained
   OpenMessaging Benchmark run with compaction on, reporting rows in pulicat, copies per byte and
@@ -1274,6 +1279,25 @@ swap 180), C19c 170 (read path 100, cache 30, counters 40), C19d 100 (200 added,
 retention removed), C19e 70. The first plan had 1,200. E18 was estimated at 1,500 lines and took
 1,014, or 68%; at that ratio E19 takes about 1,000. From today's `main` (12,755 lines) the budget is
 14,250, and 14,550 if TLS (13,057 lines on `exp/E20-tls`) lands first.
+
+**Size, planned again on 2027-01-01 (K108):** the types took 515 lines and the first two pieces
+of C19a 438. What is left, piece by piece:
+
+| Checkpoint | Piece | Lines |
+|---|---|---|
+| C19a | The lane file: its layout, ranges, tail and footer reader | 90 |
+| C19a | Multipart uploads in `Files`, with its second handle | 50 |
+| C19a | The three `Submit`s cut so that they stay under 100 ops | 30 |
+| C19a | The planner's loop: windows, rates, `la/`, the next split, leases, finishing in order | 300 |
+| C19a | The split worker: reading once, three attempts, lane files, entries, the copy throttle | 335 |
+| C19b | The closeout | 200 |
+| C19b | The table calls of the closeout and the seal | 170 |
+| C19b | The index object's format, and the seal with its swap | 200 |
+| C19c | Reads through entries and index records, the cache, the counters, ListOffsets | 300 |
+| C19d | Retention over windows, the lane step and GC of objects, less E18's retention and trim | 230 |
+| C19e | Settings, gauges and what the simulation needs from the broker | 120 |
+
+That is 2,025 lines, so E19 adds about 2,980 and `kafka` ends near 15,730.
 
 **Open questions:**
 - Settled on 2027-01-01 (K101): a partition's rate is its bytes in the last closed window, counted

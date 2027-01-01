@@ -29,6 +29,7 @@ pub enum Record {
     LogStart,
     Entry,
     Watermark,
+    WatermarkWindow,
     JobCounter,
     Job,
     Lane,
@@ -83,6 +84,7 @@ impl Record {
             ["d", t, p, "s"] if int(t) && int(p) => Self::LogStart,
             ["d", t, p, "l", end] if int(t) && int(p) && int(end) => Self::Entry,
             ["pl", "wm"] => Self::Watermark,
+            ["pl", "w"] => Self::WatermarkWindow,
             ["jobs"] => Self::JobCounter,
             ["jb", n] if int(n) => Self::Job,
             ["la", t, p] if int(t) && int(p) => Self::Lane,
@@ -121,6 +123,7 @@ impl Record {
             Self::LogStart => "log start offset",
             Self::Entry => "partition entry",
             Self::Watermark => "last file record that is split",
+            Self::WatermarkWindow => "window of the last split file",
             Self::JobCounter => "last job number",
             Self::Job => "compaction job",
             Self::Lane => "partition's lane and rate",
@@ -166,6 +169,7 @@ impl Record {
             | Self::HighWatermark
             | Self::LogStart
             | Self::Watermark
+            | Self::WatermarkWindow
             | Self::JobCounter
             | Self::GroupCounter => decode_counter(value)
                 .map_or_else(|e| format!("{} ({e})", raw(value)), |n| n.to_string()),
@@ -322,6 +326,11 @@ mod tests {
         let file = keys::lane_file(lane, window, JobId(812), 0);
         vec![
             ("watermark", keys::watermark(), Record::Watermark),
+            (
+                "watermark_window",
+                keys::watermark_window(),
+                Record::WatermarkWindow,
+            ),
             ("jobs", keys::jobs(), Record::JobCounter),
             ("job", keys::job(JobId(812)), Record::Job),
             ("lane_of", keys::lane_of(at), Record::Lane),

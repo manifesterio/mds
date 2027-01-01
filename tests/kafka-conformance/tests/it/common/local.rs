@@ -78,7 +78,8 @@ pub fn start(runtime: &tokio::runtime::Runtime) -> Result<Local, BoxError> {
         let (incoming, addr) = listener::bind(localhost).await?;
         let config = BrokerConfig::new(NodeId(0), addr.ip().to_string(), addr.port());
         let bucket = Arc::new(InMemory::new());
-        let process = lifecycle::start(config, cluster_kv, groups_kv, bucket, env).await?;
+        let process =
+            lifecycle::start(config, cluster_kv, groups_kv, bucket.clone(), bucket, env).await?;
         let broker = tokio::spawn(process.run(incoming, std::future::pending()));
         Ok(Local {
             bootstrap: addr.to_string(),

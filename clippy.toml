@@ -1,6 +1,7 @@
 # The S3 log is read and written only by GET and conditional PUT of exact object keys: never
-# listed, copied, renamed, written in parts or overwritten unconditionally. An object is deleted
-# in one place, `Files::delete` in kafka/broker/storage, one at a time and by its exact key.
+# listed, copied, renamed or overwritten unconditionally. Only lane files are written in parts,
+# through `Files` in kafka/broker/storage, by upload id. An object is deleted in one place, `Files`
+# there, one at a time and by its exact key.
 disallowed-methods = [
     { path = "object_store::ObjectStore::list", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },
     { path = "object_store::ObjectStore::list_with_offset", reason = "the S3 log is read and written only by GET and conditional PUT of exact object keys" },

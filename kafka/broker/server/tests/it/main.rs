@@ -8,6 +8,7 @@
 pub mod api_versions;
 pub mod brokers;
 pub mod common;
+pub mod compaction;
 pub mod declared;
 pub mod fetch;
 pub mod gate;

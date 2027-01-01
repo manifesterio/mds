@@ -28,6 +28,7 @@ use mds_kafka_broker_storage::producer_ids::ProducerIds;
 use mds_kafka_broker_storage::registry::{HeartbeatError, RegisterError, Registered};
 use mds_kafka_broker_storage::registry::{Registration, Registry};
 use object_store::ObjectStore;
+use object_store::multipart::MultipartStore;
 use pulicat_proto::v1::Version;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,7 +84,8 @@ pub enum StartError {
 
 /// Opens the cluster record, writing it from the configuration if this is the first broker, and
 /// keeps trying while pulicat does not answer, until `config.ready_timeout` has passed. The
-/// broker puts its files in `store`, under the cluster's id. The room for the requests it holds,
+/// broker puts its files in `store`, under the cluster's id; `parts` is the same client, for
+/// uploads in parts. The room for the requests it holds,
 /// `config.request_memory_bytes`, and for the fetched records of the answers it has not sent,
 /// `config.fetch_memory_bytes`, is shared by all its runs. `cluster` is the client of the table
 /// of the catalog and the registry, `groups` of the table of the consumer groups.
@@ -96,6 +98,7 @@ pub async fn start(
     cluster: Kv,
     groups: Kv,
     store: Arc<dyn ObjectStore>,
+    parts: Arc<dyn MultipartStore>,
     env: Env,
 ) -> Result<Process, StartError> {
     let clients = cluster.sharing(CLIENT_CALLS);
@@ -120,7 +123,7 @@ pub async fn start(
         .await
         .map_err(|_| StartError::NotReady(config.ready_timeout))?
         .map_err(StartError::Store)?;
-    let files = Files::new(store, &opened.cluster_id);
+    let files = Files::new(store, parts, &opened.cluster_id);
     let limit = config.request_memory_bytes;
     let fetch_limit = config.fetch_memory_bytes;
     let history = config.producer_history;

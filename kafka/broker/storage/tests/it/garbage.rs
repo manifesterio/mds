@@ -440,3 +440,18 @@ async fn a_run_is_forgotten_in_one_submit_and_its_fence_stays() {
     garbage.forget_run(RUN).await.unwrap();
     assert_eq!(fake.keys(b""), left, "safe to repeat");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_page_with_two_entries_of_one_file_leaves_the_queue_in_one_submit() {
+    let fake = Fake::default();
+    put_run(&fake, RUN, &run_record(3));
+    let twice = [dead(RUN, 4, 100), dead(RUN, 5, 100), dead(RUN, 4, 101)];
+    for file in twice {
+        queue(&fake, file);
+    }
+    garbage(&fake).collected(RUN, &twice, None).await.unwrap();
+    assert_eq!(fake.keys(b"gc/"), Vec::<Vec<u8>>::new());
+    assert_eq!(fake.keys(b"w/"), Vec::<Vec<u8>>::new());
+    assert_eq!(stored_run(&fake), run_record(5));
+    assert_eq!(fake.submits().len(), 1);
+}

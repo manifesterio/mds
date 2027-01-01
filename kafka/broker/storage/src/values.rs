@@ -241,6 +241,13 @@ pub struct LaneValue {
     /// The bytes a second that decided it.
     #[prost(uint64, tag = "2")]
     pub rate: u64,
+    /// The lane before this one, empty when there was none.
+    #[prost(string, tag = "3")]
+    pub before: String,
+    /// The first file record this lane applies to, 0 for a partition's first lane. Records before
+    /// it go to `before`.
+    #[prost(uint64, tag = "4")]
+    pub since: u64,
 }
 
 /// What a compaction job does.
@@ -259,6 +266,8 @@ pub enum JobState {
     Reserved = 0,
     Written = 1,
     Done = 2,
+    /// Replaced by another job: nobody's, until its names are queued and it is deleted.
+    Abandoned = 3,
 }
 
 /// A `jb/{job}` record. The job's number is in the key.
@@ -275,7 +284,8 @@ pub struct JobValue {
     /// For a closeout or a seal, the lane of its lane-window.
     #[prost(string, tag = "4")]
     pub lane: String,
-    /// For a closeout or a seal, the window of its lane-window.
+    /// For a closeout or a seal, the window of its lane-window. For a split, its floor: the
+    /// window of the file record just before its first.
     #[prost(uint64, tag = "5")]
     pub window: u64,
     /// The node that holds the job.
@@ -295,6 +305,9 @@ pub struct JobValue {
     /// The level-0 files a split could not read.
     #[prost(message, repeated, tag = "11")]
     pub unread: Vec<UnreadValue>,
+    /// For a split, its ceiling: no file counts in a later window by its own commit time.
+    #[prost(uint64, tag = "12")]
+    pub ceiling: u64,
 }
 
 /// A name a job reserved, with the upload id when it is a multipart upload.
@@ -304,6 +317,9 @@ pub struct OutputValue {
     pub name: String,
     #[prost(string, optional, tag = "2")]
     pub upload_id: Option<String>,
+    /// The size of the object, once the job is written.
+    #[prost(uint64, tag = "3")]
+    pub bytes: u64,
 }
 
 /// A level-0 file that could not be read, with the attempts so far.

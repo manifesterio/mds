@@ -32,7 +32,7 @@ async fn one_file_is_one_delete_of_its_name() {
         head[0].clone()
     });
     let store = bucket("logs", &common::s3(url)).unwrap();
-    let deleted = Files::new(store, "c1").delete(FILE).await;
+    let deleted = Files::new(store.clone(), store, "c1").delete(FILE).await;
     assert_eq!(server.join().unwrap(), "DELETE /logs/c1/wal/7/3 HTTP/1.1");
     assert_eq!(deleted, Ok(()));
 }
@@ -49,7 +49,7 @@ async fn s3_deletes_a_file_by_its_name_and_one_that_is_gone_counts_as_deleted() 
     let object = Path::from(format!("{test}/wal/7/3"));
     let put = store.put_opts(&object, PutPayload::from("x"), PutMode::Overwrite.into());
     put.await.unwrap();
-    let files = Files::new(store.clone(), test);
+    let files = Files::new(store.clone(), store.clone(), test);
     assert_eq!(files.delete(FILE).await, Ok(()));
     let read = store.get_opts(&object, GetOptions::default()).await;
     let Err(Error::NotFound { .. }) = read else {

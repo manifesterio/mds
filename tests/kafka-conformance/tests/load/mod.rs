@@ -10,9 +10,10 @@ use mds_kafka_protocol::create_topics_request::CreatableTopic;
 use mds_kafka_protocol::{CreateTopicsRequest, Frame};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use object_store::memory::InMemory;
+use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    GetOptions, GetResult, ListResult, MultipartId, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use pulicat_proto::v1::kv_client::KvClient;
@@ -117,6 +118,36 @@ impl ObjectStore for SlowBucket {
     }
 }
 
+#[async_trait::async_trait]
+impl MultipartStore for SlowBucket {
+    async fn create_multipart(&self, _: &Path) -> object_store::Result<MultipartId> {
+        refused("written in parts")
+    }
+
+    async fn put_part(
+        &self,
+        _: &Path,
+        _: &MultipartId,
+        _: usize,
+        _: PutPayload,
+    ) -> object_store::Result<PartId> {
+        refused("written in parts")
+    }
+
+    async fn complete_multipart(
+        &self,
+        _: &Path,
+        _: &MultipartId,
+        _: Vec<PartId>,
+    ) -> object_store::Result<PutResult> {
+        refused("written in parts")
+    }
+
+    async fn abort_multipart(&self, _: &Path, _: &MultipartId) -> object_store::Result<()> {
+        refused("written in parts")
+    }
+}
+
 fn refused<T>(what: &str) -> T {
     panic!("the files of a broker are never {what}")
 }
@@ -162,7 +193,7 @@ pub struct Cluster {
     _pulicat: [Running; 2],
     /// Channels to the servers of the `cluster` and `groups` tables.
     channels: [Channel; 2],
-    bucket: Arc<dyn ObjectStore>,
+    bucket: Arc<SlowBucket>,
 }
 
 /// Starts a pulicat server of the table `table` on in-memory stores, on localhost, and returns it
@@ -226,7 +257,7 @@ impl Cluster {
         let mut config = BrokerConfig::new(NodeId(node), addr.ip().to_string(), addr.port());
         configure(&mut config);
         let bucket = Arc::clone(&self.bucket);
-        let process = lifecycle::start(config, cluster, groups, bucket, env)
+        let process = lifecycle::start(config, cluster, groups, bucket.clone(), bucket, env)
             .await
             .unwrap();
         tokio::spawn(process.run(incoming, std::future::pending()));

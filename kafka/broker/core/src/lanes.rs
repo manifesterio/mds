@@ -1,7 +1,9 @@
 //! Where compaction puts a partition's data: its retention class, its rate class, its lane and
 //! the window of a commit. Pure.
+use crate::cluster::hash;
 use crate::configs::ConfigOverrides;
 use crate::ids::TopicPartition;
+use crate::retention::Retention;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -24,7 +26,17 @@ pub enum RetentionClass {
 impl RetentionClass {
     /// The class of a topic with these overrides, over Kafka 3.9.1's defaults.
     pub fn of(overrides: &ConfigOverrides) -> Self {
-        unimplemented!("give the class of a topic by its cleanup policy and retention limits")
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let Some(retention) = Retention::of(overrides) else {
+            let compacted = overrides.value("cleanup.policy").contains("compact");
+            return if compacted { Self::K } else { Self::N };
+        };
+        match (retention.ms, retention.bytes) {
+            (Some(ms), _) if ms <= DAY_MS => Self::A,
+            (Some(ms), _) if ms <= 7 * DAY_MS => Self::B,
+            (None, None) => Self::N,
+            _ => Self::C,
+        }
     }
 }
 
@@ -38,13 +50,24 @@ pub enum RateClass {
 impl RateClass {
     /// For a partition with no lane yet: by its bytes in the first split that holds it.
     pub fn of_first_slice(slice_bytes: u64, knobs: &Knobs) -> Self {
-        unimplemented!("place a new partition by the bytes of its first slice")
+        if slice_bytes >= knobs.fast_slice_bytes {
+            Self::Fast
+        } else {
+            Self::Slow
+        }
     }
 
     /// At a window's start: by the partition's bytes in the window that just closed.
     #[must_use]
     pub fn after_window(self, window_bytes: u64, knobs: &Knobs) -> Self {
-        unimplemented!("move a partition between fast and slow by the bytes of the last window")
+        let splits = knobs.window.as_millis() / knobs.split_delay.as_millis().max(1);
+        let bound = u128::from(knobs.fast_slice_bytes) * splits;
+        let bytes = u128::from(window_bytes);
+        match self {
+            Self::Slow if bytes >= bound => Self::Fast,
+            Self::Fast if bytes < bound / 2 => Self::Slow,
+            was => was,
+        }
     }
 }
 
@@ -61,7 +84,18 @@ impl Lane {
     /// The lane of a partition: its number is the jump hash of the partition over the lanes of
     /// its classes.
     pub fn of(class: RetentionClass, rate: RateClass, at: TopicPartition, knobs: &Knobs) -> Self {
-        unimplemented!("choose a partition's lane by the jump hash of the partition")
+        let lanes = match rate {
+            RateClass::Fast => knobs.fast_lanes,
+            RateClass::Slow => knobs.slow_lanes,
+        };
+        let partition = at.partition.to_be_bytes();
+        let key = hash(at.topic.0.to_be_bytes().into_iter().chain(partition));
+        let number = jump_hash(key, lanes);
+        Self {
+            class,
+            rate,
+            number,
+        }
     }
 }
 
@@ -86,8 +120,44 @@ impl FromStr for Lane {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        unimplemented!("read a lane back from its name")
+        let lane = || {
+            let mut letters = name.chars();
+            let class = match letters.next()? {
+                'a' => RetentionClass::A,
+                'b' => RetentionClass::B,
+                'c' => RetentionClass::C,
+                'n' => RetentionClass::N,
+                'k' => RetentionClass::K,
+                _ => return None,
+            };
+            let rate = match letters.next()? {
+                'f' => RateClass::Fast,
+                's' => RateClass::Slow,
+                _ => return None,
+            };
+            let number = letters.as_str().parse().ok()?;
+            let lane = Lane {
+                class,
+                rate,
+                number,
+            };
+            // A number written any other way, as `09`, is not a lane's name.
+            (lane.to_string() == name).then_some(lane)
+        };
+        lane().ok_or_else(|| format!("{name:?} is not the name of a lane"))
     }
+}
+
+/// Lamping and Veach's jump consistent hash of `key` over `buckets`, in whole numbers: a bucket
+/// more moves only the keys that go into it.
+fn jump_hash(mut key: u64, buckets: u8) -> u8 {
+    let (mut bucket, mut next) = (0_u8, 0_u64);
+    while next < u64::from(buckets) {
+        bucket = u8::try_from(next).unwrap_or(u8::MAX);
+        key = key.wrapping_mul(2_862_933_555_777_941_757).wrapping_add(1);
+        next = ((u64::from(bucket) + 1) << 31) / ((key >> 33) + 1);
+    }
+    bucket
 }
 
 /// A commit-time period of a lane's files. A file's window is that of the newest commit time up
@@ -98,12 +168,21 @@ pub struct Window(pub u64);
 impl Window {
     /// The window of a file committed at `created_ms`, after a file of window `last`.
     pub fn of(created_ms: u64, last: Window, knobs: &Knobs) -> Self {
-        unimplemented!("give the window of a commit time, never one before the last")
+        let window = u128::from(created_ms) / knobs.window.as_millis().max(1);
+        last.max(Self(u64::try_from(window).unwrap_or(u64::MAX)))
+    }
+
+    /// As [`Window::of`], but its own commit time counts no later than `ceiling`, so that one
+    /// clock far ahead does not hold every later file in a window still to come.
+    pub fn capped(created_ms: u64, last: Window, ceiling: Window, knobs: &Knobs) -> Self {
+        let own = Self::of(created_ms, Self::default(), knobs);
+        last.max(own.min(ceiling))
     }
 
     /// When the window ends, by the wall clock.
     pub fn end_ms(self, knobs: &Knobs) -> u64 {
-        unimplemented!("give the time at which a window ends")
+        let window = u64::try_from(knobs.window.as_millis()).unwrap_or(u64::MAX);
+        self.0.saturating_add(1).saturating_mul(window)
     }
 }
 

@@ -57,8 +57,9 @@ impl Garbage {
     /// Trims the oldest file records before `point`, up to [`TRIMMED_AT_ONCE`]: each file goes into
     /// the queue of its run, due at `due_ms`, in the Submit that deletes its record. The delete is
     /// the claim: when another broker trimmed one of them first, nothing is written, and the next
-    /// call reads what is left. So a file is queued once. Whether records before `point` may be
-    /// left; the caller calls again until none are.
+    /// call reads what is left. So a trim queues a file once; the finish of a split, sent again,
+    /// queues its files again, due at another time. Whether records before `point` may be left;
+    /// the caller calls again until none are.
     pub async fn trim(&self, point: IngestSeq, due_ms: u64) -> Result<bool, StoreError> {
         let newest = Consistency::Linearizable;
         let oldest = self.kv.first(keys::INGEST_PREFIX, TRIMMED_AT_ONCE, newest);
@@ -125,9 +126,12 @@ impl Garbage {
         files: &[DeadFile],
         in_doubt: Option<u64>,
     ) -> Result<(), StoreError> {
-        let records = files
-            .iter()
-            .flat_map(|&dead| [keys::dead_file(dead), keys::file(dead.file)]);
+        // A file queued twice has two entries and one record, which a Submit may name once.
+        let records = files.iter().enumerate().flat_map(|(n, &dead)| {
+            let new = files[..n].iter().all(|other| other.file != dead.file);
+            let record = new.then(|| keys::file(dead.file));
+            [Some(keys::dead_file(dead)), record].into_iter().flatten()
+        });
         let deletes = records.map(|key| delete(key, Cond::Unconditional));
         let highest = files.iter().map(|dead| dead.file.seq).max().unwrap_or(0);
         let highest = in_doubt.map_or(highest, |seq| highest.min(seq.saturating_sub(1)));
