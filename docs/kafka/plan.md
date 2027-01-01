@@ -59,8 +59,8 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
   (a5e8c75), a replaced static member's session starts when its join is answered (b919a58), and a
   broker judges a peer by whether its record changes, not by its wall clock (4811300, K23 as
   amended). Pulicat has fixes to its log and its loglets (D92 to D94).
-- E18, retention and the background jobs (K64 to K78), is built on `exp/E18-jobs` and not on `main`
-  yet; see its outcome below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
+- E18, retention and the background jobs (K64 to K78), is on `main` (3a2dba6); see its outcome
+  below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
   of compatibility.md advertised), C18b (the clearing of deleted topics), C18c (the trim, the queues
   of dead files, the deletes from S3, the sweep and cleanup of a fenced run) and C18d (the jobs give
   way to produce and fetch) are done. C18e is done too: the simulation judges what the jobs remove
@@ -84,7 +84,7 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
 | **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | on `main` (37f2304) |
-| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | built on `exp/E18-jobs`, not on `main` yet |
+| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | on `main` (3a2dba6) |
 | **E19** | Compaction: lanes by retention class, one split copy, one closeout, sealed windows | 1.0 copies per byte and a bounded index at 7 days on a benchmark-load run; C1–C6, F6, G5, G6, G8, R5 and R6 in the simulation | planned again on 2027-01-01 (K80 to K100) |
 | **E22** | Index objects merged by hour and by day (K82) | | one line only; E20 and E21 are TLS, on `exp/E20-tls` |
 | later | The rewrite of one partition with no filter (K97, issue 72), then log compaction (K81) | | one line only |
@@ -1273,11 +1273,14 @@ retention removed), C19e 70. The first plan had 1,200. E18 was estimated at 1,50
 14,250, and 14,550 if TLS (13,057 lines on `exp/E20-tls`) lands first.
 
 **Open questions:**
-- How a partition's rate is measured, and when it may change between fast and slow. Recommended:
-  the bytes of the last closed window over 300 s, a change only at a window's start, and slow
-  again only under half the bound. Asked at C19-0.
-- The simulator behind K50's numbers is not in the repository. Recommended: run K80, K83 and K91 in
-  it before C19-0; without it, C19e's benchmark run is their first measurement.
+- Settled on 2027-01-01 (K101): a partition's rate is its bytes in the last closed window, counted
+  by the planner. It changes only at a window's start, becomes slow again only under half the
+  bound, and a new partition is placed by its first split.
+- Settled on 2027-01-01 (K102): the split does not write a file's `w/` record again, so the
+  rebuild of a producer's state keeps its order.
+- Settled on 2027-01-01: the simulator behind K50's numbers is not in the repository. C19-0's
+  types are written without it, and K80, K83 and K91 are run in it before C19a. No logic starts
+  until it reports.
 - From the brief of 2027-01-01, not written yet: the monthly cost at 10 MiB/s, 100 MiB/s and 1
   GiB/s, and the list of alarms. Recommended: with C19e's measured numbers, in the outcome.
 

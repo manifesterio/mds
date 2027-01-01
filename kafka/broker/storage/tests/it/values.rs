@@ -49,6 +49,7 @@ fn an_entry_round_trips() {
         len: 4_096,
         records: u32::MAX,
         max_timestamp_ms: -1,
+        ..Default::default()
     };
     let read = EntryValue::decode(value.encode_to_vec().as_slice()).unwrap();
     assert_eq!(read, value);

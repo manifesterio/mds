@@ -132,6 +132,7 @@ fn entry(object: &str, start: u64, len: u64, records: u32) -> Vec<u8> {
         len,
         records,
         max_timestamp_ms: 77,
+        ..Default::default()
     }
     .encode_to_vec()
 }

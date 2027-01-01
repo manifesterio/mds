@@ -1,5 +1,8 @@
 //! The objects brokers write to S3: how a file is laid out, and how it is put, read and deleted.
-use crate::values::{FileRecordValue, FooterBatch, FooterPart, FooterValue, SliceValue};
+use crate::values::{
+    FileRecordValue, FooterBatch, FooterPart, FooterValue, IndexDirectoryValue, LaneFileValue,
+    RangesValue, SliceValue,
+};
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, RunId, TopicNum, TopicPartition};
@@ -30,6 +33,12 @@ const FOOTER_READ: u64 = 16 * 1024;
 
 /// The last byte of every file: the layout below.
 pub const FILE_FORMAT: u8 = 1;
+
+/// The last byte of a lane file.
+pub const LANE_FORMAT: u8 = 2;
+
+/// The last byte of an index object.
+pub const INDEX_FORMAT: u8 = 3;
 
 /// A run of whole batches of one partition in a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +206,22 @@ fn footer_end(tail: &[u8]) -> Result<usize, FileError> {
         Some(held) => Ok(held),
         None => refused(format!("a footer of {footer_len} bytes")),
     }
+}
+
+/// The end of a lane file, after its ranges: the footer that lists them, its length (4 bytes,
+/// big-endian) and [`LANE_FORMAT`].
+pub fn lane_tail(ranges: &RangesValue) -> Bytes {
+    unimplemented!("encode the footer of a lane file, its length and its format byte")
+}
+
+/// An index object: one block of ranges for each partition, in the order given, then the
+/// directory of the blocks, its length (4 bytes, big-endian) and [`INDEX_FORMAT`]. Also the
+/// directory, which says where each block is.
+pub fn index_object(
+    files: &[LaneFileValue],
+    blocks: &[(TopicPartition, RangesValue)],
+) -> (Bytes, IndexDirectoryValue) {
+    unimplemented!("lay out an index object's blocks and the directory of them")
 }
 
 /// Why a file was not put or read.

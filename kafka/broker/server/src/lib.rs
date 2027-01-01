@@ -3,7 +3,8 @@
 //!
 //! Each module uses only those below it: `lifecycle` runs the process, `listener` reads the
 //! connections, `dispatch` picks the handler, `handlers` answer, `jobs` delete in the background
-//! what nothing reads any more, `groups` holds the groups this broker owns, `state` is what they
+//! what nothing reads any more, `compaction` rewrites the level-0 files into lane files and index
+//! objects, `ranges` keeps the parts of those that reads fetch, `groups` holds the groups this broker owns, `state` is what they
 //! share, `writer` gathers produced batches into files, keeps them in `segments` and commits them,
 //! `topics` keeps the topics produce requests name, `reader` finds the stored bytes of an offset
 //! with `segments`, the files kept in memory, and `watermarks`, the ends of the logs, and `gate` is
@@ -18,6 +19,7 @@
     unused_variables
 )]
 
+pub mod compaction;
 pub mod config;
 pub mod dispatch;
 pub mod env;
@@ -27,6 +29,7 @@ pub mod handlers;
 pub mod jobs;
 pub mod lifecycle;
 pub mod listener;
+pub mod ranges;
 pub mod reader;
 pub mod segments;
 pub mod state;

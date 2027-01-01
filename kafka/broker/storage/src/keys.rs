@@ -6,6 +6,7 @@ use mds_kafka_broker_core::ids::{
     FileName, GroupNum, IngestSeq, MemberId, NodeId, ProducerId, RunId, TopicId, TopicName,
     TopicNum, TopicPartition,
 };
+use mds_kafka_broker_core::lanes::{JobId, Lane, Window};
 use std::str::FromStr;
 
 /// The prefix of every topic record, for listing all topics.
@@ -31,6 +32,16 @@ pub const GROUPS_PREFIX: &[u8] = b"g/";
 
 /// The prefix of every deleted group's mark, for finding the groups whose data is left to clear.
 pub const DELETED_GROUPS_PREFIX: &[u8] = b"gd/";
+
+/// The prefix of every compaction job, for finding those under way.
+pub const JOBS_PREFIX: &[u8] = b"jb/";
+
+/// The prefix of every lane-window record.
+pub const LANE_WINDOWS_PREFIX: &[u8] = b"lw/";
+
+/// The prefix of the queue of dead lane files and index objects. The queues of the runs' files
+/// are under it too; a due time has 20 digits and starts with 0, so these keys come first.
+pub const DEAD_OBJECTS_PREFIX: &[u8] = b"gc/";
 
 /// A file in the queue of the run that wrote it: all that its key says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,9 +327,161 @@ pub fn deleted_group_num(key: &[u8]) -> Option<GroupNum> {
     numbered(key, DELETED_GROUPS_PREFIX).map(GroupNum)
 }
 
+/// Every file record up to this one is split, as a 20-digit counter.
+pub fn watermark() -> Vec<u8> {
+    b"pl/wm".to_vec()
+}
+
+/// The last job number given out, as a 20-digit counter.
+pub fn jobs() -> Vec<u8> {
+    b"jobs".to_vec()
+}
+
+/// One compaction job.
+pub fn job(job: JobId) -> Vec<u8> {
+    format!("jb/{}", job.0).into_bytes()
+}
+
+/// The number in the key of a job; `None` when the key is not one.
+pub fn job_id(key: &[u8]) -> Option<JobId> {
+    numbered(key, JOBS_PREFIX).map(JobId)
+}
+
+/// The lane a partition's data goes to.
+pub fn lane_of(at: TopicPartition) -> Vec<u8> {
+    format!("la/{}/{}", at.topic.0, at.partition).into_bytes()
+}
+
+/// The prefix of the lanes of a topic's partitions.
+pub fn lanes_of_topic(num: TopicNum) -> Vec<u8> {
+    format!("la/{}/", num.0).into_bytes()
+}
+
+/// One window of one lane.
+pub fn lane_window(lane: Lane, window: Window) -> Vec<u8> {
+    format!("lw/{lane}/{}", window.0).into_bytes()
+}
+
+/// The lane and window in the key of a lane-window; `None` when the key is not one.
+pub fn lane_window_at(key: &[u8]) -> Option<(Lane, Window)> {
+    unimplemented!("read the lane and window back from the key of a lane-window")
+}
+
+/// A dead lane file or index object, by its name, at the time it is due to be deleted.
+pub fn dead_object(due_ms: u64, object: &str) -> Vec<u8> {
+    format!("gc/{due_ms:020}/{object}").into_bytes()
+}
+
+/// The due time and the name in a key of the queue of dead objects; `None` when the key is not
+/// one.
+pub fn dead_object_at(key: &[u8]) -> Option<(u64, String)> {
+    unimplemented!("read the due time and the object's name back from a key of the queue")
+}
+
+/// Where the objects that are due at `now_ms` end in their queue, as [`dead_files_end`].
+pub fn dead_objects_end(now_ms: u64) -> Vec<u8> {
+    // `0` is the byte after `/`.
+    format!("gc/{now_ms:020}0").into_bytes()
+}
+
+/// The name of a lane file, below the cluster id.
+pub fn lane_file(lane: Lane, window: Window, job: JobId, number: u32) -> String {
+    format!("ln/{lane}/{}/{}/{number}", window.0, job.0)
+}
+
+/// The name of an index object, below the cluster id.
+pub fn index_object(lane: Lane, window: Window, job: JobId) -> String {
+    format!("ix/{lane}/{}/{}", window.0, job.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mds_kafka_broker_core::lanes::{RateClass, RetentionClass};
+
+    #[test]
+    fn the_keys_of_compaction() {
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        let lane = Lane {
+            class: RetentionClass::B,
+            rate: RateClass::Fast,
+            number: 3,
+        };
+        let (window, id) = (Window(5907), JobId(812));
+        assert_eq!(watermark(), b"pl/wm");
+        assert_eq!(jobs(), b"jobs");
+        assert_eq!(job(id), b"jb/812");
+        assert!(job(id).starts_with(JOBS_PREFIX));
+        assert_eq!(job_id(b"jb/812"), Some(id));
+        assert_eq!(job_id(b"jobs"), None);
+        assert_eq!(lane_of(at), b"la/17/3");
+        assert_eq!(lanes_of_topic(at.topic), b"la/17/");
+        assert_eq!(lane_window(lane, window), b"lw/bf3/5907");
+        assert!(lane_window(lane, window).starts_with(LANE_WINDOWS_PREFIX));
+        assert_eq!(lane_file(lane, window, id, 0), "ln/bf3/5907/812/0");
+        assert_eq!(index_object(lane, window, id), "ix/bf3/5907/812");
+        let dead = dead_object(1_764_979_861_000, &lane_file(lane, window, id, 0));
+        assert_eq!(dead, b"gc/00000001764979861000/ln/bf3/5907/812/0");
+        assert!(dead.starts_with(DEAD_OBJECTS_PREFIX));
+    }
+
+    #[test]
+    fn a_lane_is_named_by_its_classes_and_number() {
+        let classes = [
+            (RetentionClass::A, "a"),
+            (RetentionClass::B, "b"),
+            (RetentionClass::C, "c"),
+            (RetentionClass::N, "n"),
+            (RetentionClass::K, "k"),
+        ];
+        for (class, letter) in classes {
+            for (rate, speed) in [(RateClass::Fast, "f"), (RateClass::Slow, "s")] {
+                let lane = Lane {
+                    class,
+                    rate,
+                    number: 15,
+                };
+                assert_eq!(lane.to_string(), format!("{letter}{speed}15"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_queue_of_dead_objects_comes_before_the_queues_of_runs_and_is_apart_from_them() {
+        let planners = dead_object(u64::from(u32::MAX), "ix/bf3/5907/812");
+        for run in [1, 42, u64::MAX] {
+            assert!(planners < dead_files(RunId(run)), "run {run}");
+        }
+        assert_eq!(dead_file_at(&planners), None);
+        assert_eq!(dead_file_at(&dead_object(9, "ln/bf3/5907/812/0")), None);
+    }
+
+    #[test]
+    fn the_objects_due_now_are_before_the_bound_and_those_due_later_after_it() {
+        for now_ms in [0, 9, 10, 1_764_979_861_000] {
+            let bound = dead_objects_end(now_ms);
+            for name in ["ix/bf3/5907/812", "ln/kf15/0/1/0"] {
+                assert!(dead_object(now_ms, name) < bound, "due now, at {now_ms}");
+                let later = dead_object(now_ms + 1, name);
+                assert!(later > bound, "due later than {now_ms}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_lanes_of_a_topic_are_under_its_prefix_alone() {
+        let lane = |topic| {
+            lane_of(TopicPartition {
+                topic: TopicNum(topic),
+                partition: 3,
+            })
+        };
+        assert!(lane(17).starts_with(&lanes_of_topic(TopicNum(17))));
+        assert!(!lane(170).starts_with(&lanes_of_topic(TopicNum(17))));
+    }
 
     #[test]
     fn a_file_record_is_under_the_ingest_counter_at_its_20_digit_place() {

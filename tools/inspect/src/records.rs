@@ -28,6 +28,12 @@ pub enum Record {
     HighWatermark,
     LogStart,
     Entry,
+    Watermark,
+    JobCounter,
+    Job,
+    Lane,
+    LaneWindow,
+    DeadObject,
     GroupCounter,
     GroupName,
     Group,
@@ -69,12 +75,18 @@ impl Record {
             ["f", n] if int(n) => Self::Fence,
             ["i", n] if int(n) => Self::CommittedFile,
             ["w", run, seq] if int(run) && int(seq) => Self::File,
+            ["gc", due, "ln" | "ix", _, ..] if due.len() == 20 && int(due) => Self::DeadObject,
             ["gc", run, due, seq] if int(run) && int(due) && int(seq) => Self::DeadFile,
             ["po", n] if int(n) => Self::ProducerOwner,
             ["pt", n] if int(n) => Self::Taken,
             ["d", t, p, "l"] if int(t) && int(p) => Self::HighWatermark,
             ["d", t, p, "s"] if int(t) && int(p) => Self::LogStart,
             ["d", t, p, "l", end] if int(t) && int(p) && int(end) => Self::Entry,
+            ["pl", "wm"] => Self::Watermark,
+            ["jobs"] => Self::JobCounter,
+            ["jb", n] if int(n) => Self::Job,
+            ["la", t, p] if int(t) && int(p) => Self::Lane,
+            ["lw", lane, window] if !lane.is_empty() && int(window) => Self::LaneWindow,
             ["g", n] if int(n) => Self::Group,
             ["ge", n] if int(n) => Self::GroupFence,
             ["gm", n, generation, _, ..] if int(n) && int(generation) => Self::GroupMember,
@@ -108,6 +120,12 @@ impl Record {
             Self::HighWatermark => "high watermark",
             Self::LogStart => "log start offset",
             Self::Entry => "partition entry",
+            Self::Watermark => "last file record that is split",
+            Self::JobCounter => "last job number",
+            Self::Job => "compaction job",
+            Self::Lane => "partition's lane and rate",
+            Self::LaneWindow => "lane-window (lane/window)",
+            Self::DeadObject => "dead lane file or index object, due for deletion (due/name)",
             Self::GroupCounter => "last group number",
             Self::GroupName => "group name -> number",
             Self::Group => "group",
@@ -133,6 +151,9 @@ impl Record {
             Self::ProducerOwner => message::<v::OwnerValue>(value),
             Self::Taken => message::<v::TakenValue>(value),
             Self::Entry => message::<v::EntryValue>(value),
+            Self::Job => message::<v::JobValue>(value),
+            Self::Lane => message::<v::LaneValue>(value),
+            Self::LaneWindow => message::<v::LaneWindowValue>(value),
             Self::Group => message::<v::GroupValue>(value),
             Self::GroupFence => message::<v::GroupFenceValue>(value),
             Self::GroupMember => message::<v::GroupMemberValue>(value),
@@ -144,9 +165,15 @@ impl Record {
             | Self::IngestCounter
             | Self::HighWatermark
             | Self::LogStart
+            | Self::Watermark
+            | Self::JobCounter
             | Self::GroupCounter => decode_counter(value)
                 .map_or_else(|e| format!("{} ({e})", raw(value)), |n| n.to_string()),
-            Self::TopicName | Self::TopicId | Self::GroupName | Self::DeadFile => raw(value),
+            Self::TopicName
+            | Self::TopicId
+            | Self::GroupName
+            | Self::DeadFile
+            | Self::DeadObject => raw(value),
         }
     }
 }
@@ -192,6 +219,7 @@ mod tests {
         FileName, GroupNum, IngestSeq, MemberId, NodeId, ProducerId, RunId, TopicId, TopicName,
         TopicNum, TopicPartition,
     };
+    use mds_kafka_broker_core::lanes::{JobId, Lane, RateClass, RetentionClass, Window};
     use mds_kafka_broker_storage::keys;
 
     /// Every key `keys` builds, by the name of the function that builds it, with its kind.
@@ -210,7 +238,7 @@ mod tests {
             file,
             due_ms: 1_800_000_000_000,
         };
-        vec![
+        let mut keys = vec![
             ("cluster", keys::cluster(), Record::Cluster),
             ("topics", keys::topics(), Record::TopicCounter),
             ("topic", keys::topic(TopicNum(17)), Record::Topic),
@@ -274,6 +302,39 @@ mod tests {
                 keys::deleted_group(GroupNum(2)),
                 Record::DeletedGroup,
             ),
+        ];
+        keys.extend(compaction_keys());
+        keys
+    }
+
+    /// The keys of compaction, as `every_key` lists the others.
+    fn compaction_keys() -> Vec<(&'static str, Vec<u8>, Record)> {
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        let lane = Lane {
+            class: RetentionClass::B,
+            rate: RateClass::Fast,
+            number: 3,
+        };
+        let window = Window(5907);
+        let file = keys::lane_file(lane, window, JobId(812), 0);
+        vec![
+            ("watermark", keys::watermark(), Record::Watermark),
+            ("jobs", keys::jobs(), Record::JobCounter),
+            ("job", keys::job(JobId(812)), Record::Job),
+            ("lane_of", keys::lane_of(at), Record::Lane),
+            (
+                "lane_window",
+                keys::lane_window(lane, window),
+                Record::LaneWindow,
+            ),
+            (
+                "dead_object",
+                keys::dead_object(1_764_979_861_000, &file),
+                Record::DeadObject,
+            ),
         ]
     }
 
@@ -288,6 +349,8 @@ mod tests {
         "files",
         "dead_files",
         "dead_files_end",
+        "lanes_of_topic",
+        "dead_objects_end",
     ];
 
     #[test]
@@ -300,6 +363,14 @@ mod tests {
                 "keys::{function}() built {shown}"
             );
         }
+    }
+
+    #[test]
+    fn a_dead_index_object_and_a_dead_file_of_a_run_have_their_own_kinds() {
+        let index = b"gc/00000001764979861000/ix/bf3/5907/812";
+        assert_eq!(Record::of(index), Some(Record::DeadObject));
+        let file = b"gc/42/00000001764979861000/17";
+        assert_eq!(Record::of(file), Some(Record::DeadFile));
     }
 
     /// A key function added to `keys` without a kind here fails this test, naming it.
@@ -333,6 +404,12 @@ mod tests {
             "gc/1/2",
             "gc/1/x/2",
             "gm/1/2",
+            "pl/x",
+            "jb/x",
+            "la/1",
+            "lw/bf3/x",
+            "gc/00000001764979861000/zz/1",
+            "gc/1764979861000/ln/bf3/5907/812/0",
             "nope",
         ] {
             assert_eq!(Record::of(key.as_bytes()), None, "{key:?}");

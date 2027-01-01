@@ -171,8 +171,9 @@ pub struct SliceValue {
     pub records: u32,
 }
 
-/// A `d/{topic}/{partition}/l/{end}` record: a run of a partition's records in an object that is
-/// not a file of a broker. Its offsets are `end - records..end`.
+/// A `d/{topic}/{partition}/l/{end}` record is an entry, a run of a partition's records in a
+/// lane file or in a level-0 file left in place, or an index record, which points at the
+/// partition's block in an index object.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct EntryValue {
     /// The name of the object below the cluster id.
@@ -186,6 +187,241 @@ pub struct EntryValue {
     #[prost(uint32, tag = "4")]
     pub records: u32,
     #[prost(int64, tag = "5")]
+    pub max_timestamp_ms: i64,
+    /// The first offset. Absent in an entry that holds a record for every offset and does not say
+    /// so: its offsets are `end - records..end`.
+    #[prost(uint64, optional, tag = "6")]
+    pub base: Option<u64>,
+    /// What the row points at: a run of records, or a block of an index object of a window, an
+    /// hour or a day.
+    #[prost(enumeration = "RowLevel", tag = "7")]
+    pub level: i32,
+    /// For an index record, its window, hour or day. For a level-0 file left in place, the window
+    /// it counts in.
+    #[prost(uint64, tag = "8")]
+    pub period: u64,
+    /// For an index record, the bytes of the records it covers.
+    #[prost(uint64, tag = "9")]
+    pub bytes: u64,
+    /// For the record of an hour its windows, and for that of a day its hours: where each ends.
+    #[prost(message, repeated, tag = "10")]
+    pub periods: Vec<PeriodValue>,
+    /// Set for a level-0 file left in place, whose bytes carry no offsets: the lane it counts in.
+    #[prost(string, optional, tag = "11")]
+    pub left_in_lane: Option<String>,
+}
+
+/// What a partition's row points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum RowLevel {
+    Range = 0,
+    Window = 1,
+    Hour = 2,
+    Day = 3,
+}
+
+/// One period that the record of an hour or a day covers.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PeriodValue {
+    /// The offset just after the period's last record.
+    #[prost(uint64, tag = "1")]
+    pub end: u64,
+    /// Where its ranges start in the block.
+    #[prost(uint64, tag = "2")]
+    pub position: u64,
+}
+
+/// A `la/{topic}/{partition}` record. The partition is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct LaneValue {
+    /// The lane's name, as in `bf9`: class, rate class and number.
+    #[prost(string, tag = "1")]
+    pub lane: String,
+    /// The bytes a second that decided it.
+    #[prost(uint64, tag = "2")]
+    pub rate: u64,
+}
+
+/// What a compaction job does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum JobKind {
+    Split = 0,
+    Closeout = 1,
+    Seal = 2,
+}
+
+/// How far a job is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum JobState {
+    Reserved = 0,
+    Written = 1,
+    Done = 2,
+}
+
+/// A `jb/{job}` record. The job's number is in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct JobValue {
+    #[prost(enumeration = "JobKind", tag = "1")]
+    pub kind: i32,
+    /// For a split, the first file record it splits.
+    #[prost(uint64, tag = "2")]
+    pub first_seq: u64,
+    /// For a split, the last file record it splits.
+    #[prost(uint64, tag = "3")]
+    pub last_seq: u64,
+    /// For a closeout or a seal, the lane of its lane-window.
+    #[prost(string, tag = "4")]
+    pub lane: String,
+    /// For a closeout or a seal, the window of its lane-window.
+    #[prost(uint64, tag = "5")]
+    pub window: u64,
+    /// The node that holds the job.
+    #[prost(int32, tag = "6")]
+    pub node_id: i32,
+    /// How many times it was taken over once written.
+    #[prost(uint64, tag = "7")]
+    pub epoch: u64,
+    /// When the lease ends.
+    #[prost(uint64, tag = "8")]
+    pub lease_ms: u64,
+    #[prost(enumeration = "JobState", tag = "9")]
+    pub state: i32,
+    /// The names it reserved.
+    #[prost(message, repeated, tag = "10")]
+    pub outputs: Vec<OutputValue>,
+    /// The level-0 files a split could not read.
+    #[prost(message, repeated, tag = "11")]
+    pub unread: Vec<UnreadValue>,
+}
+
+/// A name a job reserved, with the upload id when it is a multipart upload.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct OutputValue {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, optional, tag = "2")]
+    pub upload_id: Option<String>,
+}
+
+/// A level-0 file that could not be read, with the attempts so far.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct UnreadValue {
+    #[prost(uint64, tag = "1")]
+    pub seq: u64,
+    #[prost(uint32, tag = "2")]
+    pub attempts: u32,
+}
+
+/// How far a lane-window is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum LaneWindowState {
+    Open = 0,
+    /// A slow lane's window after its closeout.
+    Merged = 1,
+    Sealing = 2,
+    Sealed = 3,
+}
+
+/// A `lw/{lane}/{window}` record. The lane and window are in the key.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct LaneWindowValue {
+    #[prost(enumeration = "LaneWindowState", tag = "1")]
+    pub state: i32,
+    /// The closeout or the seal that holds it.
+    #[prost(uint64, optional, tag = "2")]
+    pub job: Option<u64>,
+    /// Its lane files, until it is sealed.
+    #[prost(message, repeated, tag = "3")]
+    pub files: Vec<LaneFileValue>,
+    /// Its index object, once sealed.
+    #[prost(string, optional, tag = "4")]
+    pub index: Option<String>,
+    /// How many of its objects are queued to be deleted.
+    #[prost(uint32, tag = "5")]
+    pub freed: u32,
+}
+
+/// One lane file of a window: the job that wrote it, its number in that job and its size.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct LaneFileValue {
+    #[prost(uint64, tag = "1")]
+    pub job: u64,
+    #[prost(uint32, tag = "2")]
+    pub number: u32,
+    #[prost(uint64, tag = "3")]
+    pub bytes: u64,
+}
+
+/// One partition's batches from one split, stored together: in the footer of a lane file, and in
+/// a partition's block of an index object.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RangeValue {
+    /// In a footer only.
+    #[prost(uint64, tag = "1")]
+    pub topic: u64,
+    /// In a footer only.
+    #[prost(uint32, tag = "2")]
+    pub partition: u32,
+    #[prost(uint64, tag = "3")]
+    pub start: u64,
+    #[prost(uint64, tag = "4")]
+    pub len: u64,
+    /// The first offset.
+    #[prost(uint64, tag = "5")]
+    pub base: u64,
+    /// The offset just after the last record.
+    #[prost(uint64, tag = "6")]
+    pub end: u64,
+    #[prost(uint32, tag = "7")]
+    pub records: u32,
+    #[prost(int64, tag = "8")]
+    pub max_timestamp_ms: i64,
+    /// In an index block: which of the directory's files.
+    #[prost(uint32, tag = "9")]
+    pub file: u32,
+    /// In an index block: a level-0 file left in place, in place of `file`.
+    #[prost(string, optional, tag = "10")]
+    pub object: Option<String>,
+}
+
+/// The footer of a lane file, and a partition's block of an index object.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RangesValue {
+    #[prost(message, repeated, tag = "1")]
+    pub ranges: Vec<RangeValue>,
+}
+
+/// The directory of an index object.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct IndexDirectoryValue {
+    #[prost(message, repeated, tag = "1")]
+    pub files: Vec<LaneFileValue>,
+    #[prost(message, repeated, tag = "2")]
+    pub partitions: Vec<IndexPartitionValue>,
+}
+
+/// Where a partition's block is in an index object, and what it covers.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct IndexPartitionValue {
+    #[prost(uint64, tag = "1")]
+    pub topic: u64,
+    #[prost(uint32, tag = "2")]
+    pub partition: u32,
+    #[prost(uint64, tag = "3")]
+    pub start: u64,
+    #[prost(uint64, tag = "4")]
+    pub len: u64,
+    #[prost(uint64, tag = "5")]
+    pub base: u64,
+    #[prost(uint64, tag = "6")]
+    pub end: u64,
+    #[prost(uint64, tag = "7")]
+    pub bytes: u64,
+    #[prost(int64, tag = "8")]
     pub max_timestamp_ms: i64,
 }
 

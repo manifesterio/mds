@@ -754,6 +754,7 @@ async fn with_an_entry(serving: &Serving, end: u64, records: u32) -> (Bytes, usi
         len: u64::try_from(bytes.len() - 5).unwrap(),
         records,
         max_timestamp_ms: 1,
+        ..Default::default()
     };
     let key = format!("d/1/0/l/{end:020}");
     serving.fake.put(key.as_bytes(), &entry.encode_to_vec());

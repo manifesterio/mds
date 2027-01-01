@@ -187,7 +187,10 @@ level-0 file), `ln/{lane}/{window}/{n}` (a lane file), and the index objects `ix
 
 A lane's name is its retention class (`a`, `b`, `c`, `n` or `k`), `f` or `s` for fast or slow, and
 its number (K85, K96). A topic's class is not stored: the planner reads it from `t/{num}`. A partition with
-no `la/` record yet is slow, in its topic's class, in the lane its hash gives.
+no `la/` record yet is slow, in its topic's class, in the lane its hash gives. The planner writes
+that record with the first split that holds the partition: fast at once when that slice is 1 MiB
+or more. After that a partition changes between fast and slow only at a window's start, by its
+bytes in the window that just closed, and becomes slow again only under half the bound (K101).
 
 - Every level-0 file holds one or more slices of every partition (K60). Its bytes carry no offsets: Fetch writes
   each batch's base offset into the batch header, which the CRC does not cover. Offsets come only
@@ -367,7 +370,7 @@ state of their own: what a job needs is in `jb/`.
 | job | who | what it does | calls |
 |---|---|---|---|
 | Plan (with compaction) | the planner | Every second, reads the watermark, the `i/` records after it and the jobs; reads each topic's retention class, measures each partition's rate and sets `la/`; chooses the next split, merge, seal, retention or GC job; reassigns expired leases. | `Get pl/wm`; `Scan i/`; `Scan jb/`; `Submit[Put jb/{job} if absent, Put la/… @v]` |
-| Split (with compaction, K50) | a worker | For a consecutive range of the ingest sequence (every 4 s, 4 GiB or 1,024 files): GET each level-0 file once, regroup by partition, write one lane file per lane per window it touches (multipart, 64 MiB parts, out of order). A level-0 file that cannot be read in three attempts is left in place: its slices get entries that point at the file itself, and the watermark moves on (K93). | Reserve the output names in `jb/{job}` first. Then several `Submit`s of `Put d/{t}/{p}/l/{end}` (more than 100 ops, so entries first, each starting with `Check jb/{job}` at its epoch); the last advances `pl/wm`, marks the level-0 files dead (`Put w/{f} with dead_ms`, `Put gc/{run}/{due}/{seq}`) and deletes the job. |
+| Split (with compaction, K50) | a worker | For a consecutive range of the ingest sequence (every 4 s, 4 GiB or 1,024 files): GET each level-0 file once, regroup by partition, write one lane file per lane per window it touches (multipart, 64 MiB parts, out of order). A level-0 file that cannot be read in three attempts is left in place: its slices get entries that point at the file itself, and the watermark moves on (K93). | Reserve the output names in `jb/{job}` first. Then several `Submit`s of `Put d/{t}/{p}/l/{end}` (more than 100 ops, so entries first, each starting with `Check jb/{job}` at its epoch); the last advances `pl/wm`, marks the level-0 files dead (`Put gc/{run}/{due}/{seq}`; their `w/` records are not written again, K102) and deletes the job. |
 | Closeout of a slow lane (with compaction, K91) | a worker | When a slow lane's window has closed and its data is all split: read the lane-window's files, up to 128, and write one file with each partition's ranges joined up to 16 MiB, or several files over 2 GiB. It is the only merge, and the lane-window is sealed after it. | Reserve outputs in `jb/`; GETs; PUT; `Submit`s of `Put` entries `@v` and `Delete` joined entries `@v`; the last marks the inputs dead into `gc/` and deletes the job. |
 | Seal and index (with compaction, K52) | the planner | A lane-window whose window has closed, whose level-0 data is all split, and with no merge pending or running: write the index object, then swap the rows. | `Submit[Put lw/{lane}/{window} sealing @v, Put jb/{job}]` with the reserved name; PUT `ix/{lane}/{window}/{job}`; `Submit[Put jb/{job} written]`; per partition, `Put` the window record over its last entry `@v`, then `Delete` the other entries of the window newest first, in `Submit`s of up to 100; `Submit[Put lw/{lane}/{window} sealed, Delete jb/{job}]` (K89). |
 | Index merge (with compaction, K82, K90) | the planner | A lane's hour whose windows are all sealed, or its day whose hours are all merged: write one index object from theirs, then swap the rows. No lane file is read. | `Submit[Put lh/{lane}/{hour} merging if absent, Put jb/{job}]`; GET the index objects; PUT `ih/{lane}/{hour}/{job}`; `Submit[Put jb/{job} written]`; per partition one `Submit` part: `Put` the hour record over its last window record `@v`, `Delete` the others `@v`; `Submit[Put lh/… merged, Delete the lw/ records, Put gc/{due}/ix/… for each, Delete jb/{job}]`. A day merge is the same over `lh/` and `ld/`. |
@@ -458,7 +461,7 @@ Known limits of what is built:
 |---|---|
 | flush of a level-0 file | 250 ms or 8 MiB (K40) |
 | split | maxDelay 4 s, maxBytes 4 GiB, maxFiles 1,024 |
-| fast from | 1 MiB a split (K83) |
+| fast from | 1 MiB a split (K83); slow again under half of it (K101) |
 | range cap | 16 MiB (K88) |
 | cache of old data (`MDS_RANGE_CACHE_BYTES`) | a quarter of the level-0 cache (K94) |
 | retention classes | up to 1 day, up to 7 days, longer, never, and only compacted (K85, K96) |

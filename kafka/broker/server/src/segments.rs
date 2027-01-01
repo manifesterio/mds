@@ -63,6 +63,15 @@ impl Segments {
         }
     }
 
+    /// The whole of `file` for a split: from the files kept when it is there, without making it
+    /// newer, and otherwise from S3 without keeping it.
+    ///
+    /// # Errors
+    /// The GET failed or took too long.
+    pub async fn read_unkept(&self, file: FileName) -> Result<Bytes, FileError> {
+        unimplemented!("read a whole file for a split without changing what is kept")
+    }
+
     async fn whole(&self, file: FileName) -> Result<Bytes, FileError> {
         let (files, gets) = (self.files.clone(), self.gets.clone());
         let read = self.kept.get_or_fetch(&file, move || async move {

@@ -1146,6 +1146,8 @@ K79 is the decision on TLS, on `exp/E20-tls` until that branch is merged.
   8 MiB until the part on slow lanes asks about it.
 - Amended on 2027-01-01 by K91: slow lanes merge once, at the close of the window, with no target
   size.
+- Amended on 2027-01-01 by K101: a fast partition becomes slow only under half the bound, so its
+  ranges at rest can be 512 KiB, and old data of such a partition costs up to 2,048 GETs per GiB.
 - Amends K50.
 
 **K84. E19 measures what a rewrite of old data would save, and builds none. Decided on
@@ -1183,6 +1185,8 @@ K79 is the decision on TLS, on `exp/E20-tls` until that branch is merged.
 - Amends K80, whose bounds were proposed.
 - Amended on 2027-01-01 by K96: topics that are only compacted leave class `n` for a class `k` of
   their own, so there are five classes and up to 120 lanes.
+- Amended on 2027-01-01 by K101: the planner places a partition with no `la/` record by the first
+  split that holds it, so such a partition is slow only when that slice is under 1 MiB.
 
 **K86. A topic may change its retention class at any time, and the bytes that this holds are
 measured. Decided on 2027-01-01.**
@@ -1459,3 +1463,39 @@ Decided on 2027-01-01. Designed now and built after E19 (K81).**
   less what it removed (the tier merges). E18 was estimated at 1,500 and took 1,014.
 - Rejected: a budget at E18's ratio, about 1,000 lines. A kill signal of 16,510.
 - `tools/loc-budget.txt` changes with C19-0, not before.
+
+**K101. A partition's rate is its bytes in the last closed window, and it changes lane only at a
+window's start. Decided on 2027-01-01.**
+- The planner counts each partition's bytes from the file records that it plans into splits. At
+  the first plan of a window it takes the bytes of the window that just closed. A slow partition
+  with 75 MiB or more, which is 1 MiB a split at 4 s, becomes fast. A fast partition becomes slow
+  only under half of that, 128 KiB/s.
+- A partition with no `la/` record is placed by the first split that holds it: a slice of 1 MiB or
+  more makes it fast at once. The planner writes the record in the `Submit` that creates that
+  split.
+- The count is in the planner's memory. A planner that did not count a whole window changes nothing
+  at the next window's start, so a change of planner delays a switch by one window.
+- A fast partition between 128 and 256 KiB/s stays fast, with ranges down to 512 KiB: up to 2,048
+  GETs per GiB for its old data, where K83 said at most 1,024.
+- Reason: a change inside a window puts one window of a partition in two lanes. Without the half
+  bound, a partition near the bound changes lane every window. Without the first placement, every
+  new partition is slow until its first window closes: at the benchmark up to 307 GB is then
+  copied twice, about 38 GB in one closeout of each slow lane, and a run of 30 minutes shows about
+  1.17 copies per byte (calculated).
+- Rejected: the rule without the first placement (the cost above). The seal counting the bytes,
+  which keeps nothing in memory but switches one window later, and later still when a seal is
+  late. No half bound.
+- Amends K83 and K85.
+
+**K102. The split does not write a level-0 file's `w/` record again. Decided on 2027-01-01.**
+- The files that a split has copied are queued in `gc/{run}/{due}/{seq}`, as the trim of K65
+  queued them. A file's `w/` record stays as its commit wrote it until the object is deleted
+  (K67), and `dead_ms` is not set.
+- The rebuild of a producer's state (K59, K74) orders the files by the version of their `w/`
+  record, which is the log position of the commit. It does not change.
+- A test rebuilds a producer across a file that a split queued.
+- Reason: a second write changes the record's version. The rebuild would then need the position of
+  the commit kept in the record: about 25 lines, one more read a split and 2 ops a file. Nothing
+  reads `dead_ms`, and the key in the queue says when the file is due.
+- Rejected: writing `dead_ms` and keeping the position of the commit in two new fields.
+- Amends design.md's row of the split, which said `Put w/{f} with dead_ms`.
