@@ -1,0 +1,11 @@
+# Added to compose.yaml, it makes the broker serve TLS only, with a self-signed certificate:
+#   tools/make-tls-cert.sh                                                            makes it in target/tls/
+#   podman compose -f deploy/compose.yaml -f deploy/compose.tls.yaml up -d --build    starts the system
+# Clients set security.protocol=SSL and trust target/tls/cert.pem. `TLS=1 tools/benchmark-smoke.sh`
+# runs the benchmark against it. The broker still tells them to connect to localhost:9092.
+services:
+  broker:
+    environment:
+      MDS_KAFKA_TLS_CERT: /tls/cert.pem
+      MDS_KAFKA_TLS_KEY: /tls/key.pem
+    volumes: ["../target/tls:/tls:ro,z"]

@@ -89,6 +89,17 @@ consumer reads them. The script then prints the rates and the latencies. It fail
 or if the system did not keep up. The run shows that the system carries this load, not how much it
 can carry.
 
+To run the same system with TLS, make a self-signed certificate (this needs `openssl`), add a second
+compose file, and tell the benchmark:
+
+```sh
+tools/make-tls-cert.sh
+podman compose -f deploy/compose.yaml -f deploy/compose.tls.yaml up -d --build
+TLS=1 tools/benchmark-smoke.sh
+```
+
+Clients then set `security.protocol=SSL` and trust `target/tls/cert.pem`.
+
 To stop everything and delete its data, run `podman compose -f deploy/compose.yaml down -v`. With
 Docker, use `docker compose` and `ENGINE=docker tools/benchmark-smoke.sh`.
 
@@ -218,7 +229,8 @@ mise exec -- make sim-kafka   # 1,000 simulated clusters
 | `tools/` | Client test suites, stress test, local playgrounds and `mds-inspect` |
 
 To try MDS in containers, run `tools/kafka-playground.sh up`. It starts S3, DynamoDB Local, Pulicat
-and a broker, then `tools/kafka-playground.sh cli` opens a shell with the Kafka CLI. To look at
+and a broker, then `tools/kafka-playground.sh cli` opens a shell with the Kafka CLI. With
+`TLS=1 tools/kafka-playground.sh up`, the broker serves TLS only. To look at
 what the broker stored, `tools/kafka-playground.sh scan cluster` lists every key with its value
 decoded, and `log cluster` shows the log entries underneath. Both run `mds-inspect`
 (`tools/inspect`), a debugging tool that is not shipped with MDS.

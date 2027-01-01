@@ -1,0 +1,24 @@
+# driver.yaml for a broker that serves TLS (deploy/compose.tls.yaml): the same, but the clients speak
+# TLS and trust the certificate that tools/make-tls-cert.sh made. Change both files together.
+name: mds-tls
+driverClass: io.openmessaging.benchmark.driver.kafka.KafkaBenchmarkDriver
+
+replicationFactor: 1
+topicConfig: |
+  min.insync.replicas=1
+
+commonConfig: |
+  bootstrap.servers=localhost:9092
+  security.protocol=SSL
+  ssl.truststore.type=PEM
+  ssl.truststore.location=/tls/cert.pem
+
+producerConfig: |
+  acks=all
+  linger.ms=1
+  batch.size=131072
+
+consumerConfig: |
+  auto.offset.reset=earliest
+  enable.auto.commit=false
+  max.partition.fetch.bytes=10485760

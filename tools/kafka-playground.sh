@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Containerized MDS playground: SeaweedFS (S3), DynamoDB Local, a Pulicat metadata server and an
 # MDS broker, each in its own container on one podman network, plus the Kafka 3.9.1 CLI.
+# `TLS=1 tools/kafka-playground.sh up` starts a broker that serves TLS only.
 # Run `tools/kafka-playground.sh help` for the subcommands.
 set -euo pipefail
 
@@ -14,10 +15,15 @@ DDB_IMAGE=docker.io/amazon/dynamodb-local:3.3.2
 KAFKA_IMAGE=docker.io/apache/kafka:3.9.1
 BUCKET=mds
 TABLES=(cluster-meta cluster-log groups-meta groups-log)
+TLS_DIR="$ROOT/target/tls"
 
 say() { printf '\n== %s\n' "$*"; }
 e() { "$ENGINE" "$@"; }
 running() { [[ "$(e inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]; }
+# Whether the broker's container was started with TLS.
+broker_tls() {
+  grep -q '^MDS_KAFKA_TLS_CERT=' <<<"$(e inspect -f '{{range .Config.Env}}{{println .}}{{end}}' mds-pg-broker 2>/dev/null)"
+}
 
 cmd_build() {
   say "build $IMAGE (release build of the manifester binary)"
@@ -82,8 +88,23 @@ cmd_up() {
   wait_port mds-pg-pulicat 50053 "pulicat groups" || return 1
 
   say "MDS broker (Kafka protocol) on localhost:9092"
+  local tls=() want=0 has=0
+  if [[ "${TLS:-}" == 1 ]]; then
+    want=1
+    "$ROOT/tools/make-tls-cert.sh"
+    printf '%s\n' security.protocol=SSL ssl.truststore.type=PEM ssl.truststore.location=/tls/cert.pem \
+      >"$TLS_DIR/client.properties"
+    chmod 644 "$TLS_DIR/client.properties"
+    tls=(-v "$TLS_DIR:/tls:ro,z" -e MDS_KAFKA_TLS_CERT=/tls/cert.pem -e MDS_KAFKA_TLS_KEY=/tls/key.pem)
+  fi
+  # a running broker with the other setting is replaced
+  if running mds-pg-broker; then
+    if broker_tls; then has=1; fi
+    [[ "$has" == "$want" ]] || e rm -f mds-pg-broker >/dev/null
+  fi
   running mds-pg-broker || { e rm -f mds-pg-broker >/dev/null 2>&1 || true
     e run -d --name mds-pg-broker --network "$NET" --ulimit nofile=4096:4096 -p 9092:9092 -p 9465:9464 \
+      ${tls[@]+"${tls[@]}"} \
       -e RUST_LOG=info -e MANIFESTER_ROLES=broker -e MANIFESTER_METRICS_LISTEN=0.0.0.0:9464 \
       -e MDS_BROKER_ID=0 -e MDS_KAFKA_LISTEN=0.0.0.0:9092 -e MDS_KAFKA_ADVERTISED=localhost:9092 \
       -e MDS_CLUSTER_ADDR=mds-pg-pulicat:50051 -e MDS_GROUPS_ADDR=mds-pg-pulicat:50053 \
@@ -113,7 +134,11 @@ cmd_logs() { e logs --tail="${2:-100}" -f "mds-pg-${1:?usage: logs <s3|ddb|pulic
 # address) reaches the broker from inside it, as it does from the host.
 kafka_run() {
   local tty=(-i); [[ -t 0 && -t 1 ]] && tty=(-it)
-  e run --rm "${tty[@]}" --network container:mds-pg-broker \
+  local trust=()
+  if broker_tls; then
+    trust=(-v "$TLS_DIR/cert.pem:/tls/cert.pem:ro,z" -v "$TLS_DIR/client.properties:/tls/client.properties:ro,z")
+  fi
+  e run --rm "${tty[@]}" --network container:mds-pg-broker ${trust[@]+"${trust[@]}"} \
     -e PATH=/opt/kafka/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e KAFKA_OPTS="-Dlog4j.configuration=file:/opt/kafka/config/tools-log4j.properties" \
     -e PS1='kafka-cli \w $ ' -w /opt/kafka/bin --entrypoint "$1" "$KAFKA_IMAGE" "${@:2}"
@@ -132,10 +157,34 @@ Kafka 3.9.1 CLI against MDS at localhost:9092. Examples:
   kafka-broker-api-versions.sh --bootstrap-server localhost:9092
 Exit with Ctrl-D.
 EOF
+  if broker_tls; then
+    cat <<'EOF'
+This broker serves TLS only. Add the client configuration to each command:
+  --producer.config /tls/client.properties   to kafka-console-producer.sh
+  --consumer.config /tls/client.properties   to kafka-console-consumer.sh
+  --command-config /tls/client.properties    to the other tools above
+EOF
+  fi
   kafka_run bash
 }
 
-cmd_kafka() { kafka_run "${1:?usage: kafka <tool.sh> [args...]}" "${@:2}"; }
+# With a broker that serves TLS, each tool gets the client configuration under its own flag.
+cmd_kafka() {
+  local tool="${1:?usage: kafka <tool.sh> [args...]}" config=()
+  shift
+  if broker_tls; then
+    case "${tool##*/}" in
+      kafka-console-producer.sh|kafka-producer-perf-test.sh)
+        config=(--producer.config /tls/client.properties) ;;
+      kafka-console-consumer.sh|kafka-consumer-perf-test.sh)
+        config=(--consumer.config /tls/client.properties) ;;
+      kafka-topics.sh|kafka-configs.sh|kafka-consumer-groups.sh|kafka-broker-api-versions.sh|\
+      kafka-get-offsets.sh|kafka-delete-records.sh)
+        config=(--command-config /tls/client.properties) ;;
+    esac
+  fi
+  kafka_run "$tool" ${config[@]+"${config[@]}"} "$@"
+}
 
 cmd_demo() {
   local b=(--bootstrap-server localhost:9092) topic="demo-$(date +%s)"
@@ -230,7 +279,10 @@ cmd_help() {
 usage: tools/kafka-playground.sh <subcommand>
 
   build          build the manifester image ($IMAGE) from this tree
-  up             start S3, DynamoDB Local, Pulicat and the broker (builds the image if missing)
+  up             start S3, DynamoDB Local, Pulicat and the broker (builds the image if missing).
+                 With TLS=1 the broker serves TLS only, with a certificate made in target/tls/,
+                 and clients trust target/tls/cert.pem. kafka and demo then pass the client
+                 configuration themselves; in cli, add the flag that cli prints.
   status         list the playground containers
   cli            interactive shell with the Kafka 3.9.1 CLI tools, pointed at localhost:9092
   kafka <tool> [args]
