@@ -5,6 +5,7 @@ use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, RetentionClass, Wind
 use mds_kafka_broker_server::compaction::Planner;
 use mds_kafka_broker_storage::compaction::Work;
 use mds_kafka_broker_storage::values::{JobState, encode_counter};
+use pulicat_proto::v1::op;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -273,8 +274,17 @@ async fn the_window_of_a_finish_is_not_below_one_the_split_wrote_to() {
     assert_eq!(found[1].1.object, format!("ln/{lane}/2/2/0"));
     // As a trim before the finish does.
     setup.fake.delete(format!("i/{:020}", 2).as_bytes());
+    let before = setup.fake.submits().len();
     compactor.plan(&mut planner).await.unwrap();
-    assert_eq!(setup.fake.value(b"pl/w"), Some(encode_counter(2)));
+    // The finish is the first Submit; the cluster is quiet then, and the plan moves the window
+    // on to that of its clock.
+    let finish = &setup.fake.submits()[before];
+    let window = finish.iter().find_map(|op| match &op.op {
+        Some(op::Op::Put(put)) if put.key == b"pl/w" => Some(put.value.clone()),
+        _ => None,
+    });
+    assert_eq!(window, Some(encode_counter(2)));
+    assert_eq!(setup.fake.value(b"pl/w"), Some(encode_counter(4)));
 }
 
 #[tokio::test(start_paused = true)]

@@ -1304,6 +1304,14 @@ hours. Decided on 2027-01-01.**
   each level-0 file, a second watermark, file records held 5 minutes longer in every broker's
   memory, and changes to the trim (K65) and to K49, about 250 lines (a guess).
 - Amends K50, K31, K82 and K83.
+- Amended on 2027-01-01, at C19b: a closeout takes every file of its lane-window, however many;
+  the limit of 128 inputs goes, because splits that are cut by bytes under heavy load give more
+  files a window. It reads the footers first and then each input from front to back, which the
+  order of partitions in every lane file allows, through a read-ahead buffer for each input; the
+  buffers together hold about one part (64 MiB). It writes its output part by part, so it holds
+  about two parts in memory. One read of a whole input can take longer than the 5 seconds a call
+  to S3 may take, and a GET for each range is one for every partition of every file (93,750 for
+  1,250 partitions in 75 files, by calculation).
 
 **K92. Retention steps by window, and by the hour for data older than a day; a lane step frees the
 files. Decided on 2027-01-01.**
@@ -1358,6 +1366,12 @@ files. Decided on 2027-01-01.**
   error, nothing is counted: the split waits 30 seconds, keeps its lease and reads again, and the
   watermark waits behind it. Otherwise an outage of S3 longer than 35 seconds would leave one
   healthy file in place every 35 seconds for each worker, and no job deletes such a file.
+- Amended on 2027-01-01, at C19b: the entry of a file left in place stays a row of its own. The
+  seal does not put it into the index object, so an index range never names an object, and the
+  entry ends a partition's run like a row of another lane. Retention passes it by the window it
+  counts in (K107). Listing such entries in the lane-window's record, so that the seal could
+  find them, can pass pulicat's 64 KiB with four such files in one slow lane, and the watermark
+  would stop, which is what this decision prevents.
 
 **K94. Old data has a cache of its own. Decided on 2027-01-01.**
 - The ranges of lane files and the parts of index objects that Fetch and ListOffsets read are kept
@@ -1554,6 +1568,17 @@ window's start. Decided on 2027-01-01.**
   outputs of a job have no limit. With the old names queued in the replacing `Submit`, a split
   could write at most 97 lane files, and one level-0 file can hold partitions of more lanes than
   that: the split would be refused every time and the watermark would stop.
+- Amended on 2027-01-01, at C19b: a seal that is taken over once written reads the directory
+  and the blocks from the stored index object and builds nothing again, because rows already
+  point at positions in that object. A run of entries that the first holder swapped half has
+  its remaining entries deleted. A sealed lane-window's record holds the index object's size.
+  A holder renews the jobs it holds and has not started, so a job that waits behind another is
+  not taken from a live broker.
+- Amended on 2027-01-01, at C19b: the holder of a closeout or a seal that fails marks it failing
+  in its record and counts the failure. A broker runs its failing jobs after its others, and
+  the planner does not count a failing job against the one closeout of a broker or the one seal
+  at a time, so one job that fails every time holds up only its own lane-window. Nothing gives
+  up on a lane file that cannot be read: its lane-window stays unsealed until someone acts.
 
 **K104. The planner finishes a split that is done, in the order of the ingest sequence. Decided on
 2027-01-01.**
@@ -1587,6 +1612,12 @@ window's start. Decided on 2027-01-01.**
   `pl/wm` at the version read, so a planner cannot plan records that another planner has just
   finished. A split starts at the record after the last one planned, whether that record still
   exists or not. A file that a finish queued twice is named once when its run collects it.
+- Amended on 2027-01-01, at C19b: each lane-window that is not sealed has a key
+  `lo/{window}/{lane}`, put in the `Submit` that creates its record and deleted in the one that
+  seals it. Every plan scans `lo/` and keeps no list in memory: a list in memory missed a
+  lane-window after a finish whose answer was lost and with two planners, and retention would
+  stop behind a lane-window that is never sealed. A finish refuses a lane file whose window is
+  below `pl/w`, or whose lane-window is not open or is named by a job.
 
 **K105. A file's window is that of the newest commit time up to it in the ingest sequence.
 Decided on 2027-01-01.**
@@ -1614,6 +1645,13 @@ Decided on 2027-01-01.**
   can still be wrong.
 - `pl/w` is a window's number, so the length of a window must not change on a cluster that has
   data. A known limit.
+- Amended on 2027-01-01, at C19b: when every file record is split and the planner's clock is a
+  whole window past `pl/w`, the planner raises `pl/w` to its clock's window, in a `Submit` that
+  writes `pl/wm` again with the value it has and checks `jobs`. Without it the last window of a
+  cluster that gets no more files never closes, so it is never sealed and its data never
+  expires. A split planned from an older read stops at its own check of `pl/wm`, and a raise
+  from an older read stops at `jobs`: a raise that only checked `pl/wm` could run beside such a
+  split, whose lane file would then be in a closed window, and no finish would take it.
 
 **K106. A job's lease is 30 seconds, and the NIC's rate is a setting. Decided on 2027-01-01.**
 - A job's holder renews its lease while it works, with a write of `jb/{job}`. The planner takes a

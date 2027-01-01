@@ -1255,6 +1255,12 @@ restarted broker's cache miss.
 - **C19a: the planner and the split.** Leases and epochs, classes and rates, the watermark, the
   split with its offsets, ranges, entries and the `gc/` queue, and the file that cannot be read.
   Red, then green: C1 and R2 of design.md, a change of class, a file left in place.
+- **Settled for C19b on 2027-01-01**, after a read of its design before any code (amendments of
+  K91, K93, K103, K104 and K105): the entry of a file left in place stays a row; the lane-windows
+  that are not sealed have a key each, `lo/`; the planner raises `pl/w` by its clock on a quiet
+  cluster; a closeout takes every file of its lane-window and reads in spans. After the code was
+  read: the raise writes `pl/wm` and checks `jobs`; a closeout reads ahead in each input; a
+  closeout or seal that fails is marked failing and no longer holds up the others.
 - **C19b: the closeout, the seal, the index object and the swap.** Red, then green: C2 and C4 of
   design.md, the newest-first swap under a concurrent Scan, and a planner that takes a seal over
   before and after it is marked written.
@@ -1268,6 +1274,17 @@ restarted broker's cache miss.
   tried again, so its split is copied again; a split holds its level-0 files in memory, up to
   `split_bytes`, with no cap from the broker's memory (K46); and choosing the next split costs
   much with very many partitions. Each is measured at C19e before it is changed.
+- **Left by the read of C19b's code (2027-01-01).** For C19c: a window record points at its
+  partition's whole block, so a read takes only the ranges between the record's base and its
+  key; and the reader must take a row's base from the row, not from its end less its records.
+  For C19d: retention and DeleteRecords delete a partition's rows oldest first and only below
+  the log start, or a row can be left that points at an input a closeout has queued; and the
+  loop that runs a broker's jobs must not leave a closeout or a seal waiting behind splits for
+  ever. For C19e, each measured before it is changed: one seal at a time reads about 75 footers
+  one after another, which is calculated to keep up with about 45 to 100 lane-windows a window;
+  a failed S3 call of a closeout is not tried again in place, so the closeout is copied again
+  after its lease; and a planner whose clock is far ahead raises `pl/w` with no file at all
+  (the gauge `kafka_window_ahead_ms` shows it).
 - **C19e: simulation, benchmark and gates.** The simulation with the rules above and their planted
   bugs; a benchmark-load measurement on SeaweedFS on the Air; with E18's compose setup, a sustained
   OpenMessaging Benchmark run with compaction on, reporting rows in pulicat, copies per byte and

@@ -1,7 +1,7 @@
 //! The objects brokers write to S3: how a file is laid out, and how it is put, read and deleted.
 use crate::values::{
-    FileRecordValue, FooterBatch, FooterPart, FooterValue, IndexDirectoryValue, LaneFileValue,
-    RangeValue, RangesValue, SliceValue,
+    FileRecordValue, FooterBatch, FooterPart, FooterValue, IndexDirectoryValue,
+    IndexPartitionValue, LaneFileValue, RangeValue, RangesValue, SliceValue,
 };
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
@@ -326,7 +326,39 @@ pub fn index_object(
     files: &[LaneFileValue],
     blocks: &[(TopicPartition, RangesValue)],
 ) -> (Bytes, IndexDirectoryValue) {
-    unimplemented!("lay out an index object's blocks and the directory of them")
+    let (mut object, mut partitions) = (Vec::new(), Vec::new());
+    for (at, block) in blocks {
+        let (start, ranges) = (object.len() as u64, &block.ranges);
+        object.extend(block.encode_to_vec());
+        let newest = ranges.iter().map(|range| range.max_timestamp_ms).max();
+        partitions.push(IndexPartitionValue {
+            topic: at.topic.0,
+            partition: at.partition,
+            start,
+            len: object.len() as u64 - start,
+            base: ranges.first().map_or(0, |range| range.base),
+            end: ranges.last().map_or(0, |range| range.end),
+            bytes: ranges.iter().map(|range| range.len).sum(),
+            max_timestamp_ms: newest.unwrap_or(i64::MIN),
+        });
+    }
+    let directory = IndexDirectoryValue {
+        files: files.to_vec(),
+        partitions,
+    };
+    object.extend(closed(directory.encode_to_vec(), INDEX_FORMAT));
+    (object.into(), directory)
+}
+
+/// Reads the directory from the end of an index object: `tail` is its last bytes, the directory
+/// among them.
+pub fn index_directory(tail: &Bytes) -> Result<IndexDirectoryValue, FileError> {
+    decoded(tail, INDEX_FORMAT)
+}
+
+/// One partition's block of an index object, from its bytes.
+pub fn index_block(block: &[u8]) -> Result<RangesValue, FileError> {
+    RangesValue::decode(block).map_err(|e| FileError::Refused(e.to_string()))
 }
 
 /// Why a file was not put or read.
@@ -422,6 +454,33 @@ impl Files {
     pub async fn lane_footer(&self, object: &str, bytes: u64) -> Result<RangesValue, FileError> {
         let tail = self.tail(&self.object(object), bytes, LANE_FORMAT).await?;
         lane_footer(&tail)
+    }
+
+    /// Puts the index object `object`, in one PUT, if absent.
+    pub async fn put_index(&self, object: &str, bytes: Bytes) -> Result<(), FileError> {
+        let (name, create) = (self.object(object), PutMode::Create.into());
+        let put = self.store.put_opts(&name, bytes.into(), create);
+        within_timeout(put).await.map(drop)
+    }
+
+    /// The directory of the index object `object`, which holds `bytes`, read as
+    /// [`Files::footer`] reads a footer.
+    pub async fn index_directory(
+        &self,
+        object: &str,
+        bytes: u64,
+    ) -> Result<IndexDirectoryValue, FileError> {
+        let tail = self.tail(&self.object(object), bytes, INDEX_FORMAT).await?;
+        index_directory(&tail)
+    }
+
+    /// One partition's block of the index object `object`, at the bytes `range`.
+    pub async fn index_block(
+        &self,
+        object: &str,
+        range: Range<u64>,
+    ) -> Result<RangesValue, FileError> {
+        index_block(&self.range(object, range).await?)
     }
 
     /// The whole of `wal/{run}/{seq}`, in one GET. `Missing` when S3 answers that there is no

@@ -1,6 +1,9 @@
 //! The planner of compaction and the workers that split, close out and seal, retention over
 //! windows, the lane step and the deletion of dead lane files and index objects.
+mod closed;
+mod closeout;
 mod planner;
+mod seal;
 mod split;
 mod throttle;
 
@@ -17,7 +20,7 @@ use mds_kafka_broker_storage::kv::{StoreError, WallClock};
 use mds_kafka_broker_storage::log::Logs;
 use pulicat_proto::v1::Version;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -103,12 +106,20 @@ pub struct Tools {
 pub struct Compactor {
     tools: Tools,
     throttle: Throttle,
+    /// When this broker last renewed the jobs that it holds and that wait behind the one its
+    /// round runs, and those jobs as they were then.
+    waiting: Mutex<(Instant, Vec<Job>)>,
 }
 
 impl Compactor {
     pub fn new(tools: Tools) -> Self {
         let throttle = Throttle::new(tools.knobs.nic_bytes_per_sec);
-        Self { tools, throttle }
+        let waiting = Mutex::new((Instant::now(), Vec::new()));
+        Self {
+            tools,
+            throttle,
+            waiting,
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -123,24 +134,6 @@ impl Compactor {
     /// When a lease taken or renewed now ends.
     fn lease_until_ms(&self) -> u64 {
         self.now_ms().saturating_add(millis(self.tools.knobs.lease))
-    }
-
-    /// Merges the files of a slow lane's closed window into one, each partition's ranges joined,
-    /// and swaps the entries.
-    ///
-    /// # Errors
-    /// A call to pulicat or to S3 failed, or another broker holds the job now.
-    pub async fn close_out(&self, job: Job) -> Result<(), JobError> {
-        unimplemented!("merge the files of a slow lane's window and swap its entries")
-    }
-
-    /// Writes the index object of a lane-window and then swaps each partition's entries for one
-    /// window record, the newest first.
-    ///
-    /// # Errors
-    /// A call to pulicat or to S3 failed, or another broker holds the job now.
-    pub async fn seal(&self, job: Job) -> Result<(), JobError> {
-        unimplemented!("write a window's index object and swap its rows")
     }
 
     /// Retention over windows, for every partition.

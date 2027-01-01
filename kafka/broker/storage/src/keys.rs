@@ -39,6 +39,10 @@ pub const JOBS_PREFIX: &[u8] = b"jb/";
 /// The prefix of every lane-window record.
 pub const LANE_WINDOWS_PREFIX: &[u8] = b"lw/";
 
+/// The prefix of the lane-windows that are not sealed, which a scan returns in the order of their
+/// windows.
+pub const UNSEALED_PREFIX: &[u8] = b"lo/";
+
 /// The prefix of the queue of dead lane files and index objects. The queues of the runs' files
 /// are under it too; a due time has 20 digits and starts with 0, so these keys come first.
 pub const DEAD_OBJECTS_PREFIX: &[u8] = b"gc/";
@@ -369,7 +373,23 @@ pub fn lane_window(lane: Lane, window: Window) -> Vec<u8> {
 
 /// The lane and window in the key of a lane-window; `None` when the key is not one.
 pub fn lane_window_at(key: &[u8]) -> Option<(Lane, Window)> {
-    unimplemented!("read the lane and window back from the key of a lane-window")
+    let rest = std::str::from_utf8(key.strip_prefix(LANE_WINDOWS_PREFIX)?).ok()?;
+    let (lane, window) = rest.split_once('/')?;
+    Some((lane.parse().ok()?, Window(window.parse().ok()?)))
+}
+
+/// A lane-window that is not sealed, under its window at its 20-digit place. The key says
+/// everything: its value is empty.
+pub fn unsealed(window: Window, lane: Lane) -> Vec<u8> {
+    format!("lo/{:020}/{lane}", window.0).into_bytes()
+}
+
+/// The window and lane in the key of an unsealed lane-window; `None` when the key is not one.
+pub fn unsealed_at(key: &[u8]) -> Option<(Window, Lane)> {
+    let rest = std::str::from_utf8(key.strip_prefix(UNSEALED_PREFIX)?).ok()?;
+    let (window, lane) = rest.split_once('/')?;
+    let window = decode_counter(window.as_bytes()).ok()?;
+    Some((Window(window), lane.parse().ok()?))
 }
 
 /// A dead lane file or index object, by its name, at the time it is due to be deleted.
@@ -820,6 +840,50 @@ mod tests {
         ] {
             let shown = String::from_utf8_lossy(key);
             assert_eq!(group_offset_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsealed_lane_window_is_keyed_by_its_window_first_and_read_back() {
+        let (lane, other): (Lane, Lane) = ("bf9".parse().unwrap(), "as2".parse().unwrap());
+        let key = unsealed(Window(5907), lane);
+        assert_eq!(key, b"lo/00000000000000005907/bf9");
+        assert!(key.starts_with(UNSEALED_PREFIX));
+        assert_eq!(unsealed_at(&key), Some((Window(5907), lane)));
+        // In the order of the windows, whatever the lanes.
+        assert!(unsealed(Window(999), lane) < unsealed(Window(1000), other));
+        assert!(unsealed(Window(1000), other) < unsealed(Window(1000), lane));
+        for key in [
+            &b"lo/"[..],
+            b"lo/5907/bf9",
+            b"lo/00000000000000005907",
+            b"lo/00000000000000005907/",
+            b"lo/00000000000000005907/xx9",
+            b"lo/00000000000000005907/bf9/0",
+            b"lw/bf9/5907",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(unsealed_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_window_key_gives_its_lane_and_window_and_other_keys_give_none() {
+        let lane = "bf3".parse().unwrap();
+        let key = lane_window(lane, Window(5907));
+        assert_eq!(lane_window_at(&key), Some((lane, Window(5907))));
+        for key in [
+            &b"lw/"[..],
+            b"lw/bf3",
+            b"lw/bf3/",
+            b"lw/bf3/x",
+            b"lw/xx3/5907",
+            b"lw/bf3/5907/1",
+            b"lo/bf3/5907",
+            b"ln/bf3/5907",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(lane_window_at(key), None, "{shown:?}");
         }
     }
 

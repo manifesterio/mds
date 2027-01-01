@@ -141,7 +141,11 @@ async fn data_written_before_a_change_of_class_stays_in_its_lane() {
 }
 
 /// The batches from `offset` to the end of `at`, each with its base offset.
-async fn batches_from(reader: &Reader, at: TopicPartition, mut offset: u64) -> Vec<(i64, Bytes)> {
+pub async fn batches_from(
+    reader: &Reader,
+    at: TopicPartition,
+    mut offset: u64,
+) -> Vec<(i64, Bytes)> {
     let bounds = reader.fresh(at).await.unwrap();
     let mut batches = Vec::new();
     while offset < bounds.end {
@@ -154,7 +158,7 @@ async fn batches_from(reader: &Reader, at: TopicPartition, mut offset: u64) -> V
     batches
 }
 
-fn reader(setup: &Setup) -> Reader {
+pub fn reader(setup: &Setup) -> Reader {
     let (watermarks, polling) = Watermarks::new(setup.logs.clone());
     tokio::spawn(polling);
     let (logs, segments) = (setup.logs.clone(), setup.segments.clone());
@@ -292,7 +296,7 @@ async fn a_split_over_120_lane_windows_is_reserved_written_and_finished() {
     let job = setup.jobs().await.remove(0);
     assert_eq!((job.state, job.outputs.len()), (JobState::Done, 120));
     compactor.plan(&mut planner).await.unwrap();
-    assert_eq!(setup.jobs().await, []);
+    assert_eq!(setup.splits().await, []);
     assert_eq!(setup.fake.value(b"pl/wm"), Some(encode_counter(120)));
     assert_eq!(setup.fake.keys(b"lw/").len(), 120);
     assert_eq!(setup.fake.keys(b"gc/42/").len(), 120);

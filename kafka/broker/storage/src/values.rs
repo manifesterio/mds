@@ -308,6 +308,10 @@ pub struct JobValue {
     /// For a split, its ceiling: no file counts in a later window by its own commit time.
     #[prost(uint64, tag = "12")]
     pub ceiling: u64,
+    /// Whether a round of its holder failed. Nothing clears it: a job that replaces this one or
+    /// takes it over is written without it.
+    #[prost(bool, tag = "13")]
+    pub failing: bool,
 }
 
 /// A name a job reserved, with the upload id when it is a multipart upload.
@@ -359,6 +363,9 @@ pub struct LaneWindowValue {
     /// How many of its objects are queued to be deleted.
     #[prost(uint32, tag = "5")]
     pub freed: u32,
+    /// The size of its index object, whose directory is read from its end.
+    #[prost(uint64, tag = "6")]
+    pub index_bytes: u64,
 }
 
 /// One lane file of a window: the job that wrote it, its number in that job and its size.

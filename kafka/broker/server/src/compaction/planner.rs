@@ -1,11 +1,12 @@
 //! One plan of compaction: the done splits are finished, the jobs whose holders stopped go to
-//! others, the new file records are counted, and the next split is chosen. All it keeps between
-//! two plans is what [`Planner`] holds.
+//! others, the new file records are counted, the next split is chosen, and then a closeout and a
+//! seal of the lane-windows whose window has closed. All it keeps between two plans is what
+//! [`Planner`] holds.
 use super::{Compactor, Planner, left_in_place, millis};
 use mds_kafka_broker_core::ids::{IngestSeq, NodeId, TopicNum, TopicPartition};
 use mds_kafka_broker_core::lanes::{Lane, RateClass, RetentionClass, Window};
 use mds_kafka_broker_storage::compaction::{
-    CHANGED_LANES_AT_ONCE, Job, Jobs, LaneFile, PartitionLane, Work,
+    CHANGED_LANES_AT_ONCE, Job, Jobs, LaneFile, LastJob, PartitionLane, Work,
 };
 use mds_kafka_broker_storage::keys;
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
@@ -39,8 +40,8 @@ impl Compactor {
     /// One plan, on the planner: reads the watermark, the jobs and the file records after the
     /// watermark; finishes the done splits in the order of the ingest sequence, which moves the
     /// watermark, queues their level-0 files and lists their lane files; reassigns expired
-    /// leases; counts each partition's bytes, which sets its rate class; and plans the next split
-    /// with the lanes that are new or change.
+    /// leases; counts each partition's bytes, which sets its rate class; plans the next split
+    /// with the lanes that are new or change; and then plans on the windows that have closed.
     ///
     /// # Errors
     /// A call to pulicat failed.
@@ -71,8 +72,15 @@ impl Compactor {
             .rates
             .retain(|at, (rate, ..)| lanes.get(at).is_some_and(|had| had.lane.rate != *rate));
         self.count(planner, &jobs, &records, &lanes);
-        self.plan_split(planner, &jobs, &records, &classes, &lanes)
-            .await
+        let split = self.plan_split(planner, &jobs, &records, &classes, &lanes);
+        let last = split.await?;
+        // No file is left to split, and no split is open.
+        let split = records
+            .last()
+            .is_none_or(|record| record.seq <= jobs.watermark);
+        let open = |job: &Job| matches!(job.work, Work::Split { .. });
+        let quiet = split && !jobs.jobs.iter().any(open);
+        self.plan_closed(&jobs, last, quiet).await
     }
 
     /// Sets the gauge of how far the start of the watermark's window is ahead of this clock: more
@@ -88,7 +96,7 @@ impl Compactor {
     }
 
     /// The window of this planner's own clock.
-    fn own_window(&self) -> Window {
+    pub(super) fn own_window(&self) -> Window {
         Window::of(self.now_ms(), Window::default(), &self.tools.knobs)
     }
 
@@ -150,9 +158,10 @@ impl Compactor {
         Ok(watermark)
     }
 
-    /// Gives each job that is not done and whose lease ended to a broker: one that was not written
-    /// is replaced, and a written one is taken over. Whether there was any. A lease ends when the
-    /// job's record has not changed for the lease time since this planner first saw it.
+    /// Gives each job that is not done and whose lease ended to a broker, a seal to this one: a
+    /// job that was not written is replaced, and a written one is taken over. Whether there was
+    /// any. A lease ends when the job's record has not changed for the lease time since this
+    /// planner first saw it.
     async fn reassign(&self, planner: &mut Planner, jobs: &[Job]) -> Result<bool, StoreError> {
         let now = Instant::now();
         let open = jobs
@@ -172,7 +181,10 @@ impl Compactor {
             if seen.is_none_or(|&(_, since)| now - since <= self.tools.knobs.lease) {
                 continue;
             }
-            let node = self.place(&given);
+            // A seal is the planner's own.
+            let own = matches!(job.work, Work::Seal { .. }).then_some(self.tools.node);
+            let node = own.or_else(|| self.place(&given, |_| true));
+            let node = node.unwrap_or(self.tools.node);
             given[n].lease.node = node;
             self.room().await;
             let until = self.lease_until_ms();
@@ -200,9 +212,9 @@ impl Compactor {
         Ok(())
     }
 
-    /// The live broker that holds the fewest jobs that are not done, of several the one with the
-    /// lowest node id.
-    fn place(&self, jobs: &[Job]) -> NodeId {
+    /// The live broker that `may` take a job and holds the fewest jobs that are not done, of
+    /// several the one with the lowest node id.
+    pub(super) fn place(&self, jobs: &[Job], may: impl Fn(NodeId) -> bool) -> Option<NodeId> {
         let held = |node| {
             let open = jobs
                 .iter()
@@ -210,8 +222,9 @@ impl Compactor {
             open.filter(|job| job.lease.node == node).count()
         };
         let live = self.tools.live.borrow();
-        let least = live.iter().min_by_key(|broker| held(broker.node_id));
-        least.map_or(self.tools.node, |broker| broker.node_id)
+        let free = live.iter().filter(|broker| may(broker.node_id));
+        let least = free.min_by_key(|broker| held(broker.node_id));
+        least.map(|broker| broker.node_id)
     }
 
     /// Adds the records not counted yet to each partition's bytes in their window. At the first
@@ -288,7 +301,8 @@ impl Compactor {
     }
 
     /// Plans the split of the records that no split has yet, once it is due: the lanes of the
-    /// partitions that have none, then the job and the lanes that change.
+    /// partitions that have none, then the job and the lanes that change. Returns what the next
+    /// Submit of this plan that creates a job checks.
     async fn plan_split(
         &self,
         planner: &mut Planner,
@@ -296,7 +310,7 @@ impl Compactor {
         records: &[FileRecord],
         classes: &Classes,
         lanes: &BTreeMap<TopicPartition, PartitionLane>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<LastJob, StoreError> {
         let knobs = &self.tools.knobs;
         // The first record that no split has.
         let splits = jobs.jobs.iter().filter_map(|job| match job.work {
@@ -346,20 +360,22 @@ impl Compactor {
         };
         let split = self.next_split(planner, first, jobs, records, pinned, placed);
         let Some(split) = split else {
-            return Ok(());
+            return Ok(jobs.last);
         };
         let new = split.new.into_iter();
         let mut written: Vec<_> = new.filter(|lane| !lanes.contains_key(&lane.at)).collect();
         written.extend(changed.into_values());
-        let node = self.place(&jobs.jobs);
+        let node = self.place(&jobs.jobs, |_| true);
+        let node = node.unwrap_or(self.tools.node);
         self.room().await;
         let until = self.lease_until_ms();
         let compaction = &self.tools.compaction;
         let created = compaction.plan(jobs.last, split.work, node, until, &written);
-        if created.await?.is_some() {
-            planner.planned = split.end;
-        }
-        Ok(())
+        let Some(job) = created.await? else {
+            return Ok(jobs.last);
+        };
+        planner.planned = split.end;
+        Ok(jobs.last.after(&job))
     }
 
     /// The split of the first records that no split has, if one is due: the oldest of them was

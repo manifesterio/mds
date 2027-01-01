@@ -1,6 +1,6 @@
-//! The worker of a split: it reads the level-0 files once, writes their records again by
-//! partition into a lane file for each lane and window, and then puts the entries. Every write of
-//! the job checks that it still holds it.
+//! A broker's round of work, and the worker of a split: it reads the level-0 files once, writes
+//! their records again by partition into a lane file for each lane and window, and then puts the
+//! entries. Every write of the job checks that it still holds it.
 use super::{Compactor, JobError, left_in_place};
 use bytes::Bytes;
 use mds_kafka_broker_core::ids::{IngestSeq, TopicNum, TopicPartition};
@@ -15,6 +15,7 @@ use mds_kafka_broker_storage::log::FileRecord;
 use mds_kafka_broker_storage::values::{EntryValue, JobState, RangeValue};
 use object_store::PutPayload;
 use std::collections::BTreeMap;
+use std::sync::{MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -43,30 +44,74 @@ struct Sources {
 }
 
 impl Compactor {
-    /// One round of a broker: runs the first split that it holds and that is not done.
+    /// One round of a broker. First it renews the jobs that it holds and that wait behind
+    /// another, when half a lease has passed since it last did, so that the planner takes none
+    /// from a broker that is alive; the job that runs goes on renewing them between its steps.
+    /// Then it runs one job: the split with the first records, or when it holds no split its
+    /// oldest closeout or seal that is not failing, or else its oldest failing one. A closeout
+    /// or a seal that fails, but not because another broker holds it, is counted in
+    /// `kafka_compaction_job_failures_total` and marked failing in its record.
     ///
     /// # Errors
     /// As for [`Compactor::split`].
     pub async fn work(&self) -> Result<(), JobError> {
         let jobs = self.tools.compaction.jobs().await?.jobs.into_iter();
-        let mine = jobs
+        let mut mine: Vec<Job> = jobs
             .filter(|job| job.lease.node == self.tools.node)
-            // A split that stopped with names reserved is not run again: its lease ends, and it
+            // A job that stopped with names reserved is not run again: its lease ends, and it
             // is replaced, so that they are queued.
             .filter(|job| match job.state {
                 JobState::Reserved => job.outputs.is_empty(),
                 JobState::Written => true,
                 JobState::Done | JobState::Abandoned => false,
             })
-            .filter_map(|job| match job.work {
-                Work::Split { first, .. } => Some((first, job)),
-                Work::Closeout { .. } | Work::Seal { .. } => None,
-            })
-            .min_by_key(|&(first, _)| first);
-        match mine {
-            Some((_, job)) => self.split(job).await,
-            None => Ok(()),
+            .collect();
+        mine.sort_by_key(|job| match job.work {
+            Work::Split { first, .. } => (0, first.0),
+            Work::Closeout { .. } | Work::Seal { .. } => (1 + u8::from(job.failing), job.id.0),
+        });
+        self.waiting().1 = mine.get(1..).unwrap_or_default().to_vec();
+        let Some(next) = mine.first() else {
+            return Ok(());
+        };
+        self.renew_waiting().await?;
+        // Each of these is large, so it is kept off the stack of the round.
+        let ran = match next.work {
+            // A split is not marked: the rules of files that cannot be read cover it.
+            Work::Split { .. } => return Box::pin(self.split(next.clone())).await,
+            Work::Closeout { .. } => Box::pin(self.close_out(next.clone())).await,
+            Work::Seal { .. } => Box::pin(self.seal(next.clone())).await,
+        };
+        if let Err(JobError::Store(_) | JobError::File(_)) = &ran {
+            metrics::counter!("kafka_compaction_job_failures_total").increment(1);
+            self.room().await;
+            let marked = self.tools.compaction.mark_failing(next.id, self.tools.node);
+            if let Err(error) = marked.await {
+                tracing::warn!(%error, job = next.id.0, "could not mark a job failing");
+            }
         }
+        ran
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, (Instant, Vec<Job>)> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Renews the jobs that wait behind the one this round runs, when half a lease has passed
+    /// since they last were, and keeps them as the renewals return them: the next renewal
+    /// needs their versions. One that another broker took is dropped.
+    async fn renew_waiting(&self) -> Result<(), StoreError> {
+        if self.waiting().0.elapsed() < self.tools.knobs.lease / 2 {
+            return Ok(());
+        }
+        let (jobs, mut kept) = (std::mem::take(&mut self.waiting().1), Vec::new());
+        for job in jobs {
+            self.room().await;
+            let until = self.lease_until_ms();
+            kept.extend(self.tools.compaction.renew(&job, until).await?);
+        }
+        *self.waiting() = (Instant::now(), kept);
+        Ok(())
     }
 
     /// Reads each level-0 file of the split once, regroups it by partition, writes one lane file
@@ -240,36 +285,12 @@ impl Compactor {
                 }
             }
         }
-        let (mut outputs, mut bodies) = (Vec::new(), Vec::new());
-        let reserved = async {
-            for ((lane, window), slices) in groups {
-                let name = keys::lane_file(lane, window, job.id, 0);
-                bodies.push(LaneBody::of(&slices, knobs.range_bytes)?);
-                job = self.renewed(job, since).await?;
-                let upload_id = Some(files.start_upload(&name).await?);
-                let bytes = 0;
-                outputs.push(Output {
-                    name,
-                    upload_id,
-                    bytes,
-                });
-            }
-            self.room().await;
-            held(self.tools.compaction.reserve(&job, outputs.clone()).await?)
-        };
-        let mut job = match reserved.await {
-            Ok(job) => job,
-            Err(error) => {
-                // The job's record names none of them, so nothing else can drop them.
-                for output in outputs {
-                    let id = output.upload_id.unwrap_or_default();
-                    if let Err(error) = files.abort_upload(&output.name, &id).await {
-                        tracing::warn!(%error, name = output.name, "could not abort an upload");
-                    }
-                }
-                return Err(error);
-            }
-        };
+        let (mut names, mut bodies) = (Vec::new(), Vec::new());
+        for ((lane, window), slices) in groups {
+            names.push(keys::lane_file(lane, window, job.id, 0));
+            bodies.push(LaneBody::of(&slices, knobs.range_bytes)?);
+        }
+        let mut job = self.reserve_uploads(job, names, since).await?;
         let mut rows = Vec::new();
         for (n, body) in bodies.into_iter().enumerate() {
             let output = job.outputs[n].clone();
@@ -290,6 +311,42 @@ impl Compactor {
         self.room().await;
         let job = held(self.tools.compaction.written(&job).await?)?;
         Ok((job, rows))
+    }
+
+    /// Starts an upload for each of `names` and writes them into the job with their upload
+    /// ids, before any part is put. When that fails, the uploads that were started are dropped.
+    pub(super) async fn reserve_uploads(
+        &self,
+        mut job: Job,
+        names: Vec<String>,
+        since: &mut Instant,
+    ) -> Result<Job, JobError> {
+        let (files, mut outputs) = (&self.tools.files, Vec::new());
+        let reserved = async {
+            for name in names {
+                job = self.renewed(job, since).await?;
+                let upload_id = Some(files.start_upload(&name).await?);
+                let bytes = 0;
+                outputs.push(Output {
+                    name,
+                    upload_id,
+                    bytes,
+                });
+            }
+            self.room().await;
+            held(self.tools.compaction.reserve(&job, outputs.clone()).await?)
+        };
+        let reserved = reserved.await;
+        if reserved.is_err() {
+            // The job's record names none of them, so nothing else can drop them.
+            for output in outputs {
+                let id = output.upload_id.unwrap_or_default();
+                if let Err(error) = files.abort_upload(&output.name, &id).await {
+                    tracing::warn!(%error, name = output.name, "could not abort an upload");
+                }
+            }
+        }
+        reserved
     }
 
     /// The slices of `source`, out of its file, which is read whole.
@@ -358,17 +415,18 @@ impl Compactor {
         }
     }
 
-    /// `job`, with its lease renewed when half a lease has passed `since` it last was here. No
-    /// clock but this one's is asked: the planner judges a lease by its own, whatever time the
-    /// record holds.
-    async fn renewed(&self, job: Job, since: &mut Instant) -> Result<Job, JobError> {
+    /// `job`, with its lease renewed when half a lease has passed `since` it last was here, and
+    /// the jobs that wait behind it renewed likewise. No clock but this one's is asked: the
+    /// planner judges a lease by its own, whatever time the record holds.
+    pub(super) async fn renewed(&self, job: Job, since: &mut Instant) -> Result<Job, JobError> {
+        self.renew_waiting().await?;
         if since.elapsed() < self.tools.knobs.lease / 2 {
             return Ok(job);
         }
         self.renew(job, since).await
     }
 
-    async fn renew(&self, job: Job, since: &mut Instant) -> Result<Job, JobError> {
+    pub(super) async fn renew(&self, job: Job, since: &mut Instant) -> Result<Job, JobError> {
         self.room().await;
         let until = self.lease_until_ms();
         let job = held(self.tools.compaction.renew(&job, until).await?)?;
@@ -378,11 +436,12 @@ impl Compactor {
 }
 
 /// The job after a write of it, unless it was taken.
-fn held(job: Option<Job>) -> Result<Job, JobError> {
+pub(super) fn held(job: Option<Job>) -> Result<Job, JobError> {
     job.ok_or(JobError::Taken)
 }
 
-fn range_rows<'a>(object: &'a str, ranges: &'a [RangeValue]) -> impl Iterator<Item = Row> + 'a {
+/// The entry of each range of the lane file `object`, with the key it goes to.
+pub(super) fn range_rows(object: &str, ranges: &[RangeValue]) -> impl Iterator<Item = Row> {
     ranges.iter().map(|range| {
         let at = TopicPartition {
             topic: TopicNum(range.topic),

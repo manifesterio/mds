@@ -1,5 +1,5 @@
 //! The jobs of compaction and the lane-windows, as the tables hold them. Each call that writes
-//! commits one Submit, but for a plan with new lanes, the finish of a split with many files or
+//! commits one Submit, but for a plan with new lanes, the finish of a job with many files or
 //! lane-windows and the clearing of a job with many names, and every write of a job checks the
 //! version of its record, so that a holder whose job was taken writes nothing.
 use crate::keys::{self, DeadFile};
@@ -86,15 +86,31 @@ pub struct Job {
     pub outputs: Vec<Output>,
     /// The level-0 files a split could not read, each with the attempts so far.
     pub unread: Vec<(IngestSeq, u32)>,
+    /// Whether a round of its holder failed: it runs after the holder's other jobs, and the
+    /// planner does not count it as the one closeout or seal its holder may have.
+    pub failing: bool,
 }
 
 /// What a plan checks: the number of the last job given out and its version, `None` while no job
-/// ever was, and the version of the watermark, `None` while no split was ever finished.
+/// ever was, and the version of the watermark, `None` while no split was ever finished and no
+/// window was raised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LastJob {
     pub id: u64,
     pub version: Option<Version>,
     pub watermark: Option<Version>,
+}
+
+impl LastJob {
+    /// What the next Submit that creates a job checks, after the one that created `job`.
+    #[must_use]
+    pub fn after(self, job: &Job) -> Self {
+        Self {
+            id: job.id.0,
+            version: Some(job.version),
+            ..self
+        }
+    }
 }
 
 /// Every job, the last number given out as it was before they were read, and the watermark and
@@ -106,6 +122,8 @@ pub struct Jobs {
     pub jobs: Vec<Job>,
     pub watermark: IngestSeq,
     pub window: Option<Window>,
+    /// The version of the window's key, which a raise of the window checks.
+    pub window_at: Option<Version>,
 }
 
 /// The lane a partition's data goes to, as its record holds it: `lane` from the file record
@@ -138,6 +156,16 @@ pub struct LaneFile {
     pub bytes: u64,
 }
 
+impl From<&LaneFile> for LaneFileValue {
+    fn from(file: &LaneFile) -> Self {
+        Self {
+            job: file.job.0,
+            number: file.number,
+            bytes: file.bytes,
+        }
+    }
+}
+
 /// A lane-window as read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneWindow {
@@ -149,10 +177,20 @@ pub struct LaneWindow {
     pub job: Option<JobId>,
     /// Its lane files, until it is sealed.
     pub files: Vec<LaneFile>,
-    /// Its index object, once sealed.
+    /// Its index object and its size, once sealed.
     pub index: Option<String>,
+    pub index_bytes: u64,
     /// How many of its objects are queued to be deleted.
     pub freed: u32,
+}
+
+/// The rows of one partition that become one: those at the keys `ends`, in offset order, each
+/// the offset just after its last record. `new` goes to the last of them, and the others go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swap {
+    pub at: TopicPartition,
+    pub ends: Vec<u64>,
+    pub new: EntryValue,
 }
 
 /// The jobs and lane-windows of one cluster, in pulicat. Cheap to clone.
@@ -178,13 +216,212 @@ impl Compaction {
         let found = self.kv.transact_get(&wanted, newest).await?;
         let [watermark, window] = [0, 1].map(|n| found.get(n).and_then(Option::as_ref));
         last.watermark = watermark.map(|entry| entry.version);
+        let window_at = window.map(|entry| entry.version);
         let window = window.map(|entry| counter(Some(entry))).transpose()?;
         Ok(Jobs {
             last,
             jobs,
             watermark: IngestSeq(counter(watermark)?),
             window: window.map(Window),
+            window_at,
         })
+    }
+
+    /// The lane-windows that are not sealed, in the order of their windows.
+    pub async fn unsealed(&self) -> Result<Vec<(Lane, Window)>, StoreError> {
+        let newest = Consistency::Linearizable;
+        let found = self.kv.scan_all(keys::UNSEALED_PREFIX, newest).await?;
+        let read = |entry: &Entry| {
+            let unsealed = keys::unsealed_at(&entry.key).map(|(window, lane)| (lane, window));
+            unsealed.ok_or_else(|| corrupt(&entry.key, "not the key of a lane-window"))
+        };
+        found.iter().map(read).collect()
+    }
+
+    /// The records of those of `wanted` that have one, in the order asked.
+    pub async fn lane_windows(
+        &self,
+        wanted: &[(Lane, Window)],
+    ) -> Result<Vec<LaneWindow>, StoreError> {
+        let records = wanted
+            .iter()
+            .map(|&(lane, window)| keys::lane_window(lane, window));
+        let found = self.get_all(&records.collect::<Vec<_>>()).await?;
+        let read = |(&(lane, window), entry): (&(Lane, Window), Option<Entry>)| {
+            Some(lane_window(lane, window, &entry?))
+        };
+        wanted.iter().zip(found).filter_map(read).collect()
+    }
+
+    /// The lane-window of a closeout or a seal, if its record names `job`.
+    pub async fn held(&self, job: &Job) -> Result<Option<LaneWindow>, StoreError> {
+        let (Work::Closeout { lane, window } | Work::Seal { lane, window }) = job.work else {
+            return Ok(None);
+        };
+        let held = self.lane_windows(&[(lane, window)]).await?.pop();
+        Ok(held.filter(|held| held.job == Some(job.id)))
+    }
+
+    /// Moves the window of the watermark on to `window`, with no file: for a cluster that gets
+    /// no more files, whose last window would never close. The watermark is written again as
+    /// it was read, at 0 while there is none, so that its version moves: a split or a job on a
+    /// lane-window that was planned from a read before this aborts at its check of the
+    /// watermark, and cannot write into a window that this closed. Returns what the next Submit
+    /// of the same plan checks. `None`, and nothing written, when a job was created or the
+    /// watermark or its window changed since `read`.
+    pub async fn raise_window(
+        &self,
+        read: &Jobs,
+        window: Window,
+    ) -> Result<Option<LastJob>, StoreError> {
+        let at = |version: Option<Version>| version.map_or(Cond::Absent, Cond::Version);
+        let (mut last, seq) = (read.last, encode_counter(read.watermark.0));
+        let again = put(keys::watermark(), seq, at(last.watermark));
+        let to = encode_counter(window.0);
+        let raised = put(keys::watermark_window(), to, at(read.window_at));
+        let ops = vec![again, check(keys::jobs(), at(last.version)), raised];
+        let Submitted::Committed { version, .. } = self.kv.submit(ops).await? else {
+            return Ok(None);
+        };
+        last.watermark = Some(version);
+        Ok(Some(last))
+    }
+
+    /// Creates the closeout of the lane-window `held`, or its seal when `seal` says so, for
+    /// `node`. The record names the job from then on, and is sealing when it is a seal. `None`,
+    /// and no job, when a job was created, the watermark moved or the record changed since they
+    /// were read.
+    pub async fn plan_on(
+        &self,
+        last: LastJob,
+        held: &LaneWindow,
+        seal: bool,
+        node: NodeId,
+        lease_until_ms: u64,
+    ) -> Result<Option<Job>, StoreError> {
+        let (lane, window) = (held.lane, held.window);
+        let (work, state) = if seal {
+            (Work::Seal { lane, window }, LaneWindowState::Sealing)
+        } else {
+            (Work::Closeout { lane, window }, held.state)
+        };
+        let job = new_job(JobId(last.id + 1), work, node, lease_until_ms);
+        let mut named = held.clone();
+        (named.state, named.job) = (state, Some(job.id));
+        let named = record_put(&named);
+        let ops = vec![number(last, job.id), unmoved(last), created(&job), named];
+        self.commit(job, ops).await
+    }
+
+    /// One Submit of `swaps`, from the first on, as far as it holds them: for each, its new row
+    /// over the last of its rows, then deletes of the others, the newest first, each over the
+    /// version read. It checks that `job` is held and that each topic exists. A row that is gone
+    /// is left out, swaps whose last row is gone or whose topic is gone are passed over, and a
+    /// last row that holds the new one already is not put again. How many of `swaps`, from the
+    /// first on, are through; `None` when the job was taken.
+    pub async fn swap(&self, job: &Job, swaps: &[Swap]) -> Result<Option<usize>, StoreError> {
+        let mut gone = BTreeSet::new();
+        loop {
+            // The swaps whose rows one read holds, and the first whatever it has.
+            let mut wanted = Vec::new();
+            let front = swaps.iter().take_while(|swap| {
+                let fits = wanted.is_empty() || wanted.len() + swap.ends.len() <= KEYS_AT_ONCE;
+                let keys = swap.ends.iter().map(|&end| keys::entry(swap.at, end));
+                wanted.extend(keys.filter(|_| fits));
+                fits
+            });
+            let front = front.count();
+            let mut rows = self.get_all(&wanted).await?.into_iter();
+            let (mut ops, mut topics, mut through) = (Vec::new(), BTreeSet::new(), 0);
+            for swap in &swaps[..front] {
+                let topic = swap.at.topic;
+                let mut found: Vec<_> = rows.by_ref().take(swap.ends.len()).collect();
+                let last = found.pop().flatten().filter(|_| !gone.contains(&topic));
+                let mut its = Vec::new();
+                if let Some(last) = last {
+                    let new = swap.new.encode_to_vec();
+                    if last.value != new {
+                        its.push(put(last.key, new, Cond::Version(last.version)));
+                    }
+                    let others = found.into_iter().rev().flatten();
+                    its.extend(others.map(|row| delete(row.key, Cond::Version(row.version))));
+                }
+                // Beside the check of the job and one of each topic.
+                let checks = 1 + topics.len() + usize::from(!topics.contains(&topic));
+                let room = OPS_AT_ONCE.saturating_sub(checks + ops.len());
+                let whole = its.len() <= room;
+                its.truncate(room);
+                if !its.is_empty() {
+                    topics.insert(topic);
+                    ops.append(&mut its);
+                }
+                if !whole {
+                    break;
+                }
+                through += 1;
+            }
+            if ops.is_empty() {
+                return Ok(Some(through));
+            }
+            let held = check(keys::job(job.id), Cond::Version(job.version));
+            let exist = topics
+                .iter()
+                .map(|&num| check(keys::topic(num), Cond::Exists));
+            let ops = std::iter::once(held).chain(exist).chain(ops).collect();
+            match self.kv.submit(ops).await? {
+                Submitted::Committed { .. } => return Ok(Some(through)),
+                Submitted::Aborted { failed_op: 0, .. } => return Ok(None),
+                // A topic that is gone; at a row, all of them are read again.
+                Submitted::Aborted { failed_op, .. } => {
+                    gone.extend(topics.iter().nth(failed_op - 1).copied());
+                }
+            }
+        }
+    }
+
+    /// Finishes a closeout that is done: queues the files it merged, due at `due_ms`, and in the
+    /// last Submit, with the delete of the job, makes its outputs the files of its lane-window,
+    /// which is merged and names no job. Whether it was finished.
+    pub async fn finish_closeout(&self, job: &Job, due_ms: u64) -> Result<bool, StoreError> {
+        let held = self.held(job).await?;
+        let Some(held) = held.filter(|_| job.state == JobState::Done) else {
+            return Ok(false);
+        };
+        let queued = held.files.iter().map(|file| {
+            let name = keys::lane_file(held.lane, held.window, file.job, file.number);
+            let key = keys::dead_object(due_ms, &name);
+            vec![put(key, Vec::new(), Cond::Unconditional)]
+        });
+        let outputs = (0..).zip(&job.outputs).map(|(number, output)| LaneFile {
+            job: job.id,
+            number,
+            bytes: output.bytes,
+        });
+        let mut merged = held.clone();
+        (merged.state, merged.job) = (LaneWindowState::Merged, None);
+        merged.files = outputs.collect();
+        let gone = delete(keys::job(job.id), Cond::Version(job.version));
+        let end = vec![record_put(&merged), gone];
+        self.submit_held(job, queued.collect(), end).await
+    }
+
+    /// Ends the seal `job`, whose rows are in: its lane-window is sealed, names the index
+    /// object with its size and lists no files, is not among the unsealed any more, and the job
+    /// is deleted. Whether it did: not when the job was taken.
+    pub async fn sealed(&self, job: &Job) -> Result<bool, StoreError> {
+        let (Some(mut sealed), Some(index)) = (self.held(job).await?, job.outputs.first()) else {
+            return Ok(false);
+        };
+        let unsealed = keys::unsealed(sealed.window, sealed.lane);
+        (sealed.state, sealed.job) = (LaneWindowState::Sealed, None);
+        (sealed.index, sealed.index_bytes) = (Some(index.name.clone()), index.bytes);
+        sealed.files.clear();
+        let ops = vec![
+            record_put(&sealed),
+            delete(unsealed, Cond::Unconditional),
+            delete(keys::job(job.id), Cond::Version(job.version)),
+        ];
+        self.submitted(ops).await
     }
 
     /// The lanes of those partitions that have a record, in the order asked.
@@ -192,25 +429,21 @@ impl Compaction {
         &self,
         partitions: &[TopicPartition],
     ) -> Result<Vec<PartitionLane>, StoreError> {
+        let wanted: Vec<_> = partitions.iter().map(|&at| keys::lane_of(at)).collect();
         let mut lanes = Vec::new();
-        for page in partitions.chunks(KEYS_AT_ONCE) {
-            let wanted: Vec<_> = page.iter().map(|&at| keys::lane_of(at)).collect();
-            let newest = Consistency::Linearizable;
-            let found = self.kv.transact_get(&wanted, newest).await?;
-            for (&at, entry) in page.iter().zip(found) {
-                let Some(entry) = entry else { continue };
-                let value: LaneValue = decode(&entry)?;
-                let named = |name: &str| name.parse().map_err(|e| corrupt(&entry.key, e));
-                let before = Some(value.before.as_str()).filter(|name| !name.is_empty());
-                lanes.push(PartitionLane {
-                    at,
-                    lane: named(&value.lane)?,
-                    rate: value.rate,
-                    before: before.map(named).transpose()?,
-                    since: IngestSeq(value.since),
-                    version: Some(entry.version),
-                });
-            }
+        for (&at, entry) in partitions.iter().zip(self.get_all(&wanted).await?) {
+            let Some(entry) = entry else { continue };
+            let value: LaneValue = decode(&entry)?;
+            let named = |name: &str| name.parse().map_err(|e| corrupt(&entry.key, e));
+            let before = Some(value.before.as_str()).filter(|name| !name.is_empty());
+            lanes.push(PartitionLane {
+                at,
+                lane: named(&value.lane)?,
+                rate: value.rate,
+                before: before.map(named).transpose()?,
+                since: IngestSeq(value.since),
+                version: Some(entry.version),
+            });
         }
         Ok(lanes)
     }
@@ -239,17 +472,12 @@ impl Compaction {
             }
         }
         let job = new_job(JobId(last.id + 1), work, node, lease_until_ms);
-        let created = put(
-            keys::job(job.id),
-            job_value(&job).encode_to_vec(),
-            Cond::Absent,
-        );
         let changed = changed.into_iter().take(CHANGED_LANES_AT_ONCE);
         let changed = changed.map(|lane| lane_put(&lane));
-        let cond = last.watermark.map_or(Cond::Absent, Cond::Version);
-        let unmoved = check(keys::watermark(), cond);
-        let ops = [number(last, job.id), created].into_iter().chain(changed);
-        let ops = ops.chain(std::iter::once(unmoved));
+        let ops = [number(last, job.id), created(&job)]
+            .into_iter()
+            .chain(changed);
+        let ops = ops.chain(std::iter::once(unmoved(last)));
         self.commit(job, ops.collect()).await
     }
 
@@ -292,6 +520,21 @@ impl Compaction {
             None => job.unread.push((seq, 1)),
         }
         self.rewrite(job).await
+    }
+
+    /// Marks the job `id` failing, if `node` still holds it, it is not done and it is not marked
+    /// yet: one read, and a write the first time only.
+    pub async fn mark_failing(&self, id: JobId, node: NodeId) -> Result<(), StoreError> {
+        let Some(entry) = self.get(&keys::job(id)).await? else {
+            return Ok(());
+        };
+        let mut job = read_job(&entry)?;
+        let open = matches!(job.state, JobState::Reserved | JobState::Written);
+        if job.lease.node == node && open && !job.failing {
+            job.failing = true;
+            self.rewrite(job).await?;
+        }
+        Ok(())
     }
 
     pub async fn renew(&self, job: &Job, lease_until_ms: u64) -> Result<Option<Job>, StoreError> {
@@ -339,6 +582,10 @@ impl Compaction {
     /// already is not listed again, so that a finish can be sent again. Whether it was finished:
     /// not when the split is not done or not next,
     /// or when the job was taken or the watermark or a lane-window moved meanwhile.
+    ///
+    /// # Errors
+    /// Also, before any Submit, when a lane file is of a window that has closed, below that of
+    /// the watermark, or of a lane-window that is not open or that a job holds.
     pub async fn finish_split(
         &self,
         job: &Job,
@@ -350,10 +597,13 @@ impl Compaction {
         let Work::Split { first, last, .. } = job.work else {
             return Ok(false);
         };
-        let watermark = self.get(&keys::watermark()).await?;
+        let read = [keys::watermark(), keys::watermark_window()];
+        let mut read = self.get_all(&read).await?.into_iter();
+        let (watermark, closed) = (read.next().flatten(), read.next().flatten());
         if job.state != JobState::Done || counter(watermark.as_ref())? + 1 != first.0 {
             return Ok(false);
         }
+        let closed = Window(counter(closed.as_ref())?);
         let read = watermark.map_or(Cond::Absent, |entry| Cond::Version(entry.version));
         let end = vec![
             put(keys::watermark(), encode_counter(last.0), read),
@@ -371,14 +621,16 @@ impl Compaction {
         });
         // The lane-windows first: one that cannot take its files stops the finish before any
         // level-0 file is queued.
-        let mut puts = self.listed(lane_files).await?;
-        puts.extend(queued);
+        let mut puts = self.listed(lane_files, closed).await?;
+        puts.extend(queued.map(|queued| vec![queued]));
         self.submit_held(job, puts, end).await
     }
 
-    /// Replaces a job that was not written by a new one with a new number, held by `node`, and
-    /// marks the old one abandoned, for [`Compaction::clear`]. `None` when the old job was taken
-    /// or another job was created meanwhile.
+    /// Replaces a job that was not written by a new one with a new number, held by `node`, which
+    /// is not failing, and marks the old one abandoned, for [`Compaction::clear`]. The
+    /// lane-window of a closeout or a
+    /// seal names the new job from then on. `None` when the old job was taken or another job was
+    /// created meanwhile.
     pub async fn replace(
         &self,
         job: &Job,
@@ -393,15 +645,15 @@ impl Compaction {
             ..job.clone()
         };
         let old = job_value(&abandoned).encode_to_vec();
-        let ops = vec![
-            number(last, new.id),
-            put(keys::job(job.id), old, Cond::Version(job.version)),
-            put(
-                keys::job(new.id),
-                job_value(&new).encode_to_vec(),
-                Cond::Absent,
-            ),
-        ];
+        let old = put(keys::job(job.id), old, Cond::Version(job.version));
+        let mut ops = vec![number(last, new.id), old, created(&new)];
+        if !matches!(job.work, Work::Split { .. }) {
+            let Some(held) = self.held(job).await? else {
+                return Ok(None);
+            };
+            let named = Some(new.id);
+            ops.push(record_put(&LaneWindow { job: named, ..held }));
+        }
         self.commit(new, ops).await
     }
 
@@ -412,7 +664,7 @@ impl Compaction {
         let queued = job.outputs.iter().map(|output| {
             let key = keys::dead_object(due_ms, &output.name);
             let upload = output.upload_id.clone().unwrap_or_default();
-            put(key, upload.into_bytes(), Cond::Unconditional)
+            vec![put(key, upload.into_bytes(), Cond::Unconditional)]
         });
         let end = delete(keys::job(job.id), Cond::Version(job.version));
         self.submit_held(job, queued.collect(), vec![end]).await
@@ -420,29 +672,49 @@ impl Compaction {
 
     /// Submits `puts` and then `end`, which writes the record of `job`, in as many Submits as
     /// they need, the last one with `end`. Each one before it checks that `job` is as it was.
-    /// Whether all of them committed.
+    /// The ops of one of `puts` stay in one Submit. Whether all of them committed.
     async fn submit_held(
         &self,
         job: &Job,
-        mut puts: Vec<Op>,
+        puts: Vec<Vec<Op>>,
         mut end: Vec<Op>,
     ) -> Result<bool, StoreError> {
-        // With the check of the job, a Submit holds as many of these as it holds entries.
-        while !puts.is_empty() && puts.len() + end.len() > OPS_AT_ONCE {
-            let rest = puts.split_off(puts.len().min(PUTS_AT_ONCE));
-            let held = check(keys::job(job.id), Cond::Version(job.version));
-            puts.insert(0, held);
-            if let Submitted::Aborted { .. } = self.kv.submit(puts).await? {
+        let mut puts = puts.into_iter().peekable();
+        loop {
+            let mut page = Vec::new();
+            // With the check of the job, a Submit holds as many of these as it holds entries.
+            while let Some(ops) = puts.next_if(|ops| page.len() + ops.len() <= PUTS_AT_ONCE) {
+                page.extend(ops);
+            }
+            if puts.peek().is_none() && page.len() + end.len() <= OPS_AT_ONCE {
+                page.append(&mut end);
+                return self.submitted(page).await;
+            }
+            page.insert(0, check(keys::job(job.id), Cond::Version(job.version)));
+            if !self.submitted(page).await? {
                 return Ok(false);
             }
-            puts = rest;
         }
-        puts.append(&mut end);
-        let submitted = self.kv.submit(puts).await?;
+    }
+
+    /// Whether one Submit of `ops` committed.
+    async fn submitted(&self, ops: Vec<Op>) -> Result<bool, StoreError> {
+        let submitted = self.kv.submit(ops).await?;
         Ok(matches!(submitted, Submitted::Committed { .. }))
     }
 
-    /// Gives a written job to `node`, which goes on with its rows under a higher epoch.
+    /// The keys as they are now, in the order asked, read 100 at a time.
+    async fn get_all(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Entry>>, StoreError> {
+        let mut found = Vec::with_capacity(keys.len());
+        for page in keys.chunks(KEYS_AT_ONCE) {
+            let newest = Consistency::Linearizable;
+            found.extend(self.kv.transact_get(page, newest).await?);
+        }
+        Ok(found)
+    }
+
+    /// Gives a written job to `node`, which goes on with its rows under a higher epoch. It is
+    /// not failing for its new holder.
     pub async fn take_over(
         &self,
         job: &Job,
@@ -456,6 +728,7 @@ impl Compaction {
         };
         self.rewrite(Job {
             lease,
+            failing: false,
             ..job.clone()
         })
         .await
@@ -492,44 +765,46 @@ impl Compaction {
     }
 
     /// The puts that add to their lane-windows those of `lane_files` that are not listed there,
-    /// each over the version read, and that open a lane-window that has no record.
-    async fn listed(&self, lane_files: &[(Lane, Window, LaneFile)]) -> Result<Vec<Op>, StoreError> {
+    /// each over the version read, and that open a lane-window that has no record, with its key
+    /// among those that are not sealed. None of them may be of a window below `closed`, or of a
+    /// lane-window that is not open or that a job holds.
+    async fn listed(
+        &self,
+        lane_files: &[(Lane, Window, LaneFile)],
+        closed: Window,
+    ) -> Result<Vec<Vec<Op>>, StoreError> {
         let mut added: BTreeMap<(Lane, Window), Vec<LaneFileValue>> = BTreeMap::new();
-        for &(lane, window, file) in lane_files {
-            added
-                .entry((lane, window))
-                .or_default()
-                .push(LaneFileValue {
-                    job: file.job.0,
-                    number: file.number,
-                    bytes: file.bytes,
-                });
+        for (lane, window, file) in lane_files {
+            let files = added.entry((*lane, *window)).or_default();
+            files.push(file.into());
         }
         let wanted = added
             .keys()
             .map(|&(lane, window)| keys::lane_window(lane, window));
         let wanted: Vec<_> = wanted.collect();
-        let mut found = Vec::new();
-        for page in wanted.chunks(KEYS_AT_ONCE) {
-            let newest = Consistency::Linearizable;
-            found.extend(self.kv.transact_get(page, newest).await?);
-        }
+        let found = self.get_all(&wanted).await?;
         let mut puts = Vec::new();
-        for ((key, entry), mut files) in wanted.into_iter().zip(found).zip(added.into_values()) {
-            let (mut value, cond) = if let Some(entry) = &entry {
-                (decode(entry)?, Cond::Version(entry.version))
-            } else {
-                let open = LaneWindowValue {
-                    state: LaneWindowState::Open.into(),
-                    ..LaneWindowValue::default()
-                };
-                (open, Cond::Absent)
-            };
-            files.retain(|file| !value.files.contains(file));
-            if !files.is_empty() {
-                value.files.extend(files);
-                puts.push(put(key, value.encode_to_vec(), cond));
+        for ((((lane, window), mut files), key), entry) in added.into_iter().zip(wanted).zip(found)
+        {
+            let read = entry.as_ref().map(decode::<LaneWindowValue>).transpose()?;
+            // A record that is not there yet is open.
+            let mut value = read.unwrap_or_default();
+            let open = value.state == i32::from(LaneWindowState::Open) && value.job.is_none();
+            if window < closed || !open {
+                return Err(corrupt(&key, "a lane-window that takes no more files"));
             }
+            files.retain(|file| !value.files.contains(file));
+            if files.is_empty() {
+                continue;
+            }
+            value.files.extend(files);
+            let cond = entry.map_or(Cond::Absent, |entry| Cond::Version(entry.version));
+            let mut ops = vec![put(key, value.encode_to_vec(), cond)];
+            if cond == Cond::Absent {
+                let unsealed = keys::unsealed(window, lane);
+                ops.push(put(unsealed, Vec::new(), Cond::Unconditional));
+            }
+            puts.push(ops);
         }
         Ok(puts)
     }
@@ -549,6 +824,7 @@ fn new_job(id: JobId, work: Work, node: NodeId, lease_until_ms: u64) -> Job {
         state: JobState::Reserved,
         outputs: Vec::new(),
         unread: Vec::new(),
+        failing: false,
     }
 }
 
@@ -565,6 +841,53 @@ fn lane_put(lane: &PartitionLane) -> Op {
     };
     let cond = lane.version.map_or(Cond::Absent, Cond::Version);
     put(keys::lane_of(lane.at), value.encode_to_vec(), cond)
+}
+
+/// The put of the record of `job`, which was just planned, if there is none.
+fn created(job: &Job) -> Op {
+    let value = job_value(job).encode_to_vec();
+    put(keys::job(job.id), value, Cond::Absent)
+}
+
+/// The check that the watermark is as `last` was read with it.
+fn unmoved(last: LastJob) -> Op {
+    let cond = last.watermark.map_or(Cond::Absent, Cond::Version);
+    check(keys::watermark(), cond)
+}
+
+fn lane_window(lane: Lane, window: Window, entry: &Entry) -> Result<LaneWindow, StoreError> {
+    let value: LaneWindowValue = decode(entry)?;
+    let state = LaneWindowState::try_from(value.state).map_err(|e| corrupt(&entry.key, e))?;
+    let files = value.files.iter().map(|file| LaneFile {
+        job: JobId(file.job),
+        number: file.number,
+        bytes: file.bytes,
+    });
+    Ok(LaneWindow {
+        lane,
+        window,
+        version: entry.version,
+        state,
+        job: value.job.map(JobId),
+        files: files.collect(),
+        index: value.index,
+        index_bytes: value.index_bytes,
+        freed: value.freed,
+    })
+}
+
+/// The put of a lane-window's record over the version it was read at.
+fn record_put(record: &LaneWindow) -> Op {
+    let value = LaneWindowValue {
+        state: record.state.into(),
+        job: record.job.map(|job| job.0),
+        files: record.files.iter().map(Into::into).collect(),
+        index: record.index.clone(),
+        freed: record.freed,
+        index_bytes: record.index_bytes,
+    };
+    let key = keys::lane_window(record.lane, record.window);
+    put(key, value.encode_to_vec(), Cond::Version(record.version))
 }
 
 /// The put of `job` as the last number given out, if `last` still is.
@@ -594,6 +917,7 @@ fn job_value(job: &Job) -> JobValue {
         state: job.state.into(),
         outputs: outputs.collect(),
         unread: unread.collect(),
+        failing: job.failing,
         ..JobValue::default()
     };
     let (kind, lane_window) = match job.work {
@@ -657,5 +981,6 @@ fn read_job(entry: &Entry) -> Result<Job, StoreError> {
         state: JobState::try_from(value.state).map_err(|e| corrupt(key, e))?,
         outputs: outputs.collect(),
         unread: unread.map(|u| (IngestSeq(u.seq), u.attempts)).collect(),
+        failing: value.failing,
     })
 }

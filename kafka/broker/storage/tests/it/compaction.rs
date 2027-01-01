@@ -17,14 +17,14 @@ use prost::Message as _;
 use pulicat_proto::v1::{Op, Version};
 use std::time::Duration;
 
-const LEASE_MS: u64 = EPOCH_MS + 30_000;
+pub const LEASE_MS: u64 = EPOCH_MS + 30_000;
 
 /// Ten minutes after the start.
-const DUE_MS: u64 = EPOCH_MS + 600_000;
+pub const DUE_MS: u64 = EPOCH_MS + 600_000;
 
 const OUTPUT: &str = "ln/bf9/5907/812/0";
 
-const SPLIT: Work = Work::Split {
+pub const SPLIT: Work = Work::Split {
     first: IngestSeq(8701),
     last: IngestSeq(8900),
     floor: Window(0),
@@ -32,22 +32,22 @@ const SPLIT: Work = Work::Split {
 };
 
 /// `orders`-3.
-const ORDERS: TopicPartition = TopicPartition {
+pub const ORDERS: TopicPartition = TopicPartition {
     topic: TopicNum(17),
     partition: 3,
 };
 
-fn compaction(fake: &Fake) -> Compaction {
+pub fn compaction(fake: &Fake) -> Compaction {
     Compaction::new(fake.kv(Duration::from_secs(1), counting()))
 }
 
 #[track_caller]
-fn lane(name: &str) -> Lane {
+pub fn lane(name: &str) -> Lane {
     name.parse().unwrap()
 }
 
 /// A fake with the watermark at 8700 and `last` as the last job number given out.
-fn fake(last: u64) -> Fake {
+pub fn fake(last: u64) -> Fake {
     let fake = Fake::default();
     fake.put(b"pl/wm", &encode_counter(8700));
     fake.put(b"jobs", &encode_counter(last));
@@ -55,13 +55,13 @@ fn fake(last: u64) -> Fake {
 }
 
 #[track_caller]
-fn version(fake: &Fake, key: &str) -> Version {
+pub fn version(fake: &Fake, key: &str) -> Version {
     let version = fake.version(key.as_bytes());
     version.unwrap_or_else(|| panic!("no key {key}"))
 }
 
 #[track_caller]
-fn stored<T: prost::Message + Default>(fake: &Fake, key: &str) -> T {
+pub fn stored<T: prost::Message + Default>(fake: &Fake, key: &str) -> T {
     let value = fake.value(key.as_bytes());
     let value = value.unwrap_or_else(|| panic!("no key {key}"));
     T::decode(value.as_slice()).unwrap()
@@ -69,22 +69,22 @@ fn stored<T: prost::Message + Default>(fake: &Fake, key: &str) -> T {
 
 /// The ops of a submit attempted after the first `before`, which must be the only one.
 #[track_caller]
-fn only_submit(fake: &Fake, before: usize) -> Vec<Op> {
+pub fn only_submit(fake: &Fake, before: usize) -> Vec<Op> {
     let mut submits = fake.submits().split_off(before);
     assert_eq!(submits.len(), 1, "submits");
     submits.remove(0)
 }
 
-fn put_at(key: &str, value: Vec<u8>, version: Version) -> Op {
+pub fn put_at(key: &str, value: Vec<u8>, version: Version) -> Op {
     put(key.into(), value, Cond::Version(version))
 }
 
-fn put_new(key: &str, value: Vec<u8>) -> Op {
+pub fn put_new(key: &str, value: Vec<u8>) -> Op {
     put(key.into(), value, Cond::Absent)
 }
 
 /// A put whatever the key holds.
-fn set(key: &str, value: Vec<u8>) -> Op {
+pub fn set(key: &str, value: Vec<u8>) -> Op {
     put(key.into(), value, Cond::Unconditional)
 }
 
@@ -102,7 +102,7 @@ fn planned() -> JobValue {
 }
 
 /// Plans the split of `work` for node 3, with the lanes given.
-async fn plan_of(compaction: &Compaction, work: Work, lanes: &[PartitionLane]) -> Option<Job> {
+pub async fn plan_of(compaction: &Compaction, work: Work, lanes: &[PartitionLane]) -> Option<Job> {
     let last = compaction.jobs().await.unwrap().last;
     let planned = compaction.plan(last, work, NodeId(3), LEASE_MS, lanes);
     planned.await.unwrap()
@@ -127,13 +127,13 @@ async fn written(compaction: &Compaction, job: &Job) -> Job {
     written.unwrap()
 }
 
-async fn done(compaction: &Compaction, job: &Job) -> Job {
+pub async fn done(compaction: &Compaction, job: &Job) -> Job {
     let written = written(compaction, job).await;
     compaction.done(&written).await.unwrap().unwrap()
 }
 
 /// The 200 level-0 files of run 42 that a split copied.
-fn files() -> Vec<FileName> {
+pub fn files() -> Vec<FileName> {
     let file = |seq| FileName {
         run: RunId(42),
         seq,
@@ -146,7 +146,7 @@ fn queued(file: FileName) -> Op {
     set(&key, Vec::new())
 }
 
-fn lane_file(job: u64, bytes: u64) -> LaneFile {
+pub fn lane_file(job: u64, bytes: u64) -> LaneFile {
     LaneFile {
         job: JobId(job),
         number: 0,
@@ -154,7 +154,7 @@ fn lane_file(job: u64, bytes: u64) -> LaneFile {
     }
 }
 
-fn lane_file_value(job: u64, bytes: u64) -> LaneFileValue {
+pub fn lane_file_value(job: u64, bytes: u64) -> LaneFileValue {
     LaneFileValue {
         job,
         number: 0,
@@ -364,24 +364,25 @@ async fn a_done_split_is_finished_in_three_submits_and_the_last_moves_the_waterm
         let queued = files.iter().map(|&file| queued(file));
         std::iter::once(held()).chain(queued).collect::<Vec<_>>()
     };
-    // The lane-windows go first.
-    let mut first = page(&all[..97]);
+    // The lane-windows go first, a new one with its key among those that are not sealed.
+    let mut first = page(&all[..96]);
     first.splice(
         1..1,
         [
             put_new("lw/bf9/5907", new.encode_to_vec()),
+            set("lo/00000000000000005907/bf9", Vec::new()),
             put_at("lw/bs2/5907", grown.encode_to_vec(), lw_at),
         ],
     );
     // Pulicat refuses a Submit that names one key twice, so the delete of the job is its check.
-    let mut last: Vec<Op> = all[196..].iter().map(|&file| queued(file)).collect();
+    let mut last: Vec<Op> = all[195..].iter().map(|&file| queued(file)).collect();
     last.extend([
         put_at("pl/wm", encode_counter(8900), wm_at),
         set("pl/w", encode_counter(5907)),
         delete("jb/812".into(), Cond::Version(job_at)),
     ]);
     let submits = fake.submits().split_off(before);
-    assert_eq!(submits, [first, page(&all[97..196]), last]);
+    assert_eq!(submits, [first, page(&all[96..195]), last]);
     assert_eq!(fake.keys(b"gc/42/").len(), 200);
     assert_eq!(fake.keys(b"jb/"), Vec::<Vec<u8>>::new());
     assert_eq!(compaction.jobs().await.unwrap().watermark, IngestSeq(8900));
@@ -730,13 +731,15 @@ async fn the_lane_windows_that_do_not_fit_beside_the_watermark_are_listed_before
     assert!(finished.await.unwrap());
     let submits = fake.submits().split_off(before);
     let sizes: Vec<_> = submits.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [100, 24]);
+    // A new lane-window is two ops, its record and its key among the unsealed, in one Submit.
+    assert_eq!(sizes, [99, 99, 47]);
     let held = check("jb/812".into(), Cond::Version(job_at));
     assert_eq!(submits[0][0], held);
     assert_eq!(
-        submits[1].last(),
+        submits[2].last(),
         Some(&delete("jb/812".into(), Cond::Version(job_at)))
     );
+    assert_eq!(fake.keys(b"lo/").len(), 120);
     assert_each_lists_the_file_once(&fake);
     assert_eq!(compaction.jobs().await.unwrap().watermark, IngestSeq(8900));
 }
@@ -753,15 +756,17 @@ async fn a_finish_sent_again_after_a_crash_lists_each_file_once() {
     let cut = compaction.finish_split(&job, &[], DUE_MS, &lane_files, Window(1_119));
     assert!(cut.await.is_err());
     fake.lose_writes_of(None);
-    assert_eq!(fake.keys(b"lw/").len(), 99);
+    assert_eq!(fake.keys(b"lw/").len(), 98);
+    assert_eq!(fake.keys(b"lo/").len(), 98);
     assert_eq!(compaction.jobs().await.unwrap().watermark, IngestSeq(8700));
 
     let before = fake.submits().len();
     let again = compaction.finish_split(&job, &[], DUE_MS, &lane_files, Window(1_119));
     assert!(again.await.unwrap());
-    // Only the 21 lane-windows not listed yet, the watermark, its window and the job.
-    assert_eq!(only_submit(&fake, before).len(), 24);
+    // Only the 22 lane-windows not listed yet, the watermark, its window and the job.
+    assert_eq!(only_submit(&fake, before).len(), 47);
     assert_each_lists_the_file_once(&fake);
+    assert_eq!(fake.keys(b"lo/").len(), 120);
     assert_eq!(compaction.jobs().await.unwrap().watermark, IngestSeq(8900));
     assert_eq!(fake.keys(b"jb/"), Vec::<Vec<u8>>::new());
 }
@@ -859,16 +864,16 @@ async fn the_files_of_a_finish_sent_again_are_collected_by_their_run() {
     let first = plan_split(&compaction).await;
     let job = done(&compaction, &first).await;
     let (files, lane_files) = (files(), many_lane_files());
-    // The first Submit holds the 70 lane-windows and 29 of the files.
-    let (files, lane_files) = (&files[..40], &lane_files[..70]);
+    // The first Submit holds the 30 new lane-windows, two ops each, and 39 of the files.
+    let (files, lane_files) = (&files[..40], &lane_files[..30]);
     // The first Submit lands, and the one that moves the watermark never arrives.
     fake.lose_writes_of(Some(b"pl/wm"));
-    let cut = compaction.finish_split(&job, files, DUE_MS, lane_files, Window(1_069));
+    let cut = compaction.finish_split(&job, files, DUE_MS, lane_files, Window(1_029));
     assert!(cut.await.is_err());
     fake.lose_writes_of(None);
-    let again = compaction.finish_split(&job, files, DUE_MS + 1, lane_files, Window(1_069));
+    let again = compaction.finish_split(&job, files, DUE_MS + 1, lane_files, Window(1_029));
     assert!(again.await.unwrap());
-    assert_eq!(fake.keys(b"gc/42/").len(), 69);
+    assert_eq!(fake.keys(b"gc/42/").len(), 79);
 
     let garbage = Garbage::new(fake.kv(Duration::from_secs(1), counting()));
     loop {

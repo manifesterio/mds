@@ -56,11 +56,12 @@ async fn a_rate_change_lands_at_the_first_file_of_its_window_in_the_middle_of_a_
 
     let slow = lane_name(RetentionClass::B, RateClass::Slow, partition);
     let fast = lane_name(RetentionClass::B, RateClass::Fast, partition);
+    // Job 3 is the closeout of window 0, planned once the watermark was in window 1.
     let expected = [
         format!("ln/{slow}/0/1/0"),
         format!("ln/{slow}/1/2/0"),
-        format!("ln/{slow}/1/3/0"),
-        format!("ln/{fast}/2/3/0"),
+        format!("ln/{slow}/1/4/0"),
+        format!("ln/{fast}/2/4/0"),
     ];
     assert_eq!(objects(&setup, partition), expected);
     let record = setup.lane(partition);

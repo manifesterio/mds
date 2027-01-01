@@ -1,5 +1,8 @@
-//! Compaction on the fake pulicat and an in-memory bucket: the planner's loop and the split
-//! worker, driven one call at a time.
+//! Compaction on the fake pulicat and an in-memory bucket: the planner's loop and the workers of
+//! a split, a closeout and a seal, driven one call at a time.
+pub mod closed;
+pub mod closeout;
+pub mod failing;
 pub mod gc;
 pub mod lane_change;
 pub mod lane_windows;
@@ -7,6 +10,7 @@ pub mod lease;
 pub mod one_read;
 pub mod plan;
 pub mod rate;
+pub mod seal;
 pub mod split;
 pub mod throttle;
 pub mod unread;
@@ -22,13 +26,16 @@ use mds_kafka_broker_server::compaction::{Compactor, Planner, Tools};
 use mds_kafka_broker_server::gate::ReadGate;
 use mds_kafka_broker_server::segments::Segments;
 use mds_kafka_broker_storage::catalog::{Catalog, NewTopic};
-use mds_kafka_broker_storage::compaction::{Compaction, Job};
+use mds_kafka_broker_storage::compaction::{Compaction, Job, Work};
 use mds_kafka_broker_storage::files::{FileBody, Files, Slice};
 use mds_kafka_broker_storage::kv::WallClock;
 use mds_kafka_broker_storage::log::Logs;
-use mds_kafka_broker_storage::values::{FileRecordValue, LaneValue, encode_counter};
+use mds_kafka_broker_storage::values::{
+    FileRecordValue, LaneValue, LaneWindowValue, encode_counter,
+};
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use prost::Message as _;
+use pulicat_proto::v1::{Op, op};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -214,6 +221,42 @@ impl Setup {
         stored.unwrap()
     }
 
+    /// Commits a file of `batches` and splits it at once, on a compactor whose settings make
+    /// each file a split. Its plan finishes the split before, and the next plan finishes this.
+    pub async fn split(
+        &mut self,
+        compactor: &Compactor,
+        planner: &mut Planner,
+        batches: &[(TopicPartition, u32, Bytes)],
+    ) {
+        self.commit(batches).await;
+        compactor.plan(planner).await.unwrap();
+        compactor.work().await.unwrap();
+    }
+
+    /// The record of the window `window` of the lane `lane`.
+    #[track_caller]
+    pub fn lane_window(&self, lane: &str, window: u64) -> LaneWindowValue {
+        let key = format!("lw/{lane}/{window}");
+        let value = self.fake.value(key.as_bytes());
+        let value = value.unwrap_or_else(|| panic!("no key {key}"));
+        LaneWindowValue::decode(value.as_slice()).unwrap()
+    }
+
+    /// What each op of each Submit after the first `before` does, and to which key.
+    pub fn submits_after(&self, before: usize) -> Vec<Vec<String>> {
+        let submits = self.fake.submits().split_off(before);
+        let named = |ops: &Vec<Op>| ops.iter().map(named).collect();
+        submits.iter().map(named).collect()
+    }
+
+    /// The jobs that are splits.
+    pub async fn splits(&self) -> Vec<Job> {
+        let mut jobs = self.jobs().await;
+        jobs.retain(|job| matches!(job.work, Work::Split { .. }));
+        jobs
+    }
+
     pub async fn jobs(&self) -> Vec<Job> {
         let mut jobs = self.compaction.jobs().await.unwrap().jobs;
         jobs.sort_by_key(|job| job.id);
@@ -259,6 +302,38 @@ pub fn at(topic: TopicNum, partition: u32) -> TopicPartition {
 pub fn lane_name(class: RetentionClass, rate: RateClass, at: TopicPartition) -> String {
     Lane::of(class, rate, at, &Knobs::default()).to_string()
 }
+
+/// What `op` does and to which key: `put jb/7`.
+pub fn named(op: &Op) -> String {
+    let (what, key) = match op.op.as_ref().unwrap() {
+        op::Op::Put(put) => ("put", &put.key),
+        op::Op::Delete(delete) => ("delete", &delete.key),
+        op::Op::Check(check) => ("check", &check.key),
+        op::Op::Append(append) => ("append", &append.key),
+    };
+    format!("{what} {}", String::from_utf8_lossy(key))
+}
+
+/// Settings with which each file is a split of its own, planned at once.
+pub fn each_file() -> Knobs {
+    Knobs {
+        split_files: 1,
+        ..Knobs::default()
+    }
+}
+
+/// As [`each_file`], with one fast lane, `bf0` for a topic of 7 days, and every slice of 100
+/// bytes or more fast.
+pub fn fast() -> Knobs {
+    Knobs {
+        fast_slice_bytes: 100,
+        fast_lanes: 1,
+        ..each_file()
+    }
+}
+
+/// How long a window is, by default.
+pub const WINDOW: Duration = Duration::from_mins(5);
 
 /// Waits the split delay and plans once on `compactor`.
 pub async fn plan_when_due(compactor: &Compactor, planner: &mut Planner) {

@@ -321,6 +321,8 @@ Alarm: any.
 | `kafka_batches_stored_total` | counter | none | produced batches stored |
 | `kafka_bytes_stored_total` | counter | none | bytes of the produced batches stored |
 | `kafka_file_commit_seconds` | histogram | none | time from a file's first batch to its commit |
+| `kafka_window_ahead_ms` | gauge | none | on the planner, how far the start of the watermark's window is ahead of its own clock; more than 0 means that some broker's clock is, or was, ahead |
+| `kafka_compaction_job_failures_total` | counter | none | rounds of a closeout or a seal that failed on this broker, but not because another broker took the job; a job that fails is marked failing and runs after the others |
 
 A store call's result is `timed_out` when it failed after the whole request timeout; a write that
 timed out may still have landed, and is read back.

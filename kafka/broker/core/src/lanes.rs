@@ -209,8 +209,6 @@ pub struct Knobs {
     pub slow_lanes: u8,
     /// How long a window is.
     pub window: Duration,
-    /// The most files a closeout reads.
-    pub job_inputs: u32,
     /// The most bytes of one lane file that a closeout writes.
     pub file_bytes: u64,
     /// The bytes of one part of a multipart upload.
@@ -234,7 +232,6 @@ impl Default for Knobs {
             fast_lanes: 16,
             slow_lanes: 8,
             window: Duration::from_mins(5),
-            job_inputs: 128,
             file_bytes: 2 * 1024 * 1024 * 1024,
             part_bytes: 64 * 1024 * 1024,
             reservation_ttl: Duration::from_mins(15),

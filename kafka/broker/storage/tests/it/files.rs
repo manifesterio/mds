@@ -6,14 +6,16 @@ use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_storage::files::{
     FILE_FORMAT, FileBody, FileError, Files, INDEX_FORMAT, LANE_FORMAT, LaneBody, Slice,
-    SliceBytes, lane_footer, lane_tail,
+    SliceBytes, index_directory, index_object, lane_footer, lane_tail,
 };
 use mds_kafka_broker_storage::values::{
-    FooterBatch, FooterPart, FooterValue, RangeValue, RangesValue, SliceValue,
+    FooterBatch, FooterPart, FooterValue, IndexDirectoryValue, IndexPartitionValue, LaneFileValue,
+    RangeValue, RangesValue, SliceValue,
 };
 use mds_kafka_protocol::record::{Record, deflated, inflated};
 use object_store::path::Path;
 use object_store::{ObjectStore as _, PutMode, PutPayload};
+use prost::Message as _;
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
 
@@ -723,4 +725,137 @@ async fn a_whole_read_tells_an_object_that_is_not_there_from_no_answer() {
     let Err(FileError::Unavailable(_)) = silent else {
         panic!("expected Unavailable, got {silent:?}");
     };
+}
+
+/// A range of an index block: the bytes `start..start + len` of the directory's file `file`.
+fn in_file(file: u32, start: u64, len: u64, base: u64, end: u64, newest_ms: i64) -> RangeValue {
+    RangeValue {
+        start,
+        len,
+        base,
+        end,
+        records: u32::try_from(end - base).unwrap(),
+        max_timestamp_ms: newest_ms,
+        file,
+        ..RangeValue::default()
+    }
+}
+
+fn lane_file(job: u64, bytes: u64) -> LaneFileValue {
+    LaneFileValue {
+        job,
+        number: 0,
+        bytes,
+    }
+}
+
+#[test]
+fn an_index_object_is_a_block_for_each_partition_then_the_directory_its_length_and_format_3() {
+    let files = [lane_file(812, 1_000), lane_file(815, 2_000)];
+    let orders = RangesValue {
+        ranges: vec![
+            in_file(0, 0, 400, 1_188_000, 1_200_000, 11),
+            in_file(1, 0, 300, 1_200_000, 1_203_000, 12),
+        ],
+    };
+    let payments = RangesValue {
+        ranges: vec![in_file(1, 300, 50, 700, 705, 9)],
+    };
+    let blocks = [(at(17, 3), orders.clone()), (at(21, 0), payments.clone())];
+    let (object, directory) = index_object(&files, &blocks);
+
+    let (first, second) = (orders.encoded_len(), payments.encoded_len());
+    let expected = IndexDirectoryValue {
+        files: files.to_vec(),
+        partitions: vec![
+            IndexPartitionValue {
+                topic: 17,
+                partition: 3,
+                start: 0,
+                len: first as u64,
+                base: 1_188_000,
+                end: 1_203_000,
+                bytes: 700,
+                max_timestamp_ms: 12,
+            },
+            IndexPartitionValue {
+                topic: 21,
+                partition: 0,
+                start: first as u64,
+                len: second as u64,
+                base: 700,
+                end: 705,
+                bytes: 50,
+                max_timestamp_ms: 9,
+            },
+        ],
+    };
+    assert_eq!(directory, expected);
+    assert_eq!(RangesValue::decode(&object[..first]), Ok(orders));
+    let block = &object[first..first + second];
+    assert_eq!(RangesValue::decode(block), Ok(payments));
+
+    let tail = object.slice(first + second..);
+    assert_eq!(tail.len(), expected.encoded_len() + 5);
+    let length = u32::try_from(tail.len() - 5).unwrap().to_be_bytes();
+    assert_eq!(tail[tail.len() - 5..tail.len() - 1], length);
+    assert_eq!(tail[tail.len() - 1], INDEX_FORMAT);
+    assert_eq!(index_directory(&tail), Ok(expected.clone()));
+    assert_eq!(index_directory(&object), Ok(expected), "from more than it");
+    for format in [FILE_FORMAT, LANE_FORMAT] {
+        let mut other = tail.to_vec();
+        *other.last_mut().unwrap() = format;
+        let read = index_directory(&Bytes::from(other));
+        let Err(FileError::Refused(_)) = read else {
+            panic!("format {format}: expected a refusal, got {read:?}");
+        };
+    }
+}
+
+#[test]
+fn an_index_object_of_no_partitions_is_its_directory_alone() {
+    let (object, directory) = index_object(&[], &[]);
+    assert_eq!(directory, IndexDirectoryValue::default());
+    assert_eq!(object[..], [0, 0, 0, 0, INDEX_FORMAT]);
+    assert_eq!(index_directory(&object), Ok(directory));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_index_object_is_put_once_and_its_directory_and_blocks_are_read_by_position() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), bucket.parts(), "c1");
+    // So many partitions that the directory is longer than the first read of the end.
+    let blocks: Vec<_> = (0..2_000)
+        .map(|partition| {
+            let range = in_file(0, u64::from(partition) * 200, 200, 7, 8, 5);
+            let block = RangesValue {
+                ranges: vec![range],
+            };
+            (at(5, partition), block)
+        })
+        .collect();
+    let (object, directory) = index_object(&[lane_file(812, 400_000)], &blocks);
+    let name = "ix/bf9/5907/830";
+    assert_eq!(files.put_index(name, object.clone()).await, Ok(()));
+    let stored = bucket.object("c1/ix/bf9/5907/830").await;
+    assert_eq!(stored.as_ref(), Some(&object));
+    // An index object is never written again.
+    let again = files.put_index(name, Bytes::from_static(b"other")).await;
+    assert!(again.is_err(), "{again:?}");
+    assert_eq!(bucket.object("c1/ix/bf9/5907/830").await, stored);
+
+    let bytes = object.len() as u64;
+    let read = files.index_directory(name, bytes).await;
+    assert_eq!(read.as_ref(), Ok(&directory));
+    let place = &directory.partitions[1_234];
+    let range = place.start..place.start + place.len;
+    let block = files.index_block(name, range.clone()).await;
+    assert_eq!(block.as_ref(), Ok(&blocks[1_234].1));
+    let reads = bucket.reads();
+    let [(_, end), (_, whole), (_, position)] = &reads[..] else {
+        panic!("expected three reads, got {reads:?}");
+    };
+    assert_eq!(*end, bytes - 16 * 1024..bytes);
+    assert!(whole.end - whole.start > 16 * 1024 && whole.end == bytes);
+    assert_eq!(*position, range);
 }

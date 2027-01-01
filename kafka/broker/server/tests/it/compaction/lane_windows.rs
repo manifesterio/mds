@@ -84,7 +84,7 @@ async fn one_file_of_120_lane_windows_is_planned_reserved_and_finished() {
     let job = setup.jobs().await.remove(0);
     assert_eq!((job.state, job.outputs.len()), (JobState::Done, 120));
     compactor.plan(&mut planner).await.unwrap();
-    assert_eq!(setup.jobs().await, []);
+    assert_eq!(setup.splits().await, []);
     assert_eq!(setup.fake.value(b"pl/wm"), Some(encode_counter(1)));
     assert_eq!(setup.fake.keys(b"lw/").len(), 120);
 }

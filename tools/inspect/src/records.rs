@@ -34,6 +34,7 @@ pub enum Record {
     Job,
     Lane,
     LaneWindow,
+    Unsealed,
     DeadObject,
     GroupCounter,
     GroupName,
@@ -89,6 +90,9 @@ impl Record {
             ["jb", n] if int(n) => Self::Job,
             ["la", t, p] if int(t) && int(p) => Self::Lane,
             ["lw", lane, window] if !lane.is_empty() && int(window) => Self::LaneWindow,
+            ["lo", window, lane] if window.len() == 20 && int(window) && !lane.is_empty() => {
+                Self::Unsealed
+            }
             ["g", n] if int(n) => Self::Group,
             ["ge", n] if int(n) => Self::GroupFence,
             ["gm", n, generation, _, ..] if int(n) && int(generation) => Self::GroupMember,
@@ -128,6 +132,7 @@ impl Record {
             Self::Job => "compaction job",
             Self::Lane => "partition's lane and rate",
             Self::LaneWindow => "lane-window (lane/window)",
+            Self::Unsealed => "lane-window that is not sealed (window/lane)",
             Self::DeadObject => "dead lane file or index object, due for deletion (due/name)",
             Self::GroupCounter => "last group number",
             Self::GroupName => "group name -> number",
@@ -177,6 +182,7 @@ impl Record {
             | Self::TopicId
             | Self::GroupName
             | Self::DeadFile
+            | Self::Unsealed
             | Self::DeadObject => raw(value),
         }
     }
@@ -339,6 +345,7 @@ mod tests {
                 keys::lane_window(lane, window),
                 Record::LaneWindow,
             ),
+            ("unsealed", keys::unsealed(window, lane), Record::Unsealed),
             (
                 "dead_object",
                 keys::dead_object(1_764_979_861_000, &file),
@@ -417,6 +424,8 @@ mod tests {
             "jb/x",
             "la/1",
             "lw/bf3/x",
+            "lo/5907/bf3",
+            "lo/00000000000000005907",
             "gc/00000001764979861000/zz/1",
             "gc/1764979861000/ln/bf3/5907/812/0",
             "nope",
@@ -441,6 +450,16 @@ mod tests {
         };
         let shown = Record::GroupOffset.show(&offset.encode_to_vec());
         assert!(shown.contains("offset: 8"), "{shown}");
+    }
+
+    #[test]
+    fn a_job_shows_that_it_is_failing() {
+        let job = v::JobValue {
+            failing: true,
+            ..Default::default()
+        };
+        let shown = Record::Job.show(&job.encode_to_vec());
+        assert!(shown.contains("failing: true"), "{shown}");
     }
 
     #[test]
