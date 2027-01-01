@@ -1,7 +1,7 @@
 # Kafka on pulicat: design
 
 How the broker keeps its state in pulicat. The decisions behind it are in
-[decisions.md](decisions.md) (K1–K78); the order of work is in [plan.md](plan.md).
+[decisions.md](decisions.md) (K1–K100); the order of work is in [plan.md](plan.md).
 
 ## Shape
 
@@ -28,7 +28,9 @@ How the broker keeps its state in pulicat. The decisions behind it are in
   starts by retention and finds the small files that no partition needs any more. The broker run
   that wrote a file deletes it from S3 (K64, K67). Compaction is not built yet: with it, the planner
   also splits the small files into lane files once, groups them in windows, and seals and indexes
-  each lane-window once. Objects are deleted by recorded name, and S3 is never listed (K50 to K52).
+  each lane-window once. A lane holds the topics of one retention class (K80), and the index objects
+  of older windows are merged by age (K82). Objects are deleted by recorded name, and S3 is never
+  listed (K50 to K52).
 
 ## Rules the layout follows
 
@@ -165,21 +167,27 @@ pause (K68).
 | `i/{seq}` | the file record (the Append's entry): file name, the slices that count, each (topic, partition, byte start, byte length, record count), and created_ms, the time of the commit (K66); a partition may have several slices (K60). The trim deletes the record (K65) | `i/9001` → `wal/42/17`, `(17, 0, 0, 20480, 50) (17, 1, 20480, 12288, 30) …`, 1764979261000 |
 | `w/{run}/{seq}` | bytes, created_ms, dead_ms, refused (batches of the footer not stored): a level-0 file, for cleanup and for rebuilding producer state; it stays until the file's object is deleted (K67) | `w/42/17` → 262144, 1764979261000, —, — |
 | `d/{t}/{p}/l` | the high watermark (an Append counter, moved by the file's `also`) | `d/17/3/l` → `00000000000000001250` |
-| `d/{t}/{p}/l/{end}` | an entry written by a split: lane file, byte_start, byte_len, count, max_ts_ms; or, after sealing, a window record: index object, position | `d/17/3/l/00000000000000001250` → `ln/f3/…/7`, 14680064, 14680064, 12000, 1764979261234 |
+| `d/{t}/{p}/l/{end}` | an entry written by a split: lane file, byte_start, byte_len, base offset, count, max_ts_ms (K87), and for a level-0 file left in place its lane and window and a mark that its bytes carry no offsets (K93); or, after sealing, an index record for a window, an hour or a day: index object, the position and length of the partition's block, base offset, bytes, max_ts_ms, and for an hour its windows and for a day its hours (K88, K90, K92) | `d/17/3/l/00000000000001200000` → `ln/bf9/5907/7`, 14680064, 14680064, 1188000, 12000, 1764979261234 |
 | `d/{t}/{p}/s` | log_start_offset (missing means 0) | `d/17/3/s` → 1000 |
 | `po/{pid}` | the run that owns the producer, and the runs that owned it before, from the first one replaced within the producer history on, each with when it stopped (K59) | `po/48000` → 42 |
 | `pt/{run}` | changed each time another broker takes a producer from this run | `pt/42` → 1764979261234 |
 | `pl/wm` | the complete-sequence watermark: every file record up to it is split | `pl/wm` → `00000000000000008700` |
-| `la/{t}/{p}` | the partition's lane class (fast or slow), its lane, and the rate that decided it | `la/17/3` → fast, f9, 4800000 |
-| `jb/{job}` | kind, input names, lease node and epoch, lease_ms, state, reserved output names and multipart upload ids | `jb/812` → split, `i/8701–8900`, node 3, epoch 2, …, `ln/f3/…/7` |
-| `lw/{lane}/{window}` | state (open or sealed), the lane files with their bytes, and the index object once sealed | `lw/f3/5907` → sealed, 41 files, `ix/f3/5907` |
+| `la/{t}/{p}` | the partition's retention class (K85), its rate class (fast or slow), its lane, and the rate that decided it | `la/17/3` → b, fast, bf9, 4800000 |
+| `jb/{job}` | kind (split, merge, seal, hour merge, day merge), input names, lease node and epoch, lease_ms, state, reserved output names and multipart upload ids, and whether an index object is written (K89) | `jb/812` → split, `i/8701–8900`, node 3, epoch 2, …, `ln/bf3/…/7` |
+| `lw/{lane}/{window}` | state (open, sealing or sealed), its job, the lane files with their bytes while it is open, and the index object once sealed | `lw/bf3/5907` → sealed, `ix/bf3/5907/812` |
+| `lh/{lane}/{hour}`, `ld/{lane}/{day}` | state (merging or merged), its job and the merged index object; the `lw/` or `lh/` records it merged are deleted (K90) | `lh/bf9/492` → merged, `ih/bf9/492/815` |
 | `gc/{run}/{due}/{seq}` | the queue of a run's level-0 files that are dead, or that the run put and will not commit: each object is deleted once `due` has passed (20 digits, so oldest first). The value is empty (K67) | `gc/42/00000001764979861000/17` |
-| `gc/{due}/{object}` | with compaction, the S3 name of a dead or abandoned lane file or index object, and its upload id if it is a multipart upload (due is 20 digits, so oldest first) | `gc/00000001764979861000/ln/f3/5907/7` |
+| `gc/{due}/{object}` | with compaction, the S3 name of a dead or abandoned lane file or index object, and its upload id if it is a multipart upload (due is 20 digits, so oldest first) | `gc/00000001764979861000/ln/bf3/5907/7` |
 
-New keys of E19, by the style of K20: `i`, `i/{seq}`, `pl/wm`, `la/`, `jb/`, `lw/` and `gc/{due}/…`
+New keys of E19, by the style of K20: `i`, `i/{seq}`, `pl/wm`, `la/`, `jb/`, `lw/`, `lh/`, `ld/` and `gc/{due}/…`
 (beside `gc/{run}/{due}/{seq}`, which stays the queue of level-0 files, K67); `cp/` goes. S3 keys,
 each under the cluster's id so that two clusters can share a bucket: `wal/{run}/{seq}` (a
-level-0 file), `ln/{lane}/{window}/{n}` (a lane file) and `ix/{lane}/{window}` (an index object).
+level-0 file), `ln/{lane}/{window}/{n}` (a lane file), and the index objects `ix/{lane}/{window}/{job}`,
+`ih/{lane}/{hour}/{job}` and `id/{lane}/{day}/{job}` of a window, an hour and a day (K89).
+
+A lane's name is its retention class (`a`, `b`, `c`, `n` or `k`), `f` or `s` for fast or slow, and
+its number (K85, K96). A topic's class is not stored: the planner reads it from `t/{num}`. A partition with
+no `la/` record yet is slow, in its topic's class, in the lane its hash gives.
 
 - Every level-0 file holds one or more slices of every partition (K60). Its bytes carry no offsets: Fetch writes
   each batch's base offset into the batch header, which the CRC does not cover. Offsets come only
@@ -187,8 +195,16 @@ level-0 file), `ln/{lane}/{window}/{n}` (a lane file) and `ix/{lane}/{window}` (
 - At commit, one Append adds the file's count to each partition's counter `d/{t}/{p}/l` (`also`) and
   writes one file record at `i/{new counter}`. No entry row is written per partition. No other op
   in the same `Submit` may touch a key under `i/`, under any `d/{t}/{p}/l/`, or a `put_if` key.
-- A split writes an entry per partition, keyed by its end offset (exclusive); its base is end −
-  count. A seal replaces a partition's entries of one window with one window record at the window's
+- A split writes an entry per range, keyed by its end offset (exclusive), with the base offset in
+  its value (K87). A range is one partition's batches from one split, at most 16 MiB: a larger
+  slice is cut on a batch boundary into several ranges (K88). The split writes each batch's base
+  offset into its header, so a lane file's batches carry their offsets.
+- A lane file is its ranges, a prost footer that lists them, the footer's length and the format
+  byte. An index object is one block of ranges for each partition, a directory of the blocks, its
+  length and the format byte (K88).
+- A fetch of old data reads a part of an index object and then a range, and keeps both in a cache
+  of its own, apart from the cache of level-0 files, so a replay evicts nothing that tailing
+  consumers read (K94). Fetch does not read ahead (K95). A seal replaces a partition's entries of one window with one window record at the window's
   last entry key (K52).
 - Producer state makes the idempotent producer work, and lives in the memory of the broker that owns
   the producer (K59). A retry of any of the producer's last 5 batches to the partition is answered
@@ -350,17 +366,19 @@ state of their own: what a job needs is in `jb/`.
 
 | job | who | what it does | calls |
 |---|---|---|---|
-| Plan (with compaction) | the planner | Every second, reads the watermark, the `i/` records after it and the jobs; measures each partition's rate and sets `la/`; chooses the next split, merge, seal, retention or GC job; reassigns expired leases. | `Get pl/wm`; `Scan i/`; `Scan jb/`; `Submit[Put jb/{job} if absent, Put la/… @v]` |
-| Split (with compaction, K50) | a worker | For a consecutive range of the ingest sequence (every 4 s, 4 GiB or 1,024 files): GET each level-0 file once, regroup by partition, write one lane file per lane per window it touches (multipart, 64 MiB parts, out of order). | Reserve the output names in `jb/{job}` first. Then several `Submit`s of `Put d/{t}/{p}/l/{end}` (more than 100 ops, so entries first, each starting with `Check jb/{job}` at its epoch); the last advances `pl/wm`, marks the level-0 files dead (`Put w/{f} with dead_ms`, `Put gc/{run}/{due}/{seq}`) and deletes the job. |
-| Merge of a slow lane (with compaction, K50) | a worker | Merge consecutive runs of one lane, level and window below the watermark, on the K schedule, up to 64 inputs and 2 GiB. At the window's close, a closeout merges the leftovers. | Reserve outputs in `jb/`; GETs; PUT; `Submit`s of `Put` entries `@v` and `Delete` joined entries `@v`; the last marks the inputs dead into `gc/` and deletes the job. |
-| Seal and index (with compaction, K52) | the planner | A lane-window whose window has closed, whose level-0 data is all split, and with no merge pending or running: write the index object, then swap the rows. | PUT `ix/{lane}/{window}`; per partition, `Put` the window record over its last entry `@v`, then `Delete` the other entries of the window newest first, in `Submit`s of up to 100; `Put lw/{lane}/{window}` sealed. |
+| Plan (with compaction) | the planner | Every second, reads the watermark, the `i/` records after it and the jobs; reads each topic's retention class, measures each partition's rate and sets `la/`; chooses the next split, merge, seal, retention or GC job; reassigns expired leases. | `Get pl/wm`; `Scan i/`; `Scan jb/`; `Submit[Put jb/{job} if absent, Put la/… @v]` |
+| Split (with compaction, K50) | a worker | For a consecutive range of the ingest sequence (every 4 s, 4 GiB or 1,024 files): GET each level-0 file once, regroup by partition, write one lane file per lane per window it touches (multipart, 64 MiB parts, out of order). A level-0 file that cannot be read in three attempts is left in place: its slices get entries that point at the file itself, and the watermark moves on (K93). | Reserve the output names in `jb/{job}` first. Then several `Submit`s of `Put d/{t}/{p}/l/{end}` (more than 100 ops, so entries first, each starting with `Check jb/{job}` at its epoch); the last advances `pl/wm`, marks the level-0 files dead (`Put w/{f} with dead_ms`, `Put gc/{run}/{due}/{seq}`) and deletes the job. |
+| Closeout of a slow lane (with compaction, K91) | a worker | When a slow lane's window has closed and its data is all split: read the lane-window's files, up to 128, and write one file with each partition's ranges joined up to 16 MiB, or several files over 2 GiB. It is the only merge, and the lane-window is sealed after it. | Reserve outputs in `jb/`; GETs; PUT; `Submit`s of `Put` entries `@v` and `Delete` joined entries `@v`; the last marks the inputs dead into `gc/` and deletes the job. |
+| Seal and index (with compaction, K52) | the planner | A lane-window whose window has closed, whose level-0 data is all split, and with no merge pending or running: write the index object, then swap the rows. | `Submit[Put lw/{lane}/{window} sealing @v, Put jb/{job}]` with the reserved name; PUT `ix/{lane}/{window}/{job}`; `Submit[Put jb/{job} written]`; per partition, `Put` the window record over its last entry `@v`, then `Delete` the other entries of the window newest first, in `Submit`s of up to 100; `Submit[Put lw/{lane}/{window} sealed, Delete jb/{job}]` (K89). |
+| Index merge (with compaction, K82, K90) | the planner | A lane's hour whose windows are all sealed, or its day whose hours are all merged: write one index object from theirs, then swap the rows. No lane file is read. | `Submit[Put lh/{lane}/{hour} merging if absent, Put jb/{job}]`; GET the index objects; PUT `ih/{lane}/{hour}/{job}`; `Submit[Put jb/{job} written]`; per partition one `Submit` part: `Put` the hour record over its last window record `@v`, `Delete` the others `@v`; `Submit[Put lh/… merged, Delete the lw/ records, Put gc/{due}/ix/… for each, Delete jb/{job}]`. A day merge is the same over `lh/` and `ld/`. |
 | Retention (K31, K64, K66) | the planner | Per partition, move `s` past the slices, from the oldest, that were committed longer than `retention.ms` ago, and then past those that `retention.bytes` lets go, counted in the file records it holds in memory. Skip a topic whose `cleanup.policy` does not hold `delete` (K72). A start that another broker moved meanwhile waits for the next pass. | `Get i`; `Scan t/`; `TransactGet[i, d/{t}/{p}/l, d/{t}/{p}/s]`, 49 partitions a call, all Linearizable; `Submit[Check t/{t} exists, Put d/{t}/{p}/s @v]` for up to 50 partitions |
 | Trim, right after retention (K65) | the planner | Queue the files of the oldest file records, up to the first record that a partition still needs, and delete those records. A slice of a deleted topic counts as dead. The delete of the record is the claim, so a file is queued once. | `Scan i/`; `Submit[Put gc/{run}/{due}/{seq}, Delete i/{seq} if it exists]` for up to 50 files |
 | Garbage collection (K67) | the run that wrote the file; for a fenced run, its rendezvous owner | Delete each object whose `gc/` entry is due, 10 minutes after the trim, 8 at a time. The first DELETE that fails stops the queue until the next pass. | `Scan gc/{run}/` up to now; S3 DELETE by name; `Submit[Delete gc/{run}/{due}/{seq}, Delete w/{run}/{seq}, Put r/{run} with collected @v]` for up to 49 files |
-| Retention over windows (with compaction, K52) | the planner | Per partition, move `s` past the expired window records (by `retention.ms`, or by `retention.bytes` summed in a scan), delete the entries below `s`, queue each expired window's files and index object in `gc/`. | `Scan d/{t}/{p}/l/`; `Submit[Put d/{t}/{p}/s @v]`; pages of `Delete … @v`; `Put gc/…` |
+| Retention over windows (with compaction, K52, K92) | the planner | Per partition, move `s` past the expired windows (by `retention.ms`, or by `retention.bytes` summed over the rows' bytes) and delete the rows below `s`. A window expires when its end is older than the retention. Inside an hour record it steps by the window, inside a day record by the hour, from the record alone. | `Scan d/{t}/{p}/l/` from the oldest row; `Submit[Check t/{t} exists, Put d/{t}/{p}/s @v]` for up to 50 partitions; pages of `Delete … @v` |
+| Lane step, right after retention (with compaction, K92) | the planner | For every lane record: a period is free when every partition in it has its log start past it, or its topic is gone. Queue the period's files, and the index object with its last period. A period that is still held does not stop the step. | `Scan lw/`, `lh/`, `ld/`; the directories of the index objects, kept in memory; `Submit[Put gc/{due}/{object} for up to 100 files, Put the lane record @v]` |
 | Garbage collection of lane files and index objects (with compaction, K51) | the planner | Delete each object whose `gc/{due}/{object}` entry is due (10 minutes after it died, or 15 minutes after a reservation that never committed). Abort a recorded multipart upload by its id. | `Scan gc/` up to now; S3 DELETE by name, or abort by upload id; `Submit[Delete gc/… ]` |
 | Orphan sweep and cleanup (K29, K68) | the fenced run's rendezvous owner, 1 hour after `fenced_ms` | Once per run, delete every reserved number above `collected` with no `w/` record (S3 DELETE of a missing object is harmless), then write `swept_ms`. When `w/{run}/` and `gc/{run}/` are empty, delete the `po/` records of the producers the run still owns, then the run's keys. `f/{run}` stays for ever. | `TransactGet w/{run}/{seq}` in hundreds; S3 DELETE; `Submit[Put r/{run} @v]`; `Scan po/`; `Submit[Delete po/{pid} @v]` for up to 100 producers; `Submit[Delete r/{run}, Delete pt/{run}]` |
-| Topic delete (K22, K70) | the topic's rendezvous owner, 10 minutes after the delete | Clear `d/{num}/`, then `td/{num}`. The topic's bytes go with their files, through the trim; with compaction, queue the topic's lane-window files for GC. | `Scan td/`; `Scan d/{num}/` in pages; `Delete` up to 100 keys per `Submit` |
+| Topic delete (K22, K70) | the topic's rendezvous owner, 10 minutes after the delete | Clear `d/{num}/`, then `td/{num}`. The topic's bytes go with their files, through the trim; with compaction, clear `la/{num}/` too, and the topic's partitions have then let go of every window (K80). | `Scan td/`; `Scan d/{num}/` in pages; `Delete` up to 100 keys per `Submit` |
 | Group retention, every 10 min (K35) | the group's owner | Applies the group retention rules through each group's task, loading a group it does not hold and dropping it again when it is at rest; an Empty group with no offsets left is then deleted as by DeleteGroups. | `Scan g/`; `Scan go/{n}/`; `Submit[Check ge/{n} @v, Delete go/… @v for up to 98 keys]` |
 | Group delete (K33) | the owner of `gd/{num}` | Clear `gm/{num}/` and `go/{num}/`, then `gd/{num}`. | `Scan` in pages; `Delete` up to 100 keys per `Submit` |
 
@@ -376,6 +394,12 @@ state of their own: what a job needs is in `jb/`.
   aborted by its recorded upload id.
 - Compaction uses at most 25% of each broker's NIC in each direction, and gives way to produce and
   fetch (K46). Its copy throttle is at least the ingest rate.
+- A level-0 file that a split cannot read stays in S3 with its `w/` record until a person removes
+  it; the broker counts such files (K93).
+- A topic may change its retention class (K86). Its new data goes to the new lane at the next
+  split, and the windows written before stay in their files. A longer retention holds those files,
+  with the other partitions' dead bytes, for the new retention, and a change to never expire holds
+  them for ever, because no job rewrites a sealed window yet (K84).
 - A broker answers backpressure at the socket: it stops reading from client sockets once its
   unflushed bytes or files pass a limit set from its memory.
 - The loop gives way to produce and fetch (K46, K73). Before each batch, which is one `Submit` or
@@ -383,6 +407,14 @@ state of their own: what a job needs is in `jb/`.
   both below their limits at the same time. A batch under way goes on when a limit is reached, and
   reads do not wait. The loop makes one call to pulicat at a time, in the 48 slots of client calls
   (K75).
+
+Designed and not built, after E19 (K81, K97, K98): the rewrite of one partition. It reads a
+partition's sealed ranges, writes them again into partition files `lp/{t}/{p}/{job}/{n}` with an
+index object `ip/{t}/{p}/{job}`, and puts each row's new pointer over the same key. Its rows are
+`d/{t}/{p}/c` (the offset cleaned up to) and `d/{t}/{p}/f/{job}` (its files). With the dedup filter
+it is log compaction as Kafka 3.9.1's cleaner does it; with no filter it frees lane files that are
+mostly dead or joins small ranges. A pass that would read more than 128 GiB
+(`MDS_DEDUP_MAX_BYTES`) is not started.
 
 Known limits of what is built:
 
@@ -414,11 +446,11 @@ Known limits of what is built:
 | R2 | level-0 files 42/17 to 42/40 trimmed | the first pass of run 42 at least 10 minutes later | Run 42 deletes the 24 objects by name, 8 at a time, then their `gc/` and `w/` keys, and sets `collected` = 40 in `r/42`. |
 | R3 | DeleteRecords `orders`-3 to 1120 | | `s` = 1120. The record that holds 1100–1149 stays; a fetch at 1120 returns the batch that contains it. |
 | R4 | run 41 fenced at T with `reserved` = 128; numbers 121–128 never committed | the sweep at T + 1 hour | S3 DELETE of `wal/41/121` to `wal/41/128`; `r/41` and `pt/41` go once `w/41/` and `gc/41/` are empty; `f/41` stays. |
-| R5 | a worker crashed after reserving `ln/f3/…/7` and starting its multipart upload | 15 minutes after the reservation | GC aborts the upload by its recorded id and deletes `ln/f3/…/7` by name. |
-| C1 | `i` = 8900, watermark 8700; `orders`-3 is fast at 3 MB/s | split job on `i/8701–8900` | One lane file range of about 12 MB for `orders`-3 in lane f9; one entry `…end` for it; the watermark moves to 8900; the 200 level-0 files are queued in `gc/`. `orders`-3 is never copied again. |
-| C2 | window 5907 of lane f3 has closed; all its data is split; no merge pending | seal | One index object `ix/f3/5907` (about 54 KB); per partition the last entry key becomes a window record and the window's other entries go, newest first; the lane-window's file rows collapse into `lw/f3/5907`. |
+| R5 | a worker crashed after reserving `ln/bf3/…/7` and starting its multipart upload | 15 minutes after the reservation | GC aborts the upload by its recorded id and deletes `ln/bf3/…/7` by name. |
+| C1 | `i` = 8900, watermark 8700; `orders`-3 is fast at 3 MB/s | split job on `i/8701–8900` | One lane file range of about 12 MB for `orders`-3 in lane bf9; one entry `…end` for it; the watermark moves to 8900; the 200 level-0 files are queued in `gc/`. `orders`-3 is never copied again. |
+| C2 | window 5907 of lane bf3 has closed; all its data is split; no merge pending | seal | One index object `ix/bf3/5907/812` (about 54 KB); per partition the last entry key becomes a window record and the window's other entries go, newest first; the lane-window's file rows collapse into `lw/bf3/5907`. |
 | C3 | a reader scans from X during C2, after the window record is written and before the older entries are deleted | the Scan from X | It finds the entry nearest above X, in order; deleting newest first keeps every Scan from X pointing at a range that still holds X. |
-| C4 | a slow partition's runs reach 8 MiB after 2 merges (copy 3 including the split) | merge | The merged range stays in its lane; the closeout merges what is left when the window closes. |
+| C4 | `audit`-0 at 10 KiB/s has 75 ranges of 40 KiB in window 5907 of the slow lane bs2 | closeout | The one merge of a slow lane's window, when the window has closed: its files become one, with each partition's ranges joined (K91). |
 
 ## Knobs and formulas
 
@@ -426,13 +458,18 @@ Known limits of what is built:
 |---|---|
 | flush of a level-0 file | 250 ms or 8 MiB (K40) |
 | split | maxDelay 4 s, maxBytes 4 GiB, maxFiles 1,024 |
-| slice target S* | 8 MiB |
-| lanes | 16 fast, 8 slow |
-| windows | 5 min for fast lanes, 1 h for slow lanes |
-| copy budget | 3 (the split is copy 1); hard ceiling 4 |
-| maxJobInputs, maxFileBytes | 64, 2 GiB |
+| fast from | 1 MiB a split (K83) |
+| range cap | 16 MiB (K88) |
+| cache of old data (`MDS_RANGE_CACHE_BYTES`) | a quarter of the level-0 cache (K94) |
+| retention classes | up to 1 day, up to 7 days, longer, never, and only compacted (K85, K96) |
+| lanes | 16 fast and 8 slow in each retention class, up to 120 (K80, K96) |
+| windows | 5 min (K91) |
+| index levels | windows, hours and days (K82) |
+| copy budget | 2: the split, and for a slow lane the closeout (K91) |
+| maxJobInputs, maxFileBytes | 128, 2 GiB |
 | part size (multipart) | 64 MiB |
 | retention interval (`MDS_RETENTION_INTERVAL_MS`), one pass of the background jobs | 5 min |
+| retention step | one window; one hour for data older than a day (K92) |
 | read grace, or GC delay (`MDS_GC_DELAY_MS`) | 10 min |
 | orphan sweep delay (`MDS_ORPHAN_SWEEP_DELAY_MS`) | 1 h |
 | producer history (`MDS_PRODUCER_HISTORY_MS`) | 5 min |
@@ -442,17 +479,18 @@ Known limits of what is built:
 
 | formula | meaning |
 |---|---|
-| slice = rate × s | the bytes of one partition in one split of s seconds; fast when it reaches S* |
+| slice = rate × s | the bytes of one partition in one split of s seconds; fast when it reaches 1 MiB (K83) |
 | lane file = (R / L) × s ≤ 2 GiB | R is the ingest rate, L the number of lanes |
-| compaction per broker = R / B each direction ≤ 25% × NIC | B is the number of brokers |
+| compaction per broker = (R + R_slow) / B each direction ≤ 25% × NIC | B is the number of brokers; slow bytes are copied twice (K91) |
 | GETs per GB = 1e9 / min(slice, 16 MiB) | the read cost of old data |
-| rows at retention ≈ (P + L) × T / W | P partitions, L lanes, T retention, W window |
-| write amplification = 1 + (R_slow / R) × (copies − 1) | slow partitions carry the extra copies |
+| rows at rest ≈ (P + L) × (12 + 24 + D) | P partitions, L lanes, D days of retention: the windows of the current hour, the hours of the current day, and the days (K82). One row a window gave (P + L) × T / W |
+| write amplification = 1 + R_slow / R | slow partitions are copied a second time, at the closeout (K91) |
 
 Measured in the simulator on the benchmark (30 sim-minutes; 6 brokers, 288 partitions, 1,025 MB/s,
 25 Gbps NICs): 1.0 copies per byte, 23% of the 25% compaction cap, 70 GETs per GB for data older
 than 16 s, about $15.7K a month of which $14.3K is storage, 0 cross-zone bytes, 0 invariant
-violations. To be measured on SeaweedFS and DynamoDB in E19.
+violations. To be measured on SeaweedFS and DynamoDB in E19. The simulator ran before K80, K82 and
+K83; their numbers are calculated.
 
 ## Capacity
 
@@ -473,10 +511,12 @@ violations. To be measured on SeaweedFS and DynamoDB in E19.
 A level-0 file adds one record to `i/`, however many partitions it holds, and that record goes away
 with the trim, or with compaction about 10 minutes after the split. A split adds one entry per
 partition per lane file range. A seal replaces them with one window record per partition per window.
-At 7 days the rows are about (P + L) × T / W: about 0.61M window records at the benchmark plus about
-0.16M rows of splits in flight (measured about 0.77M in the simulator). The earlier per-run design
-left about 5M, and the adaptive tiered design that was rejected about 10.8M (K50). To be measured on
-a real backend.
+With one row a window, the rows at 7 days are about (P + L) × T / W: about 0.61M window records at
+the benchmark plus about 0.16M rows of splits in flight (measured about 0.77M in the simulator), and
+2.7M at 30 days. Merging the index objects by age (K82) leaves about (P + L) × (12 + 24 + D) rows
+at rest for D days of retention: about 13K at 7 days and 21K at 30 days (calculated), plus the rows
+in flight. The earlier per-run design left about 5M, and the adaptive tiered design that was
+rejected about 10.8M (K50). To be measured on a real backend.
 
 ## Lessons from solace-nisshi
 
@@ -500,22 +540,23 @@ design differs most:
 |---|---|
 | small file, L0 file | The object a broker flushes every 250 ms or 8 MiB, `wal/{run}/{seq}`, with a slice of every partition it received. Like AutoMQ's stream set object (SSO). |
 | slice | One partition's bytes in a file or a split. Its size is rate × the interval. |
+| range | One partition's batches from one split, stored together in a lane file, at most 16 MiB, with its own entry (K88). |
 | file record | The value of the one Append that commits a small file, at `i/{seq}`: the file name, the time of the commit and, per partition, topic, partition, byte start, byte length and record count. |
 | trim | The delete of the oldest file records, in order, up to the first that a partition still needs. It queues their files to be deleted from S3. |
-| lane | A fixed group of partitions: partitions are jump-hashed into 16 fast lanes or 8 slow lanes by their class. |
-| fast lane, slow lane | A fast partition has rate × split interval ≥ 8 MiB; the others are slow. Fast partitions are never copied after the split; slow lanes merge. |
+| lane | A fixed group of partitions of one retention class: partitions are jump-hashed into the class's 16 fast lanes or 8 slow lanes by their rate (K80). |
+| retention class | The group of topics whose data lives about as long: `a` up to 1 day, `b` up to 7 days, `c` longer, `n` never, and `k` for topics that are only compacted (K85, K96). A lane holds one class. |
+| partition rewrite | Designed, built after E19: one partition's sealed ranges written again through a filter into files of its own, and its rows swapped. With the dedup filter it is log compaction (K97). |
+| fast lane, slow lane | A fast partition has rate × split interval ≥ 1 MiB (K83); the others are slow. Fast partitions are never copied after the split; slow lanes merge. |
 | lane file | The S3 object a split or merge writes for one lane and one window. One fast partition's run in it is like AutoMQ's stream object (SO). |
 | split | The one copy: a worker reads the small files of a range of the ingest sequence once and writes lane files grouped by partition. |
-| window | A commit-time period of a lane's files: 5 minutes for fast lanes, 1 hour for slow lanes. No merge crosses one. |
-| sealed lane-window | A lane-window whose window has closed, whose data is all split and which has no merge pending or running. It never changes again. |
-| index object | The one immutable S3 object of a sealed lane-window: every partition's ranges in every file of it, about 40 B per range. |
-| window record | The row that replaces a partition's entries of one sealed window: the index object and a position in it. |
+| window | A commit-time period of a lane's files, 5 minutes long. No merge crosses one. |
+| sealed lane-window | A lane-window whose window has closed, whose data is all split and, in a slow lane, whose closeout is done. It never changes again. |
+| index object | The immutable S3 object of a sealed lane-window: every partition's ranges in every file of it, about 40 B per range. The objects of an hour's windows are merged into one, and those of a day's hours into one (K82). Its name is reserved by its job (K89). |
+| index record | The row that points at a partition's block in an index object. A window record replaces a partition's entries of one sealed window; an hour record replaces its window records of an hour, and a day record its hour records of a day, with a list of the hours (K90). |
 | central planner | The single job, on the live broker with the highest hash("planner", node_id), that does retention and the trim, and with compaction plans splits, merges, sealing and the GC of lane files. |
 | lease and epoch | A job's right to commit, valid until its lease expires; a reassigned job gets a higher epoch, and a commit of an older epoch aborts. |
 | complete-sequence watermark | `pl/wm`: every file record up to it is split. A restarted broker scans `i/` from it. |
-| tier merge | A merge of consecutive runs of one lane, level and window in a slow lane. |
-| K schedule | The merge fan-in per tier: n = ceil(log2(S*/slice)) split into at most copyBudget − 1 parts of at most 6 each, K = 2^part. |
-| copy budget | How many times a byte may be copied: 3 (the split is copy 1), hard ceiling 4. |
+| copy budget | How many times a byte may be copied: 2. The split is the first copy, and a slow lane's closeout the second (K91). |
 | closeout | The merge, when a window closes, of the runs a slow lane has left. |
 | read grace | The 10 minutes an object stays after the trim of its file record, or after the commit that replaced it, for cached entries and running fetches. |
 | reservation TTL | The 15 minutes after which an output that was reserved and never committed is deleted by its recorded name. |

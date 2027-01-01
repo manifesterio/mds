@@ -320,6 +320,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
 - Amended on 2026-12-14 by K52: retention removes whole windows. The central planner moves each
   partition's log start past expired window records and queues the window's files and index object
   for GC. Slow lanes can hold data up to 1 hour past retention.
+- Amended on 2027-01-01 by K91: slow lanes have 5-minute windows too, so they hold data no longer
+  than fast lanes do.
 - Amended on 2026-12-29 by K64, K66 and K69: until E19 writes windows, retention works on the slices
   of the file records. Age counts from the commit time, not from the newest timestamp. The pass no
   longer deletes producer state.
@@ -453,6 +455,8 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   is read too, and answered without records.
 - Amended on 2026-12-21: the cache is the `foyer-memory` crate, in memory only, with no disk tier.
   Its limit is `MDS_SEGMENT_CACHE_BYTES`, by default a quarter of the memory the process may use.
+- Amended on 2027-01-01 by K94: the ranges of lane files and the parts of index objects are kept in
+  a second cache, with its own limit.
 
 **K43. Waiting fetches poll high watermarks every 50 ms.**
 - One poller per broker reads the counters `d/{t}/{p}/l` of the partitions that waiting fetches
@@ -594,6 +598,16 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   commits, all ranges in pulicat), was rejected: 3.0 copies per byte and about 10.8M rows, or with
   automatic K schedules 2.0 copies and about 351M rows; its 200 MiB/s copy throttle saturates at 1
   GB/s ingest; and its one-command commits exceed pulicat's 100-op limit.
+- Reconsidered on 2027-01-01 against a tier pipeline, and kept. That pipeline merges level-0 files
+  into level 1 at 32 to 64 files or after 5 to 15 minutes, merges further only on triggers, and
+  keeps every pointer in pulicat. Calculated at the benchmark, it leaves about 4.6M to 65M rows at
+  7 days, because nothing moves rows to S3.
+- Amended on 2027-01-01 by K80: a lane is also chosen by the topic's retention class.
+- Amended on 2027-01-01 by K81: log compaction is designed together with this, and built in its own
+  experiment after E19.
+- Amended on 2027-01-01 by K83: a partition is fast from 1 MiB a split, not from 8 MiB.
+- Amended on 2027-01-01 by K91: a slow lane has 5-minute windows and one merge at the close of the
+  window. The K schedule, the tier merges, the copy budget of 3 and the 1-hour window go.
 
 **K51. One central planner places the jobs; objects are deleted by recorded name.**
 - The planner is a single job on the live broker with the highest hash("planner", node_id) (K30's
@@ -629,6 +643,15 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   and about 5M for the earlier per-run design.
 - Reason: ranges are written once, to S3, after nothing can change them; pulicat keeps one row per
   partition per window.
+- Amended on 2027-01-01 by K80: a window's files are queued for GC once every partition in them has
+  let go of the window, not when one partition's window record expires. A lane holds the topics of
+  one retention class, so that wait is short.
+- Amended on 2027-01-01 by K82: the index objects of sealed windows are merged into one an hour and
+  one a day, so the rows at rest no longer grow with T / W.
+- Amended on 2027-01-01 by K89, K90, K92 and K94: an index object's name is reserved by its job;
+  one kind of row points into it at every level; retention steps by window and by hour, and a lane
+  step frees the files; and brokers keep parts of index objects in a bounded cache, not every
+  object for ever.
 
 **K53. Metadata answers a broker in the client's own zone, and every broker takes every partition.**
 - Zero traffic between availability zones: producers and consumers talk only to a broker in their
@@ -1044,3 +1067,395 @@ Decided on 2026-12-29.**
 - The system has 11,741 lines of 11,800. E18 is estimated at about 1,500 more: storage 570, core 170
   and server 780. The kill signal stays at 14,950 lines.
 - Reason: plan.md gave E18 a budget of 11,500 and assumed a start from 10,400 lines.
+
+K79 is the decision on TLS, on `exp/E20-tls` until that branch is merged.
+
+**K80. A lane holds the partitions of one retention class. Decided on 2027-01-01.**
+- A lane is chosen by the topic's retention class, then by the partition's rate (fast or slow), then
+  by jump hash. Each class has its own 16 fast and 8 slow lanes, so three classes give up to 72
+  lanes.
+- The classes to start with: retention of up to 24 hours, retention over 24 hours, and no delete
+  policy (a topic that is only compacted, K72). The bounds are proposed and not decided yet; they
+  are asked in the part on lanes.
+- Amended on 2027-01-01 by K85: four classes (up to 1 day, up to 7 days, longer, never), so up to
+  96 lanes.
+- A lane-window's files are deleted once every partition in them has let go of the window.
+- Reason: K50 chose lanes by rate only, and K52 queued a window's files for GC when a partition's
+  window record expired. A lane file holds many topics. With a 1-hour topic and a 7-day topic in
+  one lane, that either deletes the 7-day topic's data or keeps the 1-hour topic's bytes for 7
+  days. Calculated: a 1-hour topic at 10 MB/s beside a 7-day topic holds about 6 TB more, about
+  $138 a month, and more with its rate.
+- Rejected: lanes by rate only, with files that wait for their longest-lived partition (the cost
+  above). Lanes by rate only and a job that copies the live bytes out of a file that is 45% dead:
+  up to about 2 copies per byte in mixed lanes, against E19's kill signal of 1.2, and a new kind of
+  job.
+- Amends K50 and K52.
+
+**K81. Log compaction is designed with file compaction and built after E19. Decided on
+2027-01-01.**
+- The design of `cleanup.policy=compact`, the dedup by key, is written together with file
+  compaction, so the formats hold the lane class of K80 and the fields that dedup needs from the
+  start. E19 builds file compaction only. Dedup is an experiment of its own, after E19.
+- Until it is built, K72 holds: a topic that is only compacted keeps every record.
+- Reason: a dedup job replaces sealed lane-windows, which E19's invariants forbid, and E19 is
+  already about 1,200 lines. Designing it later could force a change of format.
+- Rejected: building both in E19 (about 800 to 1,200 more lines, a guess). Leaving the design out.
+- Amends K50, which called log compaction a different, later feature, and the scope of E19.
+
+**K82. Index objects are merged by age, and data is not. Decided on 2027-01-01.**
+- The index objects of sealed windows are merged: those of the 5-minute windows of a fast lane into
+  one an hour, and those of hours into one a day. A slow lane's windows are hours already and merge
+  into days. A partition's window records are then swapped for one record of the merged object, as
+  at the seal (K52). The lane-window records `lw/` fold in the same way. No lane file is read or
+  copied, and a file still expires with its own window.
+- Rows at rest for a partition: at most 12 for the current hour, 24 for the current day, and one
+  for each day of retention. At the benchmark that is about 13K at 7 days and 21K at 30 days,
+  against 0.63M and 2.7M with one row a window (calculated, not simulated). The rows in flight,
+  about 0.16M, do not change.
+- A fetch of old data reads its partition's part of a day's index object with one range GET, up to
+  about 0.9 MB for a partition at the benchmark's rate.
+- An index object still never changes: a merge writes a new object, and the merged ones go through
+  `gc/`.
+- Reason: K52's rows at rest are (P + L) × T / W, which grows with retention. At the benchmark they
+  pass E19's kill signal of 2M rows at about 22 days of retention, and the class with no delete
+  policy (K80) never stops growing. Offsets never overlap, so data needs no level that is rewritten
+  to stay sorted (K50 has none). The index is what piles up with time, and it is about 40 bytes for
+  each 14 MB of data.
+- Rejected: hour-long windows for long retention (retention up to an hour late, about 260K rows in
+  flight, and the class with no delete policy still grows by about 2.7M rows a year). One row a
+  window, as before.
+- The keys, the format of a merged index object and the swaps are designed in the part on sealing.
+- Amended on 2027-01-01 by K91: a slow lane's windows are 5 minutes too, and merge into hours and
+  days like a fast lane's.
+- Amends K52.
+
+**K83. A partition is fast from 1 MiB a split. Decided on 2027-01-01.**
+- A partition is fast when its rate times the split interval is at least 1 MiB, which is 256 KiB/s
+  at 4 s. K50 said 8 MiB. A fast partition is never copied after the split.
+- With 288 even partitions, the copies per byte are 1.0 at 1 GiB/s and at 100 MiB/s, and 2.0 at 10
+  MiB/s. With 8 MiB they were 1.0, 2.0 and 2.0 (calculated from K50's K schedule with the fewest
+  merges).
+- A fast partition's ranges at rest are 1 MiB or more, so old data costs at most 1,024 GETs per
+  GiB, where it was 128.
+- Reason: the GETs per GiB fall with 1 / slice. The first merge of 40 KiB slices removes about
+  25,800 GETs per GiB. Going from 1 MiB to 8 MiB removes at most 896, about $0.0004 per GiB read
+  back, and costs one more copy of every byte. The benchmark has no partition between 256 KiB/s
+  and 2 MiB/s, so it does not show that copy.
+- Rejected: keeping 8 MiB.
+- To be confirmed in the simulator before C19-0. The size that slow lanes merge up to stays K50's
+  8 MiB until the part on slow lanes asks about it.
+- Amended on 2027-01-01 by K91: slow lanes merge once, at the close of the window, with no target
+  size.
+- Amends K50.
+
+**K84. E19 measures what a rewrite of old data would save, and builds none. Decided on
+2027-01-01.**
+- E19 exports the S3 GETs per GiB of fetched data by the age of the data, and the dead bytes of
+  each lane-window. No job merges or rewrites a sealed lane-window.
+- The rewrite of a sealed lane-window, for ranges that a replay reads in many GETs or for files
+  that are mostly dead, is designed with log compaction (K81). Dedup needs the same step: a sealed
+  window replaced by a new one.
+- Reason: after K80 and K83 few cases are left: ranges under 1 MiB of the smallest partitions, and
+  dead bytes from retention that differs inside a class, from DeleteRecords and from deleted
+  topics. The measures show whether they matter.
+- Rejected: a rewrite job in E19 (about 300 to 400 lines, a guess, and copies above 1 on the
+  windows it touches). No rewrite at all.
+
+**K85. There are four retention classes: up to 1 day, up to 7 days, longer, and never. Decided on
+2027-01-01.**
+- Class `a` holds topics with a delete policy and `retention.ms` of up to 1 day, `b` up to 7 days,
+  and `c` longer ones. Class `n` holds topics whose data never expires: no delete policy, or a
+  delete policy with `retention.ms` and `retention.bytes` both -1. A topic with `retention.ms` -1
+  and a size limit is in `c`. A topic that is compacted and deleted goes by its retention, until
+  the design of log compaction says otherwise (K81).
+- A lane's name is its class letter, `f` or `s` for fast or slow, and its number: `bf9`. With 16
+  fast and 8 slow lanes a class, there are up to 96 lanes. A lane with no bytes writes nothing.
+- A topic's class is not stored: the planner reads it from the topic's record `t/{num}` and writes
+  it into `la/{t}/{p}` with the partition's rate class and lane. A partition with no `la/` record
+  yet is slow, in its topic's class, in the lane its hash gives.
+- Reason: Kafka's default retention is 7 days, and with these bounds such a topic shares no lane
+  with a longer one. A byte stays at most 1 day in class `a` and 7 days in class `b`.
+- Rejected: up to 24 hours, longer, and never (a 7-day topic beside a 90-day topic stays 13 times
+  its retention). Steps of 4 from 1 hour: eight classes and up to 192 lanes, more small files, each
+  lane with bytes costing about $3.24 a month in PUTs.
+- The bounds can change later at no cost to stored data: a partition's new data goes to its new
+  lane at the next split.
+- Amends K80, whose bounds were proposed.
+- Amended on 2027-01-01 by K96: topics that are only compacted leave class `n` for a class `k` of
+  their own, so there are five classes and up to 120 lanes.
+
+**K86. A topic may change its retention class at any time, and the bytes that this holds are
+measured. Decided on 2027-01-01.**
+- AlterConfigs and IncrementalAlterConfigs are served as in Kafka 3.9.1, whatever the change. The
+  next Plan writes the partition's new class and lane into `la/{t}/{p}`, and the next split writes
+  its data there. The windows written before stay in their lane files.
+- A longer retention holds those files, with the dead bytes of the other partitions in them, for
+  as long as the new retention. A change to a topic that never expires holds them for ever, until
+  a rewrite of sealed windows exists (K84). Calculated: in a 7-day class at 100 MiB/s that is up to
+  58 TiB, about $1,460 a month.
+- The dead bytes of each lane-window (K84) show it.
+- Reason: Kafka 3.9.1 allows these changes (K1), and refusing one is a difference that every client
+  would meet.
+- Rejected: refusing only a change into the class that never expires, with POLICY_VIOLATION, until
+  the rewrite exists (about 20 lines, a listed difference, and no unbounded cost). Refusing every
+  change of class (a rise from 7 to 14 days is common).
+
+**K87. The split writes each batch's base offset into its header. Decided on 2027-01-01.**
+- A level-0 file's batches carry no offsets (rule 3), and Fetch writes them in. The split knows
+  every offset, so while it copies a batch it writes the base offset into the batch header. The CRC
+  does not cover that field, and every other byte stays as the producer sent it (K38, K39).
+- Fetch sends the batches of a lane file as they are stored.
+- A range, in a lane file's footer and in an index object, and an entry hold the base offset, the
+  end offset and the record count. The base is no longer the end minus the records, because dedup
+  (K81) leaves fewer records than offsets.
+- Reason: after dedup a batch must carry its own offset. With the offsets written at the split,
+  a range that was deduped has the same format as any other, and Fetch has one path for lane data.
+- Rejected: leaving the bytes untouched, with a flag and a second path in Fetch for deduped ranges
+  (about 40 lines when dedup is built, and a second format).
+
+**K88. A range is at most 16 MiB, and a lane file and an index object list their ranges. Decided on
+2027-01-01.**
+- A range is one partition's batches from one split, stored together. A slice over 16 MiB is cut on
+  a batch boundary into several ranges, each with its own entry. One batch over 16 MiB is a range
+  by itself.
+- A lane file is its ranges, then a prost footer that lists them, the footer's length (4 bytes,
+  big-endian) and the format byte, as in a level-0 file (K39). A merge reads the footers of its
+  inputs and joins a partition's neighbouring ranges up to 16 MiB.
+- An index object is one block for each partition, holding its ranges in offset order with the
+  file of each, then a directory of the blocks, its length and the format byte. A window record
+  holds the object, the position and length of its partition's block, and the base offset. The
+  seal builds the object from the entries it reads to swap them.
+- At the benchmark a partition's slice of 14 MB stays one range: 70 GETs per GB, about 22K entries
+  in flight, and 54 KB for an index object.
+- Reason: 16 MiB is what design.md's formula for GETs already assumed, and what one GET reads well.
+- Rejected: 4 MiB (4 ranges for each slice at the benchmark, so 4 times the entries in flight and
+  the index bytes, for a seek that reads 4 MiB and not 16). 8 MiB.
+
+**K89. An index object has a name reserved by its job, and is never overwritten. Decided on
+2027-01-01.**
+- The seal, the hour merge and the day merge are jobs with a record in `jb/`, like a split. The
+  job reserves the object's name, which ends with the job's number: `ix/{lane}/{window}/{job}` for
+  a window, `ih/{lane}/{hour}/{job}` for an hour and `id/{lane}/{day}/{job}` for a day.
+- The job claims its lane-window, lane-hour or lane-day with a `Put … if absent` of the record
+  `lw/`, `lh/` or `ld/`, so two planners cannot both run it.
+- The job PUTs the object, then marks its record written, and only then swaps the rows. A planner
+  that takes a job over before it is marked written reserves a new name and PUTs again; the old
+  name is deleted after the reservation TTL. One that takes it over later goes on with the swaps.
+- The last `Submit` marks the lane record sealed or merged, queues the objects that were merged in
+  `gc/`, and deletes the job.
+- Reason: a row points at a byte position inside the object. With K52's fixed name and no job
+  record, a planner with an older view (from before a closeout merge, for example) could PUT
+  different bytes under rows that already point into the object, and fetches would read the wrong
+  ranges.
+- Rejected: fixed names, which are safe only while two planners always build the same bytes.
+- Amends K52's names.
+
+**K90. One kind of row points into an index object at every level, and a day's row lists its
+hours. Decided on 2027-01-01.**
+- An index record is the row at `d/{t}/{p}/l/{end}` that points at a partition's block in an index
+  object: the object, the block's position and length, the base offset, the bytes and the newest
+  timestamp. A window record, an hour record and a day record are index records.
+- A merge swaps one partition's rows in one `Submit`: it puts the new record over the last of the
+  old ones and deletes the others, 12 ops for an hour and 24 for a day. The seal still deletes
+  newest first over several `Submit`s, because a partition can have more than 100 entries.
+- A day record also lists its hours: 24 pairs of end offset and position, about 300 bytes. A fetch
+  of old data reads one hour's part of the block, 36 KB at the benchmark. Pulicat holds about 2.6
+  MB of day records at 30 days at the benchmark.
+- The lane records fold the same way: `lw/{lane}/{window}`, `lh/{lane}/{hour}`, `ld/{lane}/{day}`,
+  each with its state, its job and its index object. The files of a window are listed in the index
+  object, not in pulicat.
+- A partition that changed lane within an hour has one record for each lane's object.
+- At the benchmark an hour merge is 12 ops a partition an hour, about 1 op a second; the seal is
+  about 72 ops a second.
+- Reason: Fetch, ListOffsets and retention read one kind of row whatever its age. Without the list
+  of hours a fetch of old data reads a day's whole block: 0.9 MB at the benchmark, about 11 MB for
+  a partition at 50 MB/s.
+- Rejected: a day record with only the block's position.
+- Amends K82, which left the keys and the swaps open.
+- Amended on 2027-01-01 by K92: an hour record lists its windows, 12 pairs of end offset and
+  position, so retention steps by the window without reading S3.
+
+**K91. A slow lane has 5-minute windows and one merge, when the window closes. Decided on
+2027-01-01.**
+- Slow lanes get the same 5-minute windows as fast lanes. When a slow lane's window has closed and
+  its data is all split, one merge job, the closeout, reads the lane-window's files and writes one
+  file, with each partition's ranges joined up to 16 MiB (K88). Over 2 GiB it writes several files.
+  Then the lane-window is sealed (K52).
+- A byte of a fast partition is copied once, and a byte of a slow partition twice: the copy budget
+  is 2. K50's K schedule, its tier merges, its copy budget of 3 with a ceiling of 4, and the
+  1-hour window go.
+- A slow partition's ranges at rest are its rate times 5 minutes: 1 MiB or more from 3.5 KiB/s. An
+  hour of a partition at 100 B/s is 12 ranges of 29 KiB.
+- Up to 75 entries are in flight for a slow partition, as for a fast one. With 10,000 slow
+  partitions that is up to 750K rows for about 5 minutes (calculated).
+- Data under about 5 minutes old in a slow lane is read in ranges of rate × 4 s.
+- A merge job takes up to 128 inputs (K50 said 64), because a window has up to 75 files.
+- Reason: K82 bounds the rows at rest whatever the window, which was the reason for the 1-hour
+  window. K50's schedule gives one fan-in to a lane whose partitions differ in rate, with no rule
+  for which rate decides. One merge at the close needs no schedule and copies no byte a third time.
+- Rejected: K50 as it was (2 to 3 copies of slow bytes, 4 at worst, about 35 entries in flight
+  for a partition for up to an hour, 200 lines). Leaving slow data in the level-0 files and
+  splitting it once a window: 1.0 copies for every byte, but slow partitions grouped at the end of
+  each level-0 file, a second watermark, file records held 5 minutes longer in every broker's
+  memory, and changes to the trim (K65) and to K49, about 250 lines (a guess).
+- Amends K50, K31, K82 and K83.
+
+**K92. Retention steps by window, and by the hour for data older than a day; a lane step frees the
+files. Decided on 2027-01-01.**
+- A window of a partition expires when its end is older than `retention.ms`. The planner moves the
+  log start past expired windows, by the partition's rows alone: an hour record lists its windows
+  and a day record its hours (K90), so retention reads nothing from S3. Inside a day record it
+  steps by the hour.
+- Data lives at most its retention plus one window and one pass, about 10 minutes, and data older
+  than a day up to 1 hour more. `retention.bytes` is summed over the rows' bytes and steps the same
+  way.
+- After retention, in the same pass, the lane step looks at every lane record (`lw/`, `lh/`,
+  `ld/`). The index object's directory, which the planner keeps in memory, names the partitions of
+  each period and where each ends. A period is free when every partition in it has its log start
+  past it, or its topic is gone. The step then queues the period's files in `gc/` and moves the
+  lane record's first live period, in one `Submit` of up to 100 files. The index object is queued
+  with its last period.
+- The step does not stop at a period that is still held: later periods of the lane are freed as
+  usual. It also gives the dead bytes of each lane record (K84).
+- At 7 days with 96 lanes the step checks about 4,000 lane records a pass. A freed hour of a fast
+  lane is 900 files, about 4 DELETEs a second at the benchmark.
+- Reason: it is the trim of K65, for lanes: stateless, with no counter to keep in step. Kafka
+  itself expires by whole segments, so an hour on data older than a day is finer than Kafka.
+- Rejected: stepping by the window at any age, which reads an hour's part of an index block from
+  S3 for each partition (about 36 KB at the benchmark, 30 lines more) and makes retention depend
+  on S3.
+- Amends K52 and K31, and K90: an hour record lists its windows as a day record lists its hours.
+
+**K93. A level-0 file that a split cannot read is indexed where it lies. Decided on 2027-01-01.**
+- A worker that cannot read a level-0 file, or finds bytes that do not match its file record,
+  writes that into the job record. After three failed attempts the split writes, for each slice of
+  that file, an entry that points at the level-0 object's own byte range, and goes on: the
+  watermark moves past the file.
+- Such an entry says that its bytes carry no offsets, so Fetch writes them in as it does for data
+  not yet split, and it names the lane and window it counts in. An index range can name an object
+  in place of a lane file's number.
+- A fetch of those offsets answers KAFKA_STORAGE_ERROR while the object cannot be read, as a failed
+  read does today (K42). The offsets stay gapless.
+- The broker counts the files left in place, and an alarm fires on the first.
+- The file and its `w/` record are not deleted by any job: a person removes them.
+- Reason: a committed file record whose object is gone already exists as a known limit (issue #61).
+  With the split, one such file would stop the watermark, and no level-0 file of the cluster would
+  be deleted again.
+- Rejected: retrying for ever with an alarm (at the benchmark the file records grow by 24 rows a
+  second, and a way to skip the file by hand would still be needed). Dropping the file's slices,
+  which loses data with no error to the consumer and breaks the rule of no gaps.
+
+**K94. Old data has a cache of its own. Decided on 2027-01-01.**
+- The ranges of lane files and the parts of index objects that Fetch and ListOffsets read are kept
+  in a second cache, apart from the cache of whole level-0 files (K42). Its limit is a setting,
+  `MDS_RANGE_CACHE_BYTES`, by default a quarter of the level-0 cache's limit.
+- A fetch of old data that is not in memory costs one Scan and two GETs: a part of an index
+  object, up to 36 KB at the benchmark, and a range, up to 16 MiB. The range is kept because about
+  14 fetches of 1 MiB are served from a 14 MB range, and a fetch carries only an offset. Two fetches
+  of the same range share one GET.
+- A split reads a level-0 file from the worker's level-0 cache when it is there, without changing
+  the cache's order, and otherwise from S3 without keeping it.
+- Reason: with one cache, a replay of old data evicts the level-0 files that tailing consumers
+  read, and each is then fetched again from S3 as a whole file.
+- Rejected: sharing the level-0 cache.
+- Amends K42 and K52, which had brokers keep every index object for ever.
+
+**K95. Fetch does not read ahead in E19, and the broker counts what old data costs to read. Decided
+on 2027-01-01.**
+- No range is fetched before a consumer asks for it. One stream reads a 14 MB range a GET, about
+  70 to 140 MB/s, and a fetch reads its partitions at once (K42).
+- The broker counts the GETs and the bytes fetched by what served the fetch: data not yet split, an
+  entry, a window record, an hour record or a day record. That is ten counters, and their ratio is
+  the GETs per GiB by the data's age (K84). It also measures the time of a range GET.
+- The planner's lane step sets the bytes and the dead bytes of the lane records, for each
+  retention class (K84, K92).
+- The broker's metrics carry no labels, so each of these is a metric of its own.
+- Reason: read-ahead holds memory for each partition that is replayed and wastes a GET when the
+  consumer stops. The counters show whether a replay waits on S3 before that is built.
+- Rejected: reading one range ahead (about 40 lines). Reading 4 to 8 ranges ahead, which holds up
+  to 128 MiB for each partition replayed and needs a budget under the fetch gate (K44).
+
+**K96. Topics that are only compacted have a retention class of their own, from E19. Decided on
+2027-01-01.**
+- Class `k` holds the topics whose `cleanup.policy` is `compact` alone. Class `n` keeps the topics
+  with a delete policy that never expire. There are five classes and up to 120 lanes.
+- A topic that is compacted and deleted stays in the class of its retention (K85) until dedup is
+  built, and moves to `k` then. Until then its expired data is freed by retention, which a lane of
+  topics that are only compacted would never do.
+- Reason: once dedup rewrites a partition (K97), its old bytes are dead in the lane files it shared.
+  In a lane of class `k` every partition is rewritten sooner or later, so those files can be freed.
+  Shared with a delete topic that never expires, they would stay for ever.
+- Rejected: leaving them in class `n`.
+- Amends K85.
+
+**K97. Dedup, held bytes and small ranges are handled by one step, the rewrite of one partition.
+Decided on 2027-01-01. Designed now and built after E19 (K81).**
+- A partition rewrite reads one partition's sealed ranges, writes them again through a filter into
+  files of that partition alone, and swaps the partition's rows. With the dedup filter it is log
+  compaction. With no filter it moves a partition out of lane files that are mostly dead (K86), or
+  joins ranges that a replay reads in many GETs (K84).
+- Its objects: partition files `lp/{t}/{p}/{job}/{n}`, in the format of a lane file, and an index
+  object `ip/{t}/{p}/{job}`. Its rows: `d/{t}/{p}/c`, the offset cleaned up to and the pass count,
+  and `d/{t}/{p}/f/{job}`, the rewrite's files and index object, so that they are deleted by name.
+  An index range already names an object (K93), and a range already holds its base, its end and
+  its record count (K87), so no format changes.
+- The job is claimed and leased like any other (K51, K89). It marks itself written, then puts each
+  row's new pointer over the same key, newest first, up to 99 a `Submit`. Every row keeps its key,
+  so the offsets stay gapless. The last `Submit` moves `c`, records the new files, queues the
+  files of the partition's previous rewrite in `gc/` and deletes the job. The shared lane files it
+  left are freed by the lane step (K92) once every partition in them has been rewritten past them.
+- Dedup follows Kafka 3.9.1's cleaner. A partition is cleaned when its dirty ratio reaches
+  `min.cleanable.dirty.ratio`, within `min.compaction.lag.ms` and `max.compaction.lag.ms`, and also
+  when it holds lane files that are more than half dead. Only sealed data is read. The worker reads
+  the dirty ranges, oldest first, into a map of key hash to newest offset, 128 MiB or about 5.6M
+  keys, and stops when it is full; it then rewrites from the log start to the end of what the map
+  covers, and the next pass goes on from there. A record with a newer offset for its key is
+  dropped. A batch keeps its base offset and its last offset, and is compressed again as it was. A
+  tombstone is kept for `delete.retention.ms`, by the delete horizon in the batch header. A batch
+  left empty is dropped, because producer state is not in the log here (K59). A fetch at an offset
+  that was removed answers the next batch, as in Kafka.
+- At a dirty ratio r a byte is copied at most 1/r times and the space is at most 1/(1−r) of the
+  clean data: 2 and 2 at Kafka's default of 0.5. A broker runs one rewrite at a time.
+- The split and the closeout never dedup.
+- Transactions are off (K11), so no marker reaches a file.
+- Reason: the three needs differ only in the filter. With files of one partition, a pass touches
+  one partition and its trigger is that partition's own, as in Kafka.
+- Rejected: rewriting a whole lane period, where a busy partition forces copies of its quiet
+  lane-mates' unchanged bytes.
+- Open for the build: the thresholds that start a rewrite with no filter, whether Produce refuses a
+  record with no key on a compacted topic as Kafka does, and whether the rows of old, mostly empty
+  days are joined.
+
+**K98. A dedup pass that would read more than 128 GiB is not started. Decided on 2027-01-01.**
+- The limit is a setting, `MDS_DEDUP_MAX_BYTES`. The broker counts the partitions it skips, and an
+  alarm fires on the first. Such a partition keeps every record until a later design dedups it in
+  pieces.
+- Reason: a pass reads the partition's whole clean part. At 1 TiB that is 1 TiB of GETs a pass,
+  and with many keys the map fills early, so each pass makes little progress for that cost.
+- Rejected: no limit, as in Kafka 3.9.1.
+
+**K99. E19 builds compaction without the merges of index objects, which are E22. Decided on
+2027-01-01.**
+- E19 builds the planner, the lanes and classes, the split, the closeout, the seal, retention by
+  window, the lane step, the read path and the measures. Its rows have their final type (K90), and
+  it writes window records only. E22 adds the hour and day merges (K82), about 170 lines. E20 and
+  E21 are TLS.
+- After E22 come the rewrite of one partition with no filter (K97, issue 72) and log compaction
+  (K81).
+- Reason: an experiment adds one behaviour, and E19 is already the largest so far. At 7 days E19
+  alone keeps about 0.77M rows at the benchmark, under its kill signal of 2M. Beyond about 22 days
+  of retention it needs E22.
+- Rejected: everything in E19, about 1,630 lines.
+
+**K100. E19 may add about 1,460 lines to `kafka`, and the kill signal stays at 14,950. Decided on
+2027-01-01.**
+- The budget is 14,250 lines from today's `main` (12,755), or 14,550 if TLS (13,057 on
+  `exp/E20-tls`) lands first. At the budget the work stops for a question, and at 14,950 (K78) it
+  stops.
+- The first plan of E19 said 16,510 for the kill signal, 130% of a budget that assumed 11,500
+  lines at its start. K78's number holds.
+- Reason: the estimate is the first plan's 1,200 lines plus what the design session added (classes,
+  offsets, the file left in place, named index objects, the lane step, the cache and the counters)
+  less what it removed (the tier merges). E18 was estimated at 1,500 and took 1,014.
+- Rejected: a budget at E18's ratio, about 1,000 lines. A kill signal of 16,510.
+- `tools/loc-budget.txt` changes with C19-0, not before.
