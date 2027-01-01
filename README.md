@@ -97,7 +97,13 @@ Docker, use `docker compose` and `ENGINE=docker tools/benchmark-smoke.sh`.
 MDS speaks the Kafka 3.9.1 wire protocol: produce, fetch, idempotent producers, classic consumer
 groups, and topic and config administration.
 
-**Not served:** transactions, TLS, SASL, ACLs, quotas and the KIP-848 group protocol. Log compaction
+**TLS:** give the broker a certificate chain and a private key as PEM files, in `MDS_KAFKA_TLS_CERT`
+and `MDS_KAFKA_TLS_KEY` or with `manifester serve --tls-cert= --tls-key=`, and for an encrypted key
+a passphrase file in `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` or `--tls-key-passphrase-file=`. The one
+listener then serves TLS only. It asks for no client certificate, a new certificate takes a restart,
+and a run that ends closes its connections without a TLS close.
+
+**Not served:** transactions, SASL, ACLs, quotas and the KIP-848 group protocol. Log compaction
 (`cleanup.policy=compact`) is accepted but has no effect yet. See
 [every API, version and config](docs/kafka/compatibility.md).
 
@@ -112,7 +118,8 @@ groups, and topic and config administration.
 | **Produce latency** | A batch of up to 250 ms, then an S3 write and a commit | Usually milliseconds |
 | **Metadata** | Metadata store (Pulicat) on DynamoDB, PostgreSQL or S3 | KRaft controllers |
 | **Retention** | By time or size, counted from when a broker stored the records | Yes |
-| **Transactions, log compaction, TLS, SASL, ACLs** | No | Yes |
+| **TLS** | One listener, without client certificates | Several listeners, with client certificates |
+| **Transactions, log compaction, SASL, ACLs** | No | Yes |
 
 ## How it works
 

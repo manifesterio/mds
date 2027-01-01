@@ -13,6 +13,32 @@ pub struct TlsFiles {
     pub key_passphrase: Option<PathBuf>,
 }
 
+impl TlsFiles {
+    /// The files that `MDS_KAFKA_TLS_CERT`, `MDS_KAFKA_TLS_KEY` and
+    /// `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` name, as `get` reads them; `None` when none is set.
+    ///
+    /// # Errors
+    /// The variable that is missing, and why it is needed.
+    pub fn from_lookup(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, (&'static str, &'static str)> {
+        let path = |variable| get(variable).map(PathBuf::from);
+        let key_passphrase = path("MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE");
+        let problem = "is not set; TLS needs both the certificate and the key";
+        match (path("MDS_KAFKA_TLS_CERT"), path("MDS_KAFKA_TLS_KEY")) {
+            (Some(cert), Some(key)) => Ok(Some(Self {
+                cert,
+                key,
+                key_passphrase,
+            })),
+            (Some(_), None) => Err(("MDS_KAFKA_TLS_KEY", problem)),
+            (None, Some(_)) => Err(("MDS_KAFKA_TLS_CERT", problem)),
+            (None, None) if key_passphrase.is_some() => Err(("MDS_KAFKA_TLS_KEY", problem)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
 /// The settings of one broker process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrokerConfig {

@@ -104,6 +104,9 @@ pub async fn start(
 ) -> Result<Process, StartError> {
     let tls = config.tls.as_ref().map(Tls::load).transpose();
     let tls = tls.map_err(StartError::Tls)?;
+    if tls.is_some() {
+        tracing::info!("the listener serves TLS only; a plaintext client is closed");
+    }
     let clients = cluster.sharing(CLIENT_CALLS);
     let commits = Commits::new(cluster.clone());
     let registry = Registry::new(cluster.clone());

@@ -1,7 +1,7 @@
 //! `DescribeConfigs`, `AlterConfigs` and `IncrementalAlterConfigs` over the catalog, and broker
 //! and broker-logger resources answered without it. Codes and messages are those a Kafka 3.9.1
 //! broker answered to the same requests.
-use crate::common::{Conn, Fake, Serving, Step};
+use crate::common::{Certified, Conn, Fake, Serving, Step};
 use crate::topics::{create, create_ok, creates, topic, with_configs};
 use mds_kafka_broker_core::ids::TopicNum;
 use mds_kafka_broker_storage::kv::{Cond, put};
@@ -923,5 +923,32 @@ async fn a_config_set_through_one_broker_is_seen_at_once_through_another() {
     assert_eq!(
         value(&mut first, "orders", "retention.ms").await.as_deref(),
         Some("604800000")
+    );
+}
+
+#[tokio::test]
+async fn a_broker_advertises_the_protocol_its_listener_serves() {
+    let certified = Certified::localhost();
+    let asked = || {
+        let keys: &[&str] = &["advertised.listeners"];
+        describing(vec![resource(BROKER, "0", Some(keys))], false, false)
+    };
+    let listeners =
+        |results: &[DescribeConfigsResult]| find(&results[0], "advertised.listeners").value.clone();
+    let with_tls = certified.serving().await;
+    let mut conn = certified.connect(&with_tls).await;
+    conn.api_versions(3, 1).await;
+    let answer = conn.call("app", 4, asked()).await;
+    assert_eq!(
+        listeners(answer.results.as_deref().unwrap_or_default()),
+        Some("SSL://host-0:9092".to_owned())
+    );
+    let plaintext = Serving::start().await;
+    let mut conn = plaintext.connect().await;
+    conn.api_versions(3, 1).await;
+    let results = describe(&mut conn, 4, asked()).await;
+    assert_eq!(
+        listeners(&results),
+        Some("PLAINTEXT://host-0:9092".to_owned())
     );
 }

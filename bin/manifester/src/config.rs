@@ -11,6 +11,9 @@
 //! | `MDS_KAFKA_LISTEN`       | broker role: where the Kafka listener binds                      | `0.0.0.0:9092`     |
 //! | `MDS_KAFKA_ADVERTISED`   | broker role: the `host:port` clients are told to connect to      | `localhost` and the bound port |
 //! | `MDS_ZONE`               | broker role: the zone the broker is in                           | none               |
+//! | `MDS_KAFKA_TLS_CERT`     | broker role: the PEM file of the certificate chain; with the key, the listener serves TLS only; `--tls-cert=` overrides it | none: plaintext |
+//! | `MDS_KAFKA_TLS_KEY`      | broker role: the PEM file of the private key; set both or neither; `--tls-key=` overrides it | none |
+//! | `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` | broker role: the file that holds the passphrase of an encrypted key; `--tls-key-passphrase-file=` overrides it | none |
 //! | `MDS_CLUSTER_ADDR`       | broker role: `host:port` of the pulicat server of `cluster`; required when the process has no pulicat role, ignored otherwise | - |
 //! | `MDS_GROUPS_ADDR`        | broker role: `host:port` of the pulicat server of `groups`; required when the process has no pulicat role, ignored otherwise | - |
 //! | `MDS_NUM_PARTITIONS`     | broker role: the partitions of an auto-created topic, if this broker opens the cluster first | `1` |
@@ -31,7 +34,7 @@
 //! | `MDS_STATIC_SECRET_KEY`  | broker role: fixed AWS secret key, for local use; needs the access key too | unset   |
 use crate::roles::Roles;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
-use mds_kafka_broker_server::config::BrokerConfig;
+use mds_kafka_broker_server::config::{BrokerConfig, TlsFiles};
 use pulicat_adapters::{S3Endpoint, StaticCredentials};
 use pulicat_server::config::{Config as PulicatConfig, Listen};
 use std::fmt::Display;
@@ -211,6 +214,7 @@ fn broker(
     }
     let mut broker = BrokerConfig::new(NodeId(node), host.to_owned(), port);
     broker.zone = get("MDS_ZONE").map(Zone);
+    broker.tls = TlsFiles::from_lookup(get).map_err(|(variable, why)| error(variable, why))?;
     broker.num_partitions = parsed(get, "MDS_NUM_PARTITIONS")?.unwrap_or(broker.num_partitions);
     if broker.num_partitions == 0 {
         return Err(error("MDS_NUM_PARTITIONS", "must be at least 1"));
@@ -502,6 +506,43 @@ mod tests {
         let config = config.unwrap();
         assert!(config.broker.is_none());
         assert_eq!(config.tables.len(), 2);
+    }
+
+    fn tls_of(vars: &[(&str, &str)]) -> Result<Option<TlsFiles>, String> {
+        let config = with_pulicat(vars).map_err(|e| e.variable)?;
+        Ok(config.broker.unwrap().broker.tls)
+    }
+
+    const CERT: (&str, &str) = ("MDS_KAFKA_TLS_CERT", "cert.pem");
+    const KEY: (&str, &str) = ("MDS_KAFKA_TLS_KEY", "key.pem");
+    const PASSPHRASE: (&str, &str) = ("MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE", "passphrase");
+
+    fn files_of(key_passphrase: Option<&str>) -> TlsFiles {
+        TlsFiles {
+            cert: CERT.1.into(),
+            key: KEY.1.into(),
+            key_passphrase: key_passphrase.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn the_broker_serves_tls_with_both_files_and_not_without_them() {
+        assert_eq!(tls_of(&[]), Ok(None));
+        assert_eq!(tls_of(&[CERT, KEY]), Ok(Some(files_of(None))));
+    }
+
+    #[test]
+    fn one_tls_file_without_the_other_names_the_missing_variable() {
+        assert_eq!(tls_of(&[CERT]), Err(KEY.0.to_owned()));
+        assert_eq!(tls_of(&[KEY]), Err(CERT.0.to_owned()));
+    }
+
+    #[test]
+    fn the_passphrase_file_is_carried_and_needs_a_key() {
+        let carried = Ok(Some(files_of(Some(PASSPHRASE.1))));
+        assert_eq!(tls_of(&[CERT, KEY, PASSPHRASE]), carried);
+        assert_eq!(tls_of(&[PASSPHRASE]), Err(KEY.0.to_owned()));
+        assert_eq!(tls_of(&[CERT, PASSPHRASE]), Err(KEY.0.to_owned()));
     }
 
     /// A reader of files that holds these.
