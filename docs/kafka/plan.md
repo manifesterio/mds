@@ -1204,8 +1204,11 @@ delete. The seal is such a job too (K89).
   `lw/{lane}/{window}` (new), a lane-window record; entries and window records at
   `d/{t}/{p}/l/{end}`; `gc/{due}/{object}` (new), the queue of lane files and index objects, beside
   E18's `gc/{run}/{due}/{seq}` for level-0 files; `cp/` removed. `lh/` and `ld/` come with E22.
-- S3: `ln/{lane}/{window}/{n}` (new), a lane file; `ix/{lane}/{window}/{job}` (new), an index
-  object; `wal/{run}/{seq}` as before.
+- S3: `ln/{lane}/{window}/{job}/{k}` (new), a lane file; `ix/{lane}/{window}/{job}` (new), an
+  index object; `wal/{run}/{seq}` as before.
+- Settled at C19-0 on 2027-01-01 (K103 to K107): the counter `jobs`, names by job, the three
+  states of a job, the planner finishing done splits in order, windows that never go back, the
+  lease and the NIC setting, and an entry's optional base.
 
 **Simulation:** E18's simulation gains the planner, workers, lane files and retention classes, with
 short settings (K47) and a fake S3 that records every request. Faults: a worker crash mid-split; a
@@ -1244,7 +1247,7 @@ restarted broker's cache miss.
 
 **Checkpoints:** each ends with `make check` and `make check-all` on the Air.
 - **Docs.** The decisions K80 to K100, design.md and this section.
-- **C19-0: types.** The new keys and their prost values, the function that gives a topic's class,
+- **C19-0: types.** Done (5f49cc7): 515 lines where 120 were planned. The new keys and their prost values, the function that gives a topic's class,
   the planner's and a job's state types, the signatures of the split, the closeout, the seal, the
   retention step and the lane step, the formats of a lane file's footer and of an index object,
   the cache of old data, the counters, and the simulation's additions. With a table of real calls,

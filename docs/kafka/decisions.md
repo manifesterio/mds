@@ -1499,3 +1499,81 @@ window's start. Decided on 2027-01-01.**
   reads `dead_ms`, and the key in the queue says when the file is due.
 - Rejected: writing `dead_ms` and keeping the position of the commit in two new fields.
 - Amends design.md's row of the split, which said `Put w/{f} with dead_ms`.
+
+**K103. A job's number comes from a counter, and its objects are named by it. Decided on
+2027-01-01.**
+- The key `jobs` holds the last job number given out. The planner writes it with `@v` in the
+  `Submit` that creates a job, so of two planners that plan at the same moment one aborts, reads
+  again and finds the other's job.
+- A lane file is `ln/{lane}/{window}/{job}/{k}`, where `k` counts the files that the job writes
+  into that lane-window from 0. An index object is `ix/{lane}/{window}/{job}` (K89).
+- A job has three states: reserved, written (its objects are complete in S3) and done (its rows
+  are in). A job that is taken over before it is written is replaced by a new job with a new
+  number, so no name is used twice, and the old names go into `gc/{due}/{object}` with their upload
+  ids, due after the reservation TTL. A job that is taken over once written keeps its number: the
+  new holder raises the epoch and goes on with the rows, which it reads from the footers of the
+  job's lane files or from its index object.
+- Every write of a job checks the version of `jb/{job}`, so a late write of an earlier holder
+  aborts.
+- The value at `gc/{due}/{object}` is the upload id as text, and empty when there is none.
+- Reason: design.md named a lane file `ln/{lane}/{window}/{n}` and did not say who gives `n` out.
+  With the job's number in the name no record gives names out, and K89's rule for index objects
+  holds for lane files too.
+- Rejected: a counter of files in `lw/{lane}/{window}`, which is one more Put for each lane-window
+  in every Plan. Job numbers from the clock, which two planners with different clocks can give
+  twice.
+- Amends K51 and K89, and design.md's keys.
+
+**K104. The planner finishes a split that is done, in the order of the ingest sequence. Decided on
+2027-01-01.**
+- A worker ends a split by marking its job done. The planner then finishes the done job whose
+  first file record follows the watermark: it queues the job's level-0 files in
+  `gc/{run}/{due}/{seq}`, lists the job's lane files in their `lw/{lane}/{window}` records, moves
+  `pl/wm` to the job's last record and deletes the job. More than 97 files take several `Submit`s,
+  and the last one moves the watermark.
+- A finish that is sent again after a crash can queue a file a second time, with a later due
+  time. The run then deletes an object that is gone, which counts as deleted (K67).
+- The planner finishes a closeout the same way: it puts the merged files in place of the inputs
+  in `lw/`, marks the lane-window merged and queues the inputs in `gc/{due}/{object}`.
+- Reason: splits run on several brokers and end out of order (K49), and the watermark says that
+  every record up to it is split, so it cannot pass a split that is not done. A level-0 file is
+  queued only when the watermark passes it, because brokers read it through their file records
+  until then. With one writer, `pl/wm` and `lw/` do not conflict.
+- Rejected: the worker's last `Submit` does it, as design.md said. A worker that ends early would
+  have to wait for the splits before it, or leave the step to a planner after a crash anyway.
+- Amends K50 and design.md's rows of the plan and the split. `lw/` gains the state merged, for a
+  slow lane's window after its closeout.
+
+**K105. A file's window is that of the newest commit time up to it in the ingest sequence.
+Decided on 2027-01-01.**
+- A window is 5 minutes of commit time (K91). The commit time is the clock of the broker that
+  committed the file (K66), and the clocks of brokers differ. So a file's window is the window of
+  its commit time, or the window of the file before it in the ingest sequence when that is later.
+- Windows then never go back along the ingest sequence. A window has closed, and its data is all
+  split, once the watermark has passed a file of a later window.
+- A file whose broker's clock is behind counts in a later window than its own clock says, so its
+  data is kept a little longer, never shorter.
+- Reason: with each file's own commit time, a broker with a slow clock could commit a file into a
+  window that is sealed already, and a sealed lane-window never changes (K52).
+- Rejected: a margin for the clocks before a window is sealed, which needs a bound on how far
+  clocks differ.
+
+**K106. A job's lease is 30 seconds, and the NIC's rate is a setting. Decided on 2027-01-01.**
+- A job's holder renews its lease while it works, with a write of `jb/{job}`. The planner takes a
+  job whose lease has ended. 30 seconds is a setting with the others of K47.
+- The 25% cap of K46 needs the rate of the broker's NIC. It is a setting, 25 Gbit/s by default,
+  and compaction may use a quarter of it in each direction.
+- Reason: design.md's knobs had no length for a lease and no rate for the NIC. A closeout of a
+  large window takes minutes, so a lease that is not renewed would end while the job still works.
+- Rejected: one long lease with no renewal, which leaves a crashed job unnoticed for its length.
+
+**K107. An entry may leave its base offset out. Decided on 2027-01-01.**
+- The row at `d/{t}/{p}/l/{end}` holds its base offset (K87). An entry without one holds a record
+  for every offset, and its offsets are `end - records..end`, as the entries of E16's tests are
+  written. The split always writes the base.
+- The row also says its level: a range, or the record of a window, an hour or a day (K90). An
+  index record holds its period and its bytes, and an entry for a level-0 file left in place
+  (K93) holds the lane and the window it counts in.
+- Reason: E16's tests write entries with a record count and no base, and their assertions stay as
+  they are.
+- Rejected: a base in every entry, which changes the fixtures of E16's tests.
