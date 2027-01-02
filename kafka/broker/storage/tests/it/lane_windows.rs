@@ -242,6 +242,7 @@ async fn a_finish_opens_a_lane_window_with_a_key_among_the_unsealed_in_window_or
         files: vec![lane_file(812, 40_960)],
         index: None,
         index_bytes: 0,
+        index_partitions: 0,
         freed: 0,
     };
     let fast = LaneWindow {
@@ -685,7 +686,7 @@ async fn the_end_of_a_seal_marks_its_lane_window_sealed_and_takes_it_off_the_uns
     let job = compaction.written(&job.unwrap()).await.unwrap().unwrap();
     let (job_at, lw_at) = (version(&fake, "jb/830"), version(&fake, BF9));
     let before = fake.submits().len();
-    assert!(compaction.sealed(&job).await.unwrap());
+    assert!(compaction.sealed(&job, 0).await.unwrap());
 
     let sealed = LaneWindowValue {
         state: LaneWindowState::Sealed.into(),
@@ -704,7 +705,10 @@ async fn the_end_of_a_seal_marks_its_lane_window_sealed_and_takes_it_off_the_uns
     let read = read(&compaction, "bf9").await;
     assert_eq!(read.index.as_deref(), Some("ix/bf9/5907/830"));
     assert_eq!((read.index_bytes, read.files.len()), (54_321, 0));
-    assert!(!compaction.sealed(&job).await.unwrap(), "the job is gone");
+    assert!(
+        !compaction.sealed(&job, 0).await.unwrap(),
+        "the job is gone"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -744,7 +748,7 @@ async fn a_seal_replaced_before_it_is_written_gives_its_lane_window_to_the_new_j
     );
     // The first holder's writes are refused, and it cannot end the seal.
     assert_eq!(compaction.written(&old).await.unwrap(), None);
-    assert!(!compaction.sealed(&old).await.unwrap());
+    assert!(!compaction.sealed(&old, 0).await.unwrap());
 
     // The old name is queued when the abandoned job is cleared.
     let left = compaction.jobs().await.unwrap().jobs.remove(0);
@@ -1069,9 +1073,9 @@ async fn the_end_of_a_seal_sent_again_after_a_lost_answer_changes_nothing_more()
     let (fake, compaction, job) = with_seal().await;
     let job = compaction.reserve(&job, vec![index()]).await.unwrap();
     let job = compaction.written(&job.unwrap()).await.unwrap().unwrap();
-    unanswered(&fake, BF9, compaction.sealed(&job)).await;
+    unanswered(&fake, BF9, compaction.sealed(&job, 0)).await;
     let (lw_at, before) = (version(&fake, BF9), fake.submits().len());
-    assert!(!compaction.sealed(&job).await.unwrap());
+    assert!(!compaction.sealed(&job, 0).await.unwrap());
     assert_eq!(fake.submits().len(), before, "the record names no job");
     assert_eq!(version(&fake, BF9), lw_at);
     let sealed = LaneWindowValue {
@@ -1083,4 +1087,15 @@ async fn the_end_of_a_seal_sent_again_after_a_lost_answer_changes_nothing_more()
     assert_eq!(stored::<LaneWindowValue>(&fake, BF9), sealed);
     assert_eq!(fake.keys(b"lo/"), Vec::<Vec<u8>>::new());
     assert_eq!(fake.keys(b"jb/"), Vec::<Vec<u8>>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_seal_writes_how_many_partitions_the_directory_of_its_index_object_lists() {
+    let (fake, compaction, job) = with_seal().await;
+    let job = compaction.reserve(&job, vec![index()]).await.unwrap();
+    let job = compaction.written(&job.unwrap()).await.unwrap().unwrap();
+    assert!(compaction.sealed(&job, 37).await.unwrap());
+    let stored = stored::<LaneWindowValue>(&fake, BF9);
+    assert_eq!(stored.index_partitions, 37);
+    assert_eq!(read(&compaction, "bf9").await.index_partitions, 37);
 }

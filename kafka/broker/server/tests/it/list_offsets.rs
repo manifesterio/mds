@@ -2,8 +2,8 @@
 //! special timestamps and the versions that answer them, and the partitions that fail on their own.
 //! The answers are those a Kafka 3.9.1 broker gave to the same requests.
 use crate::common::{Conn, EPOCH_MS, Serving, recorder};
-use crate::compaction::read::{settle, trim};
-use crate::compaction::split::entries;
+use crate::compaction::reads::rows::{settle, trim};
+use crate::compaction::workers::split::entries;
 use crate::compaction::{WINDOW, each_file, plan_when_due};
 use crate::fetch::{
     all_fast, compaction_of, gained, gets_after, left_in_place, object_name, of_t, put_object,

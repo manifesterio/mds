@@ -1,8 +1,8 @@
 //! Reads through the rows that a split, a closeout and a seal leave: entries, joined entries,
 //! window records and the entries of files left in place, each with the GETs it costs.
-use super::split::{batches_from, entries, reader};
-use super::{Setup, WINDOW, at, batch, each_file, fast, plan_when_due};
 use crate::common::recorder;
+use crate::compaction::workers::split::{batches_from, entries, reader};
+use crate::compaction::{Setup, WINDOW, at, batch, each_file, fast, plan_when_due};
 use crate::ranges::counted;
 use bytes::Bytes;
 use futures::future::join;

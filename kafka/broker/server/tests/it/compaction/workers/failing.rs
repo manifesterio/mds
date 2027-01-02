@@ -1,8 +1,8 @@
 //! A closeout or a seal whose round fails: it is marked failing in its record once and counted
 //! each time, its broker runs its other jobs first, and the planner gives its holder another.
-use super::closed::{held, one_lane_each, six_lane_windows};
-use super::{Setup, at, batch, each_file};
 use crate::common::{recorder, value};
+use crate::compaction::planner::closed::{held, one_lane_each, six_lane_windows};
+use crate::compaction::{Setup, at, batch, each_file};
 use mds_kafka_broker_core::ids::NodeId;
 use mds_kafka_broker_server::compaction::{Compactor, JobError, Planner};
 use mds_kafka_broker_storage::values::{JobState, LaneWindowState};

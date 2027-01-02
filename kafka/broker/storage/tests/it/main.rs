@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod commits;
 pub mod common;
 pub mod compaction;
+pub mod dead;
 pub mod declared;
 pub mod files;
 pub mod garbage;

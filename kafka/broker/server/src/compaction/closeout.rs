@@ -1,7 +1,7 @@
 //! The worker of a closeout: it reads the footers of the files of a slow lane's window, lays them
 //! out again with each partition's ranges joined, copies the bytes span by span, and swaps the
 //! entries. Every write of the job checks that it still holds it.
-use super::split::{held, range_rows};
+use super::job::{held, range_rows};
 use super::{Compactor, JobError};
 use bytes::{Buf, Bytes};
 use mds_kafka_broker_core::lanes::Knobs;

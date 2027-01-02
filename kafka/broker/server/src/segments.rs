@@ -48,7 +48,8 @@ impl Segments {
     /// everyone who asks meanwhile, and kept. A GET that fails is not kept.
     ///
     /// # Errors
-    /// The GET failed or took 5 s, or the file is shorter than `range`.
+    /// The GET failed or took 5 s, S3 has no such file, which is `Missing`, or the file is
+    /// shorter than `range`.
     pub async fn read(&self, file: FileName, range: Range<u64>) -> Result<Bytes, FileError> {
         let whole = self.whole(file).await?;
         let wanted = usize::try_from(range.start)
@@ -75,7 +76,11 @@ impl Segments {
             self.hits.increment(1);
         }
         let entry = read.await;
-        let entry = entry.map_err(|error| FileError::Unavailable(error.to_string()))?;
+        // The error of the GET itself, so that a file that S3 does not have is known as one.
+        let entry = entry.map_err(|error| {
+            let of_get = error.downcast_ref::<FileError>().cloned();
+            of_get.unwrap_or_else(|| FileError::Unavailable(error.to_string()))
+        })?;
         Ok(entry.value().clone())
     }
 }

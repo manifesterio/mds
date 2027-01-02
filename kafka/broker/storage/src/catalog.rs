@@ -437,14 +437,21 @@ impl Catalog {
     }
 
     /// Clears what is left of a deleted topic, one Submit a call: up to 100 of the keys of its
-    /// partitions, or, once none are left, its deleted-topic record. Whether that record is left;
-    /// the caller calls again until it is not. Nothing is checked: a commit and a move of a log
-    /// start both require the topic's record, and the number is not given out again, so the keys
-    /// never come back.
+    /// partitions, then up to 100 of the lanes of its partitions, and with the last of those its
+    /// deleted-topic record. Whether that record is left; the caller calls again until it is
+    /// not. Nothing is checked: a commit and a move of a log start both require the topic's
+    /// record, and the number is not given out again, so the keys of its partitions never come
+    /// back.
     pub async fn clear_deleted(&self, num: TopicNum) -> Result<bool, StoreError> {
         let data = keys::topic_data(num);
-        let page = self.kv.first(&data, CLEARED_AT_ONCE, Linearizable).await?;
-        let cleared = page.is_empty();
+        let mut page = self.kv.first(&data, CLEARED_AT_ONCE, Linearizable).await?;
+        let mut cleared = page.is_empty();
+        if cleared {
+            let lanes = keys::lanes_of_topic(num);
+            page = self.kv.first(&lanes, CLEARED_AT_ONCE, Linearizable).await?;
+            // A full page leaves no room for the record.
+            cleared = page.len() < CLEARED_AT_ONCE as usize;
+        }
         let mut gone: Vec<Vec<u8>> = page.into_iter().map(|entry| entry.key).collect();
         if cleared {
             gone.push(keys::deleted_topic(num));

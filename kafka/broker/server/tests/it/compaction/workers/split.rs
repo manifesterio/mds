@@ -1,5 +1,5 @@
 //! A split: what it writes, what the next plan does with it, and what a reader sees.
-use super::{MIB, Setup, at, batch, lane_name, plan_when_due};
+use crate::compaction::{MIB, Setup, at, batch, lane_name, plan_when_due};
 use bytes::Bytes;
 use mds_kafka_broker_core::fetch::pick;
 use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};

@@ -1,5 +1,5 @@
 //! A split reads each level-0 file with one GET of its own, beside the files a broker keeps.
-use super::{Setup, at, batch, plan_when_due};
+use crate::compaction::{Setup, at, batch, plan_when_due};
 use mds_kafka_broker_core::ids::FileName;
 use mds_kafka_broker_core::lanes::Knobs;
 use mds_kafka_broker_server::compaction::Planner;
@@ -12,7 +12,7 @@ async fn a_split_reads_each_file_once_and_leaves_the_kept_files_as_they_were() {
         setup.commit(&[(at(orders, 0), 1, batch(1, 200))]).await;
     }
     let [kept, other] = [1, 2].map(|seq| FileName {
-        run: super::RUN,
+        run: crate::compaction::RUN,
         seq,
     });
     let bytes = setup.bucket.object("c1/wal/42/1").await.unwrap();

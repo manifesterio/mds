@@ -1,7 +1,7 @@
 //! The closeout of a slow lane's window once it has closed: its files become one, with each
 //! partition's ranges joined, and the entries are swapped for those of the new file.
 use super::split::{batches_from, entries, reader};
-use super::{Setup, WINDOW, at, batch, each_file, lane_name};
+use crate::compaction::{Setup, WINDOW, at, batch, each_file, lane_name};
 use mds_kafka_broker_core::ids::{NodeId, TopicPartition};
 use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, RetentionClass, Window};
 use mds_kafka_broker_server::compaction::{Compactor, JobError, Planner};

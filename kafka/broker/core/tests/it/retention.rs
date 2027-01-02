@@ -3,7 +3,7 @@
 //! records no partition needs any more.
 use mds_kafka_broker_core::configs::ConfigOverrides;
 use mds_kafka_broker_core::ids::IngestSeq;
-use mds_kafka_broker_core::retention::{LogSlice, Retention, trim_point};
+use mds_kafka_broker_core::retention::{LogRow, LogSlice, Retention, trim_point};
 
 const NOW: u64 = 1_000_000;
 
@@ -191,4 +191,173 @@ fn the_trim_point_is_the_first_live_slice_of_any_partition() {
         let point = trim_point(logs.iter().copied(), IngestSeq(as_of));
         assert_eq!(point, IngestSeq(expected), "{step}");
     }
+}
+
+const DAY: u64 = 86_400_000;
+
+/// A time far enough from 0 that a window can have ended days before it.
+const LATER: u64 = 100 * DAY;
+
+/// Rows of 100 bytes, each the offset it ends at and how long ago its window ended, `None` for an
+/// entry, whose window is not sealed.
+fn rows(ends: &[(u64, Option<u64>)]) -> Vec<LogRow> {
+    let rows = ends.iter().map(|&(end, ago)| LogRow {
+        end,
+        bytes: 100,
+        closed_ms: ago.map(|ago| LATER - ago),
+    });
+    rows.collect()
+}
+
+/// Checks where a log of these rows starts after a pass at [`LATER`], for each of `steps`.
+#[track_caller]
+fn starts_over(rows: &[LogRow], steps: &[Row]) {
+    for &(step, ms, bytes, start, expected) in steps {
+        let after = Retention { ms, bytes }.start_over_rows(rows, start, LATER);
+        assert_eq!(after, expected, "{step}");
+    }
+}
+
+#[test]
+fn a_window_that_ended_longer_ago_than_retention_ms_goes_and_the_first_that_did_not_stays() {
+    let two = rows(&[(1_100, Some(8 * DAY)), (1_500, Some(6 * DAY))]);
+    starts_over(
+        &two,
+        &[
+            ("7 days", Some(7 * DAY), None, 1_000, 1_100),
+            ("no limit", None, None, 1_000, 1_000),
+            (
+                "an age equal to the limit stays",
+                Some(8 * DAY),
+                None,
+                1_000,
+                1_000,
+            ),
+            ("a millisecond less", Some(8 * DAY - 1), None, 1_000, 1_100),
+            ("both are older: the end", Some(0), None, 1_000, 1_500),
+        ],
+    );
+    let mixed = rows(&[(10, Some(400)), (20, Some(100)), (30, Some(400))]);
+    starts_over(
+        &mixed,
+        &[("an old one behind a new one stays", Some(300), None, 0, 10)],
+    );
+}
+
+#[test]
+fn an_entry_is_never_passed_and_no_sealed_window_after_it_is() {
+    let entry_first = rows(&[(1_100, None), (1_500, Some(8 * DAY))]);
+    starts_over(
+        &entry_first,
+        &[
+            (
+                "older than the retention",
+                Some(7 * DAY),
+                None,
+                1_000,
+                1_000,
+            ),
+            ("any age is", Some(0), None, 1_000, 1_000),
+            ("nothing need be left", None, Some(0), 1_000, 1_000),
+            ("both limits", Some(0), Some(0), 1_000, 1_000),
+        ],
+    );
+    let entry_second = rows(&[(10, Some(400)), (20, None), (30, Some(400))]);
+    starts_over(
+        &entry_second,
+        &[
+            ("the window before it goes", Some(0), None, 0, 10),
+            ("by its bytes too", None, Some(0), 0, 10),
+            ("a start at the entry stays", Some(0), Some(0), 10, 10),
+        ],
+    );
+}
+
+#[test]
+fn the_oldest_windows_go_while_the_bytes_left_stay_at_or_above_retention_bytes() {
+    let four = rows(&[(10, Some(0)), (20, Some(0)), (30, Some(0)), (40, Some(0))]);
+    starts_over(
+        &four,
+        &[
+            ("as large as the limit", None, Some(400), 0, 0),
+            ("less would be left than the limit", None, Some(301), 0, 0),
+            ("the limit is left", None, Some(300), 0, 10),
+            ("more than the limit is left", None, Some(201), 0, 10),
+            ("nothing need be left: the end", None, Some(0), 0, 40),
+        ],
+    );
+    let aged = rows(&[
+        (10, Some(400)),
+        (20, Some(300)),
+        (30, Some(200)),
+        (40, Some(100)),
+    ]);
+    starts_over(
+        &aged,
+        &[
+            ("the size lets one more go", Some(299), Some(100), 0, 30),
+            ("the size lets fewer go", Some(299), Some(300), 0, 20),
+        ],
+    );
+}
+
+#[test]
+fn over_rows_the_start_never_goes_back_and_the_row_that_holds_it_is_passed_to_its_end() {
+    let four = rows(&[
+        (10, Some(400)),
+        (20, Some(300)),
+        (30, Some(200)),
+        (40, Some(100)),
+    ]);
+    starts_over(
+        &four,
+        &[
+            ("older ones are gone already", Some(300), None, 20, 20),
+            (
+                "two are left, as large as the limit",
+                None,
+                Some(200),
+                20,
+                20,
+            ),
+            ("two are left, and one may go", None, Some(100), 20, 30),
+            ("a start inside a row stays", Some(300), None, 25, 25),
+            ("such a row counts whole", None, Some(200), 25, 25),
+            ("and goes whole", Some(199), None, 25, 30),
+            ("an empty log", Some(0), Some(0), 40, 40),
+            ("a start past every row", Some(0), Some(0), 50, 50),
+        ],
+    );
+    starts_over(&[], &[("no row", Some(0), Some(0), 7, 7)]);
+}
+
+#[test]
+fn a_window_that_ends_after_now_is_not_passed_and_nothing_after_it_is() {
+    // The current window, which a file left in place counts in, ends up to a window ahead, and
+    // a planner whose clock is ahead may have sealed a window that ends ahead of this clock.
+    let ahead = [
+        LogRow {
+            end: 10,
+            bytes: 100,
+            closed_ms: Some(LATER - 400),
+        },
+        LogRow {
+            end: 20,
+            bytes: 100,
+            closed_ms: Some(LATER + 300_000),
+        },
+        LogRow {
+            end: 30,
+            bytes: 100,
+            closed_ms: Some(LATER - 400),
+        },
+    ];
+    starts_over(
+        &ahead,
+        &[
+            ("the one before it goes", Some(0), None, 0, 10),
+            ("from it on nothing goes", Some(0), None, 10, 10),
+            ("whatever the limit", Some(u64::MAX), None, 0, 0),
+        ],
+    );
 }

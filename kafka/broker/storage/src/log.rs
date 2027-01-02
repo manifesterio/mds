@@ -2,7 +2,7 @@
 //! into other objects, and the files committed.
 use crate::files::Slice;
 use crate::keys;
-use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, check, corrupt, put};
+use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, check, corrupt, delete, put};
 use crate::values::{EntryValue, FileRecordValue, RowLevel, decode_counter, encode_counter};
 use futures::future::try_join_all;
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicNum, TopicPartition};
@@ -58,6 +58,14 @@ pub struct SplitEntry {
     /// What the row points at: for a window record `range` is its partition's block of the index
     /// object `object`.
     pub level: RowLevel,
+    /// The version of the row's key, which a delete of the row checks.
+    pub version: Version,
+    /// The window of a window record, and the one that a file left in place counts in.
+    pub period: u64,
+    /// The bytes of the records it covers.
+    pub bytes: u64,
+    /// Whether it points at a level-0 file left in place.
+    pub left: bool,
 }
 
 /// The logs of one cluster, read from pulicat. Cheap to clone.
@@ -140,6 +148,28 @@ impl Logs {
         let (rows, after) = (keys::entries(at), keys::entry(at, offset));
         let found = self.kv.scan_after(&rows, after, consistency).await?;
         found.iter().map(split_entry).collect()
+    }
+
+    /// The first `most` rows of `at`, the oldest first, at the newest state, in one call.
+    pub async fn oldest_rows(
+        &self,
+        at: TopicPartition,
+        most: u32,
+    ) -> Result<Vec<SplitEntry>, StoreError> {
+        let newest = Consistency::Linearizable;
+        let found = self.kv.first(&keys::entries(at), most, newest).await?;
+        found.iter().map(split_entry).collect()
+    }
+
+    /// Deletes up to 100 rows, of any partitions, each the offset its key holds and the version
+    /// it was read at, in one Submit. Whether it committed: when a row changed since, none goes.
+    pub async fn delete_rows(
+        &self,
+        rows: &[(TopicPartition, u64, Version)],
+    ) -> Result<bool, StoreError> {
+        let gone = |&(at, end, read): &(_, _, _)| delete(keys::entry(at, end), Cond::Version(read));
+        let submitted = self.kv.submit(rows.iter().map(gone).collect()).await?;
+        Ok(matches!(submitted, Submitted::Committed { .. }))
     }
 
     /// The file records after `seq`, in order.
@@ -237,6 +267,7 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
     let base =
         base.ok_or_else(|| corrupt(key, "a base past the end, or more records than offsets"))?;
     let level = RowLevel::try_from(value.level).map_err(|e| corrupt(key, e))?;
+    let ranged = level == RowLevel::Range;
     let range_end = value
         .start
         .checked_add(value.len)
@@ -248,6 +279,10 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
         range: value.start..range_end,
         max_timestamp_ms: value.max_timestamp_ms,
         level,
+        version: entry.version,
+        period: value.period,
+        bytes: if ranged { value.len } else { value.bytes },
+        left: value.left_in_lane.is_some(),
     })
 }
 

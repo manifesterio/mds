@@ -2,7 +2,7 @@
 //! from the footers of its files, and swaps each partition's entries for window records. Every
 //! write of the job checks that it still holds it.
 use super::closeout::lane_files;
-use super::split::held;
+use super::job::held;
 use super::{Compactor, JobError};
 use mds_kafka_broker_core::ids::{TopicNum, TopicPartition};
 use mds_kafka_broker_core::lanes::Window;
@@ -41,7 +41,8 @@ impl Compactor {
         let swaps = window_swaps(&object.name, window, &index);
         let job = self.swap_all(job, &swaps, &mut since).await?;
         self.room().await;
-        let sealed = self.tools.compaction.sealed(&job).await?;
+        let partitions = u32::try_from(index.0.partitions.len()).unwrap_or(u32::MAX);
+        let sealed = self.tools.compaction.sealed(&job, partitions).await?;
         sealed.then_some(()).ok_or(JobError::Taken)
     }
 

@@ -1,7 +1,7 @@
 //! A partition that changes its lane: the change is pinned to a file record, so a split writes its
 //! records to the same lanes whenever it runs.
-use super::split::entries;
-use super::{MIB, Setup, at, batch, lane_name, plan_when_due};
+use crate::compaction::workers::split::entries;
+use crate::compaction::{MIB, Setup, at, batch, lane_name, plan_when_due};
 use mds_kafka_broker_core::configs::ConfigOverrides;
 use mds_kafka_broker_core::ids::{TopicName, TopicPartition};
 use mds_kafka_broker_core::lanes::{Knobs, RateClass, RetentionClass};

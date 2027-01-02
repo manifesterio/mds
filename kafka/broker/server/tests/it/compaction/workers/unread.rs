@@ -1,6 +1,6 @@
 //! A level-0 file that a split cannot read, or whose bytes do not fit its record.
 use super::split::entries;
-use super::{Setup, at, batch, lane_name, plan_when_due};
+use crate::compaction::{Setup, at, batch, lane_name, plan_when_due};
 use bytes::Bytes;
 use mds_kafka_broker_core::ids::{IngestSeq, NodeId, TopicPartition};
 use mds_kafka_broker_core::lanes::{Knobs, RateClass, RetentionClass};

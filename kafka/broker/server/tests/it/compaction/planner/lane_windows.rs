@@ -1,5 +1,5 @@
 //! A split touches no more lane-windows than one file can: 120 lanes in one window.
-use super::{Setup, at, batch, plan_when_due};
+use crate::compaction::{Setup, at, batch, plan_when_due};
 use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};
 use mds_kafka_broker_core::lanes::{Knobs, Lane, RateClass, RetentionClass};
 use mds_kafka_broker_server::compaction::Planner;

@@ -3,7 +3,7 @@
 //! seal of the lane-windows whose window has closed. All it keeps between two plans is what
 //! [`Planner`] holds.
 use super::{Compactor, Planner, left_in_place, millis};
-use mds_kafka_broker_core::ids::{IngestSeq, NodeId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::ids::{IngestSeq, TopicNum, TopicPartition};
 use mds_kafka_broker_core::lanes::{Lane, RateClass, RetentionClass, Window};
 use mds_kafka_broker_storage::compaction::{
     CHANGED_LANES_AT_ONCE, Job, Jobs, LaneFile, LastJob, PartitionLane, Work,
@@ -39,7 +39,10 @@ struct Split {
 impl Compactor {
     /// One plan, on the planner: reads the watermark, the jobs and the file records after the
     /// watermark; finishes the done splits in the order of the ingest sequence, which moves the
-    /// watermark, queues their level-0 files and lists their lane files; reassigns expired
+    /// watermark, queues their level-0 files and lists their lane files; deletes the file
+    /// records up to the watermark, the oldest first, when the watermark is past the one it
+    /// last did so at, so that a broker reads what they listed through the rows, long before
+    /// a file that was queued is deleted; reassigns expired
     /// leases; counts each partition's bytes, which sets its rate class; plans the next split
     /// with the lanes that are new or change; and then plans on the windows that have closed.
     ///
@@ -60,7 +63,17 @@ impl Compactor {
             }));
         }
         let finished = self.finish(jobs.watermark, &mut jobs.jobs, &records);
-        let finished = finished.await? > jobs.watermark;
+        let watermark = finished.await?;
+        // Also by a planner that finished nothing, in its first plan: one that stopped between
+        // the finish and this left the records to the next one.
+        if watermark > planner.trimmed {
+            self.room().await;
+            while self.tools.compaction.trim(watermark).await? {
+                self.room().await;
+            }
+            planner.trimmed = watermark;
+        }
+        let finished = watermark > jobs.watermark;
         if self.reassign(planner, &jobs.jobs).await? || finished {
             jobs = self.tools.compaction.jobs().await?;
         }
@@ -93,11 +106,6 @@ impl Compactor {
         let ahead = start.saturating_sub(self.now_ms());
         let ahead = f64::from(u32::try_from(ahead).unwrap_or(u32::MAX));
         metrics::gauge!("kafka_window_ahead_ms").set(ahead);
-    }
-
-    /// The window of this planner's own clock.
-    pub(super) fn own_window(&self) -> Window {
-        Window::of(self.now_ms(), Window::default(), &self.tools.knobs)
     }
 
     /// Finishes the splits that are done, from the one that follows the watermark on, as long as
@@ -212,21 +220,6 @@ impl Compactor {
         Ok(())
     }
 
-    /// The live broker that `may` take a job and holds the fewest jobs that are not done, of
-    /// several the one with the lowest node id.
-    pub(super) fn place(&self, jobs: &[Job], may: impl Fn(NodeId) -> bool) -> Option<NodeId> {
-        let held = |node| {
-            let open = jobs
-                .iter()
-                .filter(|job| matches!(job.state, JobState::Reserved | JobState::Written));
-            open.filter(|job| job.lease.node == node).count()
-        };
-        let live = self.tools.live.borrow();
-        let free = live.iter().filter(|broker| may(broker.node_id));
-        let least = free.min_by_key(|broker| held(broker.node_id));
-        least.map(|broker| broker.node_id)
-    }
-
     /// Adds the records not counted yet to each partition's bytes in their window. At the first
     /// record of a later window, the window that closed sets the rate classes, if it was counted
     /// from its start.
@@ -253,6 +246,7 @@ impl Compactor {
                 window,
                 planned: window,
                 seen: std::mem::take(&mut planner.seen),
+                trimmed: planner.trimmed,
                 ..Planner::default()
             };
         }

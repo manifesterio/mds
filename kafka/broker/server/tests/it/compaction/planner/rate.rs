@@ -1,5 +1,5 @@
 //! A partition's rate class at a window's start, by its bytes in the window that closed.
-use super::{MIB, Setup, at, lane_name, plan_when_due};
+use crate::compaction::{MIB, Setup, at, lane_name, plan_when_due};
 use mds_kafka_broker_core::ids::TopicPartition;
 use mds_kafka_broker_core::lanes::{Knobs, RateClass, RetentionClass};
 use mds_kafka_broker_server::compaction::Planner;

@@ -1305,6 +1305,32 @@ restarted broker's cache miss.
   `wal/` object of a file left in place outlives the deletion of level-0 files; and the
   outputs of a replaced closeout or seal are not deleted while a row of its half-done swap
   points at them.
+- **Settled for C19d on 2027-01-02** (amendments of K73, K92, K104 and K105). C19d runs in two
+  halves with a stop between them: first retention over windows, the lane step, the deletion
+  of objects and of file records, the read fallbacks and the loops, started by no broker; then
+  the switch, with only what the whole-cluster simulation needs to stay green (its 12 new
+  checkers and planted bugs stay in C19e). E18's tests of retention over file records and of
+  the trim go with that code, and each behaviour that stays gets a new test over windows. E19
+  starts on an empty cluster: a cluster with E18 data is not switched in place. The window
+  length is not a setting.
+- **Left by the read of C19d's design (2027-01-02), for C19e, measured first:** a new planner
+  reads every sealed lane-window's index object (about 32,000 GETs at the benchmark at 7 days,
+  11 to 27 minutes by calculation) and keeps about 3 KB for each; lanes of topics with no time
+  limit or with compaction only get a lane record a window for ever (about 207,000 after 30
+  days with 24 such lanes), which the scan of every pass reads, until E22; after the switch no
+  log start moves while the watermark stands still, and a plan reads every file record after
+  the watermark each second, so C19e bounds that read and adds an alarm on the watermark's
+  age; a `la/` record can come back after its topic is cleared.
+- **Left by the read of C19d's code (2027-01-02).** For the switch: a run deletes its own
+  level-0 files, so it checks that no file record up to the watermark is left before it
+  deletes any; the pass and the plan run as tasks that do not take each other down; an
+  interval of the pass near or above the GC delay puts reads of newly split data on the
+  fallback. For C19e, measured first: a split that waits on a file S3 does not answer never
+  ends its round, so the planner's seals wait behind it; a failing closeout or seal never runs
+  while its broker gets a split every round; every broker makes three Linearizable calls a
+  second to look for work; the directories a planner keeps grow with the partitions of a lane
+  (about 200 KB a lane-window at 5,000 partitions, calculated); uploads started just before a
+  broker stops are named by nothing.
 - **C19e: simulation, benchmark and gates.** The simulation with the rules above and their planted
   bugs; a benchmark-load measurement on SeaweedFS on the Air; with E18's compose setup, a sustained
   OpenMessaging Benchmark run with compaction on, reporting rows in pulicat, copies per byte and

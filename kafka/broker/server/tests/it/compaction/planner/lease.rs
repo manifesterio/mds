@@ -1,8 +1,8 @@
 //! A job whose lease ended: replaced before it is written, taken over after, and its first
 //! holder refused.
-use super::split::entries;
-use super::{Setup, at, batch, plan_when_due};
 use crate::common::Fault;
+use crate::compaction::workers::split::entries;
+use crate::compaction::{Setup, at, batch, plan_when_due};
 use mds_kafka_broker_core::ids::{IngestSeq, NodeId};
 use mds_kafka_broker_core::lanes::{JobId, Knobs};
 use mds_kafka_broker_server::compaction::{Compactor, JobError, Planner};

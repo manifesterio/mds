@@ -149,11 +149,14 @@ impl Reader {
     /// The stored stretch that holds `offset` of `at`, which must lie within `bounds`.
     ///
     /// The file records the broker holds in memory come first. When they hold `offset`, the
-    /// stretch is the slice that has it. When they do not, the rows of `at` are searched from
-    /// the key just after `offset` for the first one that ends past it, and it is read through,
-    /// as [`Reader::through`] does, only if it begins at or before `offset`. Otherwise `offset`
-    /// is in data not yet copied elsewhere: the file records after the ones held are read from
-    /// pulicat, and the slice that holds `offset` is read from its file.
+    /// stretch is the slice that has it; when S3 has no such file, the row that holds `offset`
+    /// at the newest state of pulicat is read through in its place, and the records that were
+    /// deleted are dropped, as this broker's pass drops them. When they do not,
+    /// the rows of `at` are searched from the key just after `offset` for the first one that
+    /// ends past it, and it is read through, as [`Reader::through`] does, only if it begins at
+    /// or before `offset`. Otherwise `offset` is in data not yet copied elsewhere: the file
+    /// records after the ones held are read from pulicat, and the slice that holds `offset` is
+    /// read from its file.
     ///
     /// # Errors
     /// Pulicat could not be read, the GET of an object failed or took 5 s, or `offset` was trimmed
@@ -178,17 +181,27 @@ impl Reader {
                 range,
                 base,
                 records,
-            } => {
-                let bytes = self.segments.read(file, range).await;
-                let bytes = bytes.map_err(ReadError::File)?;
-                Ok(Stretch {
+            } => match self.segments.read(file, range).await {
+                Ok(bytes) => Ok(Stretch {
                     base,
                     records,
                     bytes,
                     served: Served::Unsplit,
                     numbered: false,
-                })
-            }
+                }),
+                // A record is held until this broker's pass drops it. Its file is split by
+                // then, and may be deleted: the rows hold the offset.
+                Err(error @ FileError::Missing(_)) => {
+                    let Some(row) = self.row(at, offset, Consistency::Linearizable).await? else {
+                        return Err(self.failed(at, offset, error).await);
+                    };
+                    // As the pass would, so that the next read asks for no file.
+                    let dropped = self.watermarks.drop_trimmed().await;
+                    dropped.map_err(ReadError::Store)?;
+                    self.through(at, offset, &row, i64::MIN).await
+                }
+                Err(error) => Err(ReadError::File(error)),
+            },
             Lookup::Before | Lookup::Behind => self.entry(at, offset).await,
         }
     }
@@ -204,19 +217,41 @@ impl Reader {
         self.logs.rows_after(at, from, newest).await
     }
 
-    /// The stretch of the row of `at` that holds `offset`: the first row that ends past it, when
-    /// it begins at or before it.
+    /// The stretch of the row of `at` that holds `offset`. The row is looked up on a replica of
+    /// pulicat first, and at its newest state when the replica shows none: a record leaves this
+    /// broker's memory once its rows are in, and a replica that is behind does not show them yet.
     async fn entry(&self, at: TopicPartition, offset: u64) -> Result<Stretch, ReadError> {
-        let row = self
-            .logs
-            .entry_after(at, offset, Consistency::Stale)
-            .await
-            .map_err(ReadError::Store)?;
-        let Some(row) = row.filter(|row| row.base <= offset) else {
-            let why = self.why_missing(at, offset).await;
-            return Err(why.unwrap_or_else(ReadError::Store));
-        };
-        self.through(at, offset, &row, i64::MIN).await
+        for consistency in [Consistency::Stale, Consistency::Linearizable] {
+            if let Some(row) = self.row(at, offset, consistency).await? {
+                return self.through(at, offset, &row, i64::MIN).await;
+            }
+        }
+        let why = self.why_missing(at, offset).await;
+        Err(why.unwrap_or_else(ReadError::Store))
+    }
+
+    /// The row of `at` that holds `offset`, as a read at `consistency` shows it: the first row
+    /// that ends past it, when it begins at or before it.
+    async fn row(
+        &self,
+        at: TopicPartition,
+        offset: u64,
+        consistency: Consistency,
+    ) -> Result<Option<SplitEntry>, ReadError> {
+        let row = self.logs.entry_after(at, offset, consistency).await;
+        Ok(row
+            .map_err(ReadError::Store)?
+            .filter(|row| row.base <= offset))
+    }
+
+    /// What a read of `offset` of `at` whose GET failed with `error` answers. The bounds are read
+    /// again at the newest state, and held: when the log starts past the offset by now, it was
+    /// trimmed, and its object may be deleted. Otherwise the object cannot be read.
+    async fn failed(&self, at: TopicPartition, offset: u64, error: FileError) -> ReadError {
+        match self.watermarks.fresh(at).await {
+            Ok(bounds) if offset < bounds.start => ReadError::Trimmed(bounds),
+            _ => ReadError::File(error),
+        }
     }
 
     /// The stretch that holds `offset` of `at`, read through `row`, which holds it. An entry is
@@ -234,7 +269,8 @@ impl Reader {
     ///
     /// # Errors
     /// The GET of an object failed or took 5 s, the bytes read are not those of the row, or what
-    /// is stored leads to no range that holds `offset`.
+    /// is stored leads to no range that holds `offset`. When a GET failed and the log starts past
+    /// `offset` by now, `offset` was trimmed.
     pub async fn through(
         &self,
         at: TopicPartition,
@@ -251,8 +287,10 @@ impl Reader {
             RowLevel::Hour | RowLevel::Day => return Err(fault("row of a level that is read")),
         };
         if served == Served::Window && newest >= floor {
-            let index = self.ranges.index(&row.object, served).await;
-            let index = index.map_err(ReadError::File)?;
+            let index = match self.ranges.index(&row.object, served).await {
+                Ok(index) => index,
+                Err(error) => return Err(self.failed(at, offset, error).await),
+            };
             let within = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
             let block = index.get(within(range.start)..within(range.end));
             let block = block.ok_or_else(|| fault("block inside its index object"))?;
@@ -275,8 +313,10 @@ impl Reader {
         let bytes = if newest < floor {
             Bytes::new()
         } else {
-            let read = self.ranges.read(&object, range, served).await;
-            let bytes = read.map_err(ReadError::File)?;
+            let bytes = match self.ranges.read(&object, range, served).await {
+                Ok(bytes) => bytes,
+                Err(error) => return Err(self.failed(at, offset, error).await),
+            };
             // Batches that carry no offsets are given theirs by counting from the row's base. The
             // records of them all are counted here, whatever part of them a read then takes, so
             // that no record is ever given an offset outside its row.

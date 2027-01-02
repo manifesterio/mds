@@ -366,6 +366,9 @@ pub struct LaneWindowValue {
     /// The size of its index object, whose directory is read from its end.
     #[prost(uint64, tag = "6")]
     pub index_bytes: u64,
+    /// How many partitions the directory of its index object lists, as its seal wrote it.
+    #[prost(uint32, tag = "7")]
+    pub index_partitions: u32,
 }
 
 /// One lane file of a window: the job that wrote it, its number in that job and its size.

@@ -1,7 +1,7 @@
 //! The level-0 files a finish queued are deleted by the background jobs of the run that wrote
 //! them, once the delay has passed.
-use super::{SPLIT_DELAY, Setup, plan_when_due};
 use crate::common::Serving;
+use crate::compaction::{SPLIT_DELAY, Setup, plan_when_due};
 use crate::jobs::{produce, with_topics};
 use mds_kafka_broker_core::lanes::Knobs;
 use mds_kafka_broker_server::compaction::Planner;

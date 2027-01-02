@@ -1,5 +1,5 @@
 //! The next split: when it is due, which files it takes, who gets it, and the lanes it writes.
-use super::{MIB, SPLIT_DELAY, Setup, at, batch, lane_name, plan_when_due};
+use crate::compaction::{MIB, SPLIT_DELAY, Setup, at, batch, lane_name, plan_when_due};
 use mds_kafka_broker_core::ids::{IngestSeq, NodeId, TopicNum};
 use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, RetentionClass, Window};
 use mds_kafka_broker_server::compaction::Planner;
@@ -238,7 +238,7 @@ async fn a_new_planner_counts_windows_on_from_that_of_the_last_split_file() {
     assert_eq!(planner.window, Window(5));
     compactor.work().await.unwrap();
     let lane = lane_name(RetentionClass::B, RateClass::Slow, partition);
-    let found = super::split::entries(&setup, partition);
+    let found = crate::compaction::workers::split::entries(&setup, partition);
     assert_eq!(found[0].1.object, format!("ln/{lane}/5/1/0"));
     compactor.plan(&mut planner).await.unwrap();
     assert_eq!(setup.fake.value(b"pl/w"), Some(encode_counter(5)));
@@ -270,7 +270,7 @@ async fn the_window_of_a_finish_is_not_below_one_the_split_wrote_to() {
     plan_when_due(&compactor, &mut planner).await;
     compactor.work().await.unwrap();
     let lane = lane_name(RetentionClass::B, RateClass::Slow, partition);
-    let found = super::split::entries(&setup, partition);
+    let found = crate::compaction::workers::split::entries(&setup, partition);
     assert_eq!(found[1].1.object, format!("ln/{lane}/2/2/0"));
     // As a trim before the finish does.
     setup.fake.delete(format!("i/{:020}", 2).as_bytes());
@@ -310,7 +310,7 @@ async fn a_file_from_a_clock_hours_ahead_counts_in_the_window_of_the_planners_cl
     assert_eq!(planner.window, Window(3));
     compactor.work().await.unwrap();
     let lane = lane_name(RetentionClass::B, RateClass::Slow, partition);
-    let found = super::split::entries(&setup, partition);
+    let found = crate::compaction::workers::split::entries(&setup, partition);
     let objects: Vec<&str> = found.iter().map(|(_, e)| e.object.as_str()).collect();
     assert_eq!(objects, [format!("ln/{lane}/3/1/0")]);
     compactor.plan(&mut planner).await.unwrap();

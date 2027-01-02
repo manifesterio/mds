@@ -1,7 +1,7 @@
 //! The seal of a lane-window once its window has closed: one index object, and each partition's
 //! entries swapped for one window record.
 use super::split::{batches_from, entries, reader};
-use super::{Setup, WINDOW, at, batch, each_file, fast, lane_name, plan_when_due};
+use crate::compaction::{Setup, WINDOW, at, batch, each_file, fast, lane_name, plan_when_due};
 use bytes::Bytes;
 use mds_kafka_broker_core::ids::{NodeId, TopicNum, TopicPartition};
 use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, RetentionClass, Window};
@@ -188,6 +188,7 @@ async fn a_seal_marks_its_job_written_swaps_the_rows_newest_first_and_ends_with_
         state: SEALED,
         index: Some("ix/bf0/0/6".to_owned()),
         index_bytes: object.len() as u64,
+        index_partitions: 2,
         ..LaneWindowValue::default()
     };
     assert_eq!(setup.lane_window("bf0", 0), sealed);

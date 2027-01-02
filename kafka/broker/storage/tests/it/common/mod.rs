@@ -22,11 +22,12 @@ use pulicat_proto::v1::abort_reason::Reason;
 use pulicat_proto::v1::condition::Kind;
 use pulicat_proto::v1::kv_client::KvClient;
 use pulicat_proto::v1::kv_server::{Kv as KvService, KvServer};
+use pulicat_proto::v1::read_consistency::Level;
 use pulicat_proto::v1::{
     AbortReason, Aborted, Append, Committed, Condition, CounterOverflow, Found, GetRequest,
-    GetResponse, KeyExists, KeyMissing, KeyState, NotACounter, Op, ScanItem, ScanRequest,
-    ScanResponse, SubmitRequest, SubmitResponse, TransactGetRequest, TransactGetResponse, Version,
-    VersionMismatch, op, scan_request, submit_response,
+    GetResponse, KeyExists, KeyMissing, KeyState, NotACounter, Op, ReadConsistency, ScanItem,
+    ScanRequest, ScanResponse, SubmitRequest, SubmitResponse, TransactGetRequest,
+    TransactGetResponse, Version, VersionMismatch, op, scan_request, submit_response,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -74,9 +75,12 @@ pub enum Fault {
     Refused,
 }
 
+/// The keys of a fake, each with its version and its value.
+type Data = BTreeMap<Vec<u8>, (Version, Vec<u8>)>;
+
 #[derive(Debug, Default)]
 struct Inner {
-    data: BTreeMap<Vec<u8>, (Version, Vec<u8>)>,
+    data: Data,
     pos: u64,
     script: VecDeque<Step>,
     abort: Option<(u32, Reason)>,
@@ -89,6 +93,8 @@ struct Inner {
     txn_ids: Vec<Vec<u8>>,
     submits: Vec<Vec<Op>>,
     transact_reads: Vec<Vec<Vec<u8>>>,
+    /// What a read that takes a replica's state as it is sees, while the replica is behind.
+    replica: Option<Data>,
     scans: usize,
     /// The prefix of every scan, a page each.
     scanned: Vec<Vec<u8>>,
@@ -111,6 +117,15 @@ impl Inner {
             };
         }
         version
+    }
+
+    /// The keys that a read at the consistency `asked` sees.
+    fn seen(&self, asked: Option<&ReadConsistency>) -> &Data {
+        let stale = matches!(asked.and_then(|c| c.level.as_ref()), Some(Level::Stale(_)));
+        self.replica
+            .as_ref()
+            .filter(|_| stale)
+            .unwrap_or(&self.data)
     }
 
     /// Why `cond` fails for `key`, as pulicat answers, if it does.
@@ -311,6 +326,14 @@ impl Fake {
         self.lock().faulty = key.map(|key| (key.to_vec(), fault));
     }
 
+    /// While `behind` is set, a read that takes a replica's state as it is sees the state of
+    /// this moment, as from a replica that has fallen behind. Other reads see every write.
+    #[allow(dead_code, reason = "the server's tests call it")]
+    pub fn replica_behind(&self, behind: bool) {
+        let mut inner = self.lock();
+        inner.replica = behind.then(|| inner.data.clone());
+    }
+
     /// Writes `value` at `key` with a new version, as another writer would.
     pub fn put(&self, key: &[u8], value: &[u8]) {
         self.lock()
@@ -360,6 +383,12 @@ impl Fake {
     pub fn scans_of(&self, prefix: &[u8]) -> usize {
         let scanned = &self.lock().scanned;
         scanned.iter().filter(|scan| scan == &prefix).count()
+    }
+
+    /// The prefix of every page scanned, in order.
+    #[allow(dead_code, reason = "the server's tests call it")]
+    pub fn scanned(&self) -> Vec<Vec<u8>> {
+        self.lock().scanned.clone()
     }
 
     /// The wall clock every `Kv` of this fake reads: [`EPOCH_MS`] when the fake was made, moving
@@ -478,8 +507,9 @@ impl Fake {
         (outcome, inner.lag)
     }
 
-    fn state(&self, key: &[u8]) -> KeyState {
-        let found = self.lock().data.get(key).map(|(version, value)| Found {
+    fn state(&self, key: &[u8], asked: Option<&ReadConsistency>) -> KeyState {
+        let inner = self.lock();
+        let found = inner.seen(asked).get(key).map(|(version, value)| Found {
             version: Some(*version),
             value: value.clone(),
         });
@@ -551,7 +581,8 @@ impl KvService for Fake {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<GetResponse>, Status> {
         self.step().await?;
-        let state = self.state(&request.into_inner().key);
+        let request = request.into_inner();
+        let state = self.state(&request.key, request.consistency.as_ref());
         self.late().await;
         Ok(Response::new(GetResponse {
             at: 0,
@@ -564,14 +595,15 @@ impl KvService for Fake {
         request: Request<TransactGetRequest>,
     ) -> Result<Response<TransactGetResponse>, Status> {
         self.step().await?;
-        let keys = request.into_inner().keys;
+        let request = request.into_inner();
+        let (keys, asked) = (request.keys, request.consistency.as_ref());
         self.lock().transact_reads.push(keys.clone());
         if !(1..=100).contains(&keys.len()) {
             return Err(Status::invalid_argument(
                 "a transact get reads 1 to 100 keys",
             ));
         }
-        let states = keys.iter().map(|key| self.state(key)).collect();
+        let states = keys.iter().map(|key| self.state(key, asked)).collect();
         self.late().await;
         Ok(Response::new(TransactGetResponse { at: 0, states }))
     }
@@ -588,7 +620,7 @@ impl KvService for Fake {
                 None => None,
             };
             let mut rest = inner
-                .data
+                .seen(request.consistency.as_ref())
                 .iter()
                 .filter(|(key, _)| {
                     key.starts_with(&request.prefix) && after.as_ref().is_none_or(|a| *key > a)
@@ -763,7 +795,8 @@ impl Bucket {
         self.state.lock().unwrap().waits.extend(waits);
     }
 
-    /// While `refused` is set, every delete of the object `name` fails.
+    /// While `refused` is set, every delete of the object `name` fails, and every abort of an
+    /// upload of it.
     pub fn undeletable(&self, name: &str, refused: bool) {
         let mut state = self.state.lock().unwrap();
         if refused {
@@ -873,6 +906,18 @@ impl MultipartStore for Bucket {
     }
 
     async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> object_store::Result<()> {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .undeletable
+            .contains(path.as_ref())
+        {
+            return Err(object_store::Error::Generic {
+                store: "Bucket",
+                source: "the upload cannot be aborted".into(),
+            });
+        }
         self.upload(path, id, true)?;
         self.objects.abort_multipart(path, id).await
     }

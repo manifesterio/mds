@@ -400,7 +400,11 @@ pub fn dead_object(due_ms: u64, object: &str) -> Vec<u8> {
 /// The due time and the name in a key of the queue of dead objects; `None` when the key is not
 /// one.
 pub fn dead_object_at(key: &[u8]) -> Option<(u64, String)> {
-    unimplemented!("read the due time and the object's name back from a key of the queue")
+    let rest = std::str::from_utf8(key.strip_prefix(DEAD_OBJECTS_PREFIX)?).ok()?;
+    let (due, name) = rest.split_once('/')?;
+    let due_ms = decode_counter(due.as_bytes()).ok()?;
+    let named = name.starts_with("ln/") || name.starts_with("ix/");
+    named.then(|| (due_ms, name.to_owned()))
 }
 
 /// Where the objects that are due at `now_ms` end in their queue, as [`dead_files_end`].
@@ -533,6 +537,41 @@ mod tests {
         }
         assert_eq!(dead_file_at(&planners), None);
         assert_eq!(dead_file_at(&dead_object(9, "ln/bf3/5907/812/0")), None);
+    }
+
+    #[test]
+    fn a_key_of_the_queue_of_dead_objects_gives_its_due_time_and_name_and_other_keys_give_none() {
+        for (due_ms, name) in [
+            (1_764_979_861_000, "ln/bf9/5907/812/0"),
+            (1_764_979_861_000, "ix/bf9/5907/830"),
+            (0, "ln/ks15/0/1/0"),
+            (u64::MAX, "ix/af0/0/1"),
+        ] {
+            let read = dead_object_at(&dead_object(due_ms, name));
+            assert_eq!(read, Some((due_ms, name.to_owned())));
+        }
+        let of_a_run = dead_file(DeadFile {
+            file: FileName {
+                run: RunId(42),
+                seq: 17,
+            },
+            due_ms: 1_764_979_861_000,
+        });
+        assert_eq!(dead_object_at(&of_a_run), None, "the queue of a run");
+        for key in [
+            &b"gc/"[..],
+            b"gc/00000001764979861000",
+            b"gc/00000001764979861000/",
+            b"gc/00000001764979861000/17",
+            b"gc/00000001764979861000/wal/42/17",
+            b"gc/1764979861000/ln/bf9/5907/812/0",
+            b"gc/0000000176497986100x/ln/bf9/5907/812/0",
+            b"gc/42/00000001764979861000/ln/bf9/5907/812/0",
+            b"lw/00000001764979861000/ln/bf9/5907/812/0",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(dead_object_at(key), None, "{shown:?}");
+        }
     }
 
     #[test]

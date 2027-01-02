@@ -1,20 +1,10 @@
 //! Compaction on the fake pulicat and an in-memory bucket: the planner's loop and the workers of
 //! a split, a closeout and a seal, driven one call at a time.
-pub mod closed;
-pub mod closeout;
-pub mod failing;
-pub mod gc;
-pub mod lane_change;
-pub mod lane_windows;
-pub mod lease;
-pub mod one_read;
-pub mod plan;
-pub mod rate;
-pub mod read;
-pub mod seal;
-pub mod split;
-pub mod throttle;
-pub mod unread;
+pub mod planner;
+pub mod reads;
+pub mod removal;
+pub mod running;
+pub mod workers;
 
 use crate::common::{Bucket, Fake, broker, counting};
 use bytes::Bytes;

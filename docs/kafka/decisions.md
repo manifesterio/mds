@@ -1006,6 +1006,13 @@ Decided on 2026-12-29.**
 - The settings, with K47's defaults: `MDS_RETENTION_INTERVAL_MS` 300000, `MDS_GC_DELAY_MS` 600000,
   `MDS_ORPHAN_SWEEP_DELAY_MS` 3600000 and `MDS_GROUP_RETENTION_INTERVAL_MS` 600000.
 - Rejected: an interval per job, which adds three settings.
+- Amended on 2027-01-02, at C19d: with compaction a run has three loops. The pass of this
+  decision keeps its interval; on the planner its first steps are retention over windows and
+  the lane step, and its last the deletion of dead lane files and index objects. The planner
+  also plans every second, and every broker looks for a job every second and runs one at a
+  time. Each loop makes one call at a time, and all of them stay inside the client's 48 slots.
+  No setting is added. A plan inside the pass's loop would wait behind a long pass, and leases
+  of 30 seconds would end.
 - Reason: with one interval an object goes 10 to 15 minutes after its file died: the GC delay, and
   up to one interval more.
 - Amended on 2026-12-30: the last two steps go run by run. A broker first collects the queue of its
@@ -1345,6 +1352,14 @@ files. Decided on 2027-01-01.**
   on S3.
 - Amends K52 and K31, and K90: an hour record lists its windows as a day record lists its hours.
 
+- Amended on 2027-01-02, at C19d: until the merges of E22 a lane record is one window, so the
+  lane step looks at one record a lane-window, about 32,000 at the benchmark at 7 days, not
+  4,000. A planner reads each sealed lane-window's index object once, the oldest windows first
+  and a bounded number a pass, and keeps its directory while it is the planner. Every `Submit`
+  of a free checks the lane record, and the last deletes it. Lanes of topics that never expire
+  get a record a window for ever until E22; plan.md has the numbers. C19e measures a new
+  planner's first steps.
+
 **K93. A level-0 file that a split cannot read is indexed where it lies. Decided on 2027-01-01.**
 - A worker that cannot read a level-0 file, or finds bytes that do not match its file record,
   writes that into the job record. After three failed attempts the split writes, for each slice of
@@ -1638,6 +1653,14 @@ window's start. Decided on 2027-01-01.**
   stop behind a lane-window that is never sealed. A finish refuses a lane file whose window is
   below `pl/w`, or whose lane-window is not open or is named by a job.
 
+- Amended on 2027-01-02, at C19d: the planner deletes the file records up to the watermark, in
+  every plan, in order, 100 a `Submit`, and always before it deletes any object that is due.
+  So no file record points at a deleted level-0 file, and a record is never left behind by a
+  planner that stopped after a finish. Brokers follow as they did E18's trim: they drop what is
+  before the first record that exists. Deleting a record in the finish itself would halve the
+  files of a `Submit`; deleting it with its object would take records out of order, which K65
+  rejected.
+
 **K105. A file's window is that of the newest commit time up to it in the ingest sequence.
 Decided on 2027-01-01.**
 - A window is 5 minutes of commit time (K91). The commit time is the clock of the broker that
@@ -1664,6 +1687,11 @@ Decided on 2027-01-01.**
   can still be wrong.
 - `pl/w` is a window's number, so the length of a window must not change on a cluster that has
   data. A known limit.
+- Amended on 2027-01-02, at C19d: the length of a window is not a setting. It is 5 minutes in
+  the code, and only code and tests set it. Retention takes a window's end as its number times
+  the length, so another length on a cluster with data, or on one broker, would make every
+  sealed window look older or younger and let data go inside its retention. A later change of
+  the length needs it stored with the data first.
 - Amended on 2027-01-01, at C19b: when every file record is split and the planner's clock is a
   whole window past `pl/w`, the planner raises `pl/w` to its clock's window, in a `Submit` that
   writes `pl/wm` again with the value it has and checks `jobs`. Without it the last window of a

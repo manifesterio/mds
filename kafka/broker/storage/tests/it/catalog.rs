@@ -810,3 +810,52 @@ async fn a_clear_that_stopped_between_two_pages_is_finished_by_another_broker() 
     // The first broker still thinks the topic is there to clear.
     assert!(!catalog.clear_deleted(TopicNum(1)).await.unwrap());
 }
+
+/// A fake where topic 17 of `partitions` partitions is deleted and has no key under `d/17/`
+/// any more, with a lane record for each of its partitions and one of topic 170.
+async fn with_lanes(partitions: u32) -> (Fake, Catalog) {
+    let (fake, kv) = start(RETRY_FOR);
+    fake.put(b"topics", &encode_counter(16));
+    let catalog = Catalog::new(kv);
+    let topic = created(catalog.create(new_topic("orders", partitions), false).await);
+    assert_eq!(topic.num, TopicNum(17));
+    for partition in 0..partitions {
+        fake.put(format!("la/17/{partition}").as_bytes(), b"x");
+    }
+    fake.put(b"la/170/3", b"x");
+    catalog.delete(topic.num).await.unwrap();
+    (fake, catalog)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cleared_topic_loses_its_lane_records_with_its_mark_and_another_topic_keeps_its_own() {
+    let (fake, catalog) = with_lanes(4).await;
+    fake.put(b"d/17/3/l", &encode_counter(7));
+    assert!(catalog.clear_deleted(TopicNum(17)).await.unwrap());
+    assert_eq!(fake.keys(b"la/17/").len(), 4, "after the data");
+    let before = fake.submits().len();
+    assert!(!catalog.clear_deleted(TopicNum(17)).await.unwrap());
+    assert_eq!(fake.submits().len() - before, 1);
+    assert_eq!(fake.keys(b"la/"), [b"la/170/3".to_vec()]);
+    assert_eq!(fake.value(b"td/17"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lane_records_of_100_partitions_or_more_go_100_a_submit_before_the_mark() {
+    for (partitions, left) in [(99, vec![]), (100, vec![0]), (250, vec![150, 50])] {
+        let (fake, catalog) = with_lanes(partitions).await;
+        for left in left {
+            assert!(catalog.clear_deleted(TopicNum(17)).await.unwrap());
+            assert_eq!(fake.keys(b"la/17/").len(), left, "of {partitions}");
+            assert!(fake.value(b"td/17").is_some(), "of {partitions}");
+        }
+        assert!(!catalog.clear_deleted(TopicNum(17)).await.unwrap());
+        assert_eq!(fake.keys(b"la/"), [b"la/170/3".to_vec()], "of {partitions}");
+        assert_eq!(fake.value(b"td/17"), None, "of {partitions}");
+        let most = fake.submits().iter().map(Vec::len).max();
+        assert!(
+            most <= Some(100),
+            "of {partitions}: {most:?} ops in a Submit"
+        );
+    }
+}

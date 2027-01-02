@@ -80,9 +80,25 @@ impl Retention {
 
     /// Where a partition's log starts after a pass at `now_ms`, given its rows, oldest first: past
     /// the sealed windows that ended longer ago than `retention.ms`, and then past those that
-    /// `retention.bytes` lets go. Never back, and never into an entry.
-    pub fn start_over_rows(&self, rows: &[LogRow], start: u64, now_ms: u64) -> u64 {
-        unimplemented!("move a log start past the sealed windows that retention lets go")
+    /// `retention.bytes` lets go. Never back, and never into an entry. A window that ends after
+    /// `now_ms`, as the current one and one sealed by a clock that is ahead do, has no age.
+    pub fn start_over_rows(&self, rows: &[LogRow], mut start: u64, now_ms: u64) -> u64 {
+        let live = &rows[rows.partition_point(|row| row.end <= start)..];
+        let mut left: u64 = live.iter().map(|row| row.bytes).sum();
+        let mut all_old = true;
+        for row in live {
+            let Some(closed_ms) = row.closed_ms else {
+                break;
+            };
+            left -= row.bytes;
+            let age = now_ms.saturating_sub(closed_ms);
+            all_old = all_old && self.ms.is_some_and(|ms| age > ms);
+            if !all_old && self.bytes.is_none_or(|limit| left < limit) {
+                break;
+            }
+            start = row.end;
+        }
+        start
     }
 }
 

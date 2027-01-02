@@ -1,8 +1,8 @@
 //! What a plan does once a window has closed, and what a broker does with the jobs it holds:
 //! the window of a quiet cluster, one closeout a broker and one seal at a time, and the jobs
 //! that wait behind another.
-use super::split::entries;
-use super::{Setup, WINDOW, at, batch, each_file, fast};
+use crate::compaction::workers::split::entries;
+use crate::compaction::{Setup, WINDOW, at, batch, each_file, fast};
 use mds_kafka_broker_core::ids::{NodeId, TopicPartition};
 use mds_kafka_broker_core::lanes::{JobId, Knobs, Window};
 use mds_kafka_broker_server::compaction::Planner;
@@ -253,7 +253,13 @@ async fn a_split_a_closeout_and_a_seal_planned_in_one_plan_do_not_abort_each_oth
     // The finish of the first split, which closes window 0, and then the three.
     let jobs = ["3 split 3 @0", "4 closeout as0/0 @0", "5 seal af0/0 @0"];
     assert_eq!(held(&setup).await, jobs);
-    assert_eq!(setup.submits_after(before).len(), 4);
+    let submits = setup.submits_after(before);
+    assert_eq!(submits.len(), 5);
+    // Right after the finish, the record of the file that was split is deleted, and no other.
+    assert_eq!(
+        submits[1],
+        [format!("delete i/{:020}", setup.committed - 1)]
+    );
     assert_eq!(setup.jobs().await[2].id, JobId(5));
     assert_eq!(setup.jobs().await[1].work, closeout("as0"));
 

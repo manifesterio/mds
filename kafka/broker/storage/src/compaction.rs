@@ -2,6 +2,10 @@
 //! commits one Submit, but for a plan with new lanes, the finish of a job with many files or
 //! lane-windows and the clearing of a job with many names, and every write of a job checks the
 //! version of its record, so that a holder whose job was taken writes nothing.
+mod dead;
+
+pub use dead::DeadObject;
+
 use crate::keys::{self, DeadFile};
 use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, check, corrupt, delete, put};
 use crate::log::counter;
@@ -177,9 +181,10 @@ pub struct LaneWindow {
     pub job: Option<JobId>,
     /// Its lane files, until it is sealed.
     pub files: Vec<LaneFile>,
-    /// Its index object and its size, once sealed.
+    /// Its index object, its size and the partitions in its directory, once sealed.
     pub index: Option<String>,
     pub index_bytes: u64,
+    pub index_partitions: u32,
     /// How many of its objects are queued to be deleted.
     pub freed: u32,
 }
@@ -406,16 +411,17 @@ impl Compaction {
     }
 
     /// Ends the seal `job`, whose rows are in: its lane-window is sealed, names the index
-    /// object with its size and lists no files, is not among the unsealed any more, and the job
-    /// is deleted. Whether it did: not when the job was taken.
-    pub async fn sealed(&self, job: &Job) -> Result<bool, StoreError> {
+    /// object with its size and the `partitions` that its directory lists, lists no files, is
+    /// not among the unsealed any more, and the job is deleted. Whether it did: not when the
+    /// job was taken.
+    pub async fn sealed(&self, job: &Job, partitions: u32) -> Result<bool, StoreError> {
         let (Some(mut sealed), Some(index)) = (self.held(job).await?, job.outputs.first()) else {
             return Ok(false);
         };
         let unsealed = keys::unsealed(sealed.window, sealed.lane);
         (sealed.state, sealed.job) = (LaneWindowState::Sealed, None);
         (sealed.index, sealed.index_bytes) = (Some(index.name.clone()), index.bytes);
-        sealed.files.clear();
+        (sealed.index_partitions, sealed.files) = (partitions, Vec::new());
         let ops = vec![
             record_put(&sealed),
             delete(unsealed, Cond::Unconditional),
@@ -872,6 +878,7 @@ fn lane_window(lane: Lane, window: Window, entry: &Entry) -> Result<LaneWindow, 
         files: files.collect(),
         index: value.index,
         index_bytes: value.index_bytes,
+        index_partitions: value.index_partitions,
         freed: value.freed,
     })
 }
@@ -885,6 +892,7 @@ fn record_put(record: &LaneWindow) -> Op {
         index: record.index.clone(),
         freed: record.freed,
         index_bytes: record.index_bytes,
+        index_partitions: record.index_partitions,
     };
     let key = keys::lane_window(record.lane, record.window);
     put(key, value.encode_to_vec(), Cond::Version(record.version))
