@@ -10,6 +10,7 @@ pub mod lease;
 pub mod one_read;
 pub mod plan;
 pub mod rate;
+pub mod read;
 pub mod seal;
 pub mod split;
 pub mod throttle;

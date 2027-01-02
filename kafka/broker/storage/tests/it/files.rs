@@ -6,7 +6,7 @@ use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
 use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId, TopicNum, TopicPartition};
 use mds_kafka_broker_storage::files::{
     FILE_FORMAT, FileBody, FileError, Files, INDEX_FORMAT, LANE_FORMAT, LaneBody, Slice,
-    SliceBytes, index_directory, index_object, lane_footer, lane_tail,
+    SliceBytes, index_block, index_directory, index_object, lane_footer, lane_tail,
 };
 use mds_kafka_broker_storage::values::{
     FooterBatch, FooterPart, FooterValue, IndexDirectoryValue, IndexPartitionValue, LaneFileValue,
@@ -821,10 +821,10 @@ fn an_index_object_of_no_partitions_is_its_directory_alone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_index_object_is_put_once_and_its_directory_and_blocks_are_read_by_position() {
+async fn an_index_object_is_put_once_and_read_whole_its_directory_and_blocks_decode() {
     let bucket = Bucket::default();
     let files = Files::new(bucket.store(), bucket.parts(), "c1");
-    // So many partitions that the directory is longer than the first read of the end.
+    // So many partitions that the directory is longer than 16 KiB.
     let blocks: Vec<_> = (0..2_000)
         .map(|partition| {
             let range = in_file(0, u64::from(partition) * 200, 200, 7, 8, 5);
@@ -844,18 +844,38 @@ async fn an_index_object_is_put_once_and_its_directory_and_blocks_are_read_by_po
     assert!(again.is_err(), "{again:?}");
     assert_eq!(bucket.object("c1/ix/bf9/5907/830").await, stored);
 
-    let bytes = object.len() as u64;
-    let read = files.index_directory(name, bytes).await;
+    let whole = files.whole_object(name).await.unwrap();
+    let read = index_directory(&whole);
     assert_eq!(read.as_ref(), Ok(&directory));
     let place = &directory.partitions[1_234];
-    let range = place.start..place.start + place.len;
-    let block = files.index_block(name, range.clone()).await;
+    let within = |bytes: u64| usize::try_from(bytes).unwrap();
+    let block = index_block(&whole[within(place.start)..within(place.start + place.len)]);
     assert_eq!(block.as_ref(), Ok(&blocks[1_234].1));
-    let reads = bucket.reads();
-    let [(_, end), (_, whole), (_, position)] = &reads[..] else {
-        panic!("expected three reads, got {reads:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_index_object_is_read_whole_in_one_get_and_a_missing_one_is_an_error() {
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), bucket.parts(), "c1");
+    let block = RangesValue {
+        ranges: vec![in_file(0, 0, 200, 7, 8, 5)],
     };
-    assert_eq!(*end, bytes - 16 * 1024..bytes);
-    assert!(whole.end - whole.start > 16 * 1024 && whole.end == bytes);
-    assert_eq!(*position, range);
+    let (object, _) = index_object(&[lane_file(812, 400_000)], &[(at(5, 0), block)]);
+    let name = "ix/bf9/5907/830";
+    assert_eq!(files.put_index(name, object.clone()).await, Ok(()));
+    assert_eq!(files.whole_object(name).await, Ok(object));
+    let whole = ("c1/ix/bf9/5907/830".to_owned(), 0..u64::MAX);
+    assert_eq!(bucket.reads(), [whole], "one GET, with no range");
+
+    let missing = files.whole_object("ix/bf9/5907/831").await;
+    let Err(FileError::Unavailable(_)) = missing else {
+        panic!("expected Unavailable for an object never put, got {missing:?}");
+    };
+    bucket.slow_reads(Duration::from_secs(600));
+    let started = Instant::now();
+    let silent = files.whole_object(name).await;
+    let Err(FileError::Unavailable(_)) = silent else {
+        panic!("expected Unavailable, got {silent:?}");
+    };
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
 }

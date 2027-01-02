@@ -5,6 +5,7 @@ use mds_kafka_broker_core::fetch::pick;
 use mds_kafka_broker_core::ids::{IngestSeq, TopicPartition};
 use mds_kafka_broker_core::lanes::{Knobs, RateClass, RetentionClass};
 use mds_kafka_broker_server::compaction::Planner;
+use mds_kafka_broker_server::ranges::Ranges;
 use mds_kafka_broker_server::reader::Reader;
 use mds_kafka_broker_server::watermarks::Watermarks;
 use mds_kafka_broker_storage::values::{EntryValue, JobState, encode_counter};
@@ -162,7 +163,12 @@ pub fn reader(setup: &Setup) -> Reader {
     let (watermarks, polling) = Watermarks::new(setup.logs.clone());
     tokio::spawn(polling);
     let (logs, segments) = (setup.logs.clone(), setup.segments.clone());
-    Reader::new(watermarks, logs, segments, setup.files.clone())
+    Reader::new(
+        watermarks,
+        logs,
+        segments,
+        Ranges::new(setup.files.clone(), 32 * MIB),
+    )
 }
 
 #[tokio::test(start_paused = true)]

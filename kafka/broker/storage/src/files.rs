@@ -463,26 +463,6 @@ impl Files {
         within_timeout(put).await.map(drop)
     }
 
-    /// The directory of the index object `object`, which holds `bytes`, read as
-    /// [`Files::footer`] reads a footer.
-    pub async fn index_directory(
-        &self,
-        object: &str,
-        bytes: u64,
-    ) -> Result<IndexDirectoryValue, FileError> {
-        let tail = self.tail(&self.object(object), bytes, INDEX_FORMAT).await?;
-        index_directory(&tail)
-    }
-
-    /// One partition's block of the index object `object`, at the bytes `range`.
-    pub async fn index_block(
-        &self,
-        object: &str,
-        range: Range<u64>,
-    ) -> Result<RangesValue, FileError> {
-        index_block(&self.range(object, range).await?)
-    }
-
     /// The whole of `wal/{run}/{seq}`, in one GET. `Missing` when S3 answers that there is no
     /// such object.
     pub async fn whole(&self, file: FileName) -> Result<Bytes, FileError> {
@@ -495,6 +475,12 @@ impl Files {
         };
         let got = within_timeout(got).await?;
         got.ok_or_else(|| FileError::Missing(name.to_string()))
+    }
+
+    /// The whole of `{cluster id}/{object}`, in one GET: an index object.
+    pub async fn whole_object(&self, object: &str) -> Result<Bytes, FileError> {
+        let name = self.object(object);
+        within_timeout(async { self.store.get(&name).await?.bytes().await }).await
     }
 
     /// The bytes `range` of `{cluster id}/{object}`, in one GET: the object of an entry.

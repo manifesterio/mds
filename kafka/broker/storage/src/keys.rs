@@ -433,6 +433,16 @@ pub fn index_object(lane: Lane, window: Window, job: JobId) -> String {
     format!("ix/{lane}/{}/{}", window.0, job.0)
 }
 
+/// The name of the lane file `number` of `job` in the lane-window of the index object `index`;
+/// `None` when `index` is not the name of an index object.
+pub fn lane_file_beside(index: &str, job: JobId, number: u32) -> Option<String> {
+    let (lane_window, index_job) = index.strip_prefix("ix/")?.rsplit_once('/')?;
+    let (lane, window) = lane_window.split_once('/')?;
+    index_job.parse::<u64>().ok()?;
+    let window = Window(window.parse().ok()?);
+    Some(lane_file(lane.parse().ok()?, window, job, number))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +476,32 @@ mod tests {
         let dead = dead_object(1_764_979_861_000, &lane_file(lane, window, id, 0));
         assert_eq!(dead, b"gc/00000001764979861000/ln/bf3/5907/812/0");
         assert!(dead.starts_with(DEAD_OBJECTS_PREFIX));
+    }
+
+    #[test]
+    fn the_lane_file_beside_an_index_object_is_named_from_its_lane_and_window() {
+        let beside = |index| lane_file_beside(index, JobId(812), 0);
+        assert_eq!(
+            beside("ix/bf9/5907/830").as_deref(),
+            Some("ln/bf9/5907/812/0")
+        );
+        assert_eq!(
+            lane_file_beside("ix/ks15/0/1", JobId(7), 3).as_deref(),
+            Some("ln/ks15/0/7/3")
+        );
+        for other in [
+            "",
+            "ix",
+            "ix/bf9/5907",
+            "ix/bf9/5907/830/0",
+            "ix/zz9/5907/830",
+            "ix/bf9/window/830",
+            "ix/bf9/5907/job",
+            "ln/bf9/5907/812/0",
+            "wal/42/17",
+        ] {
+            assert_eq!(beside(other), None, "{other:?} is no index object");
+        }
     }
 
     #[test]

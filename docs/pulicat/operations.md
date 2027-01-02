@@ -323,6 +323,9 @@ Alarm: any.
 | `kafka_file_commit_seconds` | histogram | none | time from a file's first batch to its commit |
 | `kafka_window_ahead_ms` | gauge | none | on the planner, how far the start of the watermark's window is ahead of its own clock; more than 0 means that some broker's clock is, or was, ahead |
 | `kafka_compaction_job_failures_total` | counter | none | rounds of a closeout or a seal that failed on this broker, but not because another broker took the job; a job that fails is marked failing and runs after the others |
+| `kafka_fetch_gets_unsplit_total`, `kafka_fetch_gets_entry_total`, `kafka_fetch_gets_window_total`, `kafka_fetch_gets_hour_total`, `kafka_fetch_gets_day_total` | counter | none | S3 GETs that reads made, by what served them: a whole level-0 file of data not yet split; a range of a lane file or the slice of a file left in place, read through an entry; an index object and the ranges read through a window record. Fetch and ListOffsets both count, and a failed GET counts. Hour and day stay 0 until index objects of an hour and a day exist |
+| `kafka_fetch_bytes_unsplit_total`, `kafka_fetch_bytes_entry_total`, `kafka_fetch_bytes_window_total`, `kafka_fetch_bytes_hour_total`, `kafka_fetch_bytes_day_total` | counter | none | bytes of the batches sent in Fetch answers, by what served them, counted once for each finished answer. GETs divided by these bytes is what old data costs to read |
+| `kafka_range_get_seconds` | histogram | none | time of each GET that the cache of old data makes, also of one that fails or is cut at 5 s |
 
 A store call's result is `timed_out` when it failed after the whole request timeout; a write that
 timed out may still have landed, and is read back.

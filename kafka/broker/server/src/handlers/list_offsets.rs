@@ -68,8 +68,8 @@ fn signed(offset: u64) -> i64 {
 /// Kafka lists the offsets of its segments that were last written before the time.
 ///
 /// A timestamp is searched from the start of the partition, batch by batch, and a batch whose
-/// header says that none of its records is at that time is not read. One partition's error never
-/// changes another's answer.
+/// header says that none of its records is at that time is not read; neither is a row of old
+/// data that says so. One partition's error never changes another's answer.
 pub async fn handle(
     state: &BrokerState,
     ctx: &RequestContext,
@@ -234,17 +234,35 @@ fn old_offsets(want: Want, bounds: Bounds, now_ms: i64, room: usize) -> Vec<i64>
     offsets.into_iter().take(room).collect()
 }
 
-/// The record `want` asks for, found by reading the partition from its start, a stretch at a
-/// time. When the log's start passes the search, it goes on from the new start.
+/// The record `want` asks for, found by going through the partition from its start, a stretch
+/// at a time. When the log's start passes the search, it goes on from the new start.
+///
+/// A search by time scans the partition's rows once and steps through them: a row, or a range of
+/// a window record, that says it is older than the time is passed without a GET, and the others
+/// are read without looking them up again. What no row holds is data not yet split, which says
+/// no time and is read. The largest timestamp is searched in every stretch.
 async fn search(
     reader: &Reader,
     at: TopicPartition,
     mut bounds: Bounds,
     want: Want,
 ) -> Result<Option<Hit>, ErrorCode> {
+    let (rows, since) = match want {
+        Want::Since(time) => (reader.rows(at, bounds.start).await, time),
+        _ => (Ok(Vec::new()), i64::MIN),
+    };
+    let rows = rows.map_err(|e| store_failure(&e, ErrorCode::KafkaStorageError))?;
     let (mut found, mut next) = (None, bounds.start);
     while next < bounds.end {
-        let stretch = match reader.read(at, next, bounds).await {
+        // As a fetch finds it: the first row that ends past the offset, when it begins at or
+        // before it. The pages of the scan are not one snapshot, so a row may begin before
+        // those passed; it still holds every offset from its base to its end.
+        let row = rows.get(rows.partition_point(|row| row.end <= next));
+        let read = match row.filter(|row| row.base <= next) {
+            Some(row) => reader.through(at, next, row, since).await,
+            None => reader.read(at, next, bounds).await,
+        };
+        let stretch = match read {
             Err(ReadError::Trimmed(now)) => {
                 // What was found lies before `next`, so it is gone too.
                 (bounds, found, next) = (now, None, now.start);

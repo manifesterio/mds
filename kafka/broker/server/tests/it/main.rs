@@ -18,4 +18,5 @@ pub mod lifecycle;
 pub mod list_offsets;
 pub mod listener;
 pub mod produce;
+pub mod ranges;
 pub mod topics;

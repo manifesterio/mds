@@ -90,6 +90,8 @@ struct Inner {
     submits: Vec<Vec<Op>>,
     transact_reads: Vec<Vec<Vec<u8>>>,
     scans: usize,
+    /// The prefix of every scan, a page each.
+    scanned: Vec<Vec<u8>>,
 }
 
 /// A key and its new value, or `None` for a delete.
@@ -353,6 +355,13 @@ impl Fake {
         self.lock().scans
     }
 
+    /// How many pages were scanned under exactly `prefix`.
+    #[allow(dead_code, reason = "the server's tests call it")]
+    pub fn scans_of(&self, prefix: &[u8]) -> usize {
+        let scanned = &self.lock().scanned;
+        scanned.iter().filter(|scan| scan == &prefix).count()
+    }
+
     /// The wall clock every `Kv` of this fake reads: [`EPOCH_MS`] when the fake was made, moving
     /// with `tokio::time`.
     pub fn wall(&self) -> WallClock {
@@ -573,6 +582,7 @@ impl KvService for Fake {
         let (items, cursor) = {
             let mut inner = self.lock();
             inner.scans += 1;
+            inner.scanned.push(request.prefix.clone());
             let after = match request.start {
                 Some(scan_request::Start::After(key) | scan_request::Start::From(key)) => Some(key),
                 None => None,

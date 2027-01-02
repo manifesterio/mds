@@ -1241,6 +1241,7 @@ restarted broker's cache miss.
 - Any cross-zone byte.
 - The `kafka` system reaches its budget (K100): a question. It passes 14,950 lines (K78): stop.
   Amended on 2027-01-01 by K108: a question at 15,750 lines, and a stop at 16,350.
+  Answered on 2027-01-02 at 15,597 lines, before C19c: go on; the budget is 16,350, the stop.
 - A name would have to leave an allow-list, or a test would have to be loosened.
 - Any K- or D-decision other than those amended on 2027-01-01 would have to change.
 - A measurement contradicts a number that K80, K83 or K91 calculated.
@@ -1285,6 +1286,25 @@ restarted broker's cache miss.
   a failed S3 call of a closeout is not tried again in place, so the closeout is copied again
   after its lease; and a planner whose clock is far ahead raises `pl/w` with no file at all
   (the gauge `kafka_window_ahead_ms` shows it).
+- **Left by the read of C19c's design (2027-01-02).** For C19d, with the deletion of `i/`
+  records: a broker drops a file record from memory once its split is finished, or a fetch
+  reads a level-0 object that is gone; it looks the rows up again at the newest state when a
+  replica shows none; and retention moves a log start before it deletes rows. For C19e,
+  measured first: a fetch reads all its partitions at once and a row leads to a whole range, so
+  a replay over more cold partitions than the cache of old data holds ranges is calculated to
+  download about 13 bytes for each byte served (48 partitions, 14 MB ranges, a cache of 32
+  MiB), and each answer pins the ranges it slices outside the fetch memory gate; the benchmark
+  gets such a consumer. Known since E16 and not changed: ListOffsets for the largest timestamp
+  reads the partition's whole data.
+- **Left by the read of C19c's code (2027-01-02), for C19d:** a failed GET of an object below a
+  log start that has moved answers OFFSET_OUT_OF_RANGE in Fetch and starts a search by time
+  again; the grace time before an object is deleted is longer than the longest search, which
+  holds the rows it scanned; two runs of a partition share one block of an index object, so
+  deleting one run's window record frees no lane file the other reads; only rows whose key is
+  at or below the start are deleted, because the row that holds the start is still read; the
+  `wal/` object of a file left in place outlives the deletion of level-0 files; and the
+  outputs of a replaced closeout or seal are not deleted while a row of its half-done swap
+  points at them.
 - **C19e: simulation, benchmark and gates.** The simulation with the rules above and their planted
   bugs; a benchmark-load measurement on SeaweedFS on the Air; with E18's compose setup, a sustained
   OpenMessaging Benchmark run with compaction on, reporting rows in pulicat, copies per byte and

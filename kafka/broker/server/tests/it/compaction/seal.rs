@@ -7,9 +7,10 @@ use mds_kafka_broker_core::ids::{NodeId, TopicNum, TopicPartition};
 use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, RetentionClass, Window};
 use mds_kafka_broker_server::compaction::{Compactor, JobError, Planner};
 use mds_kafka_broker_storage::compaction::{Output, Work};
+use mds_kafka_broker_storage::files::{index_block, index_directory};
 use mds_kafka_broker_storage::values::{
     EntryValue, IndexPartitionValue, JobState, JobValue, LaneFileValue, LaneWindowState,
-    LaneWindowValue, OutputValue, RowLevel,
+    LaneWindowValue, OutputValue, RangesValue, RowLevel,
 };
 use prost::Message as _;
 use pulicat_proto::v1::op;
@@ -17,6 +18,13 @@ use std::time::Duration;
 use tokio::time::sleep;
 
 const SEALED: i32 = LaneWindowState::Sealed as i32;
+
+/// The block at the bytes `start..start + len` of the index object `object`.
+#[track_caller]
+fn block_at(object: &Bytes, start: u64, len: u64) -> RangesValue {
+    let within = |bytes: u64| usize::try_from(bytes).unwrap();
+    index_block(&object[within(start)..within(start + len)]).unwrap()
+}
 
 /// A cluster whose only live broker is `node`, where `files` files of 10 records of `orders`-0
 /// were split into the fast lane `bf0`, all in window 0, which has closed: the seal is planned,
@@ -98,8 +106,8 @@ async fn a_closed_lane_window_becomes_one_index_object_and_a_window_record_a_par
     let name = "ix/bf0/0/6";
     let object = setup.bucket.object("c1/ix/bf0/0/6").await.unwrap();
     assert_eq!(object[object.len() - 1], 3, "the format byte");
-    let bytes = object.len() as u64;
-    let directory = setup.files.index_directory(name, bytes).await.unwrap();
+    let whole = setup.files.whole_object(name).await.unwrap();
+    let directory = index_directory(&whole).unwrap();
     assert_eq!(directory.files, files);
     let [one, two] = &directory.partitions[..] else {
         panic!("expected two partitions, got {directory:?}");
@@ -111,10 +119,7 @@ async fn a_closed_lane_window_becomes_one_index_object_and_a_window_record_a_par
     assert_eq!(covers(one), (orders.0, (0, 0, 50), 1_500, 7));
     assert_eq!(covers(two), (orders.0, (1, 0, 25), 1_500, 7));
     assert_eq!((one.start, two.start), (0, one.len));
-    let block = setup
-        .files
-        .index_block(name, two.start..two.start + two.len);
-    let block = block.await.unwrap();
+    let block = block_at(&whole, two.start, two.len);
     let ranges: Vec<_> = block
         .ranges
         .iter()
@@ -431,14 +436,11 @@ async fn each_run_of_a_partition_gets_a_window_record_and_a_file_left_in_place_k
     assert_eq!(record.state, SEALED);
     // The index object lists the two ranges of the lane file, and not the file left in place.
     let name = record.index.unwrap();
-    let directory = setup.files.index_directory(&name, record.index_bytes).await;
-    let directory = directory.unwrap();
+    let whole = setup.files.whole_object(&name).await.unwrap();
+    let directory = index_directory(&whole).unwrap();
     let covered = &directory.partitions[0];
     assert_eq!((covered.base, covered.end, covered.bytes), (0, 35, 900));
-    let block = setup
-        .files
-        .index_block(&name, first.start..first.start + first.len);
-    let ranges = block.await.unwrap().ranges;
+    let ranges = block_at(&whole, first.start, first.len).ranges;
     let listed: Vec<_> = ranges.iter().map(|r| (r.base, r.end, &r.object)).collect();
     assert_eq!(listed, [(0, 10, &None), (15, 35, &None)]);
 }
@@ -484,14 +486,10 @@ async fn bytes_of_rows(setup: &Setup, partition: TopicPartition, lane: &str) -> 
     for (end, row) in entries(setup, partition) {
         let mut places = vec![(row.object.clone(), row.start, row.len)];
         if row.level == i32::from(RowLevel::Window) {
-            let record = setup.lane_window(lane, row.period);
-            let directory = setup.files.index_directory(&row.object, record.index_bytes);
-            let files = directory.await.unwrap().files;
-            let block = setup
-                .files
-                .index_block(&row.object, row.start..row.start + row.len);
+            let whole = setup.files.whole_object(&row.object).await.unwrap();
+            let files = index_directory(&whole).unwrap().files;
             // The ranges of this row's run.
-            let ranges = block.await.unwrap().ranges.into_iter();
+            let ranges = block_at(&whole, row.start, row.len).ranges.into_iter();
             let run = ranges.filter(|range| Some(range.base) >= row.base && range.end <= end);
             places = run
                 .map(|range| {
@@ -567,8 +565,8 @@ async fn a_merged_lane_window_is_sealed_from_the_closeouts_file_and_holds_the_sa
     assert_eq!(record.state, SEALED);
     let name = format!("ix/{lane}/0/6");
     assert_eq!(record.index.as_deref(), Some(name.as_str()));
-    let directory = setup.files.index_directory(&name, record.index_bytes).await;
-    let directory = directory.unwrap();
+    let whole = setup.files.whole_object(&name).await.unwrap();
+    let directory = index_directory(&whole).unwrap();
     assert_eq!(directory.files, [listed]);
     let covered = &directory.partitions[0];
     assert_eq!((covered.base, covered.end, covered.bytes), (0, 40, 1_206));
@@ -617,7 +615,7 @@ async fn a_seal_swaps_no_row_of_a_topic_that_is_gone_and_still_ends() {
     assert_eq!(left.len(), 2);
     // The index object is built from the footers, so it lists the ranges of both.
     let name = record.index.unwrap();
-    let directory = setup.files.index_directory(&name, record.index_bytes).await;
+    let directory = index_directory(&setup.files.whole_object(&name).await.unwrap());
     let topics: Vec<u64> = directory
         .unwrap()
         .partitions

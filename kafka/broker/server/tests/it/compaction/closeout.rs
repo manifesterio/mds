@@ -6,6 +6,7 @@ use mds_kafka_broker_core::ids::{NodeId, TopicPartition};
 use mds_kafka_broker_core::lanes::{JobId, Knobs, RateClass, RetentionClass, Window};
 use mds_kafka_broker_server::compaction::{Compactor, JobError, Planner};
 use mds_kafka_broker_storage::compaction::Work;
+use mds_kafka_broker_storage::files::index_directory;
 use mds_kafka_broker_storage::values::{
     EntryValue, JobState, LaneFileValue, LaneWindowState, RangeValue,
 };
@@ -646,8 +647,8 @@ async fn a_closeout_whose_topics_are_all_gone_writes_no_file_and_its_lane_window
     let record = setup.lane_window(&lane, 0);
     assert_eq!(record.state, i32::from(LaneWindowState::Sealed));
     let name = record.index.unwrap();
-    let directory = setup.files.index_directory(&name, record.index_bytes).await;
-    let directory = directory.unwrap();
+    let whole = setup.files.whole_object(&name).await.unwrap();
+    let directory = index_directory(&whole).unwrap();
     assert_eq!((directory.files.len(), directory.partitions.len()), (0, 0));
     assert_eq!(setup.fake.keys(b"lo/"), Vec::<Vec<u8>>::new());
     assert_eq!(setup.jobs().await, []);

@@ -7,6 +7,7 @@ use crate::gate::ReadGate;
 use crate::groups::Groups;
 use crate::jobs::Jobs;
 use crate::listener::{Accepted, serve};
+use crate::ranges::Ranges;
 use crate::reader::Reader;
 use crate::segments::Segments;
 use crate::state::BrokerState;
@@ -182,8 +183,9 @@ impl Process {
         tokio::pin!(stop);
         let (watermarks, polling) = Watermarks::new(self.logs.clone());
         let segments = Segments::new(self.files.clone(), self.config.segment_cache_bytes);
-        let (logs, files) = (self.logs.clone(), self.files.clone());
-        let reader = Reader::new(watermarks.clone(), logs, segments.clone(), files);
+        let ranges = Ranges::new(self.files.clone(), self.config.range_cache_bytes);
+        let logs = self.logs.clone();
+        let reader = Reader::new(watermarks.clone(), logs, segments.clone(), ranges);
         // The work of the watermarks lasts as long as the process serves.
         let polling = async {
             polling.await;

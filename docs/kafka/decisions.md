@@ -453,6 +453,12 @@ pulicat's documents stay free of Kafka. The layout these decisions lead to is in
   then cut in order to the room the ones before it left, so files that hang cost a fetch one GET
   timeout in all and not one per partition. A partition that can take nothing more of the answer
   is read too, and answered without records.
+- Amended on 2027-01-02, at C19c: a partition whose fetch has read batches and then meets a
+  stretch that cannot be read is answered with those batches, and only a first stretch that
+  fails answers KAFKA_STORAGE_ERROR. The next fetch gets the error at the offset that cannot be
+  read. Before, a file left in place whose object is gone (K93) kept a consumer from the
+  records before it too. Kafka 3.9.1 reads one segment a partition a fetch, so a failed read
+  there never takes readable records with it. It holds for level-0 files and for rows.
 - Amended on 2026-12-21: the cache is the `foyer-memory` crate, in memory only, with no disk tier.
   Its limit is `MDS_SEGMENT_CACHE_BYTES`, by default a quarter of the memory the process may use.
 - Amended on 2027-01-01 by K94: the ranges of lane files and the parts of index objects are kept in
@@ -1372,6 +1378,14 @@ files. Decided on 2027-01-01.**
   counts in (K107). Listing such entries in the lane-window's record, so that the seal could
   find them, can pass pulicat's 64 KiB with four such files in one slow lane, and the watermark
   would stop, which is what this decision prevents.
+- Amended on 2027-01-02, at C19c: a file is also left in place when its bytes do not match its
+  record. A fetch, or a search by time, of such a file answers KAFKA_STORAGE_ERROR for the
+  partition, as for an object that cannot be read, and sends no batch of it: the reader counts
+  the records of the bytes each time it reads them through the row, because giving them
+  offsets from the row's base would put records under offsets of the next row. A row of a lane
+  file whose first batch stores another offset than the row's base is a fault of what is
+  stored and answers UNKNOWN_SERVER_ERROR; no batch is sent with an offset written over its
+  own.
 
 **K94. Old data has a cache of its own. Decided on 2027-01-01.**
 - The ranges of lane files and the parts of index objects that Fetch and ListOffsets read are kept
@@ -1391,6 +1405,11 @@ files. Decided on 2027-01-01.**
   from the cache without changing its order needed a second list of the kept files, which the
   write path had to keep in step. design.md's formula for compaction's bandwidth counts every
   byte as read from S3 already.
+- Amended on 2027-01-02, at C19c: the first of the two GETs reads the whole index object, about
+  54 KB at the benchmark, and the cache keeps it for every partition of its lane-window. A block
+  names a range's lane file by its number in the object's directory, which is at the object's
+  end, and a row does not hold the object's size, so a block alone does not lead to a lane file.
+  The hour and day objects of E22 are 12 and 288 times larger and are read in parts then.
 
 **K95. Fetch does not read ahead in E19, and the broker counts what old data costs to read. Decided
 on 2027-01-01.**
@@ -1698,3 +1717,8 @@ Decided on 2027-01-01.**
   read path. A pass to shrink what is written first (100 to 150 lines, by estimate). A design
   session on what to drop.
 - Amends K100 and K78. `tools/loc-budget.txt` changes with C19a.
+- Amended on 2027-01-02, at the question this decision asks for: `kafka` stood at 15,597 after
+  the closeout and the seal, which took 750 lines where 570 were planned. The read path is
+  estimated at about 190, and 230 and 120 are planned after it, so E19 ends near 16,140. The
+  budget becomes 16,350, the same as the stop, and `tools/loc-budget.txt` changes with C19c.
+  The work still stops, for good unless the owner says otherwise, before it passes 16,350.
