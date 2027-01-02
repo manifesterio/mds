@@ -1,4 +1,5 @@
 //! The level-0 files a broker keeps in memory, so that most reads need no GET.
+use crate::ranges::Served;
 use bytes::Bytes;
 use foyer_memory::{Cache, CacheBuilder, LruConfig};
 use mds_kafka_broker_core::ids::FileName;
@@ -67,6 +68,7 @@ impl Segments {
         let (files, gets) = (self.files.clone(), self.gets.clone());
         let read = self.kept.get_or_fetch(&file, move || async move {
             gets.increment(1);
+            Served::Unsplit.count(1, 0);
             files.whole(file).await
         });
         if !read.need_await() {

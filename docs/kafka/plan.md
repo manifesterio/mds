@@ -22,7 +22,10 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
   [design.md](design.md), and the classic group protocol in [groups.md](groups.md).
 - Compaction is designed (K48–K53, D91): one Append per level-0 file, one split copy into lane
   files, windows, one index object per sealed lane-window, and a central planner. Measured in a
-  simulator, not yet built.
+  simulator, not yet built. Amended on 2027-01-01 (K80 to K84): a lane holds one retention class,
+  index objects are merged by age, a partition is fast from 1 MiB a split, and log compaction is
+  designed with it and built after E19. These are calculated, not simulated, and the design of
+  their keys is under way.
 - E14 is on `main` (6924d25): roles and the listener, the registry, the catalog, configs and the
   whole-cluster simulation.
 - E15 is on `main` (7ac6d78): C15-0 (the types, keys and file layout), C15a (InitProducerId),
@@ -56,8 +59,8 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
   (a5e8c75), a replaced static member's session starts when its join is answered (b919a58), and a
   broker judges a peer by whether its record changes, not by its wall clock (4811300, K23 as
   amended). Pulicat has fixes to its log and its loglets (D92 to D94).
-- E18, retention and the background jobs (K64 to K78), is built on `exp/E18-jobs` and not on `main`
-  yet; see its outcome below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
+- E18, retention and the background jobs (K64 to K78), is on `main` (3a2dba6); see its outcome
+  below. C18-0 (the types), C18a (DeleteRecords, retention, and every Serve row
   of compatibility.md advertised), C18b (the clearing of deleted topics), C18c (the trim, the queues
   of dead files, the deletes from S3, the sweep and cleanup of a fenced run) and C18d (the jobs give
   way to produce and fetch) are done. C18e is done too: the simulation judges what the jobs remove
@@ -81,8 +84,10 @@ touches what only it covers: tests read docs such as compatibility.md. GitHub Ac
 | **E15** | Produce: segments, offsets, idempotent producers, backpressure | 10 conformance cases on the allow-list; the commit-path invariants checked on the broker itself; franz-go 131, librdkafka 8 and kafka-java 30 on the allow-lists | on `main` (7ac6d78) |
 | **E16** | Fetch and ListOffsets | 19 conformance cases on the allow-list; F1–F5 and R3 in the simulation; franz-go 142, librdkafka 37 and kafka-java 43 on the allow-lists | on `main` (2012968) |
 | **E17** | Consumer groups ([groups.md](groups.md)) | 28 conformance cases and 7 kafka-cli tests on the allow-lists; I1–I19 and the walk-throughs in the simulation; franz-go 145, librdkafka 75 and kafka-java 113 on the allow-lists | on `main` (37f2304) |
-| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | built on `exp/E18-jobs`, not on `main` yet |
-| **E19** | Compaction: one split copy, windows, one index object per sealed lane-window | 1.0 copies per byte and a bounded index on a benchmark-load run; C1–C4, G5, G6, G8 and R5 in the simulation | planned |
+| **E18** | Retention, DeleteRecords, topic delete, GC and the orphan sweep | 3 conformance cases and 1 kafka-cli test on the allow-lists; every API advertised; G1–G4, G7 and R4 in the simulation; a compose file and a benchmark smoke run | on `main` (3a2dba6) |
+| **E19** | Compaction: lanes by retention class, one split copy, one closeout, sealed windows | 1.0 copies per byte and a bounded index at 7 days on a benchmark-load run; C1–C6, F6, G5, G6, G8, R5 and R6 in the simulation | planned again on 2027-01-01 (K80 to K100) |
+| **E22** | Index objects merged by hour and by day (K82) | | one line only; E20 and E21 are TLS, on `exp/E20-tls` |
+| later | The rewrite of one partition with no filter (K97, issue 72), then log compaction (K81) | | one line only |
 
 E12 and E13 do not depend on each other and may run in either order. E13b follows E13 and must be
 done before E15. Broker slices start when E12 and E13 are done.
@@ -1122,107 +1127,226 @@ had: storage 570, core 170, server 780.
     between the two is by reading.
 - Lines: `kafka` 12,754 of 13,400 (`tools/loc.sh`).
 
-## E19. Compaction: one split copy, windows, one index object per sealed lane-window
+## E19. Compaction: lanes by retention class, one split copy, one closeout, sealed windows
 
-**Goal:** the index stays bounded and old data stays cheap to read. A worker splits the small
-files of the ingest sequence into lane files once, fast partitions are never copied again, a sealed
-lane-window gets one immutable index object, and the central planner places every job (K48–K52). It
-is file compaction; Kafka's log compaction (`cleanup.policy=compact`, K13) is a different, later
-feature. Compaction uses at most 25% of each broker's NIC in each direction (K46).
+**Planned again on 2027-01-01**, after the design session (K80 to K100). The plan of 2026-12-14 is
+in this file's history. The merges of index objects are E22 (K82), and the rewrite of one partition
+(K97, issue 72) and log compaction (K81) come after it.
+
+**Goal:** the index stays bounded and old data stays cheap to read, at 7 days of retention. A worker
+splits the small files of the ingest sequence once, into lane files by retention class and rate. A
+slow lane's window is merged once when it closes. A sealed lane-window gets one index object,
+retention frees whole windows, and the central planner places every job. It is file compaction;
+log compaction is built later (K81). Compaction uses at most 25% of each broker's NIC in each
+direction (K46).
 
 **Hypothesis:** with the commit of design.md ("The segment commit"), a planner with leases, a split
-every 4 s into lanes, windows of 5 minutes and 1 hour, and a swap of rows at the seal, a cluster
-copies each byte about once, keeps about 0.8 million rows at 7 days at the benchmark (6 brokers,
-288 partitions, 1 GB/s), reads no object it has deleted, and never lists S3, under worker crashes,
-lease expiry, two planners and a restarted broker.
+every 4 s, windows of 5 minutes and a swap of rows at the seal, the benchmark (6 brokers, 288
+partitions, 1,025 MB/s) copies each byte 1.0 times and keeps about 0.8 million rows at 7 days. With
+the same partitions it copies each byte 1.0 times at 100 MiB/s and 2.0 times at 10 MiB/s (K83,
+K91). It reads no object it has deleted, never lists S3 and sends no byte across zones, under
+worker crashes, lease expiry, two planners and a restarted broker.
 
 **Scope:**
 - In:
-  - The planner (K51): plan, leases and epochs, reassigning expired leases, the rate measure that
-    makes a partition fast or slow, the complete-sequence watermark.
-  - The split (K50): reading level-0 files once, lane files by multipart upload, entries in several
-    `Submit`s, the last advancing the watermark and queuing the level-0 files in E18's queue
-    `gc/{run}/{due}/{seq}`, which each file's own run collects (K67). E18 does not write a file's
-    `w/` record again when the file dies. If the split does, the record's version changes, and the
-    rebuild of a producer's state (E15) puts files in order by that version. The split
-    must then keep that order: for example, the record keeps the log position of its commit and the
+  - The planner (K51): the plan, leases and epochs, reassigning expired leases, the
+    complete-sequence watermark, each topic's retention class (K80, K85, K96), each partition's
+    rate, and `la/`.
+  - The split (K50): reading each level-0 file once, from S3 without keeping it (K94 as amended); lane files by multipart upload; each batch's base
+    offset written into its header (K87); ranges of at most 16 MiB and the footer (K88); entries
+    in several `Submit`s, the last advancing the watermark and queuing the level-0 files in E18's
+    queue `gc/{run}/{due}/{seq}`, which each file's own run collects (K67). E18 does not write a
+    file's `w/` record again when the file dies. If the split does, the record's version changes,
+    and the rebuild of a producer's state (E15) puts files in order by that version. The split must
+    then keep that order: for example, the record keeps the log position of its commit and the
     rebuild sorts by it. A test rebuilds a producer across a file marked dead.
-  - Windows, tier merges of slow lanes on the K schedule, and the closeout.
-  - Sealing and the index object, and the newest-first swap of rows (K52).
-  - Retention by whole windows, which replaces E18's rule over file records and its trim point
-    (K65, K66), and GC of lane files and index objects from a second queue, with the read grace
-    and the reservation TTL (K51). E18's loop, queue, sweep and cleanup stay.
-  - The read path through window records and index objects (K49).
+  - A level-0 file that cannot be read in three attempts, indexed where it lies (K93).
+  - The closeout of a slow lane's window (K91).
+  - The seal as a job with a reserved name, the index object, and the newest-first swap (K52,
+    K89). The rows have their final type, with the lists of windows and of hours (K90, K92); E19
+    writes window records only.
+  - Retention by window and the lane step (K92), which replace E18's rule over file records and
+    its trim point (K65, K66), and GC of lane files and index objects from a second queue, with
+    the read grace and the reservation TTL (K51). E18's loop, queue, sweep and cleanup stay.
+  - The read path through entries and window records, with a cache of its own for old data (K94).
+  - The counters of GETs and bytes by what served a fetch, and the gauges of bytes and dead bytes
+    for each retention class (K95).
   - The compaction cap of 25% of the NIC in each direction, and the copy throttle.
-- Out: Kafka log compaction (`cleanup.policy=compact`). Failure-free assumptions are not allowed:
-  every job is run in the simulation with its faults. Any cross-zone byte, and any S3 LIST, is out.
+- Out:
+  - The hour and day merges of index objects (E22). Until then a partition has one row a window,
+    which passes 2 million rows at about 22 days of retention at the benchmark.
+  - Any rewrite of a sealed lane-window (issue 72). A topic that changes its retention class can
+    hold dead bytes (K86).
+  - Log compaction (K81, K97, K98). A topic that is only compacted keeps every record (K72).
+  - Read-ahead in Fetch (K95).
+  - Failure-free assumptions: every job is run in the simulation with its faults. Any cross-zone
+    byte, and any S3 LIST.
+
+**What decides it is right:**
+- What a client sees is judged by Kafka 3.9.1: every name on the suites' allow-lists still passes,
+  and no list changes, because compaction does not show to a client.
+- A fetch of any offset returns the same batches before the split, after it, after the closeout
+  and after the seal. A test compares the four on random offsets.
+- The examples of design.md (C1 to C4, R1 to R5) and the example tables of the design session are
+  unit tests. The rest is the simulation's checkers below, and the two measured runs of C19e.
 
 **Planner and jobs:** the planner is one job on the live broker with the highest hash("planner",
 node_id) (K30's rendezvous). Two planners during a membership change are harmless, because every
 job write is version-checked and starts with a check of the job's lease epoch. A job reserves its
 output names and upload ids in `jb/` before it writes any object, so a crash leaves names GC can
-delete.
+delete. The seal is such a job too (K89).
 
 **Tables and keys (new keys are marked, K20's short style):**
 - `cluster`: `i` and `i/{seq}` (new in E15 by the commit; read here); `pl/wm` (new), the
-  complete-sequence watermark; `la/{t}/{p}` (new), a partition's lane class and lane; `jb/{job}`
-  (new), a job with its lease epoch, inputs and reserved output names and upload ids;
-  `lw/{lane}/{window}` (new), a lane-window record; window records at `d/{t}/{p}/l/{end}` (same key
-  as an entry, a different value); `gc/{due}/{object}` (new), the queue of lane files and index
-  objects, beside E18's `gc/{run}/{due}/{seq}` for level-0 files; `cp/` removed.
-- S3: `ln/{lane}/{window}/{n}` (new), a lane file; `ix/{lane}/{window}` (new), an index object;
-  `wal/{run}/{seq}` as before.
+  complete-sequence watermark; `la/{t}/{p}` (new), a partition's retention class, rate class and
+  lane; `jb/{job}` (new), a job with its lease epoch, inputs, reserved output names and upload ids;
+  `lw/{lane}/{window}` (new), a lane-window record; entries and window records at
+  `d/{t}/{p}/l/{end}`; `gc/{due}/{object}` (new), the queue of lane files and index objects, beside
+  E18's `gc/{run}/{due}/{seq}` for level-0 files; `cp/` removed. `lh/` and `ld/` come with E22.
+- S3: `ln/{lane}/{window}/{job}/{k}` (new), a lane file; `ix/{lane}/{window}/{job}` (new), an
+  index object; `wal/{run}/{seq}` as before.
+- Settled at C19-0 on 2027-01-01 (K103 to K107): the counter `jobs`, names by job, the three
+  states of a job, the planner finishing done splits in order, windows that never go back, the
+  lease and the NIC setting, and an entry's optional base.
 
-**Simulation:** E18's simulation gains the planner, workers and lane files, with short settings
-(K47) and a fake S3 that records every request. Faults: a worker crash mid-split; a crash
-mid-swap between `Submit`s; a lease that expires and a late commit of the old epoch; two planners
-during a membership change; GC racing a reader; a restarted broker's cache miss.
+**Simulation:** E18's simulation gains the planner, workers, lane files and retention classes, with
+short settings (K47) and a fake S3 that records every request. Faults: a worker crash mid-split; a
+crash mid-swap between `Submit`s; a planner that dies before and after an index object is marked
+written; a lease that expires and a late commit of the old epoch; two planners during a membership
+change; a topic that changes its class; a level-0 file that cannot be read; GC racing a reader; a
+restarted broker's cache miss.
 
-| # | invariant |
-|---|---|
-| C1 | After every `Submit`, each partition's entries, window records and `i/` records tile [log start, high watermark) with no gap and no overlap. |
-| C2 | A merge takes consecutive runs of one lane, level and window, below the watermark, and no file mixes windows. |
-| C3 | The copies of any byte are at most the copy budget, and the budget is at most 4. |
-| C4 | An index object is written only for a sealed lane-window and never changes. |
-| G5 | An object is deleted only after the commit that replaced it and the read grace. |
-| G6 | S3 is never listed, and uncommitted outputs and multipart uploads are removed by recorded name and upload id. |
-| G8 | No byte crosses zones, except the data of a client that names no zone (K58). |
-| R5 | Compaction stays under 25% of each broker's NIC in each direction. |
+**Rules that must hold:** each is shown by a planted bug that its checker catches.
 
-Each invariant is shown by a planted bug that its checker catches (for example: a swap that
-deletes the oldest entry first, a merge across a window, an index object rewritten, a delete before
-the grace, a LIST in GC, a split read from another zone, a copy throttle that ignores the cap).
+| # | invariant | planted bug |
+|---|---|---|
+| C1 | After every `Submit`, each partition's entries, window records and `i/` records tile [log start, high watermark) with no gap and no overlap. | a swap that deletes the oldest entry first |
+| C2 | A closeout takes the files of one slow lane and one closed window whose data is all split, and no file mixes windows or lanes. | a closeout across a window |
+| C3 | A byte of a fast partition is copied once and a byte of a slow partition at most twice. | a second closeout of one window |
+| C4 | An index object is written once, under the name its job reserved, and a sealed lane-window never changes. | an index object written again |
+| C5 | A lane file holds partitions of one retention class, as `la/` said when the split read it. | a split that ignores the class |
+| C6 | A batch in a lane file is the producer's bytes but for the base offset, and that offset is the one the commit assigned. | a split that writes the slice's first offset into every batch |
+| F6 | A fetch of any offset returns the same batches before the split, after it, after the closeout and after the seal. | an entry that points one range too far |
+| G5 | An object is deleted only after the commit that replaced it and the read grace, and a lane file only once every partition in it has let go of its window. | a delete before the grace; a lane step that frees a window one partition still needs |
+| G6 | S3 is never listed, and uncommitted outputs and multipart uploads are removed by recorded name and upload id. | a LIST in GC |
+| G8 | No byte crosses zones, except the data of a client that names no zone (K58). | a split read from another zone |
+| R5 | Compaction stays under 25% of each broker's NIC in each direction. | a copy throttle that ignores the cap |
+| R6 | A level-0 file that cannot be read stops the watermark for at most three attempts, and the offsets stay gapless. | a split that retries for ever |
 
-**Kill or pivot signals:**
+**Ask-first limits (kill or pivot signals):**
 - Rows in pulicat at 7 days above 2 million at the benchmark.
-- Copies per byte above 1.2.
+- Copies per byte above 1.2 at the benchmark.
 - Compaction above the 25% cap.
 - Any LIST needed.
 - Any cross-zone byte.
-- The `kafka` system passes 16,510 lines (130% of 12,700).
-- Any K- or D-decision other than K28 and the ones amended here would have to change.
+- The `kafka` system reaches its budget (K100): a question. It passes 14,950 lines (K78): stop.
+  Amended on 2027-01-01 by K108: a question at 15,750 lines, and a stop at 16,350.
+  Answered on 2027-01-02 at 15,597 lines, before C19c: go on; the budget is 16,350, the stop.
+- A name would have to leave an allow-list, or a test would have to be loosened.
+- Any K- or D-decision other than those amended on 2027-01-01 would have to change.
+- A measurement contradicts a number that K80, K83 or K91 calculated.
 
 **Checkpoints:** each ends with `make check` and `make check-all` on the Air.
-- **C19-0: types.** The new keys and their prost values, the planner's and a job's state types,
-  the split, merge and seal functions' signatures, the index object format, and the simulation's
-  additions. Proposed, then wait for approval.
-- **C19a: the planner and the split.** Leases and epochs, the rate measure, the watermark, the
-  split with its entries and the `gc/` queue. Red, then green: unit tests from design.md's C1 and
-  R2.
-- **C19b: windows, sealing, index objects and the swap.** Red, then green: C2 of design.md and the
-  newest-first swap under a concurrent Scan.
-- **C19c: slow lanes and the closeout.** The K schedule, merges and the closeout. Red, then green.
-- **C19d: retention by window and GC.** The read grace, the reservation TTL, aborting multipart
-  uploads, and the removal of E18's retention over file records and its trim point. Red, then
-  green: R1, R2 and R5.
-- **C19e: simulation, benchmark and gates.** The simulation with C1–C4, G5, G6, G8, R5 and their
-  planted bugs; a benchmark-load measurement on SeaweedFS on the Air; and, with E18's compose
-  setup, a sustained OpenMessaging Benchmark run with compaction on, reporting rows in pulicat,
-  copies per byte and compaction bandwidth from it; the external suites; the docs updated.
+- **Docs.** The decisions K80 to K100, design.md and this section.
+- **C19-0: types.** Done (5f49cc7): 515 lines where 120 were planned. The new keys and their prost values, the function that gives a topic's class,
+  the planner's and a job's state types, the signatures of the split, the closeout, the seal, the
+  retention step and the lane step, the formats of a lane file's footer and of an index object,
+  the cache of old data, the counters, and the simulation's additions. With a table of real calls,
+  what is stored after each and what comes back. Proposed, then wait for approval.
+- **C19a: the planner and the split.** Leases and epochs, classes and rates, the watermark, the
+  split with its offsets, ranges, entries and the `gc/` queue, and the file that cannot be read.
+  Red, then green: C1 and R2 of design.md, a change of class, a file left in place.
+- **Settled for C19b on 2027-01-01**, after a read of its design before any code (amendments of
+  K91, K93, K103, K104 and K105): the entry of a file left in place stays a row; the lane-windows
+  that are not sealed have a key each, `lo/`; the planner raises `pl/w` by its clock on a quiet
+  cluster; a closeout takes every file of its lane-window and reads in spans. After the code was
+  read: the raise writes `pl/wm` and checks `jobs`; a closeout reads ahead in each input; a
+  closeout or seal that fails is marked failing and no longer holds up the others.
+- **C19b: the closeout, the seal, the index object and the swap.** Red, then green: C2 and C4 of
+  design.md, the newest-first swap under a concurrent Scan, and a planner that takes a seal over
+  before and after it is marked written.
+- **C19c: the read path.** Entries and window records, the cache of old data, the counters. Red,
+  then green: F3 of design.md and the comparison of the four states.
+- **C19d: retention by window, the lane step and GC.** The read grace, the reservation TTL,
+  aborting multipart uploads, and the removal of E18's retention over file records and its trim
+  point. Red, then green: R1, R2 and R5, and a held window that does not stop the step.
+- **Left for C19e by the review of C19a (2027-01-01):** a split reads one file and puts one part
+  at a time, which is calculated to be too slow for the benchmark; a failed S3 write call is not
+  tried again, so its split is copied again; a split holds its level-0 files in memory, up to
+  `split_bytes`, with no cap from the broker's memory (K46); and choosing the next split costs
+  much with very many partitions. Each is measured at C19e before it is changed.
+- **Left by the read of C19b's code (2027-01-01).** For C19c: a window record points at its
+  partition's whole block, so a read takes only the ranges between the record's base and its
+  key; and the reader must take a row's base from the row, not from its end less its records.
+  For C19d: retention and DeleteRecords delete a partition's rows oldest first and only below
+  the log start, or a row can be left that points at an input a closeout has queued; and the
+  loop that runs a broker's jobs must not leave a closeout or a seal waiting behind splits for
+  ever. For C19e, each measured before it is changed: one seal at a time reads about 75 footers
+  one after another, which is calculated to keep up with about 45 to 100 lane-windows a window;
+  a failed S3 call of a closeout is not tried again in place, so the closeout is copied again
+  after its lease; and a planner whose clock is far ahead raises `pl/w` with no file at all
+  (the gauge `kafka_window_ahead_ms` shows it).
+- **Left by the read of C19c's design (2027-01-02).** For C19d, with the deletion of `i/`
+  records: a broker drops a file record from memory once its split is finished, or a fetch
+  reads a level-0 object that is gone; it looks the rows up again at the newest state when a
+  replica shows none; and retention moves a log start before it deletes rows. For C19e,
+  measured first: a fetch reads all its partitions at once and a row leads to a whole range, so
+  a replay over more cold partitions than the cache of old data holds ranges is calculated to
+  download about 13 bytes for each byte served (48 partitions, 14 MB ranges, a cache of 32
+  MiB), and each answer pins the ranges it slices outside the fetch memory gate; the benchmark
+  gets such a consumer. Known since E16 and not changed: ListOffsets for the largest timestamp
+  reads the partition's whole data.
+- **Left by the read of C19c's code (2027-01-02), for C19d:** a failed GET of an object below a
+  log start that has moved answers OFFSET_OUT_OF_RANGE in Fetch and starts a search by time
+  again; the grace time before an object is deleted is longer than the longest search, which
+  holds the rows it scanned; two runs of a partition share one block of an index object, so
+  deleting one run's window record frees no lane file the other reads; only rows whose key is
+  at or below the start are deleted, because the row that holds the start is still read; the
+  `wal/` object of a file left in place outlives the deletion of level-0 files; and the
+  outputs of a replaced closeout or seal are not deleted while a row of its half-done swap
+  points at them.
+- **C19e: simulation, benchmark and gates.** The simulation with the rules above and their planted
+  bugs; a benchmark-load measurement on SeaweedFS on the Air; with E18's compose setup, a sustained
+  OpenMessaging Benchmark run with compaction on, reporting rows in pulicat, copies per byte and
+  compaction bandwidth; the external suites; the docs updated.
 
-**Line budget:** `kafka` goes from 11,500 to about 12,700, about 1,200 lines added: planner 300,
-split 300, merges and closeout 200, sealing, index and swap 200, read path 100, simulation
-additions 100.
+**Size budget:** `kafka` may grow by about 1,460 lines (K100): C19-0 120, C19a 700 (planner 300,
+classes 50, split 280, the file left in place 70), C19b 300 (closeout 120, seal, index object and
+swap 180), C19c 170 (read path 100, cache 30, counters 40), C19d 100 (200 added, about 100 of E18's
+retention removed), C19e 70. The first plan had 1,200. E18 was estimated at 1,500 lines and took
+1,014, or 68%; at that ratio E19 takes about 1,000. From today's `main` (12,755 lines) the budget is
+14,250, and 14,550 if TLS (13,057 lines on `exp/E20-tls`) lands first.
+
+**Size, planned again on 2027-01-01 (K108):** the types took 515 lines and the first two pieces
+of C19a 438. What is left, piece by piece:
+
+| Checkpoint | Piece | Lines |
+|---|---|---|
+| C19a | The lane file: its layout, ranges, tail and footer reader | 90 |
+| C19a | Multipart uploads in `Files`, with its second handle | 50 |
+| C19a | The three `Submit`s cut so that they stay under 100 ops | 30 |
+| C19a | The planner's loop: windows, rates, `la/`, the next split, leases, finishing in order | 300 |
+| C19a | The split worker: reading once, three attempts, lane files, entries, the copy throttle | 335 |
+| C19b | The closeout | 200 |
+| C19b | The table calls of the closeout and the seal | 170 |
+| C19b | The index object's format, and the seal with its swap | 200 |
+| C19c | Reads through entries and index records, the cache, the counters, ListOffsets | 300 |
+| C19d | Retention over windows, the lane step and GC of objects, less E18's retention and trim | 230 |
+| C19e | Settings, gauges and what the simulation needs from the broker | 120 |
+
+That is 2,025 lines, so E19 adds about 2,980 and `kafka` ends near 15,730.
+
+**Open questions:**
+- Settled on 2027-01-01 (K101): a partition's rate is its bytes in the last closed window, counted
+  by the planner. It changes only at a window's start, becomes slow again only under half the
+  bound, and a new partition is placed by its first split.
+- Settled on 2027-01-01 (K102): the split does not write a file's `w/` record again, so the
+  rebuild of a producer's state keeps its order.
+- Settled on 2027-01-01: the simulator behind K50's numbers is not in the repository. C19-0's
+  types are written without it, and K80, K83 and K91 are run in it before C19a. No logic starts
+  until it reports.
+- From the brief of 2027-01-01, not written yet: the monthly cost at 10 MiB/s, 100 MiB/s and 1
+  GiB/s, and the list of alarms. Recommended: with C19e's measured numbers, in the outcome.
 
 **Who builds it:** Sonnet for new code, Opus for refactors, Haiku for mechanical work. Builds and
 tests run on the Air.

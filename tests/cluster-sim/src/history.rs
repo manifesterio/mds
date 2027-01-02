@@ -543,6 +543,45 @@ pub struct ObjectDelete {
     pub removed_ms: Option<u64>,
 }
 
+/// What a request to S3 asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3Call {
+    Get,
+    Put,
+    Delete,
+    /// The start of a multipart upload.
+    Start,
+    /// One part of an upload.
+    Part,
+    Complete,
+    Abort,
+}
+
+/// A request that a broker sent to S3.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3Request {
+    /// The host of the broker process that sent it.
+    pub host: &'static str,
+    /// The zone of that broker, if it has one.
+    pub zone: Option<Zone>,
+    pub call: S3Call,
+    /// The name of the object.
+    pub object: String,
+    /// The bytes it moved.
+    pub bytes: u64,
+    pub sent_ms: u64,
+}
+
+/// An object S3 stored under a name that is not that of a level-0 file: a lane file or an index
+/// object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedObject {
+    pub name: String,
+    /// The whole of it.
+    pub bytes: Vec<u8>,
+    pub stored_ms: u64,
+}
+
 /// A time through which a broker process had no room for one more request, or for one more answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GateClosed {

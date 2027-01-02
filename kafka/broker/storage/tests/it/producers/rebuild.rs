@@ -4,8 +4,12 @@
 use crate::common::{Bucket, Fake, counting};
 use bytes::Bytes;
 use mds_kafka_broker_core::batch::{CheckedBatch, Sequenced};
-use mds_kafka_broker_core::ids::{FileName, ProducerId, RunId, TopicNum, TopicPartition};
+use mds_kafka_broker_core::ids::{
+    FileName, IngestSeq, NodeId, ProducerId, RunId, TopicNum, TopicPartition,
+};
+use mds_kafka_broker_core::lanes::Window;
 use mds_kafka_broker_core::producer::{ProducerState, Verdict};
+use mds_kafka_broker_storage::compaction::{Compaction, Work};
 use mds_kafka_broker_storage::files::{FileBody, Files};
 use mds_kafka_broker_storage::owners::Owners;
 use mds_kafka_broker_storage::rebuild::{Footers, RebuildError, States};
@@ -54,7 +58,7 @@ impl Cluster {
     /// The clock of `run` is `ahead_ms` ahead of the others.
     fn with_clock_ahead(run: RunId, ahead_ms: u64) -> Self {
         let (fake, bucket) = (Fake::default(), Bucket::default());
-        let files = Files::new(bucket.store(), "c1");
+        let files = Files::new(bucket.store(), bucket.parts(), "c1");
         let owners = Owners::new(
             fake.kv(RETRY_FOR, counting()),
             files,
@@ -96,7 +100,7 @@ impl Cluster {
             .collect();
         let body = FileBody::of(&batches);
         let name = FileName { run, seq };
-        let files = Files::new(self.bucket.store(), "c1");
+        let files = Files::new(self.bucket.store(), self.bucket.parts(), "c1");
         files.put(name, &body).await.unwrap();
         let record = FileValue {
             bytes: u64::try_from(body.payload.content_length()).unwrap(),
@@ -382,7 +386,7 @@ impl Cluster {
     /// were collected: their objects are gone. The `w/` records of `left` are still there, as when
     /// the broker that deleted the objects ended before it deleted the records.
     async fn collected(&self, run: RunId, reserved: u64, collected: u64, left: &[u64]) {
-        let files = Files::new(self.bucket.store(), "c1");
+        let files = Files::new(self.bucket.store(), self.bucket.parts(), "c1");
         for seq in 1..=collected {
             files.delete(FileName { run, seq }).await.unwrap();
             if !left.contains(&seq) {
@@ -468,4 +472,38 @@ async fn a_run_that_was_cleaned_up_has_no_files_left_to_rebuild_from() {
     c.fake.delete(b"r/3");
     let states = c.rebuild(&mut footers, &[A, B], &[7]).await.unwrap();
     assert_eq!(states[&(ProducerId(7), at(0))], state(&[seq(7, 5, 5)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_state_is_rebuilt_across_a_file_that_a_split_queued() {
+    let c = Cluster::new();
+    c.reserved(A, 2);
+    c.commit(A, 1, &[(0, seq(7, 0, 0))], &[]).await;
+    c.commit(A, 2, &[(0, seq(7, 1, 1))], &[]).await;
+    let committed = c.fake.version(b"w/3/1");
+
+    let compaction = Compaction::new(c.fake.kv(RETRY_FOR, counting()));
+    let last = compaction.jobs().await.unwrap().last;
+    let work = Work::Split {
+        first: IngestSeq(1),
+        last: IngestSeq(1),
+        floor: Window(0),
+        ceiling: Window(0),
+    };
+    let planned = compaction.plan(last, work, NodeId(0), 30_000, &[]);
+    let job = planned.await.unwrap().unwrap();
+    let job = compaction.done(&job).await.unwrap().unwrap();
+    let file = FileName { run: A, seq: 1 };
+    let queued = [file];
+    let finished = compaction.finish_split(&job, &queued, 600_000, &[], Window(0));
+    assert!(finished.await.unwrap());
+    assert_eq!(c.fake.keys(b"gc/3/").len(), 1, "the file is queued");
+    assert_eq!(c.fake.version(b"w/3/1"), committed);
+
+    let states = c
+        .rebuild(&mut Footers::default(), &[A], &[7])
+        .await
+        .unwrap();
+    let rebuilt = state(&[seq(7, 0, 0), seq(7, 1, 1)]);
+    assert_eq!(states[&(ProducerId(7), at(0))], rebuilt);
 }

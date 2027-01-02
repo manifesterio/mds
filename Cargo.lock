@@ -2264,6 +2264,7 @@ dependencies = [
  "bytes",
  "futures",
  "mds-kafka-broker-core",
+ "mds-kafka-protocol",
  "object_store",
  "prost",
  "pulicat-proto",

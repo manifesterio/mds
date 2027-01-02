@@ -15,6 +15,7 @@ pub mod configs;
 pub mod fetch;
 pub mod group;
 pub mod ids;
+pub mod lanes;
 pub mod producer;
 pub mod retention;
 pub mod topic;

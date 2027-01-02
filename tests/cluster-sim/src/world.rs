@@ -152,6 +152,18 @@ pub enum Action {
     /// until [`Action::CatchUpGroups`].
     LagGroups(usize),
     CatchUpGroups(usize),
+    /// Crashes a broker in the middle of a split.
+    CrashMidSplit(NodeId),
+    /// Crashes a broker between two of the Submits that swap rows.
+    CrashMidSwap(NodeId),
+    /// Crashes the planner after it put an index object and before it marks it written.
+    CrashBeforeIndexWritten(NodeId),
+    /// Crashes the planner after it marked an index object written.
+    CrashAfterIndexWritten(NodeId),
+    /// Holds a job of a broker past its lease, so that it commits late, with an old epoch.
+    OutliveLease(NodeId),
+    /// S3 fails every read of some level-0 files.
+    LoseFileReads,
     /// Ends every fault: repairs and releases the network, restarts what is down, and stops
     /// the second processes.
     Heal,
@@ -339,6 +351,32 @@ pub struct Bugs {
     /// The S3 client of every broker sends each DELETE again 3 s later, whatever the gates of the
     /// broker say then.
     pub repeat_deletes: bool,
+    /// A swap deletes the oldest entry first.
+    pub swap_deletes_oldest_first: bool,
+    /// A closeout takes files of two windows.
+    pub closeout_across_windows: bool,
+    /// One window is closed out a second time.
+    pub close_out_twice: bool,
+    /// An index object is written again.
+    pub rewrite_index_object: bool,
+    /// A split takes no notice of a partition's retention class.
+    pub split_ignores_class: bool,
+    /// A split writes the slice's first offset into every batch.
+    pub one_base_offset_per_slice: bool,
+    /// An entry points one range too far.
+    pub entry_one_range_too_far: bool,
+    /// An object is deleted before the read grace has passed.
+    pub delete_before_grace: bool,
+    /// The lane step frees a window that one partition still needs.
+    pub free_a_needed_window: bool,
+    /// The deletion of dead objects lists S3.
+    pub list_in_gc: bool,
+    /// A split is read from another zone.
+    pub split_reads_another_zone: bool,
+    /// The copy throttle takes no notice of the cap.
+    pub throttle_ignores_cap: bool,
+    /// A split tries a level-0 file that cannot be read for ever.
+    pub split_retries_for_ever: bool,
 }
 
 /// A producer client: the batches it makes, and how it sends them.

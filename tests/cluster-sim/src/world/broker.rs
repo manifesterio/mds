@@ -196,7 +196,6 @@ impl BrokerHost {
         config.fetch_memory_bytes = usize::try_from(fetch_limit).unwrap_or(usize::MAX);
         config.segment_cache_bytes = usize::try_from(SEGMENT_CACHE).unwrap_or(usize::MAX);
         config.group = group_settings(shared.bugs);
-        config.group_retention_interval = Duration::from_millis(GROUP_RETENTION_INTERVAL_MS);
         set_job_times(&mut config);
         let started = loop {
             let bucket = Arc::new(Bucket::new(Arc::clone(&shared.s3), self.host, &env.wall));
@@ -204,6 +203,7 @@ impl BrokerHost {
                 config.clone(),
                 kv.clone(),
                 groups.clone(),
+                bucket.clone(),
                 bucket,
                 env.clone(),
             );
@@ -256,6 +256,7 @@ fn set_job_times(config: &mut BrokerConfig) {
     config.gc_delay = Duration::from_millis(JOB_TIMES.gc_delay_ms);
     config.orphan_sweep_delay = Duration::from_millis(JOB_TIMES.orphan_sweep_delay_ms);
     config.producer_history = Duration::from_millis(PRODUCER_HISTORY_MS);
+    config.group_retention_interval = Duration::from_millis(GROUP_RETENTION_INTERVAL_MS);
 }
 
 /// The settings the brokers run their groups with: those the history reports, or the wrong ones a

@@ -1,6 +1,7 @@
 //! What one broker process is told to be.
 use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
+use mds_kafka_broker_core::lanes::Knobs;
 use std::time::Duration;
 
 /// The settings of one broker process.
@@ -27,6 +28,10 @@ pub struct BrokerConfig {
     pub fetch_memory_bytes: usize,
     /// The most bytes of level-0 files the broker keeps in memory for reads.
     pub segment_cache_bytes: usize,
+    /// The most bytes of lane-file ranges and index parts the broker keeps in memory for reads.
+    pub range_cache_bytes: usize,
+    /// The settings of compaction.
+    pub compaction: Knobs,
     /// How this broker runs the groups it owns.
     pub group: group::Config,
     /// How often the offsets of the groups this broker owns are looked at for those to delete.
@@ -49,6 +54,7 @@ pub struct BrokerConfig {
 impl BrokerConfig {
     /// A broker with one partition per auto-created topic, auto-creation on, 30 seconds to reach
     /// pulicat, 128 MiB of requests, 128 MiB of fetched records, 128 MiB of files kept for reads,
+    /// 32 MiB of ranges and index parts kept for reads, the default settings of compaction,
     /// Kafka's defaults for groups, a look at their offsets every 10 minutes, a pass of the
     /// background jobs every 5 minutes, 10 minutes before a dead file is deleted, 1 hour before a
     /// fenced run is swept, and 5 minutes of producer history.
@@ -64,6 +70,8 @@ impl BrokerConfig {
             request_memory_bytes: 128 * 1024 * 1024,
             fetch_memory_bytes: 128 * 1024 * 1024,
             segment_cache_bytes: 128 * 1024 * 1024,
+            range_cache_bytes: 32 * 1024 * 1024,
+            compaction: Knobs::default(),
             group: group::Config::default(),
             group_retention_interval: Duration::from_secs(600),
             retention_interval: Duration::from_mins(5),

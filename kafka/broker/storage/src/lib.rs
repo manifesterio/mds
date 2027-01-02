@@ -11,6 +11,7 @@
 
 pub mod catalog;
 pub mod commits;
+pub mod compaction;
 pub mod files;
 pub mod garbage;
 pub mod groups;

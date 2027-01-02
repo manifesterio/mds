@@ -1,5 +1,6 @@
 //! Fetch.
 use super::{Answer, Later, read_failure, store_failure};
+use crate::ranges::Served;
 use crate::reader::Reader;
 use crate::state::{BrokerState, RequestContext};
 use futures::future::join_all;
@@ -39,6 +40,8 @@ struct Read {
     at: TopicPartition,
     bounds: Bounds,
     batches: Vec<Batch>,
+    /// What served the batches, in their order: each source, and how many batches it gave.
+    served: Vec<(Served, usize)>,
     bytes: usize,
     /// Whether the batches reach the end of the partition.
     at_end: bool,
@@ -64,6 +67,16 @@ impl Read {
             self.at_end = false;
         }
         self.bytes = bytes;
+    }
+
+    /// Counts the bytes of the batches, which are those that are sent, by what served each.
+    fn count(&self) {
+        let mut batches = self.batches.iter();
+        for &(served, taken) in &self.served {
+            let sizes = batches.by_ref().take(taken);
+            let bytes: usize = sizes.map(|b| BATCH_OVERHEAD + b.record_data.len()).sum();
+            served.count(0, bytes as u64);
+        }
     }
 }
 
@@ -93,6 +106,18 @@ struct Due {
 /// files that hang cost one GET timeout in all. No sessions are kept: the session id is always 0.
 /// `read_committed` reads like `read_uncommitted`.
 ///
+/// Old data is read through the partition's rows. A row whose bytes do not hold the records it
+/// says answers KAFKA_STORAGE_ERROR too, and a row of a lane file whose first batch stores
+/// another offset than the row's base answers UNKNOWN_SERVER_ERROR: no batch of either is sent.
+/// When a row holds records past the end held, the bounds are read again, so that the high
+/// watermark of an answer is never below a batch in it; an offset that is below the start read
+/// then is answered OFFSET_OUT_OF_RANGE. The bytes of the batches that the answer holds are
+/// counted by what served them, once the answer is gathered.
+///
+/// The error of a partition is that of the first stretch a fetch reads of it. When batches were
+/// read before a stretch that cannot be read, or that is refused, they are sent with no error,
+/// and the fetch that starts at that stretch is answered its error.
+///
 /// Once gathered, an answer with records takes room for their bytes in the fetch gate, waiting in
 /// order while there is not enough, and holds it until it is sent; an answer with none takes none.
 ///
@@ -113,12 +138,11 @@ pub async fn handle(state: &BrokerState, ctx: &RequestContext, request: FetchReq
     let (reader, gate) = (state.reader().clone(), state.fetch_gate().clone());
     Answer::Later(Later::holding(async move {
         let got = gather_until_due(&reader, &asked, due).await;
-        let bytes = got
-            .iter()
-            .flatten()
-            .filter_map(|(_, read)| read.as_ref().ok())
-            .map(|read| read.bytes)
-            .sum::<usize>();
+        let reads = got.iter().flatten();
+        let reads = || reads.clone().filter_map(|(_, read)| read.as_ref().ok());
+        // Once an answer, after it was cut to its room: a gather that is read again counts nothing.
+        reads().for_each(Read::count);
+        let bytes = reads().map(|read| read.bytes).sum::<usize>();
         let room = if bytes == 0 {
             None
         } else {
@@ -284,7 +308,8 @@ async fn gather(reader: &Reader, topics: &[Asked], mut room: usize) -> Got {
 }
 
 /// Reads one partition from its offset, over as many stretches as there is room for, and its
-/// first batch whatever its size.
+/// first batch whatever its size. A stretch that fails ends the read when batches were read
+/// before it, and is the partition's error when none were.
 async fn read_partition(
     reader: &Reader,
     ask: &Ask,
@@ -302,24 +327,67 @@ async fn read_partition(
         return Err(ErrorCode::OffsetOutOfRange);
     }
     let limit = room.min(ask.max_bytes);
-    let (mut batches, mut bytes, mut next) = (Vec::new(), 0, offset);
+    let (mut batches, mut served, mut bytes, mut next) = (Vec::new(), Vec::new(), 0, offset);
     while next < bounds.end {
         let left = limit.saturating_sub(bytes);
         if left == 0 && bytes > 0 {
             break;
         }
-        let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
-        let picked = pick(&stretch.bytes, stretch.base, next, left, bytes == 0);
-        let picked = picked.map_err(|_| ErrorCode::UnknownServerError)?;
+        let read = async {
+            let stretch = reader.read(at, next, bounds).await.map_err(read_failure)?;
+            let row = stretch.served != Served::Unsplit;
+            let end = stretch.base + u64::from(stretch.records);
+            if row && end > bounds.end {
+                // A row can hold records committed since the bounds held were read, and the answer
+                // names no end before a batch in it. The start may have moved past the offset
+                // meanwhile too, and no batch is sent from below the start that the answer names.
+                let fresh = reader.fresh(at).await;
+                let fresh = fresh.map_err(|e| store_failure(&e, ErrorCode::KafkaStorageError))?;
+                if next < fresh.start {
+                    return Err(ErrorCode::OffsetOutOfRange);
+                }
+                bounds = fresh;
+            }
+            let (storage, fault) = (ErrorCode::KafkaStorageError, ErrorCode::UnknownServerError);
+            let unfit = |code: ErrorCode| {
+                tracing::error!(?at, next, "the bytes of a row are not what the row says");
+                code
+            };
+            // The batches of a lane file carry their offsets: a row that leads to other batches is
+            // a fault of what is stored, and none is sent with an offset written over its own.
+            if stretch.numbered && stretch.bytes.get(..8) != Some(&stretch.base.to_be_bytes()[..]) {
+                return Err(unfit(fault));
+            }
+            let picked = pick(&stretch.bytes, stretch.base, next, left, bytes == 0);
+            let picked = picked.map_err(|_| if row { storage } else { fault })?;
+            // A row of a lane file whose bytes are not whole batches, hold more records than it
+            // says, or hold none at an offset of its own is answered as an object that cannot be
+            // read. No batch is missing for want of room when the whole stretch fits. The records
+            // of the other rows were counted when their bytes were read.
+            let none = picked.batches.is_empty() && (bytes == 0 || left >= stretch.bytes.len());
+            if stretch.numbered && (none || picked.next_offset > end) {
+                return Err(unfit(storage));
+            }
+            Ok((stretch.served, picked))
+        };
+        let (source, picked) = match read.await {
+            Ok(read) => read,
+            // What was read before a stretch that fails is sent without its error: the next
+            // fetch starts at that stretch, and is answered the error.
+            Err(_) if bytes > 0 => break,
+            Err(code) => return Err(code),
+        };
         if picked.batches.is_empty() {
             break;
         }
         bytes += picked.bytes;
         next = picked.next_offset;
+        served.push((source, picked.batches.len()));
         batches.extend(picked.batches);
     }
     let at_end = next >= bounds.end;
-    // Short of the end, what is left did not fit within the limit.
+    // Short of the end, what is left did not fit within the limit, or cannot be read: either
+    // way the answer does not wait for it.
     let there = if at_end {
         bytes.min(ask.max_bytes)
     } else {
@@ -329,6 +397,7 @@ async fn read_partition(
         at,
         bounds,
         batches,
+        served,
         bytes,
         at_end,
         there,

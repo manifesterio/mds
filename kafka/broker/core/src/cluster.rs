@@ -163,7 +163,7 @@ fn rendezvous<'a>(candidates: impl Iterator<Item = &'a Broker>, key: &[u8]) -> O
 
 /// A 64-bit hash that is the same in every build and every version: FNV-1a over the bytes, then
 /// the 64-bit finalizer of MurmurHash3, so that inputs that differ in one byte spread well.
-fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
+pub(crate) fn hash(bytes: impl IntoIterator<Item = u8>) -> u64 {
     let fnv = bytes
         .into_iter()
         .fold(0xcbf2_9ce4_8422_2325, |h: u64, byte| {

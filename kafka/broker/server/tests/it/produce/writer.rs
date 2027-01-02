@@ -90,7 +90,7 @@ async fn writer_of(
         replaces: None,
     };
     let run = registry.register(&registration).await.unwrap().broker.run;
-    let files = Files::new(bucket.store(), "c1");
+    let files = Files::new(bucket.store(), bucket.parts(), "c1");
     let (writer, writing) = Writer::new(Tools {
         run,
         files: files.clone(),

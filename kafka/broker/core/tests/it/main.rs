@@ -7,6 +7,7 @@ pub mod configs;
 pub mod declared;
 pub mod fetch;
 pub mod group;
+pub mod lanes;
 pub mod producer;
 pub mod retention;
 pub mod topic;

@@ -1,12 +1,17 @@
 //! From an offset to the bytes stored.
+use crate::ranges::{Ranges, Served};
 use crate::segments::Segments;
 use crate::watermarks::Watermarks;
 use bytes::Bytes;
+use mds_kafka_broker_core::fetch::pick;
 use mds_kafka_broker_core::ids::TopicPartition;
-use mds_kafka_broker_storage::files::{FileError, Files};
+use mds_kafka_broker_core::lanes::JobId;
+use mds_kafka_broker_storage::files::{FileError, index_block, index_directory};
+use mds_kafka_broker_storage::keys;
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
-use mds_kafka_broker_storage::log::{Bounds, Logs, STARTS_AT_ONCE};
+use mds_kafka_broker_storage::log::{Bounds, Logs, STARTS_AT_ONCE, SplitEntry};
 use mds_kafka_broker_storage::recent::Lookup;
+use mds_kafka_broker_storage::values::{RangeValue, RowLevel};
 
 /// How many times DeleteRecords reads the starts and moves those short of their offsets before it
 /// gives up. One round moves them and the next finds them moved; the others are for starts that
@@ -31,6 +36,11 @@ pub struct Stretch {
     pub base: u64,
     pub records: u32,
     pub bytes: Bytes,
+    /// What served it: a file record, or the row it was read through.
+    pub served: Served,
+    /// Whether the batches carry their offsets, as those of a lane file do. The others are given
+    /// theirs from `base`.
+    pub numbered: bool,
 }
 
 /// Reads partitions' records, wherever they are stored. Cheap to clone.
@@ -39,16 +49,16 @@ pub struct Reader {
     watermarks: Watermarks,
     logs: Logs,
     segments: Segments,
-    files: Files,
+    ranges: Ranges,
 }
 
 impl Reader {
-    pub fn new(watermarks: Watermarks, logs: Logs, segments: Segments, files: Files) -> Self {
+    pub fn new(watermarks: Watermarks, logs: Logs, segments: Segments, ranges: Ranges) -> Self {
         Self {
             watermarks,
             logs,
             segments,
-            files,
+            ranges,
         }
     }
 
@@ -139,11 +149,11 @@ impl Reader {
     /// The stored stretch that holds `offset` of `at`, which must lie within `bounds`.
     ///
     /// The file records the broker holds in memory come first. When they hold `offset`, the
-    /// stretch is the slice that has it. When they do not, the entries of `at` are searched from
-    /// the key just after `offset` for the first one that ends past it, and it is read, by a
-    /// range GET of its object, only if it begins at or before `offset`. Otherwise `offset` is in
-    /// data not yet copied elsewhere: the file records after the ones held are read from pulicat,
-    /// and the slice that holds `offset` is read from its file.
+    /// stretch is the slice that has it. When they do not, the rows of `at` are searched from
+    /// the key just after `offset` for the first one that ends past it, and it is read through,
+    /// as [`Reader::through`] does, only if it begins at or before `offset`. Otherwise `offset`
+    /// is in data not yet copied elsewhere: the file records after the ones held are read from
+    /// pulicat, and the slice that holds `offset` is read from its file.
     ///
     /// # Errors
     /// Pulicat could not be read, the GET of an object failed or took 5 s, or `offset` was trimmed
@@ -175,31 +185,116 @@ impl Reader {
                     base,
                     records,
                     bytes,
+                    served: Served::Unsplit,
+                    numbered: false,
                 })
             }
             Lookup::Before | Lookup::Behind => self.entry(at, offset).await,
         }
     }
 
-    /// The stretch of the entry of `at` that holds `offset`.
+    /// Every row of `at` that ends past `from`, at the newest state of pulicat, in the order of
+    /// the offsets: what a search by time steps through, with [`Reader::through`], without
+    /// looking each row up again. They are read in pages, so a swap may show in the later ones.
+    ///
+    /// # Errors
+    /// Pulicat could not be read.
+    pub async fn rows(&self, at: TopicPartition, from: u64) -> Result<Vec<SplitEntry>, StoreError> {
+        let newest = Consistency::Linearizable;
+        self.logs.rows_after(at, from, newest).await
+    }
+
+    /// The stretch of the row of `at` that holds `offset`: the first row that ends past it, when
+    /// it begins at or before it.
     async fn entry(&self, at: TopicPartition, offset: u64) -> Result<Stretch, ReadError> {
-        let entry = self
+        let row = self
             .logs
             .entry_after(at, offset, Consistency::Stale)
             .await
             .map_err(ReadError::Store)?;
-        let Some(entry) = entry.filter(|entry| entry.base <= offset) else {
+        let Some(row) = row.filter(|row| row.base <= offset) else {
             let why = self.why_missing(at, offset).await;
             return Err(why.unwrap_or_else(ReadError::Store));
         };
-        let bytes = self.files.range(&entry.object, entry.range).await;
-        let bytes = bytes.map_err(ReadError::File)?;
-        let records = u32::try_from(entry.end - entry.base)
-            .map_err(|_| missing(at, offset, "entry of at most 2^32 records"))?;
+        self.through(at, offset, &row, i64::MIN).await
+    }
+
+    /// The stretch that holds `offset` of `at`, read through `row`, which holds it. An entry is
+    /// one stretch: a range of a lane file, or the slice of a level-0 file left in place. A
+    /// window record leads through its partition's block of the index object to the range of a
+    /// lane file that holds `offset`; of the block it takes only the ranges between its base and
+    /// its end, since every run of the partition in the window points at the same block.
+    ///
+    /// A row, or a range of a window record, whose newest timestamp is before `floor` comes back
+    /// as its offsets with no bytes, and costs no GET of its records.
+    ///
+    /// The bytes of a row whose batches carry no offsets, as those of a file left in place, must
+    /// be whole batches that hold as many records as the row says. Other bytes are refused, as an
+    /// object that cannot be read.
+    ///
+    /// # Errors
+    /// The GET of an object failed or took 5 s, the bytes read are not those of the row, or what
+    /// is stored leads to no range that holds `offset`.
+    pub async fn through(
+        &self,
+        at: TopicPartition,
+        offset: u64,
+        row: &SplitEntry,
+        floor: i64,
+    ) -> Result<Stretch, ReadError> {
+        let fault = |what: &str| missing(at, offset, what);
+        let (mut object, mut range) = (row.object.clone(), row.range.clone());
+        let (mut base, mut end, mut newest) = (row.base, row.end, row.max_timestamp_ms);
+        let served = match row.level {
+            RowLevel::Range => Served::Entry,
+            RowLevel::Window => Served::Window,
+            RowLevel::Hour | RowLevel::Day => return Err(fault("row of a level that is read")),
+        };
+        if served == Served::Window && newest >= floor {
+            let index = self.ranges.index(&row.object, served).await;
+            let index = index.map_err(ReadError::File)?;
+            let within = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+            let block = index.get(within(range.start)..within(range.end));
+            let block = block.ok_or_else(|| fault("block inside its index object"))?;
+            let block = index_block(block).map_err(ReadError::File)?;
+            let held = |range: &&RangeValue| {
+                (row.base <= range.base && range.end <= row.end)
+                    && (range.base <= offset && offset < range.end)
+            };
+            let found = block.ranges.iter().find(held);
+            let found = found.ok_or_else(|| fault("range of its window record"))?;
+            let files = index_directory(&index).map_err(ReadError::File)?.files;
+            let file = files.get(within(u64::from(found.file)));
+            let file = file
+                .and_then(|file| keys::lane_file_beside(&row.object, JobId(file.job), file.number));
+            object = file.ok_or_else(|| fault("lane file of its index object"))?;
+            range = found.start..found.start.saturating_add(found.len);
+            (base, end, newest) = (found.base, found.end, found.max_timestamp_ms);
+        }
+        let numbered = keys::lane_file_at(&object).is_some();
+        let bytes = if newest < floor {
+            Bytes::new()
+        } else {
+            let read = self.ranges.read(&object, range, served).await;
+            let bytes = read.map_err(ReadError::File)?;
+            // Batches that carry no offsets are given theirs by counting from the row's base. The
+            // records of them all are counted here, whatever part of them a read then takes, so
+            // that no record is ever given an offset outside its row.
+            let counted = || pick(&bytes, base, base, usize::MAX, true).map(|all| all.next_offset);
+            if !numbered && counted() != Ok(end) {
+                let why = format!("{object} does not hold the records {base}..{end} of its row");
+                return Err(ReadError::File(FileError::Refused(why)));
+            }
+            bytes
+        };
+        let records =
+            u32::try_from(end - base).map_err(|_| fault("row of at most 2^32 records"))?;
         Ok(Stretch {
-            base: entry.base,
+            base,
             records,
             bytes,
+            served,
+            numbered,
         })
     }
 

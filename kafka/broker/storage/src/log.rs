@@ -3,7 +3,7 @@
 use crate::files::Slice;
 use crate::keys;
 use crate::kv::{Cond, Consistency, Entry, Kv, StoreError, Submitted, check, corrupt, put};
-use crate::values::{EntryValue, FileRecordValue, decode_counter, encode_counter};
+use crate::values::{EntryValue, FileRecordValue, RowLevel, decode_counter, encode_counter};
 use futures::future::try_join_all;
 use mds_kafka_broker_core::ids::{FileName, IngestSeq, TopicNum, TopicPartition};
 use prost::Message as _;
@@ -55,6 +55,9 @@ pub struct SplitEntry {
     pub object: String,
     pub range: Range<u64>,
     pub max_timestamp_ms: i64,
+    /// What the row points at: for a window record `range` is its partition's block of the index
+    /// object `object`.
+    pub level: RowLevel,
 }
 
 /// The logs of one cluster, read from pulicat. Cheap to clone.
@@ -124,6 +127,19 @@ impl Logs {
             .first_after(&keys::entries(at), after, consistency)
             .await?;
         found.map(|entry| split_entry(&entry)).transpose()
+    }
+
+    /// Every row of `at` that ends past `offset`, in the order of the offsets, read in pages: the
+    /// rows of a search by time, which are not one snapshot.
+    pub async fn rows_after(
+        &self,
+        at: TopicPartition,
+        offset: u64,
+        consistency: Consistency,
+    ) -> Result<Vec<SplitEntry>, StoreError> {
+        let (rows, after) = (keys::entries(at), keys::entry(at, offset));
+        let found = self.kv.scan_after(&rows, after, consistency).await?;
+        found.iter().map(split_entry).collect()
     }
 
     /// The file records after `seq`, in order.
@@ -213,9 +229,14 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
     let key = &entry.key;
     let value = EntryValue::decode(entry.value.as_slice()).map_err(|e| corrupt(key, e))?;
     let end = keys::entry_end(key).ok_or_else(|| corrupt(key, "not the key of an entry"))?;
-    let base = end
-        .checked_sub(u64::from(value.records))
-        .ok_or_else(|| corrupt(key, "more records than offsets"))?;
+    // A row says its base; one that does not holds a record for every offset before its end.
+    let base = match value.base {
+        Some(base) => Some(base).filter(|&base| base <= end),
+        None => end.checked_sub(u64::from(value.records)),
+    };
+    let base =
+        base.ok_or_else(|| corrupt(key, "a base past the end, or more records than offsets"))?;
+    let level = RowLevel::try_from(value.level).map_err(|e| corrupt(key, e))?;
     let range_end = value
         .start
         .checked_add(value.len)
@@ -226,11 +247,12 @@ fn split_entry(entry: &Entry) -> Result<SplitEntry, StoreError> {
         object: value.object,
         range: value.start..range_end,
         max_timestamp_ms: value.max_timestamp_ms,
+        level,
     })
 }
 
 /// The counter read at a key, 0 while the key is absent.
-fn counter(found: Option<&Entry>) -> Result<u64, StoreError> {
+pub(crate) fn counter(found: Option<&Entry>) -> Result<u64, StoreError> {
     found.map_or(Ok(0), |entry| {
         decode_counter(&entry.value).map_err(|e| corrupt(&entry.key, e))
     })

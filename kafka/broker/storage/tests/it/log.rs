@@ -5,7 +5,7 @@ use mds_kafka_broker_storage::commits::{Commits, FileCommit};
 use mds_kafka_broker_storage::files::Slice;
 use mds_kafka_broker_storage::kv::{Consistency, StoreError};
 use mds_kafka_broker_storage::log::{Bounds, FileRecord, LogStart, Logs, SplitEntry};
-use mds_kafka_broker_storage::values::{EntryValue, encode_counter};
+use mds_kafka_broker_storage::values::{EntryValue, RowLevel, encode_counter};
 use prost::Message as _;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -132,6 +132,7 @@ fn entry(object: &str, start: u64, len: u64, records: u32) -> Vec<u8> {
         len,
         records,
         max_timestamp_ms: 77,
+        ..Default::default()
     }
     .encode_to_vec()
 }
@@ -149,6 +150,7 @@ async fn the_entry_after_an_offset_is_the_first_that_ends_past_it() {
         object: object.to_owned(),
         range,
         max_timestamp_ms: 77,
+        level: RowLevel::Range,
     };
     assert_eq!(
         after(70).await.unwrap(),
@@ -185,6 +187,98 @@ async fn an_entry_that_cannot_be_read_is_corrupt() {
         let read = logs.entry_after(at(17, 0), 5, Consistency::Stale).await;
         corrupt(&read);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_with_a_base_starts_there_and_a_window_record_says_its_level_and_its_block() {
+    let (fake, logs, _) = committed().await;
+    // A range that the split wrote, and a window record, which counts no records.
+    let range = EntryValue {
+        object: "ln/bf9/5907/812/0".to_owned(),
+        len: 20_480,
+        records: 40,
+        max_timestamp_ms: 77,
+        base: Some(1_200),
+        ..Default::default()
+    };
+    let window = EntryValue {
+        object: "ix/bf9/5907/830".to_owned(),
+        start: 4_096,
+        len: 120,
+        max_timestamp_ms: 78,
+        base: Some(1_250),
+        level: RowLevel::Window.into(),
+        period: 5_907,
+        bytes: 20_480,
+        ..Default::default()
+    };
+    fake.put(b"d/17/0/l/00000000000000001250", &range.encode_to_vec());
+    fake.put(b"d/17/0/l/00000000000000001300", &window.encode_to_vec());
+    let after = |offset| logs.entry_after(at(17, 0), offset, Consistency::Linearizable);
+    let first = SplitEntry {
+        base: 1_200,
+        end: 1_250,
+        object: "ln/bf9/5907/812/0".to_owned(),
+        range: 0..20_480,
+        max_timestamp_ms: 77,
+        level: RowLevel::Range,
+    };
+    assert_eq!(after(1_210).await.unwrap(), Some(first));
+    let second = SplitEntry {
+        base: 1_250,
+        end: 1_300,
+        object: "ix/bf9/5907/830".to_owned(),
+        range: 4_096..4_216,
+        max_timestamp_ms: 78,
+        level: RowLevel::Window,
+    };
+    assert_eq!(after(1_250).await.unwrap(), Some(second));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_whose_base_is_past_its_end_or_whose_level_is_none_is_corrupt() {
+    let past = EntryValue {
+        base: Some(101),
+        ..Default::default()
+    };
+    let no_level = EntryValue {
+        base: Some(60),
+        level: 9,
+        ..Default::default()
+    };
+    for (step, value) in [("a base past the end", past), ("level 9", no_level)] {
+        let (fake, logs, _) = committed().await;
+        fake.put(b"d/17/0/l/00000000000000000100", &value.encode_to_vec());
+        let read = logs.entry_after(at(17, 0), 5, Consistency::Stale).await;
+        let Err(StoreError::Corrupt { .. }) = read else {
+            panic!("{step}: expected Corrupt, got {read:?}");
+        };
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_rows_after_an_offset_come_in_the_order_of_their_keys_over_more_than_one_page() {
+    let (fake, logs, _) = committed().await;
+    // 1,200 rows of 10 offsets each, and a row of another partition.
+    for n in 1..=1_200_u64 {
+        let key = format!("d/17/0/l/{:020}", 10 * n);
+        fake.put(key.as_bytes(), &entry("a", n, 5, 10));
+    }
+    fake.put(b"d/17/1/l/00000000000000000150", &entry("other", 0, 9, 50));
+    let scans = fake.scans();
+    let rows = logs.rows_after(at(17, 0), 25, Consistency::Linearizable);
+    let rows = rows.await.unwrap();
+    assert_eq!(fake.scans() - scans, 2, "pages");
+    // The row that holds 25 is the first, and the last ends the log.
+    let offsets: Vec<(u64, u64)> = rows.iter().map(|row| (row.base, row.end)).collect();
+    let expected: Vec<(u64, u64)> = (3..=1_200).map(|n| (10 * n - 10, 10 * n)).collect();
+    assert_eq!(offsets, expected);
+    assert_eq!(rows[0].range, 3..8);
+    assert_eq!(rows[0].object, "a");
+    let none = logs.rows_after(at(17, 0), 12_000, Consistency::Stale);
+    assert_eq!(none.await.unwrap(), []);
+    fake.put(b"d/17/0/l/00000000000000012010", b"\xff");
+    corrupt(&logs.rows_after(at(17, 0), 0, Consistency::Stale).await);
 }
 
 #[tokio::test(start_paused = true)]

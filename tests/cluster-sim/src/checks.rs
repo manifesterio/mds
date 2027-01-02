@@ -8,6 +8,7 @@
 //! of the log it may have seen follows from when each entry was sent and first seen (see
 //! [`Timeline::window`]).
 mod catalog;
+pub mod compaction;
 mod fetched;
 mod group_answers;
 mod group_fence;

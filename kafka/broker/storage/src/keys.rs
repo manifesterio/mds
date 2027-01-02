@@ -6,6 +6,7 @@ use mds_kafka_broker_core::ids::{
     FileName, GroupNum, IngestSeq, MemberId, NodeId, ProducerId, RunId, TopicId, TopicName,
     TopicNum, TopicPartition,
 };
+use mds_kafka_broker_core::lanes::{JobId, Lane, Window};
 use std::str::FromStr;
 
 /// The prefix of every topic record, for listing all topics.
@@ -31,6 +32,20 @@ pub const GROUPS_PREFIX: &[u8] = b"g/";
 
 /// The prefix of every deleted group's mark, for finding the groups whose data is left to clear.
 pub const DELETED_GROUPS_PREFIX: &[u8] = b"gd/";
+
+/// The prefix of every compaction job, for finding those under way.
+pub const JOBS_PREFIX: &[u8] = b"jb/";
+
+/// The prefix of every lane-window record.
+pub const LANE_WINDOWS_PREFIX: &[u8] = b"lw/";
+
+/// The prefix of the lane-windows that are not sealed, which a scan returns in the order of their
+/// windows.
+pub const UNSEALED_PREFIX: &[u8] = b"lo/";
+
+/// The prefix of the queue of dead lane files and index objects. The queues of the runs' files
+/// are under it too; a due time has 20 digits and starts with 0, so these keys come first.
+pub const DEAD_OBJECTS_PREFIX: &[u8] = b"gc/";
 
 /// A file in the queue of the run that wrote it: all that its key says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,9 +331,233 @@ pub fn deleted_group_num(key: &[u8]) -> Option<GroupNum> {
     numbered(key, DELETED_GROUPS_PREFIX).map(GroupNum)
 }
 
+/// Every file record up to this one is split, as a 20-digit counter.
+pub fn watermark() -> Vec<u8> {
+    b"pl/wm".to_vec()
+}
+
+/// The window of the last file record that is split, as a 20-digit counter.
+pub fn watermark_window() -> Vec<u8> {
+    b"pl/w".to_vec()
+}
+
+/// The last job number given out, as a 20-digit counter.
+pub fn jobs() -> Vec<u8> {
+    b"jobs".to_vec()
+}
+
+/// One compaction job.
+pub fn job(job: JobId) -> Vec<u8> {
+    format!("jb/{}", job.0).into_bytes()
+}
+
+/// The number in the key of a job; `None` when the key is not one.
+pub fn job_id(key: &[u8]) -> Option<JobId> {
+    numbered(key, JOBS_PREFIX).map(JobId)
+}
+
+/// The lane a partition's data goes to.
+pub fn lane_of(at: TopicPartition) -> Vec<u8> {
+    format!("la/{}/{}", at.topic.0, at.partition).into_bytes()
+}
+
+/// The prefix of the lanes of a topic's partitions.
+pub fn lanes_of_topic(num: TopicNum) -> Vec<u8> {
+    format!("la/{}/", num.0).into_bytes()
+}
+
+/// One window of one lane.
+pub fn lane_window(lane: Lane, window: Window) -> Vec<u8> {
+    format!("lw/{lane}/{}", window.0).into_bytes()
+}
+
+/// The lane and window in the key of a lane-window; `None` when the key is not one.
+pub fn lane_window_at(key: &[u8]) -> Option<(Lane, Window)> {
+    let rest = std::str::from_utf8(key.strip_prefix(LANE_WINDOWS_PREFIX)?).ok()?;
+    let (lane, window) = rest.split_once('/')?;
+    Some((lane.parse().ok()?, Window(window.parse().ok()?)))
+}
+
+/// A lane-window that is not sealed, under its window at its 20-digit place. The key says
+/// everything: its value is empty.
+pub fn unsealed(window: Window, lane: Lane) -> Vec<u8> {
+    format!("lo/{:020}/{lane}", window.0).into_bytes()
+}
+
+/// The window and lane in the key of an unsealed lane-window; `None` when the key is not one.
+pub fn unsealed_at(key: &[u8]) -> Option<(Window, Lane)> {
+    let rest = std::str::from_utf8(key.strip_prefix(UNSEALED_PREFIX)?).ok()?;
+    let (window, lane) = rest.split_once('/')?;
+    let window = decode_counter(window.as_bytes()).ok()?;
+    Some((Window(window), lane.parse().ok()?))
+}
+
+/// A dead lane file or index object, by its name, at the time it is due to be deleted.
+pub fn dead_object(due_ms: u64, object: &str) -> Vec<u8> {
+    format!("gc/{due_ms:020}/{object}").into_bytes()
+}
+
+/// The due time and the name in a key of the queue of dead objects; `None` when the key is not
+/// one.
+pub fn dead_object_at(key: &[u8]) -> Option<(u64, String)> {
+    unimplemented!("read the due time and the object's name back from a key of the queue")
+}
+
+/// Where the objects that are due at `now_ms` end in their queue, as [`dead_files_end`].
+pub fn dead_objects_end(now_ms: u64) -> Vec<u8> {
+    // `0` is the byte after `/`.
+    format!("gc/{now_ms:020}0").into_bytes()
+}
+
+/// The name of a lane file, below the cluster id.
+pub fn lane_file(lane: Lane, window: Window, job: JobId, number: u32) -> String {
+    format!("ln/{lane}/{}/{}/{number}", window.0, job.0)
+}
+
+/// The lane, window, job and number in the name of a lane file; `None` when the name is not
+/// one.
+pub fn lane_file_at(name: &str) -> Option<(Lane, Window, JobId, u32)> {
+    let mut parts = name.strip_prefix("ln/")?.split('/');
+    let lane = parts.next()?.parse().ok()?;
+    let window = Window(parts.next()?.parse().ok()?);
+    let job = JobId(parts.next()?.parse().ok()?);
+    let number = parts.next()?.parse().ok()?;
+    parts
+        .next()
+        .is_none()
+        .then_some((lane, window, job, number))
+}
+
+/// The name of an index object, below the cluster id.
+pub fn index_object(lane: Lane, window: Window, job: JobId) -> String {
+    format!("ix/{lane}/{}/{}", window.0, job.0)
+}
+
+/// The name of the lane file `number` of `job` in the lane-window of the index object `index`;
+/// `None` when `index` is not the name of an index object.
+pub fn lane_file_beside(index: &str, job: JobId, number: u32) -> Option<String> {
+    let (lane_window, index_job) = index.strip_prefix("ix/")?.rsplit_once('/')?;
+    let (lane, window) = lane_window.split_once('/')?;
+    index_job.parse::<u64>().ok()?;
+    let window = Window(window.parse().ok()?);
+    Some(lane_file(lane.parse().ok()?, window, job, number))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mds_kafka_broker_core::lanes::{RateClass, RetentionClass};
+
+    #[test]
+    fn the_keys_of_compaction() {
+        let at = TopicPartition {
+            topic: TopicNum(17),
+            partition: 3,
+        };
+        let lane = Lane {
+            class: RetentionClass::B,
+            rate: RateClass::Fast,
+            number: 3,
+        };
+        let (window, id) = (Window(5907), JobId(812));
+        assert_eq!(watermark(), b"pl/wm");
+        assert_eq!(watermark_window(), b"pl/w");
+        assert_eq!(jobs(), b"jobs");
+        assert_eq!(job(id), b"jb/812");
+        assert!(job(id).starts_with(JOBS_PREFIX));
+        assert_eq!(job_id(b"jb/812"), Some(id));
+        assert_eq!(job_id(b"jobs"), None);
+        assert_eq!(lane_of(at), b"la/17/3");
+        assert_eq!(lanes_of_topic(at.topic), b"la/17/");
+        assert_eq!(lane_window(lane, window), b"lw/bf3/5907");
+        assert!(lane_window(lane, window).starts_with(LANE_WINDOWS_PREFIX));
+        assert_eq!(lane_file(lane, window, id, 0), "ln/bf3/5907/812/0");
+        assert_eq!(index_object(lane, window, id), "ix/bf3/5907/812");
+        let dead = dead_object(1_764_979_861_000, &lane_file(lane, window, id, 0));
+        assert_eq!(dead, b"gc/00000001764979861000/ln/bf3/5907/812/0");
+        assert!(dead.starts_with(DEAD_OBJECTS_PREFIX));
+    }
+
+    #[test]
+    fn the_lane_file_beside_an_index_object_is_named_from_its_lane_and_window() {
+        let beside = |index| lane_file_beside(index, JobId(812), 0);
+        assert_eq!(
+            beside("ix/bf9/5907/830").as_deref(),
+            Some("ln/bf9/5907/812/0")
+        );
+        assert_eq!(
+            lane_file_beside("ix/ks15/0/1", JobId(7), 3).as_deref(),
+            Some("ln/ks15/0/7/3")
+        );
+        for other in [
+            "",
+            "ix",
+            "ix/bf9/5907",
+            "ix/bf9/5907/830/0",
+            "ix/zz9/5907/830",
+            "ix/bf9/window/830",
+            "ix/bf9/5907/job",
+            "ln/bf9/5907/812/0",
+            "wal/42/17",
+        ] {
+            assert_eq!(beside(other), None, "{other:?} is no index object");
+        }
+    }
+
+    #[test]
+    fn a_lane_is_named_by_its_classes_and_number() {
+        let classes = [
+            (RetentionClass::A, "a"),
+            (RetentionClass::B, "b"),
+            (RetentionClass::C, "c"),
+            (RetentionClass::N, "n"),
+            (RetentionClass::K, "k"),
+        ];
+        for (class, letter) in classes {
+            for (rate, speed) in [(RateClass::Fast, "f"), (RateClass::Slow, "s")] {
+                let lane = Lane {
+                    class,
+                    rate,
+                    number: 15,
+                };
+                assert_eq!(lane.to_string(), format!("{letter}{speed}15"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_queue_of_dead_objects_comes_before_the_queues_of_runs_and_is_apart_from_them() {
+        let planners = dead_object(u64::from(u32::MAX), "ix/bf3/5907/812");
+        for run in [1, 42, u64::MAX] {
+            assert!(planners < dead_files(RunId(run)), "run {run}");
+        }
+        assert_eq!(dead_file_at(&planners), None);
+        assert_eq!(dead_file_at(&dead_object(9, "ln/bf3/5907/812/0")), None);
+    }
+
+    #[test]
+    fn the_objects_due_now_are_before_the_bound_and_those_due_later_after_it() {
+        for now_ms in [0, 9, 10, 1_764_979_861_000] {
+            let bound = dead_objects_end(now_ms);
+            for name in ["ix/bf3/5907/812", "ln/kf15/0/1/0"] {
+                assert!(dead_object(now_ms, name) < bound, "due now, at {now_ms}");
+                let later = dead_object(now_ms + 1, name);
+                assert!(later > bound, "due later than {now_ms}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_lanes_of_a_topic_are_under_its_prefix_alone() {
+        let lane = |topic| {
+            lane_of(TopicPartition {
+                topic: TopicNum(topic),
+                partition: 3,
+            })
+        };
+        assert!(lane(17).starts_with(&lanes_of_topic(TopicNum(17))));
+        assert!(!lane(170).starts_with(&lanes_of_topic(TopicNum(17))));
+    }
 
     #[test]
     fn a_file_record_is_under_the_ingest_counter_at_its_20_digit_place() {
@@ -637,6 +876,71 @@ mod tests {
         ] {
             let shown = String::from_utf8_lossy(key);
             assert_eq!(group_offset_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsealed_lane_window_is_keyed_by_its_window_first_and_read_back() {
+        let (lane, other): (Lane, Lane) = ("bf9".parse().unwrap(), "as2".parse().unwrap());
+        let key = unsealed(Window(5907), lane);
+        assert_eq!(key, b"lo/00000000000000005907/bf9");
+        assert!(key.starts_with(UNSEALED_PREFIX));
+        assert_eq!(unsealed_at(&key), Some((Window(5907), lane)));
+        // In the order of the windows, whatever the lanes.
+        assert!(unsealed(Window(999), lane) < unsealed(Window(1000), other));
+        assert!(unsealed(Window(1000), other) < unsealed(Window(1000), lane));
+        for key in [
+            &b"lo/"[..],
+            b"lo/5907/bf9",
+            b"lo/00000000000000005907",
+            b"lo/00000000000000005907/",
+            b"lo/00000000000000005907/xx9",
+            b"lo/00000000000000005907/bf9/0",
+            b"lw/bf9/5907",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(unsealed_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_window_key_gives_its_lane_and_window_and_other_keys_give_none() {
+        let lane = "bf3".parse().unwrap();
+        let key = lane_window(lane, Window(5907));
+        assert_eq!(lane_window_at(&key), Some((lane, Window(5907))));
+        for key in [
+            &b"lw/"[..],
+            b"lw/bf3",
+            b"lw/bf3/",
+            b"lw/bf3/x",
+            b"lw/xx3/5907",
+            b"lw/bf3/5907/1",
+            b"lo/bf3/5907",
+            b"ln/bf3/5907",
+        ] {
+            let shown = String::from_utf8_lossy(key);
+            assert_eq!(lane_window_at(key), None, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_file_name_is_read_back_and_other_names_are_not_one() {
+        let lane = "bf9".parse().unwrap();
+        let name = lane_file(lane, Window(5907), JobId(812), 3);
+        assert_eq!(name, "ln/bf9/5907/812/3");
+        let read = lane_file_at(&name);
+        assert_eq!(read, Some((lane, Window(5907), JobId(812), 3)));
+        for other in [
+            "ix/bf9/5907/812",
+            "wal/42/19",
+            "ln/bf9/5907/812",
+            "ln/bf9/5907/812/3/4",
+            "ln/xx9/5907/812/3",
+            "ln/bf9/x/812/3",
+            "ln/bf9/5907/x/3",
+            "ln/bf9/5907/812/x",
+        ] {
+            assert_eq!(lane_file_at(other), None, "{other}");
         }
     }
 }

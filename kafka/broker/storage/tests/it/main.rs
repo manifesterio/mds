@@ -4,11 +4,13 @@
 pub mod catalog;
 pub mod commits;
 pub mod common;
+pub mod compaction;
 pub mod declared;
 pub mod files;
 pub mod garbage;
 pub mod groups;
 pub mod kv;
+pub mod lane_windows;
 pub mod log;
 pub mod producers;
 pub mod recent;

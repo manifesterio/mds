@@ -16,6 +16,17 @@ pub struct LogSlice {
     pub created_ms: u64,
 }
 
+/// A row of a partition's log as retention over windows counts it: an entry, or the record of a
+/// sealed window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRow {
+    /// The offset just after its last record.
+    pub end: u64,
+    pub bytes: u64,
+    /// When its window ended; `None` for an entry, whose window is not sealed and does not expire.
+    pub closed_ms: Option<u64>,
+}
+
 /// What a topic's configs say of removing its oldest records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retention {
@@ -65,6 +76,13 @@ impl Retention {
             start = slice.end;
         }
         start
+    }
+
+    /// Where a partition's log starts after a pass at `now_ms`, given its rows, oldest first: past
+    /// the sealed windows that ended longer ago than `retention.ms`, and then past those that
+    /// `retention.bytes` lets go. Never back, and never into an entry.
+    pub fn start_over_rows(&self, rows: &[LogRow], start: u64, now_ms: u64) -> u64 {
+        unimplemented!("move a log start past the sealed windows that retention lets go")
     }
 }
 

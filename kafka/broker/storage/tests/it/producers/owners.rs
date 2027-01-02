@@ -21,7 +21,8 @@ fn owners(fake: &Fake) -> Owners {
 }
 
 fn owners_with(fake: &Fake, history: Duration) -> Owners {
-    let files = Files::new(Bucket::default().store(), "c1");
+    let bucket = Bucket::default();
+    let files = Files::new(bucket.store(), bucket.parts(), "c1");
     Owners::new(fake.kv(RETRY_FOR, counting()), files, history)
 }
 
