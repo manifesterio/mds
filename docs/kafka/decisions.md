@@ -1044,3 +1044,39 @@ Decided on 2026-12-29.**
 - The system has 11,741 lines of 11,800. E18 is estimated at about 1,500 more: storage 570, core 170
   and server 780. The kill signal stays at 14,950 lines.
 - Reason: plan.md gave E18 a budget of 11,500 and assumed a start from 10,400 lines.
+
+**K79. The Kafka listener serves TLS when it is given a certificate. Decided on 2026-12-31.**
+- With `MDS_KAFKA_TLS_CERT` and `MDS_KAFKA_TLS_KEY` both set, the broker's one listener is TLS
+  only: a client completes a TLS handshake before the broker reads any Kafka request, and a
+  plaintext client is closed. With neither set, the listener is plaintext as before.
+- TLS gives encryption and the broker's identity, and nothing else. The broker asks for no client
+  certificate, as a Kafka 3.9.1 SSL listener with `ssl.client.auth=none`. Every client stays
+  anonymous, and SASL and ACLs stay out.
+- The certificate chain and the private key are PEM files, read once when the broker starts. With
+  one setting and not the other, a file that cannot be read, or a key that does not match the
+  certificate, the broker does not start. It never falls back to plaintext. A key with a passphrase
+  is refused. A new certificate takes a restart.
+- Every broker of a cluster has the same setting. A broker record holds one host and one port, and
+  Metadata answers them, so a cluster with TLS on some brokers and not on others sends clients to
+  brokers they cannot talk to. Turning TLS on changes every broker and every client together.
+- The broker's connections to pulicat and pulicat's connections to its stores do not change (D21,
+  D58).
+- Reason: a client outside a private network needs encryption. One listener keeps the broker
+  record, Metadata and the same-zone answer as they are (K53, K54). Kafka 3.9.1 can serve several
+  listeners at once; this broker serves one.
+- Amended on 2026-12-31: the command line can name the same two files, with `--tls-cert=` and
+  `--tls-key=` on `manifester serve`. A flag overrides its variable, as `--roles=` overrides
+  `MANIFESTER_ROLES`. The rule of both or neither holds for what is left after that, so one file may
+  come from a flag and the other from a variable. Reason: the owner asked for it. solace-nisshi
+  takes `--cert` and `--key`, and Kafka 3.9.1 takes `--override ssl.keystore.location=...` over its
+  properties file.
+- Amended on 2026-12-31: a key with a passphrase is accepted. This replaces "A key with a
+  passphrase is refused" above. The passphrase is read from a file, named by
+  `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` or `--tls-key-passphrase-file=`; a trailing newline is not part
+  of it. Only an encrypted PKCS#8 key (`ENCRYPTED PRIVATE KEY`) is accepted. The older form
+  (`Proc-Type: 4,ENCRYPTED`) is refused with a message that says how to convert it. An encrypted
+  key with no passphrase, a wrong passphrase, or a passphrase file that cannot be read stops the
+  broker. Reason: the owner asked for it, because Kafka 3.9.1 accepts such a key (`ssl.key.password`,
+  PKCS#8 for a PEM key store) and solace-nisshi does (`--key-passphrase-file`). The passphrase comes
+  from a file, as in solace-nisshi, and not from a variable's value, so that it is not in the
+  process's environment.

@@ -1,7 +1,43 @@
 //! What one broker process is told to be.
 use mds_kafka_broker_core::group;
 use mds_kafka_broker_core::ids::{NodeId, Zone};
+use std::path::PathBuf;
 use std::time::Duration;
+
+/// The certificate chain and the private key, as PEM files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// The file that holds the passphrase of the key, `None` for a key that has none.
+    pub key_passphrase: Option<PathBuf>,
+}
+
+impl TlsFiles {
+    /// The files that `MDS_KAFKA_TLS_CERT`, `MDS_KAFKA_TLS_KEY` and
+    /// `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` name, as `get` reads them; `None` when none is set.
+    ///
+    /// # Errors
+    /// The variable that is missing, and why it is needed.
+    pub fn from_lookup(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, (&'static str, &'static str)> {
+        let path = |variable| get(variable).map(PathBuf::from);
+        let key_passphrase = path("MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE");
+        let problem = "is not set; TLS needs both the certificate and the key";
+        match (path("MDS_KAFKA_TLS_CERT"), path("MDS_KAFKA_TLS_KEY")) {
+            (Some(cert), Some(key)) => Ok(Some(Self {
+                cert,
+                key,
+                key_passphrase,
+            })),
+            (Some(_), None) => Err(("MDS_KAFKA_TLS_KEY", problem)),
+            (None, Some(_)) => Err(("MDS_KAFKA_TLS_CERT", problem)),
+            (None, None) if key_passphrase.is_some() => Err(("MDS_KAFKA_TLS_KEY", problem)),
+            (None, None) => Ok(None),
+        }
+    }
+}
 
 /// The settings of one broker process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,6 +46,8 @@ pub struct BrokerConfig {
     /// The host and port that clients are told to connect to.
     pub advertised_host: String,
     pub advertised_port: u16,
+    /// With `None` the listener is plaintext; with `Some` it serves TLS only.
+    pub tls: Option<TlsFiles>,
     /// The zone this broker is in, if it has one.
     pub zone: Option<Zone>,
     /// The partition count of an auto-created topic. Only the first broker to start sets it for
@@ -57,6 +95,7 @@ impl BrokerConfig {
             node_id,
             advertised_host,
             advertised_port,
+            tls: None,
             zone: None,
             num_partitions: 1,
             auto_create_topics: true,

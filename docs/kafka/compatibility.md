@@ -263,6 +263,17 @@ there is.
   its log's message size (about 1 MiB for the whole group).
 - **No ACLs, no SASL, no delegation tokens, no quotas.** Every client is anonymous and unlimited.
   The APIs for them are not advertised.
+- **The one listener is plaintext or TLS (K79).** With `MDS_KAFKA_TLS_CERT` and
+  `MDS_KAFKA_TLS_KEY` set to PEM files, or `--tls-cert=` and `--tls-key=` given to
+  `manifester serve`, the listener serves TLS 1.2 and 1.3 only and closes a plaintext client. A flag
+  overrides its variable, and the two files are set both or neither. The passphrase of an encrypted
+  PKCS#8 key comes from the file that `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` or
+  `--tls-key-passphrase-file=` names; the older `Proc-Type: 4,ENCRYPTED` form, HMAC-SHA1 and Triple
+  DES are refused. A broker that cannot use the files does not start. The broker asks for no client
+  certificate, so a client stays anonymous. There is one listener, where 3.9.1 can serve several,
+  so every broker of a cluster takes the same setting. The files are read at startup, and a new
+  certificate takes a restart. A run that ends, when the broker stops or is fenced, closes its
+  connections without a TLS close.
 - **No replicas and no leaders.** The cluster has no controller election and no partition
   reassignment (K7). Metadata names one broker of the client's own zone for every partition (K53,
   K54), or one of any zone when the client names none (K58), and any broker accepts any

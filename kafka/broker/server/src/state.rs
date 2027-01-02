@@ -1,9 +1,10 @@
 //! What a handler is given besides the request body: the state its run shares and the request's
-//! context. Of this crate it knows only the writer, the reader, the topics, the groups and the room
-//! it holds.
+//! context. Of this crate it knows only the writer, the reader, the topics, the groups, TLS and the
+//! room it holds.
 use crate::gate::{Held, ReadGate};
 use crate::groups::Groups;
 use crate::reader::Reader;
+use crate::tls::Tls;
 use crate::topics::ProduceTopics;
 use crate::writer::Writer;
 use mds_kafka_broker_core::cluster::{Broker, ClientOrigin, Cluster, LiveBrokers, Route};
@@ -29,6 +30,7 @@ pub struct BrokerState {
     this: Broker,
     live: Mutex<Arc<LiveBrokers>>,
     wall: WallClock,
+    tls: Option<Tls>,
 }
 
 impl BrokerState {
@@ -48,6 +50,7 @@ impl BrokerState {
         cluster: Cluster,
         this: Broker,
         wall: WallClock,
+        tls: Option<Tls>,
     ) -> Self {
         let state = Self {
             catalog,
@@ -61,6 +64,7 @@ impl BrokerState {
             this,
             live: Mutex::default(),
             wall,
+            tls,
         };
         state.set_live(Vec::new());
         state
@@ -69,6 +73,11 @@ impl BrokerState {
     /// The broker's wall clock, which stamps the batches of `LogAppendTime` topics.
     pub fn wall(&self) -> &WallClock {
         &self.wall
+    }
+
+    /// What the listener accepts TLS with, `None` when it is plaintext.
+    pub fn tls(&self) -> Option<&Tls> {
+        self.tls.as_ref()
     }
 
     pub fn node_id(&self) -> NodeId {

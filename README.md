@@ -89,6 +89,17 @@ consumer reads them. The script then prints the rates and the latencies. It fail
 or if the system did not keep up. The run shows that the system carries this load, not how much it
 can carry.
 
+To run the same system with TLS, make a self-signed certificate (this needs `openssl`), add a second
+compose file, and tell the benchmark:
+
+```sh
+tools/make-tls-cert.sh
+podman compose -f deploy/compose.yaml -f deploy/compose.tls.yaml up -d --build
+TLS=1 tools/benchmark-smoke.sh
+```
+
+Clients then set `security.protocol=SSL` and trust `target/tls/cert.pem`.
+
 To stop everything and delete its data, run `podman compose -f deploy/compose.yaml down -v`. With
 Docker, use `docker compose` and `ENGINE=docker tools/benchmark-smoke.sh`.
 
@@ -97,7 +108,13 @@ Docker, use `docker compose` and `ENGINE=docker tools/benchmark-smoke.sh`.
 MDS speaks the Kafka 3.9.1 wire protocol: produce, fetch, idempotent producers, classic consumer
 groups, and topic and config administration.
 
-**Not served:** transactions, TLS, SASL, ACLs, quotas and the KIP-848 group protocol. Log compaction
+**TLS:** give the broker a certificate chain and a private key as PEM files, in `MDS_KAFKA_TLS_CERT`
+and `MDS_KAFKA_TLS_KEY` or with `manifester serve --tls-cert= --tls-key=`, and for an encrypted key
+a passphrase file in `MDS_KAFKA_TLS_KEY_PASSPHRASE_FILE` or `--tls-key-passphrase-file=`. The one
+listener then serves TLS only. It asks for no client certificate, a new certificate takes a restart,
+and a run that ends closes its connections without a TLS close.
+
+**Not served:** transactions, SASL, ACLs, quotas and the KIP-848 group protocol. Log compaction
 (`cleanup.policy=compact`) is accepted but has no effect yet. See
 [every API, version and config](docs/kafka/compatibility.md).
 
@@ -112,7 +129,8 @@ groups, and topic and config administration.
 | **Produce latency** | A batch of up to 250 ms, then an S3 write and a commit | Usually milliseconds |
 | **Metadata** | Metadata store (Pulicat) on DynamoDB, PostgreSQL or S3 | KRaft controllers |
 | **Retention** | By time or size, counted from when a broker stored the records | Yes |
-| **Transactions, log compaction, TLS, SASL, ACLs** | No | Yes |
+| **TLS** | One listener, without client certificates | Several listeners, with client certificates |
+| **Transactions, log compaction, SASL, ACLs** | No | Yes |
 
 ## How it works
 
@@ -211,7 +229,8 @@ mise exec -- make sim-kafka   # 1,000 simulated clusters
 | `tools/` | Client test suites, stress test, local playgrounds and `mds-inspect` |
 
 To try MDS in containers, run `tools/kafka-playground.sh up`. It starts S3, DynamoDB Local, Pulicat
-and a broker, then `tools/kafka-playground.sh cli` opens a shell with the Kafka CLI. To look at
+and a broker, then `tools/kafka-playground.sh cli` opens a shell with the Kafka CLI. With
+`TLS=1 tools/kafka-playground.sh up`, the broker serves TLS only. To look at
 what the broker stored, `tools/kafka-playground.sh scan cluster` lists every key with its value
 decoded, and `log cluster` shows the log entries underneath. Both run `mds-inspect`
 (`tools/inspect`), a debugging tool that is not shipped with MDS.

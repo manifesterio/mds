@@ -3,7 +3,8 @@
 # 3.9.1. By default only the ceiling runs: franz-go, librdkafka and kafka-java run only the tests named
 # in their reference.pass (MODE=ceiling) and fail if one of them does not pass; passing names outside
 # it are printed and do not fail. kafka-cli and the conformance suite are small and run whole, and
-# must equal their reference.pass.
+# must equal their reference.pass. kafka-cli-tls is kafka-cli over the broker's TLS listener, with
+# files of its own, reference.tls.pass; it and the conformance suite get a broker that has one.
 # FULL=1 runs every candidate of every suite and fails if any suite's passing names differ from its
 # reference.pass as it was when this script started; use it for a version bump or a big release.
 # Each suite gets its own fresh broker (container mds-kafka-ref-SUITE-PORT), started with the settings
@@ -13,12 +14,12 @@
 # printed whole when the suite ends. The full runs rewrite reference.pass; this script puts the starting
 # copy back, also when interrupted, so a run never changes the tree.
 #   [FULL=1] [ALL_AT_ONCE=1] tools/compat-reference.sh [suite...]
-#   suites: conformance franz-go librdkafka kafka-cli kafka-java
+#   suites: conformance franz-go librdkafka kafka-cli kafka-cli-tls kafka-java
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
 
-all=(conformance franz-go librdkafka kafka-cli kafka-java)
+all=(conformance franz-go librdkafka kafka-cli kafka-cli-tls kafka-java)
 asked=("${all[@]}")
 (( $# )) && asked=("$@")
 logs=target/compat-reference
@@ -26,6 +27,7 @@ logs=target/compat-reference
 pass_file() {
     case "$1" in
         conformance) echo tests/kafka-conformance/reference.pass ;;
+        kafka-cli-tls) echo tools/compat/kafka-cli/reference.tls.pass ;;
         *) echo "tools/compat/$1/reference.pass" ;;
     esac
 }
@@ -37,6 +39,15 @@ ports() {
         kafka-cli) echo 19194 ;;
         kafka-java) echo 19195 ;;
         librdkafka) echo 19196 19197 19198 ;;
+        kafka-cli-tls) echo 19199 ;;
+    esac
+}
+
+# The port of the TLS listener of a suite's broker; none for a suite that needs no TLS.
+tls_port() {
+    case "$1" in
+        conformance) echo 19200 ;;
+        kafka-cli-tls) echo 19201 ;;
     esac
 }
 
@@ -51,7 +62,8 @@ broker() { # broker start|stop SUITE PORT
     local heap="" partitions=""
     [[ "$2" == librdkafka ]] && { heap="-Xms512m -Xmx512m"; partitions=4; }
     KAFKA_REF_NAME="mds-kafka-ref-$2-$3" KAFKA_REF_PORT="$3" KAFKA_REF_HEAP="$heap" \
-        KAFKA_NUM_PARTITIONS="$partitions" tools/kafka-reference.sh "$1"
+        KAFKA_NUM_PARTITIONS="$partitions" KAFKA_REF_TLS_PORT="$(tls_port "$2")" \
+        tools/kafka-reference.sh "$1"
 }
 
 stop_brokers() { # stop_brokers SUITE
@@ -69,12 +81,20 @@ run_suite() {
         brokers+=("localhost:$port")
     done
     export BOOTSTRAP_SERVERS="${brokers[0]}"
+    local ca="" script="$suite"
+    [[ -n "$(tls_port "$suite")" ]] &&
+        ca="$PWD/target/kafka-reference-tls/mds-kafka-ref-$suite-$(ports "$suite")/cert.pem"
+    if [[ "$suite" == kafka-cli-tls ]]; then
+        export BOOTSTRAP_SERVERS="localhost:$(tls_port "$suite")" TLS=1 TLS_CA="$ca"
+        script=kafka-cli
+    fi
     # a caller's CLI_BOOTSTRAP names the host as the kafka-cli container sees it; the port is ours
     [[ -n "${CLI_BOOTSTRAP:-}" ]] && export CLI_BOOTSTRAP="${CLI_BOOTSTRAP%:*}:${BOOTSTRAP_SERVERS##*:}"
     if [[ "$suite" == conformance ]]; then
-        tools/conformance-reference.sh "$BOOTSTRAP_SERVERS" || status=1
+        KAFKA_TLS_BOOTSTRAP="localhost:$(tls_port "$suite")" KAFKA_TLS_CA="$ca" \
+            tools/conformance-reference.sh "$BOOTSTRAP_SERVERS" || status=1
     else
-        BROKERS="${brokers[*]}" MODE="$(mode_of "$suite")" "tools/compat/$suite/run.sh" || status=1
+        BROKERS="${brokers[*]}" MODE="$(mode_of "$suite")" "tools/compat/$script/run.sh" || status=1
     fi
     stop_brokers "$suite"
     exit "$status"
@@ -137,14 +157,14 @@ finish() { # finish INDEX STATUS: print the suite's log and judge it
     (( status == 0 )) || failed+=("$suite (run failed)")
     echo "== $suite: $((SECONDS - began[$1])) s"
     if ! diff -u "$scratch/$suite.pass" "$file" >"$scratch/$suite.diff"; then
-        echo "== $suite: results differ from reference.pass (- committed, + this run)"
+        echo "== $suite: results differ from ${file##*/} (- committed, + this run)"
         cat "$scratch/$suite.diff"
         failed+=("$suite (results differ)")
     elif (( status == 0 )); then
         if [[ "$(mode_of "$suite")" == ceiling ]]; then
             echo "== $suite: every ceiling name passed"
         else
-            echo "== $suite: results equal reference.pass"
+            echo "== $suite: results equal ${file##*/}"
         fi
     fi
     cp "$scratch/$suite.pass" "$file"

@@ -1,4 +1,4 @@
-.PHONY: check check-all sim-pulicat-sm sim-pulicat sim-kafka compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-java compat-reference
+.PHONY: check check-all sim-pulicat-sm sim-pulicat sim-kafka compat-franz-go compat-librdkafka compat-kafka-cli compat-kafka-cli-tls compat-kafka-java compat-reference
 
 FAST = -p pulicat-core -p pulicat-sim -p pulicat-contract -p pulicat-server-sim -p manifester-cluster-sim
 # The kafka crates, without the simulation. Only the conformance suite pulls in the pulicat server,
@@ -12,6 +12,10 @@ KAFKA_SIM_SEEDS = 500
 CLUSTER_SIM_SEEDS = 16
 # Where the compat-* targets find the broker.
 BOOTSTRAP_SERVERS ?= localhost:19092
+# Where compat-kafka-cli-tls finds the broker, and the certificate it trusts: by default those of
+# KAFKA_REF_TLS_PORT=19093 tools/kafka-reference.sh start.
+TLS_BOOTSTRAP_SERVERS ?= localhost:19093
+TLS_CA ?= $(CURDIR)/target/kafka-reference-tls/mds-kafka-ref/cert.pem
 # Copied crates whose memory-budget tests need one process per test, so they run under cargo-nextest.
 VENDORED = -p mds-kafka-protocol -p mds-kafka-protocol-model
 
@@ -73,6 +77,10 @@ compat-librdkafka:
 
 compat-kafka-cli:
 	BOOTSTRAP_SERVERS=$(BOOTSTRAP_SERVERS) MODE=allow tools/compat/kafka-cli/run.sh
+
+# The same scenarios over TLS, those in tests.tls.allow.
+compat-kafka-cli-tls:
+	BOOTSTRAP_SERVERS=$(TLS_BOOTSTRAP_SERVERS) TLS=1 TLS_CA=$(TLS_CA) MODE=allow tools/compat/kafka-cli/run.sh
 
 compat-kafka-java:
 	BOOTSTRAP_SERVERS=$(BOOTSTRAP_SERVERS) MODE=allow tools/compat/kafka-java/run.sh

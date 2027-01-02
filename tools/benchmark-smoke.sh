@@ -4,6 +4,7 @@
 #   podman compose -f deploy/compose.yaml up -d --build
 #   tools/benchmark-smoke.sh
 # The records stay in the system until it is stopped with `down -v`.
+# For a system started with deploy/compose.tls.yaml, run `TLS=1 tools/benchmark-smoke.sh`.
 # Results: $OUT (default target/benchmark/<time>), with the benchmark's result (smoke.json) and its
 # log (benchmark-worker.log).
 # Exits with code 1 when there is no result, a write failed, or less than 90% of the workload's rate
@@ -16,6 +17,16 @@ engine="${ENGINE:-podman}"
 if ! "$engine" container inspect mds-broker >/dev/null 2>&1; then
     echo "benchmark-smoke: no broker; start the system first, as the top of this file says" >&2
     exit 1
+fi
+driver=driver.yaml
+trust=()
+if [[ "${TLS:-}" == 1 ]]; then
+    if [[ ! -s target/tls/cert.pem ]]; then
+        echo "benchmark-smoke: no certificate; start the system with TLS, as deploy/compose.tls.yaml says" >&2
+        exit 1
+    fi
+    driver=driver-tls.yaml
+    trust=(-v "$PWD/target/tls/cert.pem:/tls/cert.pem:ro,z")
 fi
 out="${OUT:-target/benchmark/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$out"
@@ -38,9 +49,10 @@ fi
 # exits with code 0 when it fails, so its result file is what counts. It tries for ever to create its
 # topic, hence the time limit.
 "$engine" run --rm --network container:mds-broker --memory 1g \
-    -v "$PWD/deploy/benchmark:/config:ro,z" -v "$out:/results:z" localhost/mds-benchmark:local \
+    -v "$PWD/deploy/benchmark:/config:ro,z" -v "$out:/results:z" ${trust[@]+"${trust[@]}"} \
+    localhost/mds-benchmark:local \
     timeout 600 java -Xmx512m io.openmessaging.benchmark.Benchmark \
-    --drivers /config/driver.yaml --output smoke.json /config/smoke.yaml || true
+    --drivers "/config/$driver" --output smoke.json /config/smoke.yaml || true
 echo "results: $out"
 if [[ ! -s "$out/smoke.json" ]]; then
     echo "benchmark-smoke: the benchmark wrote no result; see $out/benchmark-worker.log" >&2

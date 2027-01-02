@@ -144,10 +144,15 @@ fn broker(state: &BrokerState, resource: &DescribeConfigsResource, asked: &Asked
 /// cluster really has, which are described as set in the broker's configuration.
 fn broker_configs_of(state: &BrokerState, asked: &Asked) -> Vec<DescribeConfigsResourceResult> {
     let (this, cluster) = (state.this(), state.cluster());
+    let protocol = if state.tls().is_some() {
+        "SSL"
+    } else {
+        "PLAINTEXT"
+    };
     let actual = |name: &str| match name {
         "node.id" | "broker.id" => Some(this.node_id.0.to_string()),
         "broker.rack" => this.zone.as_ref().map(ToString::to_string),
-        "advertised.listeners" => Some(format!("PLAINTEXT://{}:{}", this.host, this.port)),
+        "advertised.listeners" => Some(format!("{protocol}://{}:{}", this.host, this.port)),
         "num.partitions" => Some(cluster.num_partitions.to_string()),
         "auto.create.topics.enable" => Some(cluster.auto_create.to_string()),
         _ => None,

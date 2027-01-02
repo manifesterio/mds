@@ -3,12 +3,20 @@
 # tools/kafka-reference.sh start) and, only when every case passes, writes the names of the cases
 # to tests/kafka-conformance/reference.pass.
 #   tools/conformance-reference.sh [bootstrap]    bootstrap defaults to localhost:19092
+# The TLS cases need the broker's TLS listener: start it with KAFKA_REF_TLS_PORT=19093. KAFKA_TLS_BOOTSTRAP
+# and KAFKA_TLS_CA, when set, replace that address and the certificate that start made.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 export KAFKA_TARGET=reference
 export KAFKA_BOOTSTRAP="${1:-localhost:19092}"
+export KAFKA_TLS_BOOTSTRAP="${KAFKA_TLS_BOOTSTRAP:-localhost:19093}"
+export KAFKA_TLS_CA="${KAFKA_TLS_CA:-$PWD/target/kafka-reference-tls/mds-kafka-ref/cert.pem}"
+if [[ ! -f "$KAFKA_TLS_CA" ]]; then
+    echo "conformance-reference: no certificate at $KAFKA_TLS_CA; start the broker with KAFKA_REF_TLS_PORT=19093" >&2
+    exit 1
+fi
 
 cargo test -p mds-kafka-conformance --test it
 

@@ -66,6 +66,11 @@ It builds the image from `deploy/Containerfile`, and clients on the host then re
 broker exit until what they need is there and are started again, so the logs show errors in the
 first seconds. `down` stops the system and keeps its data; `down -v` deletes the data too.
 
+For TLS, run `tools/make-tls-cert.sh`, which writes a self-signed certificate to `target/tls/`, and
+add `-f deploy/compose.tls.yaml` after the first file: the broker then serves TLS only, and
+`TLS=1 tools/benchmark-smoke.sh` runs the benchmark over TLS. `TLS=1 tools/kafka-playground.sh up`
+starts the playground's broker the same way.
+
 `tools/benchmark-smoke.sh` runs the OpenMessaging Benchmark against that broker, from a container
 that shares the broker's network. One producer writes 2,000 records of 1 KiB a second to 4
 partitions and one consumer reads them, for 1 minute of warm-up and 3 measured minutes. The script

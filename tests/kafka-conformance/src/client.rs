@@ -1,23 +1,37 @@
-//! A thin Kafka client: it encodes one request, sends it on its connection and decodes the answer.
+//! A thin Kafka client: it encodes one request, sends it on its connection, which is plaintext or
+//! TLS, and decodes the answer.
 
-use std::{fmt, io, time::Duration};
+use std::{fmt, io, sync::Arc, time::Duration};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use mds_kafka_protocol::{ApiKey, Frame, Header, Request};
+use rustls::{
+    ClientConfig, RootCertStore,
+    crypto::aws_lc_rs,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
+
+use crate::TlsEndpoint;
 
 /// How long a call waits for the broker's answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What carries a connection's bytes.
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Stream for T {}
 
 /// One connection to a broker.
 #[derive(Debug)]
 #[allow(clippy::struct_field_names)]
 pub struct Client {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     client_id: String,
     next_correlation_id: i32,
 }
@@ -76,11 +90,54 @@ impl Client {
     /// Fails when the connection cannot be made.
     pub async fn connect(bootstrap: &str) -> Result<Client, ClientError> {
         let stream = TcpStream::connect(bootstrap).await?;
-        Ok(Client {
+        Ok(Client::over(Box::new(stream)))
+    }
+
+    /// Opens a TLS connection that trusts the certificates of `endpoint.ca` and nothing else, and
+    /// checks that the broker's certificate is for the host of `endpoint.bootstrap`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file holds no usable certificate, or the connection or the handshake fails.
+    pub async fn connect_tls(endpoint: &TlsEndpoint) -> Result<Client, ClientError> {
+        let invalid = |e: &dyn fmt::Display| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: {e}", endpoint.ca.display()),
+            )
+        };
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(&endpoint.ca).map_err(|e| invalid(&e))? {
+            roots
+                .add(cert.map_err(|e| invalid(&e))?)
+                .map_err(|e| invalid(&e))?;
+        }
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let host = endpoint
+            .bootstrap
+            .rsplit_once(':')
+            .map_or(endpoint.bootstrap.as_str(), |(host, _port)| host);
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{host}: {e}")))?;
+        let tcp = TcpStream::connect(&endpoint.bootstrap).await?;
+        let handshake = TlsConnector::from(Arc::new(config)).connect(name, tcp);
+        let stream = timeout(ANSWER_TIMEOUT, handshake)
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+        Ok(Client::over(Box::new(stream)))
+    }
+
+    fn over(stream: Box<dyn Stream>) -> Client {
+        Client {
             stream,
             client_id: "mds-kafka-conformance".to_owned(),
             next_correlation_id: 1,
-        })
+        }
     }
 
     /// Sends `request` at `version` and decodes the answer.
@@ -121,7 +178,12 @@ impl Client {
     ///
     /// Fails on a transport error or when the broker does not answer within 30 s.
     pub async fn call_bytes(&mut self, frame: &[u8]) -> Result<Option<Bytes>, ClientError> {
-        match self.stream.write_all(frame).await {
+        // TLS holds what is written until it is flushed.
+        let written = async {
+            self.stream.write_all(frame).await?;
+            self.stream.flush().await
+        };
+        match written.await {
             Err(e) if is_closed(e.kind()) => return Ok(None),
             other => other?,
         }

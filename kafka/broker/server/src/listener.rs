@@ -75,7 +75,7 @@ where
         tokio::select! {
             accepted = async { gate.wait().await; incoming.next().await } => match accepted {
                 Some(Ok(Accepted { io, peer })) => {
-                    connections.spawn(connection(io, peer, Arc::clone(&state), gate.clone()));
+                    connections.spawn(secured(io, peer, Arc::clone(&state), gate.clone()));
                 }
                 Some(Err(error)) => {
                     tracing::warn!(%error, "could not accept a connection");
@@ -87,6 +87,20 @@ where
         }
     }
     while connections.join_next().await.is_some() {}
+}
+
+/// One accepted connection: over TLS when the broker has a certificate, once its handshake is
+/// complete, and as it came when the broker has none.
+async fn secured<Io>(io: Io, peer: IpAddr, state: Arc<BrokerState>, gate: ReadGate)
+where
+    Io: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(tls) = state.tls().cloned() else {
+        return connection(io, peer, state, gate).await;
+    };
+    if let Some(io) = tls.accept(io).await {
+        connection(io, peer, state, gate).await;
+    }
 }
 
 /// A request read from a connection, with the way to answer it.
@@ -250,8 +264,9 @@ async fn handle_requests(
     }
 }
 
-/// Sends each answer in turn, waiting for one that comes later, until the answers end, one closes
-/// the connection, or a write fails or makes no progress for `STALL`.
+/// Sends each answer in turn, waiting for one that comes later, until the answers end or one
+/// closes the connection, and then shuts the write side down, which tells a TLS client that the
+/// stream was not cut. A write that fails or makes no progress for `STALL` ends it at once.
 async fn send_answers<W: AsyncWrite + Unpin>(
     mut write: W,
     mut pending: mpsc::Receiver<(RequestContext, Answer)>,
@@ -265,7 +280,7 @@ async fn send_answers<W: AsyncWrite + Unpin>(
                 (ctx.api_version, body, room)
             }
             Answer::Nothing => continue,
-            Answer::Close => return,
+            Answer::Close => break,
         };
         let header = Header::Response {
             correlation_id: ctx.correlation_id,
@@ -273,16 +288,18 @@ async fn send_answers<W: AsyncWrite + Unpin>(
         let api_key = body.api_key();
         let Ok(bytes) = Frame::response(header, body, api_key, api_version) else {
             tracing::error!(api_key, "could not encode an answer");
-            return;
+            break;
         };
         if !write_moving(&mut write, &bytes).await {
             return;
         }
     }
+    // A client that has gone, or takes nothing, is closed all the same when the connection drops.
+    let _ = timeout(STALL, write.shutdown()).await;
 }
 
-/// Writes all of `bytes`, as long as each write takes some within `STALL`. `false` when one does
-/// not, or fails.
+/// Writes all of `bytes`, as long as each write takes some within `STALL`, then flushes within
+/// `STALL`, since a TLS stream holds back what it has taken. `false` when one does not, or fails.
 async fn write_moving<W: AsyncWrite + Unpin>(write: &mut W, mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         match timeout(STALL, write.write(bytes)).await {
@@ -290,7 +307,7 @@ async fn write_moving<W: AsyncWrite + Unpin>(write: &mut W, mut bytes: &[u8]) ->
             Ok(Ok(written)) => bytes = &bytes[written..],
         }
     }
-    true
+    matches!(timeout(STALL, write.flush()).await, Ok(Ok(())))
 }
 
 /// Binds `address` and returns the accepted connections as a stream for [`serve`], with the

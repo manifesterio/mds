@@ -341,10 +341,12 @@ async fn has_key(kv: &mut KvClient<Channel>, key: &str, level: Level) -> bool {
     got.state.unwrap().found.is_some()
 }
 
-/// Server B looks for the entries of other servers only every 3 s. So when it is asked for a
+/// Server B looks for the entries of other servers once when it starts, and then every 3 s. The
+/// paused clock moves only when every task waits, so B's first look ends before B answers the read
+/// of `k1`, and its second comes only once its snapshot waits for it. So when B is asked for a
 /// snapshot, its own state ends exactly where the published snapshot does, although server A has
 /// committed one more transaction.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_server_that_is_behind_snapshots_what_another_server_committed() {
     let (injected, meta, _snapshots) = injected();
     let (a, mut a_kv, mut a_admin) = server_on(&injected, config("injected")).await;

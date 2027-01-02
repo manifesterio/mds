@@ -10,7 +10,7 @@ pub mod target;
 pub use case::{Case, Ctx, Failure};
 pub use client::{Client, ClientError};
 pub use names::Names;
-pub use target::{Target, TargetKind};
+pub use target::{Target, TargetKind, TlsEndpoint};
 
 #[doc(hidden)]
 pub use futures::FutureExt;

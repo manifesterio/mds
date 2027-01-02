@@ -4,6 +4,7 @@
 #   podman compose -f deploy/compose.yaml down             stops it and keeps its data
 #   podman compose -f deploy/compose.yaml down -v          stops it and deletes its data
 # `docker compose` works the same. The keys are dummies, and nothing here talks to AWS.
+# To serve TLS instead of plaintext, see compose.tls.yaml.
 #
 # The broker tells every client to connect to localhost:9092. A client in a container finds it there
 # when it shares the broker's network (`--network container:mds-broker`), as tools/benchmark-smoke.sh

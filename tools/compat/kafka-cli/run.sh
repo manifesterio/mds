@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs Kafka 3.9.1's own command-line tools, from the apache/kafka image in Podman, against a broker.
-#   BOOTSTRAP_SERVERS  the broker, as the host sees it (default localhost:19092)
+#   BOOTSTRAP_SERVERS  the broker, as the host sees it (default localhost:19092, with TLS 19093)
 #   CLI_BOOTSTRAP      the address the tools use from inside the container (default: BOOTSTRAP_SERVERS).
 #                      The container runs with --network host, so localhost reaches the host's
 #                      published port from the Podman VM; set it to host.containers.internal:PORT
@@ -8,26 +8,56 @@
 #   BROKER_ID          the node id used to describe broker configs (default 1)
 #   MODE=allow         (default) run only the scenarios in tests.allow; any failure fails the run
 #   MODE=reference     run every scenario and write the passing names, sorted, to reference.pass
+#   TLS=1              the tools connect with security.protocol=SSL and trust the PEM certificate
+#   TLS_CA             in this file (default: the one tools/kafka-reference.sh start makes). The lists
+#                      of this run are tests.tls.allow and reference.tls.pass.
 # Each scenario is a function named t_<name>; the candidate set is every such function.
 set -uo pipefail
 
 KAFKA_VERSION=3.9.1
 IMAGE=docker.io/apache/kafka:$KAFKA_VERSION
 BIN=/opt/kafka/bin
-BOOTSTRAP_SERVERS="${BOOTSTRAP_SERVERS:-localhost:19092}"
+TLS="${TLS:-}"
+BOOTSTRAP_SERVERS="${BOOTSTRAP_SERVERS:-localhost:$([[ -n "$TLS" ]] && echo 19093 || echo 19092)}"
 CLI_BOOTSTRAP="${CLI_BOOTSTRAP:-$BOOTSTRAP_SERVERS}"
 BROKER_ID="${BROKER_ID:-1}"
 MODE="${MODE:-allow}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WORK="$HERE/../../../target/compat/kafka-cli"
+WORK="$HERE/../../../target/compat/kafka-cli${TLS:+-tls}"
 mkdir -p "$WORK"
 WORK="$(cd "$WORK" && pwd)"
 RUN_ID="$(date +%s)$$"
+ALLOW="$HERE/tests${TLS:+.tls}.allow"
+PASS="$HERE/reference${TLS:+.tls}.pass"
+
+# With TLS, every container of the tools sees the client's configuration and the certificate at /tls.
+tls_mount=()
+if [[ -n "$TLS" ]]; then
+    TLS_CA="${TLS_CA:-$HERE/../../../target/kafka-reference-tls/mds-kafka-ref/cert.pem}"
+    mkdir -p "$WORK/client"
+    cp "$TLS_CA" "$WORK/client/ca.pem" || exit 1
+    printf '%s\n' security.protocol=SSL ssl.truststore.type=PEM ssl.truststore.location=/tls/ca.pem \
+        >"$WORK/client/client.properties"
+    chmod 755 "$WORK/client"
+    chmod 644 "$WORK/client"/*
+    tls_mount=(-v "$WORK/client:/tls:ro")
+fi
+
+# config_flag TOOL: the option of TOOL that names a client configuration file.
+config_flag() {
+    case "$1" in
+        kafka-console-producer.sh) echo --producer.config ;;
+        kafka-console-consumer.sh) echo --consumer.config ;;
+        *) echo --command-config ;;
+    esac
+}
 
 # k TOOL ARGS...: run one Kafka tool against the broker; stdin passes through.
 k() {
-    local tool="$1"; shift
-    podman run --rm -i --network host "$IMAGE" "$BIN/$tool" --bootstrap-server "$CLI_BOOTSTRAP" "$@"
+    local tool="$1" config=(); shift
+    [[ -n "$TLS" ]] && config=("$(config_flag "$tool")" /tls/client.properties)
+    podman run --rm -i --network host ${tls_mount[@]+"${tls_mount[@]}"} "$IMAGE" "$BIN/$tool" \
+        --bootstrap-server "$CLI_BOOTSTRAP" ${config[@]+"${config[@]}"} "$@"
 }
 
 fail() { echo "ASSERT FAILED: $*" >&2; return 1; }
@@ -261,8 +291,8 @@ t_delete_records() {
     local t out; t="$(topic delrec)"
     mk "$t" 1 >/dev/null || fail "create failed" || return 1
     produce_keyed "$t" 10 || fail "produce failed" || return 1
-    out="$(podman run --rm -i --network host --entrypoint bash "$IMAGE" -c \
-        "echo '{\"partitions\":[{\"topic\":\"$t\",\"partition\":0,\"offset\":6}],\"version\":1}' > /tmp/o.json && $BIN/kafka-delete-records.sh --bootstrap-server $CLI_BOOTSTRAP --offset-json-file /tmp/o.json" 2>&1)" ||
+    out="$(podman run --rm -i --network host ${tls_mount[@]+"${tls_mount[@]}"} --entrypoint bash "$IMAGE" -c \
+        "echo '{\"partitions\":[{\"topic\":\"$t\",\"partition\":0,\"offset\":6}],\"version\":1}' > /tmp/o.json && $BIN/kafka-delete-records.sh --bootstrap-server $CLI_BOOTSTRAP ${TLS:+--command-config /tls/client.properties} --offset-json-file /tmp/o.json" 2>&1)" ||
         fail "delete-records: $out" || return 1
     contains "$out" "partition: $t-0	low_watermark: 6" || return 1
     out="$(consume "$t" "g-$t" 4)" || fail "consume failed" || return 1
@@ -272,7 +302,7 @@ t_delete_records() {
 }
 
 candidates() { declare -F | awk '$3 ~ /^t_/ {sub(/^t_/, "", $3); print $3}' | LC_ALL=C sort; }
-allowed() { grep -Ev '^[[:space:]]*(#|$)' "$HERE/tests.allow" | awk '{print $1}' | LC_ALL=C sort -u; }
+allowed() { grep -Ev '^[[:space:]]*(#|$)' "$ALLOW" | awk '{print $1}' | LC_ALL=C sort -u; }
 
 run_one() { # run_one NAME -> prints PASS/FAIL line, logs to $WORK/NAME.log
     local name="$1"
@@ -284,9 +314,9 @@ main() {
     case "$MODE" in
         allow) names="$(allowed)"
             local missing
-            missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(sed '/^$/d' "$HERE/reference.pass" | LC_ALL=C sort))"
+            missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$names" | sed '/^$/d') <(sed '/^$/d' "$PASS" | LC_ALL=C sort))"
             if [[ -n "$missing" ]]; then
-                echo "tests.allow names not in reference.pass:" >&2; echo "$missing" >&2; exit 1
+                echo "${ALLOW##*/} names not in ${PASS##*/}:" >&2; echo "$missing" >&2; exit 1
             fi ;;
         reference) names="$(candidates)" ;;
         *) echo "MODE must be allow or reference" >&2; exit 2 ;;
@@ -300,7 +330,7 @@ main() {
     done
     passed=$(grep -c '^PASS ' "$results"); failed=$(grep -c '^FAIL ' "$results"); noresult=$(grep -c '^NORESULT ' "$results")
     if [[ "$MODE" == reference ]]; then
-        grep '^PASS ' "$results" | awk '{print $2}' | LC_ALL=C sort >"$HERE/reference.pass"
+        grep '^PASS ' "$results" | awk '{print $2}' | LC_ALL=C sort >"$PASS"
         grep '^FAIL ' "$results" | awk '{print $2}' | while read -r name; do
             echo "--- $name (log: $WORK/$name.log)"; tail -5 "$WORK/$name.log"
         done
@@ -309,7 +339,7 @@ main() {
             echo "--- $name"; tail -5 "$WORK/$name.log"
         done
     fi
-    echo "kafka-cli $KAFKA_VERSION ($MODE) against $BOOTSTRAP_SERVERS: passed $passed, failed $failed, no result $noresult"
+    echo "kafka-cli $KAFKA_VERSION${TLS:+ over TLS} ($MODE) against $BOOTSTRAP_SERVERS: passed $passed, failed $failed, no result $noresult"
     if [[ "$MODE" == allow ]]; then
         (( failed == 0 && noresult == 0 )) || exit 1
     fi
