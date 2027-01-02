@@ -159,6 +159,39 @@ fn applying_with_a_live_copy_costs_a_fixed_amount_per_put() {
     );
 }
 
+/// The most blocks a key may hold: a tree node, an entry, the key's bytes and the value's.
+const PER_KEY_BLOCKS: u64 = 4;
+/// The most bytes a key may hold beyond its own bytes and its value's.
+const PER_KEY_BYTES: u64 = 136;
+
+#[test]
+fn a_key_holds_four_blocks_and_a_fixed_number_of_bytes_beyond_its_own() {
+    let _turn = take_turn();
+    let region = Region::new(GLOBAL);
+    let kv = state_with(LARGE);
+    let change = region.change();
+    let keys = u64::from(LARGE);
+    let blocks = u64::try_from(change.allocations - change.deallocations).unwrap();
+    let bytes = u64::try_from(change.bytes_allocated - change.bytes_deallocated).unwrap();
+    // Each key is 4 bytes and each value 8.
+    let beyond = bytes - 12 * keys;
+    eprintln!(
+        "{keys} keys hold {blocks} blocks and {beyond} bytes beyond their own: {} bytes per key",
+        beyond / keys
+    );
+    // The dedup table holds a few blocks for each entry, and an entry puts a hundred keys: at
+    // most one more block for every ten keys.
+    assert!(
+        blocks <= PER_KEY_BLOCKS * keys + keys / 10,
+        "{blocks} blocks for {keys} keys"
+    );
+    assert!(
+        beyond <= PER_KEY_BYTES * keys,
+        "{beyond} bytes beyond the keys and values of {keys} keys"
+    );
+    drop(kv);
+}
+
 /// The first position of the chain's first segment, the position the snapshot covers, and the
 /// end of the log.
 const FIRST: u64 = 15;
